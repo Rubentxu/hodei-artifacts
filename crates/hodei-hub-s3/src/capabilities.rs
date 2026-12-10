@@ -146,15 +146,15 @@ impl fmt::Display for CapabilityState {
 pub enum S3BackendProfile {
     /// AWS S3, the reference service.
     Aws,
-    /// Garage v2, the lean deployment's choice (LST-10).
+    /// Garage v2, the lean deployment's choice.
     Garage,
-    /// RustFS, the real-S3 bench of HSP-139, pinned by digest.
+    /// RustFS, the real-S3 bench, pinned by digest.
     Rustfs,
     /// SeaweedFS, external; not audited in this declaration.
     Seaweedfs,
     /// Ceph (RGW), external; not audited in this declaration.
     Ceph,
-    /// LocalStack 4.14, the development bench of HSP-116.
+    /// LocalStack 4.14, the development bench.
     Localstack,
     /// The endpoint's family is not declared (or the deployment chose
     /// it): everything conservative.
@@ -207,7 +207,7 @@ impl S3BackendProfile {
                  NOT declared in the page consulted"
             }
             Self::Rustfs => {
-                "HSP-139 (hsp139_rustfs_conformance) against \
+                "the rustfs conformance battery (hsp139_rustfs_conformance) against \
                  rustfs/rustfs:latest, pinned digest 0dff1515"
             }
             Self::Seaweedfs => {
@@ -215,8 +215,8 @@ impl S3BackendProfile {
             }
             Self::Ceph => "no audit in this declaration; the state below is unknown, not false",
             Self::Localstack => {
-                "HSP-116 and HSP-139 batteries, and the HSP-402 probes of \
-                 hsp402_s3_capabilities, against localstack/localstack:4.14. \
+                "the localstack and rustfs conformance batteries, and the capability \
+                 probes of hsp402_s3_capabilities, against localstack/localstack:4.14. \
                  The probes measured 2026-12-06 that this bench does NOT honor \
                  `If-Match` on DeleteObject (it deletes unconditionally): \
                  conditional delete is declared unsupported, and the collector \
@@ -312,7 +312,7 @@ impl S3Capabilities {
                 Unknown,    // DigestStamp
                 Unknown,    // VersionMarker
             ],
-            // RustFS, the real-S3 bench of HSP-139: the battery observed
+            // RustFS, the real-S3 bench: the battery observed
             // the create-if-absent refusal, the ranges, the multipart
             // battery with Content-MD5 parts and the digest stamp. What
             // the battery never measured stays unknown.
@@ -332,20 +332,20 @@ impl S3Capabilities {
             // and nothing is refused on their behalf.
             S3BackendProfile::Seaweedfs => [Unknown; 10],
             S3BackendProfile::Ceph => [Unknown; 10],
-            // LocalStack 4.14, the daily bench: what the HSP-402 probes
-            // measured against the pinned image, plus what the HSP-116
-            // and HSP-139 batteries exercise on every run.
+            // LocalStack 4.14, the daily bench: what the capability
+            // probes measured against the pinned image, plus what the
+            // conformance batteries exercise on every run.
             S3BackendProfile::Localstack => [
                 Observed,    // ConditionalPut (the batteries refuse a duplicate)
-                Observed,    // ConditionalMultipartComplete (HSP-402 probe)
-                Observed,    // ConditionalCopyDestination (HSP-402 probe)
-                Observed,    // ConditionalCopySource (HSP-402 probe)
-                Unsupported, // ConditionalDelete (HSP-402 probe: deletes UNCONDITIONALLY)
+                Observed,    // ConditionalMultipartComplete (the capability probe)
+                Observed,    // ConditionalCopyDestination (the capability probe)
+                Observed,    // ConditionalCopySource (the capability probe)
+                Unsupported, // ConditionalDelete (the capability probe: deletes UNCONDITIONALLY)
                 Observed,    // MultipartResume (ListParts in the batteries)
                 Observed,    // RangeRead (ac4/fidelity)
                 Observed,    // PartChecksum (Content-MD5 in every battery)
                 Observed,    // DigestStamp (dedupe by stamp in every battery)
-                Observed,    // VersionMarker (HSP-402 probe)
+                Observed,    // VersionMarker (the capability probe)
             ],
             // No family declared: the store assumes nothing.
             S3BackendProfile::Unknown => [Unknown; 10],

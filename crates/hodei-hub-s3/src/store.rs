@@ -1,51 +1,54 @@
 //! The content store on top of an Object Store that speaks S3.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use bytes::Bytes;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation, ReadPolicy,
-    ReadRequest, ReadSessionInfo, StagingCleanup, WriteHashLedger, is_a_sidecar_name,
-    the_manifest_sidecar_name,
-};
-use hodei_hub::reclaim::{
-    BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
+    ReadRequest, ReadSessionInfo, WriteHashLedger, is_a_sidecar_name,
 };
 use sha2::{Digest, Sha256};
 
 use crate::budget::{BytesGuard, SessionGuard, TransferBudget};
-use crate::capabilities::{S3BackendProfile, S3Capabilities, S3Operation};
+use crate::capabilities::{S3BackendProfile, S3Capabilities};
+use crate::observability::{
+    PublicationSettlements, ReadRouteCounters, ReadRouteSnapshot, StagingCleanupSnapshot,
+    WriteRouteCounters, WriteRouteLimits, WriteRouteSnapshot,
+};
+use crate::policy::{S3Policy, TheAvailability, TheCondition};
+use crate::publication::{
+    TheOccupant, TheRefusal, TheWrite, WinnerVerdict, is_precondition_failed, the_refusal_of,
+};
+use crate::read::{S3BlobReadSession, the_content_range_of};
 
 /// The prefix under which content lives inside the bucket.
-const BLOB_PREFIX: &str = "blobs";
+pub(crate) const BLOB_PREFIX: &str = "blobs";
 
 /// The prefix under which staging lives: in-progress multipart uploads and
 /// the leftovers that a failure left between the complete and the copy.
-const STAGING_PREFIX: &str = "staging";
+pub(crate) const STAGING_PREFIX: &str = "staging";
 
 /// The key under which the store stamps the object's digest. The ETag
 /// is no use (in a multipart it is not the body's sha256), and a publication
 /// that cannot be told apart from a foreign leftover forces a re-read to deduplicate.
 /// The stamp is an aid to avoid rewriting what is already right; what
 /// rules, when a serious decision must be made, are the bytes.
-const DIGEST_METADATA: &str = "hodei-sha256";
+pub(crate) const DIGEST_METADATA: &str = "hodei-sha256";
 
 /// How far it is worth reading a pre-existing object WHOLE to check
 /// whether it is the content: above this, reading it whole costs more
 /// than the copy being avoided, and it is streamed instead -- or
 /// repaired by writing.
-const MAX_WHOLE_VERIFY: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_WHOLE_VERIFY: u64 = 64 * 1024 * 1024;
 
-/// The default small-object threshold (HSP-412): content of up to one
+/// The default small-object threshold: content of up to one
 /// mebibyte publishes with ONE conditional PUT to the CAS key, and no
 /// multipart upload is ever created for it. Configurable per deployment
 /// with `with_small_object_threshold`; always bounded by the budget
@@ -64,7 +67,7 @@ pub enum S3BlobConfigError {
     NoInflightParts,
     /// The small-object threshold is above the part size: a small write
     /// would need a buffer the session's own reservation does not hold,
-    /// and the small path would grow outside the budget (HSP-403). The
+    /// and the small path would grow outside the budget. The
     /// threshold lives UNDER the part size, never above it.
     SmallThresholdAbovePartSize { given: usize, maximum: usize },
 }
@@ -95,14 +98,14 @@ pub struct S3BlobConfig {
     /// its version and for no other. `None` inherits the anchor's
     /// assumption, and the boot names that inheritance.
     pub backend_version: Option<String>,
-    /// The budget the write sessions draw their parts and their life from
-    /// (HSP-403), injected by the deployment: one session slot per live
+    /// The budget the write sessions draw their parts and their life
+    /// from, injected by the deployment: one session slot per live
     /// staging stream, the bytes of the parts pending and of the one
     /// being built, and the bytes of every copy part. `None` keeps the
     /// store as it always was: the session bounds itself by waiting over
     /// `max_inflight_parts` and nothing else.
     pub budget: Option<std::sync::Arc<dyn TransferBudget>>,
-    /// The small-object threshold, in bytes (HSP-412): content of up to
+    /// The small-object threshold, in bytes: content of up to
     /// this size is published with ONE conditional PUT to the CAS key,
     /// and no multipart upload is ever created for it -- an empty content
     /// included. It lives UNDER the budget: the small session's buffer is
@@ -155,7 +158,7 @@ impl S3BlobConfig {
         self
     }
 
-    /// The small-object threshold, in bytes (HSP-412): content of up to
+    /// The small-object threshold, in bytes: content of up to
     /// this size is published with one conditional PUT and no multipart
     /// upload. The constructor refuses a threshold above the part size:
     /// the small path lives under the session's own buffer reservation,
@@ -171,7 +174,7 @@ impl S3BlobConfig {
         self
     }
 
-    /// The budget the write sessions draw from (HSP-403). Following the
+    /// The budget the write sessions draw from. Following the
     /// capabilities pattern: the deployment injects the implementation,
     /// the store never builds one.
     pub fn with_budget(mut self, budget: std::sync::Arc<dyn TransferBudget>) -> Self {
@@ -221,392 +224,6 @@ impl S3BlobConfig {
     }
 }
 
-/// The counters of one store's write route (HSP-412 AC4): every site
-/// that talks to the object store on a publication increments exactly
-/// its own counter, so a route's cost is READ, not inferred -- the small
-/// route is one `put`, the staging route is create + parts + complete +
-/// copy, the direct route is create + parts + complete and no copy, and
-/// a refused or abandoned route leaves its abort visible. The counters
-/// live on the store and travel (shared) into every session it opens.
-#[derive(Debug, Default)]
-pub struct WriteRouteCounters {
-    puts: AtomicU64,
-    multipart_creates: AtomicU64,
-    part_uploads: AtomicU64,
-    part_copies: AtomicU64,
-    completes: AtomicU64,
-    copies: AtomicU64,
-    aborts: AtomicU64,
-    /// The write route's hasher ledger (HSP-414 AC4): the deliberate
-    /// SHA-256 starts of the sessions this store opens, and of the
-    /// staged verifications a cold publication runs. One ordinary
-    /// upload worth exactly ONE start: the session's hasher is the
-    /// single owner of the identity digest (HSP-414 AC1).
-    hash_ledger: WriteHashLedger,
-    /// Gate acquisitions (HSP-414 AC4): every take of the publication
-    /// barrier, committed or collected through it, is counted with the
-    /// time acquiring it cost.
-    gate_waits: AtomicU64,
-    gate_wait_nanos: AtomicU64,
-    /// The settlement verdicts of the publications this store ran:
-    /// what actually happened at the destination, counted where it was
-    /// proven, so the honest outcome is read and never inferred.
-    settlements: SettlementCounters,
-    /// The staging objects the publications dropped after their
-    /// terminal verdict, and the drops that failed: the cleanup is a
-    /// result of its own, counted apart from the publication it
-    /// followed.
-    staging_drops: AtomicU64,
-    staging_drop_failures: AtomicU64,
-}
-
-/// One instant of the staging cleanups: what the drops of the staging
-/// objects did. The cleanup of a publication is a result of its OWN,
-/// and it is counted apart from the publication it followed: a
-/// publication that completed stays completed, whatever became of its
-/// staging, and a staging that stayed is the reaper's business.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StagingCleanupSnapshot {
-    /// The staging objects dropped after their publication reached a
-    /// terminal verdict.
-    pub dropped: u64,
-    /// The drops that failed: the staging stayed, and nobody was told
-    /// so through the publication's verdict.
-    pub failed: u64,
-}
-
-/// The counters of the publication settlements: one counter per typed
-/// verdict of the single publication strategy, plus the refusal kinds
-/// that fed it. They live inside the write route's counters and travel
-/// shared with every session, the same way the rest do.
-#[derive(Debug, Default)]
-struct SettlementCounters {
-    written_under_condition: AtomicU64,
-    written_verified: AtomicU64,
-    settled_deduplicated: AtomicU64,
-    settled_repaired: AtomicU64,
-    settled_unsettled: AtomicU64,
-    refused_precondition: AtomicU64,
-    refused_conflict: AtomicU64,
-    refused_lost_acks: AtomicU64,
-}
-
-/// One instant of the publication settlements: the typed verdict every
-/// publication ended in, and the refusal kinds that fed the settle.
-/// Where `settled_unsettled` grows, a write's fate is unknown and
-/// nothing was retried blind -- the verdict the caller owns the retry
-/// of. The counts are the observable form of the publication's typed
-/// result: what happened is read, never guessed from a bare `Ok`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PublicationSettlements {
-    /// Publications whose write went in where an accredited
-    /// create-if-absent condition proved the destination free.
-    pub written_under_condition: u64,
-    /// Publications whose write went in without a proven-free
-    /// destination, and whose bytes at the destination answered before
-    /// the verdict stood.
-    pub written_verified: u64,
-    /// Refused -- or acknowledgment-lost -- writes whose occupant
-    /// proved to be exactly the content: the dedupe, with the proof
-    /// named by the verdict that raised it.
-    pub settled_deduplicated: u64,
-    /// Refused -- or acknowledgment-lost -- writes whose occupant was
-    /// NOT the content, repaired once through the normal path.
-    pub settled_repaired: u64,
-    /// Writes whose fate could not be settled: no verdict about the
-    /// destination, nothing retried blind.
-    pub settled_unsettled: u64,
-    /// Writes refused by the 412 the server evaluated.
-    pub refused_precondition: u64,
-    /// Writes refused by the 409 the reference documents for
-    /// concurrent conditional writers.
-    pub refused_conflict: u64,
-    /// Writes whose answer never arrived: settled by looking, never by
-    /// failing on the spot.
-    pub refused_lost_acks: u64,
-}
-
-/// One instant of [`WriteRouteCounters`]: the numbers the decision's
-/// witness reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WriteRouteSnapshot {
-    /// `PutObject` calls: the small route's write, the empty content's
-    /// write, and the repairs.
-    pub put_object: u64,
-    /// `CreateMultipartUpload` calls: staging sessions whose first part
-    /// flew, direct sessions' materializations, and multipart copies.
-    pub create_multipart: u64,
-    /// `UploadPart` calls.
-    pub upload_part: u64,
-    /// `UploadPartCopy` calls (the multipart copy of a >5 GiB staging).
-    pub upload_part_copy: u64,
-    /// `CompleteMultipartUpload` calls, refused ones included: an
-    /// attempt is an operation spent, whatever its verdict.
-    pub complete_multipart: u64,
-    /// `CopyObject` calls: the staging route's publication, the repairs
-    /// and the stamp renewals.
-    pub copy_object: u64,
-    /// `AbortMultipartUpload` calls: the routes that died before or at
-    /// the commit, and the reaper's leftovers.
-    pub abort_multipart: u64,
-    /// The deliberate SHA-256 starts of the write route (HSP-414 AC4):
-    /// one ordinary upload worth exactly ONE, the session's own.
-    pub hashers_started: u64,
-    /// Barrier acquisitions (HSP-414 AC4): every take of the
-    /// publication barrier, whoever took it.
-    pub gate_lock_waits: u64,
-    /// The total nanoseconds acquiring the barrier cost (HSP-414 AC4):
-    /// the waiting the publications and the collector's passes did, so
-    /// the reduction of the critical section is contrasted without a
-    /// bench.
-    pub gate_lock_wait_nanos: u64,
-}
-
-impl WriteRouteSnapshot {
-    /// The total object-store operations the route decision spent. The
-    /// "double of operations" the races are held to: a converged race
-    /// costs its writes and its aborts, and nothing invisible.
-    pub fn the_total_operations(&self) -> u64 {
-        self.put_object
-            + self.create_multipart
-            + self.upload_part
-            + self.upload_part_copy
-            + self.complete_multipart
-            + self.copy_object
-            + self.abort_multipart
-    }
-}
-
-/// The memory limits the route decision lives under (HSP-412 AC4): the
-/// small threshold, the session's buffer shape and its ceiling. Declared
-/// next to the counters so a route report says both what it spent and
-/// under what bounds it spent it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteRouteLimits {
-    /// Content of up to this size publishes with one conditional PUT.
-    pub small_object_threshold: usize,
-    /// The part size of the multipart route; the small path's buffer is
-    /// this same reservation, which is why the threshold never exceeds
-    /// it.
-    pub part_size: usize,
-    /// How many parts one session allows in flight before waiting.
-    pub max_inflight_parts: usize,
-    /// The memory ceiling per in-progress session:
-    /// `part_size * max_inflight_parts`.
-    pub the_memory_per_session: usize,
-}
-
-impl WriteRouteCounters {
-    fn the_put(&self) {
-        self.puts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_multipart_created(&self) {
-        self.multipart_creates.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_part_uploaded(&self) {
-        self.part_uploads.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_part_copied(&self) {
-        self.part_copies.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_complete_attempted(&self) {
-        self.completes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_copied(&self) {
-        self.copies.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_aborted(&self) {
-        self.aborts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One barrier acquisition more, with the time taking it cost.
-    fn the_gate_waited(&self, waited: std::time::Duration) {
-        self.gate_waits.fetch_add(1, Ordering::Relaxed);
-        self.gate_wait_nanos
-            .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    fn the_written_under_condition(&self) {
-        self.settlements
-            .written_under_condition
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_written_verified(&self) {
-        self.settlements
-            .written_verified
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_settled_deduplicated(&self) {
-        self.settlements
-            .settled_deduplicated
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_settled_repaired(&self) {
-        self.settlements
-            .settled_repaired
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_settled_unsettled(&self) {
-        self.settlements
-            .settled_unsettled
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_refused_precondition(&self) {
-        self.settlements
-            .refused_precondition
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_refused_conflict(&self) {
-        self.settlements
-            .refused_conflict
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_refused_lost_ack(&self) {
-        self.settlements
-            .refused_lost_acks
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The staging object was dropped after a terminal publication.
-    fn the_staging_dropped(&self) {
-        self.staging_drops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The staging object could not be dropped: the cleanup failed on
-    /// its own, and the publication's verdict is untouched by it.
-    fn the_staging_drop_failed(&self) {
-        self.staging_drop_failures.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The instant of the counters.
-    pub fn the_snapshot(&self) -> WriteRouteSnapshot {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        WriteRouteSnapshot {
-            put_object: of(&self.puts),
-            create_multipart: of(&self.multipart_creates),
-            upload_part: of(&self.part_uploads),
-            upload_part_copy: of(&self.part_copies),
-            complete_multipart: of(&self.completes),
-            copy_object: of(&self.copies),
-            abort_multipart: of(&self.aborts),
-            hashers_started: self.hash_ledger.the_started(),
-            gate_lock_waits: of(&self.gate_waits),
-            gate_lock_wait_nanos: of(&self.gate_wait_nanos),
-        }
-    }
-
-    /// The instant of the staging cleanups: the drops that happened and
-    /// the drops that failed, counted apart from the publications they
-    /// followed.
-    pub fn the_staging_cleanup_snapshot(&self) -> StagingCleanupSnapshot {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        StagingCleanupSnapshot {
-            dropped: of(&self.staging_drops),
-            failed: of(&self.staging_drop_failures),
-        }
-    }
-
-    /// The instant of the publication settlements: the typed verdicts
-    /// and the refusal kinds, counted where they were proven.
-    pub fn the_settlements(&self) -> PublicationSettlements {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        PublicationSettlements {
-            written_under_condition: of(&self.settlements.written_under_condition),
-            written_verified: of(&self.settlements.written_verified),
-            settled_deduplicated: of(&self.settlements.settled_deduplicated),
-            settled_repaired: of(&self.settlements.settled_repaired),
-            settled_unsettled: of(&self.settlements.settled_unsettled),
-            refused_precondition: of(&self.settlements.refused_precondition),
-            refused_conflict: of(&self.settlements.refused_conflict),
-            refused_lost_acks: of(&self.settlements.refused_lost_acks),
-        }
-    }
-}
-
-/// The counters of one store's READ route (HSP-415 AC#1): every wire
-/// operation the reads spend is counted at the attempt -- the GET
-/// whole, the Range GET, the HEAD, whatever its verdict -- and the
-/// bytes actually served are counted as they are delivered, so the
-/// read cost is READ, not inferred. The integrity verdicts the read
-/// route raises -- a digest that does not match (`Corrupted`) or a
-/// length that lied (`LengthMismatch`) -- are counted too: an
-/// observable refusal, never a silent one. The counters live on the
-/// store and travel (shared) into every read session it opens, the
-/// same way the write route's do.
-#[derive(Debug, Default)]
-pub struct ReadRouteCounters {
-    gets: AtomicU64,
-    range_gets: AtomicU64,
-    heads: AtomicU64,
-    bytes_served: AtomicU64,
-    integrity_failures: AtomicU64,
-}
-
-/// One instant of [`ReadRouteCounters`]: the numbers the read route's
-/// diagnostic reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReadRouteSnapshot {
-    /// Whole-object `GetObject` calls, attempted ones included.
-    pub gets: u64,
-    /// `GetObject` calls with a Range, attempted ones included.
-    pub range_gets: u64,
-    /// `HeadObject` calls, attempted ones included.
-    pub heads: u64,
-    /// The bytes the read route actually served, whole and ranged,
-    /// delivered to the caller.
-    pub bytes_served: u64,
-    /// The read route's integrity verdicts: `Corrupted` digests and
-    /// `LengthMismatch` lies the route refused to serve past.
-    pub integrity_failures: u64,
-}
-
-impl ReadRouteCounters {
-    fn the_get(&self) {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_range_get(&self) {
-        self.range_gets.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_head(&self) {
-        self.heads.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_bytes_served(&self, bytes: u64) {
-        self.bytes_served.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn the_integrity_failure(&self) {
-        self.integrity_failures.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The instant of the counters.
-    pub fn the_snapshot(&self) -> ReadRouteSnapshot {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        ReadRouteSnapshot {
-            gets: of(&self.gets),
-            range_gets: of(&self.range_gets),
-            heads: of(&self.heads),
-            bytes_served: of(&self.bytes_served),
-            integrity_failures: of(&self.integrity_failures),
-        }
-    }
-}
-
 /// The content store on an S3-compatible Object Store.
 ///
 /// The client arrives built from outside, with the credential chain that
@@ -616,23 +233,24 @@ impl ReadRouteCounters {
 /// route's counters are shared, only the handle differs.
 #[derive(Clone)]
 pub struct S3BlobStore {
-    client: Client,
-    config: S3BlobConfig,
-    /// The declared matrix of the configured profile: what the store
-    /// sends and what it believes comes from here, never from a probe
-    /// or from a vendor name in a handler.
-    capabilities: S3Capabilities,
+    pub(crate) client: Client,
+    pub(crate) config: S3BlobConfig,
+    /// The policy of this store: the declared matrix of the configured
+    /// profile, bound to the version the deployment declares it runs.
+    /// Every route that must know what may be sent and what may be
+    /// believed asks the policy; none of them reads the matrix.
+    pub(crate) policy: S3Policy,
     /// The barrier between publishing a blob and collecting it, the same one
     /// guaranteed in-process by the file store.
-    gate: Arc<tokio::sync::Mutex<()>>,
-    /// The write route's counters (HSP-412 AC4): shared with every
+    pub(crate) gate: Arc<tokio::sync::Mutex<()>>,
+    /// The write route's counters: shared with every
     /// session the store opens, so the whole route's cost is one
     /// snapshot.
-    counters: Arc<WriteRouteCounters>,
-    /// The read route's counters (HSP-415 AC#1): shared with every
+    pub(crate) counters: Arc<WriteRouteCounters>,
+    /// The read route's counters: shared with every
     /// read session the store opens, so the whole route's cost is one
     /// snapshot.
-    read_counters: Arc<ReadRouteCounters>,
+    pub(crate) read_counters: Arc<ReadRouteCounters>,
 }
 
 impl std::fmt::Debug for S3BlobStore {
@@ -651,11 +269,17 @@ impl S3BlobStore {
     /// The store over an already configured client.
     pub fn new(client: Client, config: S3BlobConfig) -> Result<Self, S3BlobConfigError> {
         config.check()?;
-        let capabilities = S3Capabilities::for_profile(config.profile);
+        // The policy is built once, here: the declared matrix of the
+        // profile, bound to the version the deployment declares it runs.
+        // The routes ask it; they never read the matrix themselves.
+        let policy = S3Policy::new(
+            S3Capabilities::for_profile(config.profile),
+            config.the_backend_version().map(str::to_owned),
+        );
         Ok(Self {
             client,
             config,
-            capabilities,
+            policy,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
             read_counters: Arc::new(ReadRouteCounters::default()),
@@ -664,9 +288,11 @@ impl S3BlobStore {
 
     /// The declared matrix this store runs on: the states, the source
     /// and the date of the declaration. Readiness and the boot report
-    /// use it to say what the store limits itself on.
+    /// use it to say what the store limits itself on. It is a REPORT of
+    /// the declaration, not a decision: the decisions belong to the
+    /// store's policy.
     pub fn capabilities(&self) -> &S3Capabilities {
-        &self.capabilities
+        self.policy.capabilities()
     }
 
     /// The instant of the publication settlements: the typed verdicts
@@ -683,25 +309,14 @@ impl S3BlobStore {
         self.counters.the_staging_cleanup_snapshot()
     }
 
-    /// Whether THIS store may send the operation and believe its
-    /// verdict: the matrix's accreditation, bound to the version the
-    /// deployment declares it runs. The declaration is anchored; an
-    /// accreditation is its anchor's, and an anchor that does not cover
-    /// the deployment's version accredits nothing -- the conservative
-    /// path runs, and the boot says so.
-    fn accredits(&self, operation: S3Operation) -> bool {
-        self.capabilities
-            .accredits_on(operation, self.config.the_backend_version())
-    }
-
-    /// The instant of the write route's counters (HSP-412 AC4): what
+    /// The instant of the write route's counters: what
     /// every publication and every race has spent on the object store
     /// since the store was built.
     pub fn the_write_route_snapshot(&self) -> WriteRouteSnapshot {
         self.counters.the_snapshot()
     }
 
-    /// The instant of the read route's counters (HSP-415 AC#1): the
+    /// The instant of the read route's counters: the
     /// GETs, HEADs and Range GETs every read spent, the bytes actually
     /// served, and the integrity verdicts the route raised.
     pub fn the_read_route_snapshot(&self) -> ReadRouteSnapshot {
@@ -726,7 +341,7 @@ impl S3BlobStore {
 
     /// The digest that a key states, if the key belongs to a blob of this
     /// store. Anything else is neither listed nor deleted.
-    fn digest_of_key(key: &str) -> Option<ContentDigest> {
+    pub(crate) fn digest_of_key(key: &str) -> Option<ContentDigest> {
         let name = key
             .strip_prefix(&format!("{BLOB_PREFIX}/"))?
             .rsplit('/')
@@ -743,14 +358,14 @@ impl S3BlobStore {
 
     /// The base64 MD5 of a part, the integrity condition that S3
     /// checks on the server before accepting the part as good.
-    fn content_md5(chunk: &[u8]) -> String {
+    pub(crate) fn content_md5(chunk: &[u8]) -> String {
         use base64::Engine;
         use md5::Digest;
         base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(chunk).as_slice())
     }
 
     /// S3's last-modified, as age from now.
-    fn age_of(last_modified: Option<&aws_smithy_types::DateTime>) -> Option<Duration> {
+    pub(crate) fn age_of(last_modified: Option<&aws_smithy_types::DateTime>) -> Option<Duration> {
         let epoch = std::time::UNIX_EPOCH.elapsed().ok()?;
         let then = Duration::from_secs(last_modified?.secs().max(0) as u64);
         Some(epoch.saturating_sub(then))
@@ -769,14 +384,14 @@ impl S3BlobStore {
         )
     }
 
-    fn unavailable(operation: &str, detail: impl std::fmt::Display) -> BlobError {
+    pub(crate) fn unavailable(operation: &str, detail: impl std::fmt::Display) -> BlobError {
         BlobError::Unavailable(format!("the object store failed to {operation}: {detail}"))
     }
 
     /// The raw header of a key, with `None` if it is not there. It is the HEAD
     /// that the no-overwrite decision needs, and it distinguishes "it is not
     /// there" from "I cannot look" (the latter is not disguised as the former).
-    async fn head_key(
+    pub(crate) async fn head_key(
         &self,
         key: &str,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>, BlobError> {
@@ -793,841 +408,14 @@ impl S3BlobStore {
             Err(error) => Err(Self::unavailable("look up the content", error)),
         }
     }
-
-    /// What the occupant of a key is, settled the one honest way the
-    /// evidence allows. This is the point where the CAS stakes its
-    /// word: what is there may be exactly the content (a legitimate
-    /// deduplication, it is not touched) or it may be something else (a
-    /// truncated leftover, an object planted from outside, corruption).
-    /// The former is proven; the latter **is never presented as
-    /// dedupe**: it is repaired by writing the good content through the
-    /// normal path.
-    ///
-    /// The order of the evidence is fixed and single, for every route:
-    /// the head's own facts first -- a length that disagrees with the
-    /// content's declared length settles the occupant without reading
-    /// it --; then the BYTES, and only the bytes: whole when the
-    /// publication holds the content and the occupant sits under the
-    /// `MAX_WHOLE_VERIFY` ceiling, streamed when it does not. The
-    /// metadata stamp the server left is **not** evidence of the
-    /// content: it is what the server wrote about the object, not the
-    /// hash of the object, and a backend that keeps it across a silent
-    /// content change keeps a lie. So a stamp never settles a
-    /// collision and never settles an unanswered write: only the bytes
-    /// do, and the verdict says so.
-    ///
-    /// The stamp is still worth writing: a pre-existing object verified
-    /// good by its bytes and carrying no stamp is renewed with one
-    /// where the declaration accredits it, so the next publication can
-    /// read the head and know what to expect. What the stamp may never
-    /// do is stand in for the reading.
-    async fn the_occupant_verdict(
-        &self,
-        digest: &ContentDigest,
-        head: aws_sdk_s3::operation::head_object::HeadObjectOutput,
-        the_length: Option<u64>,
-        bytes_in_hand: Option<&[u8]>,
-    ) -> Result<TheOccupant, BlobError> {
-        let served = head.content_length.map(|length| length.max(0) as u64);
-        // The head's length against the content's own length: an
-        // occupant of another length is not this content, whatever its
-        // bytes say, and it is settled without spending a read.
-        if let (Some(expected), Some(served)) = (the_length, served)
-            && expected != served
-        {
-            return Ok(TheOccupant::IsOther { found: None });
-        }
-        let affordable = |served: Option<u64>| {
-            served
-                .map(|length| length <= MAX_WHOLE_VERIFY)
-                .unwrap_or(false)
-        };
-        // The bytes answer. Whole when the ceiling makes it cheap,
-        // streamed when it does not.
-        if let Some(bytes) = bytes_in_hand.filter(|_| affordable(served)) {
-            return self.the_bytes_verdict(digest, bytes).await;
-        }
-        let found = self
-            .the_streamed_digest(&self.the_key_of(digest), served)
-            .await?;
-        Ok(if found == *digest {
-            // It is the content, proven by its bytes. Where the
-            // declaration accredits the stamp and the occupant carries
-            // none -- another hand wrote it well -- the renewal stamps
-            // it without moving a byte: the copy onto itself with the
-            // REPLACE metadata directive, the only rewrite that does
-            // not upload the body again.
-            if self.accredits(S3Operation::DigestStamp) && the_stamp_of(&head).is_none() {
-                self.counters.the_copied();
-                let key = self.the_key_of(digest);
-                self.client
-                    .copy_object()
-                    .bucket(&self.config.bucket)
-                    .key(&key)
-                    .copy_source(format!("{}/{}", self.config.bucket, key))
-                    .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
-                    .set_metadata(Some(S3BlobStore::the_stamp_map(digest)))
-                    .send()
-                    .await
-                    .map_err(|error| Self::unavailable("stamp the verified blob", error))?;
-            }
-            TheOccupant::IsTheContent {
-                proof: TheContentProof::StreamedHash,
-            }
-        } else {
-            TheOccupant::IsOther { found: Some(found) }
-        })
-    }
-
-    /// The verdict the bytes in hand give about the occupant: one whole
-    /// read, one compare. The occupant racing away mid-read is the
-    /// concurrent window, not a content verdict.
-    async fn the_bytes_verdict(
-        &self,
-        digest: &ContentDigest,
-        bytes_in_hand: &[u8],
-    ) -> Result<TheOccupant, BlobError> {
-        let occupant = match self.read(digest, None).await {
-            Ok(occupant) => occupant,
-            Err(BlobError::NotFound) => return Ok(TheOccupant::Gone),
-            Err(error) => return Err(error),
-        };
-        Ok(if occupant.as_slice() == bytes_in_hand {
-            TheOccupant::IsTheContent {
-                proof: TheContentProof::BytesInHand,
-            }
-        } else {
-            TheOccupant::IsOther {
-                found: Some(ContentDigest::of_bytes(&occupant)),
-            }
-        })
-    }
-
-    /// The digest of an object's current bytes, computed over ONE
-    /// streamed GET: the transport's own buffers, never the object
-    /// whole. A body that ends short or runs long against the length
-    /// the head declared is an occupant changing under the check --
-    /// instability, not a content verdict -- and is named unavailable:
-    /// retryable, never settled blind.
-    async fn the_streamed_digest(
-        &self,
-        key: &str,
-        declared_length: Option<u64>,
-    ) -> Result<ContentDigest, BlobError> {
-        let got = match self
-            .client
-            .get_object()
-            .bucket(&self.config.bucket)
-            .key(key)
-            .send()
-            .await
-        {
-            Ok(got) => got,
-            Err(error) if is_not_found(&error) => return Err(BlobError::NotFound),
-            Err(error) => return Err(Self::unavailable("read the occupant", error)),
-        };
-        self.read_counters.the_get();
-        self.counters.hash_ledger.one_more_hasher();
-        let mut hasher = Sha256::new();
-        let mut streamed = 0u64;
-        let mut body = got.body;
-        loop {
-            match body.try_next().await {
-                Ok(Some(chunk)) => {
-                    hasher.update(&chunk);
-                    streamed += chunk.len() as u64;
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    return Err(Self::unavailable("stream the occupant", error));
-                }
-            }
-        }
-        if let Some(declared_length) = declared_length
-            && streamed != declared_length
-        {
-            return Err(Self::unavailable(
-                "settle the occupant",
-                format!(
-                    "the occupant changed under the check: the head declared \
-                     {declared_length} bytes and the read streamed {streamed}"
-                ),
-            ));
-        }
-        Ok(ContentDigest::sha256(hex_of(&hasher.finalize())))
-    }
-
-    /// The ONE resolution a refused or acknowledgment-lost write goes
-    /// through: look at the destination, settle the occupant with the
-    /// honest criterion, and act -- deduplicate what is proven to be
-    /// the content, repair once what is proven foreign or gone, and
-    /// settle nothing blind. A write whose answer was lost is settled
-    /// by the same look: what landed is deduplicated and named, what
-    /// did not land is a retryable unknown. The repair future only
-    /// runs on evidence; when the occupant cannot be settled, nothing
-    /// is rewritten and the caller's staging survives for the retry.
-    async fn the_settlement(
-        &self,
-        digest: &ContentDigest,
-        the_length: Option<u64>,
-        bytes_in_hand: Option<&[u8]>,
-        write: TheWrite,
-        repair: impl std::future::Future<Output = Result<(), BlobError>> + Send,
-    ) -> Result<ThePublication, BlobError> {
-        match write {
-            TheWrite::Refused(TheRefusal::Precondition) => self.counters.the_refused_precondition(),
-            TheWrite::Refused(TheRefusal::Conflict) => self.counters.the_refused_conflict(),
-            TheWrite::AckLost => self.counters.the_refused_lost_ack(),
-            TheWrite::Landed { .. } => {}
-        }
-        let lost = write == TheWrite::AckLost;
-        let head = match self.head_key(&self.the_key_of(digest)).await {
-            Ok(head) => head,
-            Err(error) => {
-                // The look itself failed: no verdict about the
-                // destination exists, and none is invented.
-                self.counters.the_settled_unsettled();
-                return Err(error);
-            }
-        };
-        let Some(head) = head else {
-            // The destination went away between the refusal and the
-            // look: the key is free, and the write is the resolution.
-            return repair.await.map(|_| {
-                self.counters.the_settled_repaired();
-                ThePublication::Repaired { lost }
-            });
-        };
-        match self
-            .the_occupant_verdict(digest, head, the_length, bytes_in_hand)
-            .await
-        {
-            Ok(TheOccupant::IsTheContent { proof }) => {
-                self.counters.the_settled_deduplicated();
-                Ok(ThePublication::Deduplicated { lost, proof })
-            }
-            // Proven foreign, or proven gone: the good content is
-            // written once through the normal path. The CAS authority
-            // is the digest of what was sent, never the occupant's.
-            Ok(TheOccupant::IsOther { .. } | TheOccupant::Gone) => repair.await.map(|_| {
-                self.counters.the_settled_repaired();
-                ThePublication::Repaired { lost }
-            }),
-            // The occupant could not be settled: not a content verdict,
-            // never a blind retry, never a dedupe by assumption.
-            Err(error) => {
-                self.counters.the_settled_unsettled();
-                Err(error)
-            }
-        }
-    }
-
-    /// The destination a write just landed on, with no condition to
-    /// prove it was free: the bytes answer before the verdict stands.
-    /// Where the declaration accredits the stamp -- the shortcut this
-    /// store's own verified write just earned -- the head's agreement
-    /// is the proof; everywhere else the occupant is read or streamed.
-    /// What the bytes prove wrong is repaired once, on evidence; what
-    /// cannot be settled is never rewritten blind.
-    async fn the_unproven_write_settlement(
-        &self,
-        digest: &ContentDigest,
-        the_length: Option<u64>,
-        bytes_in_hand: Option<&[u8]>,
-        repair: impl std::future::Future<Output = Result<(), BlobError>> + Send,
-    ) -> Result<ThePublication, BlobError> {
-        let head = match self.head_key(&self.the_key_of(digest)).await {
-            Ok(head) => head,
-            Err(error) => {
-                self.counters.the_settled_unsettled();
-                return Err(error);
-            }
-        };
-        let Some(head) = head else {
-            // The write's own destination vanished under it: written
-            // again once, on the evidence of the look.
-            return repair.await.map(|_| {
-                self.counters.the_settled_repaired();
-                ThePublication::Repaired { lost: false }
-            });
-        };
-        match self
-            .the_occupant_verdict(digest, head, the_length, bytes_in_hand)
-            .await
-        {
-            Ok(TheOccupant::IsTheContent { proof }) => {
-                self.counters.the_written_verified();
-                Ok(ThePublication::WrittenVerified { proof })
-            }
-            Ok(TheOccupant::IsOther { .. } | TheOccupant::Gone) => repair.await.map(|_| {
-                self.counters.the_settled_repaired();
-                ThePublication::Repaired { lost: false }
-            }),
-            Err(error) => {
-                self.counters.the_settled_unsettled();
-                Err(error)
-            }
-        }
-    }
-
-    /// The publication whose whole content is in this process: one
-    /// write to the CAS key, conditioned where the declaration
-    /// accredits, and the one settlement for everything else --
-    /// refused, landed without proof, or answered by nobody. The `put`
-    /// of the store and the small route's commit both run exactly this,
-    /// so there is one publication strategy, not one per caller.
-    async fn the_small_publication(
-        &self,
-        digest: &ContentDigest,
-        body: Bytes,
-    ) -> Result<ThePublication, BlobError> {
-        let the_length = body.len() as u64;
-        let conditioned = self.accredits(S3Operation::ConditionalPut);
-        let write = match self.conditional_put(digest, body.clone(), true).await {
-            Ok(()) if conditioned => TheWrite::Landed { proven_free: true },
-            Ok(()) => TheWrite::Landed { proven_free: false },
-            Err(ref error) if is_precondition_failed(error) => {
-                TheWrite::Refused(the_refusal_of(error))
-            }
-            Err(_) => TheWrite::AckLost,
-        };
-        match write {
-            TheWrite::Landed { proven_free: true } => {
-                self.counters.the_written_under_condition();
-                Ok(ThePublication::WrittenUnderCondition)
-            }
-            TheWrite::Landed { proven_free: false } => {
-                let repair = {
-                    let digest = digest.clone();
-                    let shared = body.clone();
-                    async move {
-                        self.conditional_put(&digest, shared, false)
-                            .await
-                            .map_err(|error| Self::unavailable("repair the content", error))
-                    }
-                };
-                self.the_unproven_write_settlement(digest, Some(the_length), Some(&body), repair)
-                    .await
-            }
-            TheWrite::Refused(_) | TheWrite::AckLost => {
-                let repair = {
-                    let digest = digest.clone();
-                    let shared = body.clone();
-                    async move {
-                        self.conditional_put(&digest, shared, false)
-                            .await
-                            .map_err(|error| Self::unavailable("repair the content", error))
-                    }
-                };
-                self.the_settlement(digest, Some(the_length), Some(&body), write, repair)
-                    .await
-            }
-        }
-    }
-
-    /// The metadata map that stamps an object with its digest.
-    fn the_stamp_map(digest: &ContentDigest) -> HashMap<String, String> {
-        let mut items = HashMap::new();
-        items.insert(DIGEST_METADATA.to_string(), digest.value.clone());
-        items
-    }
-
-    /// A PUT with the condition that the backend offers. With `only_if_absent`
-    /// the server rejects (412) if the key already exists (the conditional
-    /// write measured in AC4); without it, it is the usual normal PUT.
-    /// In both forms the object goes out stamped with its digest: the
-    /// no-overwrite condition is only worth anything if afterwards there is something to prove that
-    /// what is there is what was published.
-    ///
-    /// The body is the bytes themselves: they arrive owned and fly
-    /// without a second copy, so whatever reservation names them (the
-    /// small session's buffer, the caller's own upload budget) keeps
-    /// naming exactly the live bytes -- no duplicate of the content
-    /// exists in process while the request is in flight.
-    ///
-    /// The error travels boxed: the PUT's `SdkError` weighs hundreds of
-    /// bytes, and this function is called on the hot path of every
-    /// publication (the wide Result would cost more to move than the error
-    /// it describes). Whoever only looks at the code (`is_precondition_failed`)
-    /// does not even notice.
-    async fn conditional_put(
-        &self,
-        digest: &ContentDigest,
-        bytes: Bytes,
-        only_if_absent: bool,
-    ) -> Result<
-        (),
-        Box<aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::put_object::PutObjectError>>,
-    > {
-        self.counters.the_put();
-        let checksum = Self::content_md5(&bytes);
-        let mut request = self
-            .client
-            .put_object()
-            .bucket(&self.config.bucket)
-            .key(self.the_key_of(digest))
-            .set_metadata(Some(Self::the_stamp_map(digest)))
-            .body(ByteStream::from(bytes));
-        // The integrity condition of the body travels only where the
-        // declaration accredits it; unaccredited, the commit's digest
-        // check remains the honest one.
-        if self.accredits(S3Operation::PartChecksum) {
-            request = request.content_md5(checksum);
-        }
-        // The create-if-absent condition travels only where the
-        // declaration accredits it. A backend that accepts and IGNORES
-        // the condition is invisible to a client that sends it -- the
-        // only defense is not to send it, and the CAS semantics of the
-        // plain PUT (the key is the digest of the content) keep the
-        // publication correct, without accrediting create-if-absent.
-        if only_if_absent && self.accredits(S3Operation::ConditionalPut) {
-            request = request.if_none_match("*");
-        }
-        request.send().await.map(|_| ()).map_err(Box::new)
-    }
-
-    /// The staging reaper: the leftovers that a failure or a killed
-    /// process left between the `create` and the publication, in the S3
-    /// bucket. It is the equivalent of the file store's `clean_expired_staging`,
-    /// and keeps the same promise: **it does not touch a live upload**.
-    ///
-    /// Here the liveness test is stronger than the file lock:
-    /// a session abandoned without aborting left its `upload_id` in the
-    /// store, and what distinguishes it from an in-progress upload is that
-    /// nobody writes to it. The date of the last uploaded part is requested
-    /// (and that of the `create` itself if there are no parts), and only what carries
-    /// more than `max_age` without a new byte is a leftover: it is aborted. The
-    /// abort is the only deletion (a half-done multipart is not an
-    /// object, and its parts are not listed as such; there is nothing
-    /// that `list_blobs` can see and the collector can reclaim).
-    ///
-    /// An isolated failure while aborting is **not** a failure of the reaping: it is
-    /// counted and the pass continues, as in the directory, because what
-    /// could not be deleted today is retried at tomorrow's
-    /// startup. And an `upload_id` without a usable date is not touched either: without a
-    /// clock there is no age of majority, and deleting blindly is worse than
-    /// leaving it.
-    pub async fn clean_staging(&self, max_age: Duration) -> Result<StagingCleanup, BlobError> {
-        let mut cleanup = StagingCleanup::default();
-        let mut key_marker: Option<String> = None;
-        let mut upload_marker: Option<String> = None;
-        loop {
-            let mut request = self
-                .client
-                .list_multipart_uploads()
-                .bucket(&self.config.bucket)
-                .prefix(format!("{STAGING_PREFIX}/"))
-                .max_uploads(1000);
-            if let Some(marker) = &key_marker {
-                request = request.key_marker(marker);
-            }
-            if let Some(marker) = &upload_marker {
-                request = request.upload_id_marker(marker);
-            }
-            let page = request
-                .send()
-                .await
-                .map_err(|error| Self::unavailable("list the staging uploads", error))?;
-            for upload in page.uploads() {
-                let (Some(key), Some(upload_id)) = (upload.key(), upload.upload_id()) else {
-                    continue;
-                };
-                // The key must belong to this store: `staging/<pid>-…`.
-                // Anything else under the prefix is not ours and
-                // is not touched (the same rule as `list_blobs` with keys).
-                if !is_a_staging_key(key) {
-                    continue;
-                }
-                // The age may not be obtainable (a server 500,
-                // an upload that closes just while we look at it).
-                // The reaping's promise is that an isolated failure does **not**
-                // abort the pass: it is counted, like the abort that fails,
-                // and the next upload is processed. Losing an old
-                // upload today is an inconvenience; not reaping anything because a
-                // `ListParts` had a bad day would be disobeying the
-                // contract of this function.
-                let age = match self
-                    .the_age_of_the_upload(key, upload_id, upload.initiated())
-                    .await
-                {
-                    Ok(age) => age,
-                    Err(error) => {
-                        cleanup.failed.push((key.to_string(), error.to_string()));
-                        continue;
-                    }
-                };
-                let Some(age) = age else { continue };
-                if age < max_age {
-                    // Too young to be a leftover: someone may be
-                    // writing to it right now.
-                    cleanup.alive += 1;
-                    continue;
-                }
-                match self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&self.config.bucket)
-                    .key(key)
-                    .upload_id(upload_id)
-                    .send()
-                    .await
-                {
-                    Ok(_) => {
-                        cleanup.removed += 1;
-                        self.counters.the_aborted();
-                    }
-                    // The upload went away between the listing and the abort:
-                    // someone (the owner, or the Drop of its session) closed
-                    // it. It is not a failure, and it is not counted.
-                    Err(error) if is_not_found(&error) => {}
-                    Err(error) => cleanup.failed.push((key.to_string(), error.to_string())),
-                }
-            }
-            if page.is_truncated() != Some(true) {
-                break;
-            }
-            key_marker = page.next_key_marker.map(|value| value.to_string());
-            upload_marker = page.next_upload_id_marker.map(|value| value.to_string());
-            if key_marker.is_none() {
-                break;
-            }
-        }
-        // The staging objects that remained between the complete and the
-        // copy of an interrupted publication: a normal object under
-        // the prefix, already without upload_id, that nobody lists as a blob and that
-        // nobody will ever read. Its date is `Last-Modified`.
-        let mut token: Option<String> = None;
-        loop {
-            let mut request = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.config.bucket)
-                .prefix(format!("{STAGING_PREFIX}/"))
-                .max_keys(1000);
-            if let Some(token) = &token {
-                request = request.continuation_token(token.clone());
-            }
-            let page = request
-                .send()
-                .await
-                .map_err(|error| Self::unavailable("list the staging objects", error))?;
-            for object in page.contents() {
-                let (Some(key), Some(age)) = (object.key(), Self::age_of(object.last_modified()))
-                else {
-                    continue;
-                };
-                if !is_a_staging_key(key) || age < max_age {
-                    continue;
-                }
-                match self
-                    .client
-                    .delete_object()
-                    .bucket(&self.config.bucket)
-                    .key(key)
-                    .send()
-                    .await
-                {
-                    Ok(_) => cleanup.removed += 1,
-                    Err(error) if is_not_found(&error) => {}
-                    Err(error) => cleanup.failed.push((key.to_string(), error.to_string())),
-                }
-            }
-            if page.is_truncated() != Some(true) {
-                break;
-            }
-            token = page.next_continuation_token.map(|value| value.to_string());
-            if token.is_none() {
-                break;
-            }
-        }
-        // The DIRECT uploads (HSP-412) of a profile that accredits them
-        // live on blob keys, outside the staging prefix: a session that
-        // died between the first part and the complete leaves its parts
-        // under `blobs/`, invisible to `list_blobs` (an incomplete
-        // multipart is not an object) but paid for. The same promise, the
-        // same age logic: a live upload is not touched, an upload whose
-        // last byte is older than `max_age` is aborted. Under a profile
-        // that does not accredit the direct route there is nothing to
-        // look for -- the store never created one -- and the bucket is
-        // not even listed. The sweep is gated to the profile the store
-        // runs NOW: a deployment that switches `profile` leaves the
-        // direct orphans of the previous profile under `blobs/` that this
-        // instance no longer looks at -- paid parts until the bucket's
-        // lifecycle collects them, never a corruption (an incomplete
-        // multipart's parts are not objects).
-        if self.accredits(S3Operation::ConditionalMultipartComplete) {
-            let mut key_marker: Option<String> = None;
-            let mut upload_marker: Option<String> = None;
-            loop {
-                let mut request = self
-                    .client
-                    .list_multipart_uploads()
-                    .bucket(&self.config.bucket)
-                    .prefix(format!("{BLOB_PREFIX}/"))
-                    .max_uploads(1000);
-                if let Some(marker) = &key_marker {
-                    request = request.key_marker(marker);
-                }
-                if let Some(marker) = &upload_marker {
-                    request = request.upload_id_marker(marker);
-                }
-                let page = request
-                    .send()
-                    .await
-                    .map_err(|error| Self::unavailable("list the direct uploads", error))?;
-                for upload in page.uploads() {
-                    let (Some(key), Some(upload_id)) = (upload.key(), upload.upload_id()) else {
-                        continue;
-                    };
-                    // Only keys of this store's blob space: a foreign
-                    // upload under the prefix is not touched.
-                    if Self::digest_of_key(key).is_none() {
-                        continue;
-                    }
-                    let age = match self
-                        .the_age_of_the_upload(key, upload_id, upload.initiated())
-                        .await
-                    {
-                        Ok(age) => age,
-                        Err(error) => {
-                            cleanup.failed.push((key.to_string(), error.to_string()));
-                            continue;
-                        }
-                    };
-                    let Some(age) = age else { continue };
-                    if age < max_age {
-                        cleanup.alive += 1;
-                        continue;
-                    }
-                    match self
-                        .client
-                        .abort_multipart_upload()
-                        .bucket(&self.config.bucket)
-                        .key(key)
-                        .upload_id(upload_id)
-                        .send()
-                        .await
-                    {
-                        Ok(_) => {
-                            cleanup.removed += 1;
-                            self.counters.the_aborted();
-                        }
-                        Err(error) if is_not_found(&error) => {}
-                        Err(error) => cleanup.failed.push((key.to_string(), error.to_string())),
-                    }
-                }
-                if page.is_truncated() != Some(true) {
-                    break;
-                }
-                key_marker = page.next_key_marker.map(|value| value.to_string());
-                upload_marker = page.next_upload_id_marker.map(|value| value.to_string());
-                if key_marker.is_none() {
-                    break;
-                }
-            }
-        }
-        Ok(cleanup)
-    }
-
-    /// The age of an upload: the most recent between its creation and its
-    /// last part. A live session updates the clock with every
-    /// `upload_part`, and therefore an upload that is hours old from `create` but
-    /// minutes old from its last part is not a leftover.
-    async fn the_age_of_the_upload(
-        &self,
-        key: &str,
-        upload_id: &str,
-        initiated: Option<&aws_smithy_types::DateTime>,
-    ) -> Result<Option<Duration>, BlobError> {
-        let mut ages: Vec<Duration> = Self::age_of(initiated).into_iter().collect();
-        let mut part_marker: Option<String> = None;
-        loop {
-            let mut request = self
-                .client
-                .list_parts()
-                .bucket(&self.config.bucket)
-                .key(key)
-                .upload_id(upload_id)
-                .max_parts(1000);
-            if let Some(marker) = &part_marker {
-                request = request.part_number_marker(marker.clone());
-            }
-            let page = match request.send().await {
-                Ok(page) => page,
-                // The upload closed between the listing and the query:
-                // it no longer exists, it is not a leftover to reap.
-                Err(error) if is_not_found(&error) => return Ok(Some(Duration::ZERO)),
-                Err(error) => {
-                    return Err(Self::unavailable(
-                        "list the parts of a staging upload",
-                        error,
-                    ));
-                }
-            };
-            ages.extend(
-                page.parts()
-                    .iter()
-                    .filter_map(|part| Self::age_of(part.last_modified())),
-            );
-            if page.is_truncated() != Some(true) {
-                break;
-            }
-            part_marker = page.next_part_number_marker.map(|value| value.to_string());
-            if part_marker.is_none() {
-                break;
-            }
-        }
-        // Without any usable date, no decision is made: unknown age is not
-        // age of majority.
-        Ok(ages.into_iter().min())
-    }
 }
 
 /// Whether the service error says the content is not there.
-fn is_not_found(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> bool {
+pub(crate) fn is_not_found(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> bool {
     matches!(
         ProvideErrorMetadata::code(error),
         Some("NoSuchKey") | Some("NotFound")
     )
-}
-
-/// Whether the service error is the no-overwrite precondition: the
-/// object was already there when the conditional PUT tried to create it.
-/// Whether the service error is the precondition family of a
-/// conditional write: the refusal that means "the key is not free".
-/// The 412 `PreconditionFailed` is the classic; the **409 `Conflict`**
-/// is the code AWS documents for concurrent conditional writers
-/// (a delete that lands before a conditional write completes). Both
-/// belong to the settle criterion -- the pre-existing object is
-/// checked, never a blind retry -- and neither is an outage.
-fn is_precondition_failed(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> bool {
-    matches!(
-        ProvideErrorMetadata::code(error),
-        Some("PreconditionFailed") | Some("Conflict")
-    )
-}
-
-/// Which refusal a conditional write met, named apart: the 412 the
-/// server evaluated, or the 409 the reference documents for concurrent
-/// conditional writers. A verdict that says "refused" without saying
-/// which refusal hides half of what happened.
-fn the_refusal_of(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> TheRefusal {
-    if ProvideErrorMetadata::code(error) == Some("Conflict") {
-        TheRefusal::Conflict
-    } else {
-        TheRefusal::Precondition
-    }
-}
-
-/// Which refusal a conditional write met: the two codes the reference
-/// documents for the "the key is not free" family, named apart so a
-/// verdict says which one happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TheRefusal {
-    /// 412: the server evaluated the precondition and refused the
-    /// write.
-    Precondition,
-    /// 409: the conflict the reference documents between concurrent
-    /// conditional writers.
-    Conflict,
-}
-
-/// How a write's attempt ended on the wire, before any settlement: the
-/// facts every verdict is built on. Every write route reduces its
-/// attempt to one of these, and the settlement that follows is the
-/// same one for all of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TheWrite {
-    /// The write went in; `proven_free` says an accredited
-    /// create-if-absent condition proved the destination free when it
-    /// did. A write without that proof lands unchecked by the server,
-    /// and its destination is looked at before anything is claimed.
-    Landed { proven_free: bool },
-    /// A condition was evaluated and refused the write: the key was
-    /// occupied, and the occupant is settled -- never rewritten blind.
-    Refused(TheRefusal),
-    /// The write's answer never arrived: whether it landed is settled
-    /// by looking at the destination, never by reporting a failure the
-    /// store has not proven.
-    AckLost,
-}
-
-/// The evidence a settlement accepted, named so a stamp is never
-/// mistaken for the hash it stands next to: the bytes -- in hand or
-/// streamed -- are the answer, and only they are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TheContentProof {
-    /// The occupant's bytes, streamed and hashed in one pass.
-    StreamedHash,
-    /// The bytes the publication itself held, compared whole.
-    BytesInHand,
-}
-
-/// What a publication did at the destination, proven, never guessed:
-/// the one verdict the three write routes converge on, and the counts
-/// the settlement snapshot publishes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThePublication {
-    /// The write went in where an accredited create-if-absent
-    /// condition proved the destination free: the server itself
-    /// refused any racer.
-    WrittenUnderCondition,
-    /// The write went in without a proven-free destination, and the
-    /// bytes at the destination answered before the verdict stood.
-    WrittenVerified { proof: TheContentProof },
-    /// The write was refused -- or its acknowledgment was lost -- and
-    /// the occupant proved to be exactly the content: a concurrent
-    /// publisher, or a write that landed while its answer died.
-    /// Nothing rewritten, nothing lost.
-    Deduplicated { lost: bool, proof: TheContentProof },
-    /// The destination held another content -- a corrupt or foreign
-    /// occupant, or nothing at all -- and the good bytes were written
-    /// through the normal path: the repair, on evidence, once.
-    Repaired { lost: bool },
-    // There is no `Unsettled` variant on purpose: a publication whose
-    // fate could not be settled is an `Err`, never an outcome to name
-    // after the fact -- the caller owns the retry, and the settlement
-    // counter says how often the store refused to guess.
-}
-
-/// What the occupant of a key is, settled the one honest way the
-/// evidence allows. The head's own facts come first -- a length that
-/// disagrees with the content's declared length voids every shortcut --
-/// the stamp is the shortcut only where the declaration accredits it
-/// with every other fact agreeing, and the bytes answer everywhere
-/// else: whole when the ceiling makes the read cheap, streamed when it
-/// does not. A transport that breaks mid-check is not a verdict about
-/// the content, and is not treated as one.
-#[derive(Debug)]
-enum TheOccupant {
-    /// The occupant is exactly the content, proven the named way.
-    IsTheContent { proof: TheContentProof },
-    /// The occupant is NOT the content -- corrupt, foreign, or merely
-    /// shorter or longer than its own key claims. `found` names the
-    /// other digest when the evidence read it.
-    IsOther { found: Option<ContentDigest> },
-    /// The occupant went away between the head and the read: the
-    /// concurrent window.
-    Gone,
-}
-
-/// What the refused direct complete found at the destination (HSP-412):
-/// the loser's verdict about the winner, taken with the store's one
-/// honest settlement criterion -- bytes where they answer, the
-/// accredited stamp where it shortcuts -- and named when nothing can be
-/// settled.
-enum WinnerVerdict {
-    /// The destination holds exactly the declared content: a concurrent
-    /// publisher won, or a retry's ack was lost. Dedupe, never rewrite.
-    IsTheContent,
-    /// The destination holds something else: a corrupt or foreign
-    /// object, with the digest of what was found.
-    IsCorrupt { found: ContentDigest },
-    /// The destination is gone between the refusal and the check.
-    Gone,
-    /// The store could not settle the question: not a content verdict,
-    /// and never treated as one.
-    Unverifiable(#[allow(dead_code)] String),
 }
 
 /// Whether the key is an in-progress write of this store.
@@ -1643,7 +431,7 @@ enum WinnerVerdict {
 /// aborted. It is the same precondition as the digest stamp (the bucket is
 /// this service's), and with pid and nanos a real tie requires an identical clock and
 /// process number on two machines against the same bucket.
-fn is_a_staging_key(key: &str) -> bool {
+pub(crate) fn is_a_staging_key(key: &str) -> bool {
     let Some(stem) = key.strip_prefix(&format!("{STAGING_PREFIX}/")) else {
         return false;
     };
@@ -1659,27 +447,6 @@ fn is_a_staging_key(key: &str) -> bool {
         && nanos.bytes().all(|byte| byte.is_ascii_hexdigit())
         && !counter.is_empty()
         && counter.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// The digest stamp that this store stamps on each object, or `None`
-/// if the object carries no stamp (a pre-existing one from another hand, a leftover
-/// that was not yet written conditionally).
-fn the_stamp_of(
-    head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
-) -> Option<ContentDigest> {
-    let name = head
-        .metadata()
-        .and_then(|items| items.get(DIGEST_METADATA))?
-        .to_ascii_lowercase();
-    if name.len() == 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        Some(ContentDigest::sha256(name))
-    } else {
-        None
-    }
 }
 
 #[async_trait::async_trait]
@@ -1714,7 +481,7 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
-        // The sessions class first (HSP-403): a saturated admission is
+        // The sessions class first: a saturated admission is
         // named and finite BEFORE any byte is staged -- the object store
         // is not even touched.
         let session_slot = match &self.config.budget {
@@ -1724,7 +491,7 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
-        // The in-progress write is born LAZY (HSP-412): the multipart
+        // The in-progress write is born LAZY: the multipart
         // upload materializes when the first part flies, never before. A
         // write that ends under the small threshold never creates one --
         // its commit publishes the buffer with ONE conditional PUT -- and
@@ -1732,8 +499,7 @@ impl BlobStore for S3BlobStore {
         // store.
         let staging_key = new_staging_key();
         // The part BEING BUILT draws its bytes before a single byte of it
-        // exists: the reservation covers the buffer up to `part_size`
-        // (HSP-403).
+        // exists: the reservation covers the buffer up to `part_size`.
         let budget = self.config.budget.clone();
         let buffer_budget = match &budget {
             Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
@@ -1743,12 +509,12 @@ impl BlobStore for S3BlobStore {
             None => None,
         };
         // The session's hasher is the single owner of this upload's
-        // identity digest (HSP-414 AC1): its start is counted, once.
-        self.counters.hash_ledger.one_more_hasher();
+        // identity digest: its start is counted, once.
+        self.counters.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
@@ -1771,29 +537,28 @@ impl BlobStore for S3BlobStore {
         }))
     }
 
-    /// The write session of content whose digest is already known
-    /// (HSP-412): the direct multipart route's gate.
+    /// The write session of content whose digest is already known:
+    /// the direct multipart route's gate.
     ///
-    /// The route is decided WITH the declared matrix, and the direct
+    /// The route is decided WITH the store's policy, and the direct
     /// route demands ALL its preconditions: the expected digest travels
     /// here, BEFORE any session exists; the commit proves the complete
     /// hash before touching the final key; and the publication's atomic
     /// point is a `CompleteMultipartUpload` with `If-None-Match: *`,
-    /// which only a profile that accredits
-    /// [`S3Operation::ConditionalMultipartComplete`] may believe. Where
-    /// any of that is missing -- an unknown or unsupported profile, a
-    /// deployment that never declared its family -- the session is the
-    /// staging one: same bytes, same commit, and the publication keeps
-    /// its staging + copy. Direct is never guessed: accreditation or
-    /// staging.
+    /// which only a profile that accredits the conditional complete may
+    /// believe. Where any of that is missing -- an unknown or unsupported
+    /// profile, a deployment that never declared its family -- the session
+    /// is the staging one: same bytes, same commit, and the publication
+    /// keeps its staging + copy. Direct is never guessed: accreditation
+    /// or staging.
     async fn begin_declared(
         &self,
         expected: &ContentDigest,
     ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
-        if !self.accredits(S3Operation::ConditionalMultipartComplete) {
+        if !self.policy.the_conditional_complete().travels() {
             return self.begin().await;
         }
-        // The sessions class first, then the buffer reservation (HSP-403):
+        // The sessions class first, then the buffer reservation:
         // the direct session draws exactly what a staging one does.
         let session_slot = match &self.config.budget {
             Some(budget) => match budget.try_open_session() {
@@ -1817,12 +582,12 @@ impl BlobStore for S3BlobStore {
         // the digest stamp, because the complete publishes in place and
         // there is no later copy to stamp the object.
         // The session's hasher is the single owner of this upload's
-        // identity digest (HSP-414 AC1): its start is counted, once.
-        self.counters.hash_ledger.one_more_hasher();
+        // identity digest: its start is counted, once.
+        self.counters.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
@@ -1867,20 +632,15 @@ impl BlobStore for S3BlobStore {
         // backend whose profile does not accredit them cannot hold half
         // of an upload's truth, and half a truth is worse than no
         // resume -- the upload is redone instead.
-        if !self.accredits(S3Operation::MultipartResume) {
+        if let TheAvailability::Unavailable { reason } = self.policy.the_multipart_resume() {
             return Err(BlobError::Unavailable(format!(
-                "the backend profile '{}' does not accredit `multipart resume` \
-                 (declared state: {}); the upload is redone",
-                self.config.profile.name(),
-                self.capabilities
-                    .state(S3Operation::MultipartResume)
-                    .as_str(),
+                "{reason}; the upload is redone"
             )));
         }
         let (key, upload_id) = handle.split_once('\u{0}').ok_or_else(|| {
             BlobError::Unavailable("the session handle is not a multipart".to_owned())
         })?;
-        // The route the handle names (HSP-412): a staging key is the
+        // The route the handle names: a staging key is the
         // classic resume; a BLOB key names a direct upload, which only a
         // profile that accredits the conditional complete may have
         // created, and whose resume carries one more verdict -- if the
@@ -1888,7 +648,7 @@ impl BlobStore for S3BlobStore {
         // replica: the resume refuses, the sweep aborts the stale upload
         // and the journal reconciles against the published content.
         // The reopened session CARRIES the digest its key names: the
-        // direct route's key IS the digest (HSP-412), so the resumed
+        // direct route's key IS the digest, so the resumed
         // session knows its expected digest exactly as a fresh
         // `begin_declared` one does -- and the commit's guard (the
         // expectation of open versus the expectation of commit) stays
@@ -1901,15 +661,10 @@ impl BlobStore for S3BlobStore {
                     "the session handle is not a staging upload of this store".to_owned(),
                 ));
             };
-            if !self.accredits(S3Operation::ConditionalMultipartComplete) {
+            if let TheCondition::Unconditioned { reason } = self.policy.the_conditional_complete() {
                 return Err(BlobError::Unavailable(format!(
-                    "the backend profile '{}' does not accredit `conditional complete` \
-                     (declared state: {}); a direct upload on the blob key cannot be \
-                     resumed because this store never creates one",
-                    self.config.profile.name(),
-                    self.capabilities
-                        .state(S3Operation::ConditionalMultipartComplete)
-                        .as_str(),
+                    "{reason}; a direct upload on the blob key cannot be resumed \
+                     because this store never creates one"
                 )));
             }
             if self.exists(&digest).await.unwrap_or(true) {
@@ -1981,7 +736,7 @@ impl BlobStore for S3BlobStore {
                 "the staging upload does not hold a prefix of exactly {written} bytes and the journal declared {written}"
             )));
         }
-        // The sessions class first, then the part being built (HSP-403):
+        // The sessions class first, then the part being built:
         // the reopened session draws the same budget a fresh one does.
         let session_slot = match &self.config.budget {
             Some(budget) => match budget.try_open_session() {
@@ -1998,14 +753,14 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
-        // The resumed session's PARTIAL hasher is a deliberate start too
-        // (HSP-414 AC4): counted, and the commit will not trust it for
+        // The resumed session's PARTIAL hasher is a deliberate start too:
+        // counted, and the commit will not trust it for
         // identity -- the cold publication verifies by stream.
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
@@ -2040,7 +795,7 @@ impl BlobStore for S3BlobStore {
             let found = ContentDigest::of_bytes(&bytes);
             if found != *digest {
                 // The digest lie is the read route's observable
-                // integrity failure (HSP-415 AC#1).
+                // integrity failure.
                 self.read_counters.the_integrity_failure();
                 return Err(BlobError::Corrupted {
                     expected: digest.clone(),
@@ -2074,7 +829,7 @@ impl BlobStore for S3BlobStore {
 
     /// The native read session of the object store: **one** continuous GET
     /// of the whole object, or **one** Range GET for an interval, and the
-    /// transport's own body consumed in parts (HSP-401). No HEAD precedes
+    /// transport's own body consumed in parts. No HEAD precedes
     /// it: the verdicts are taken from the response headers of the same
     /// GET, before the first byte is served. The only exception is the
     /// empty interval, for which the GET is not necessary: one HEAD, the
@@ -2108,19 +863,17 @@ impl BlobStore for S3BlobStore {
                         found: total,
                     });
                 }
-                Ok(Box::new(S3BlobReadSession {
-                    info: ReadSessionInfo {
+                Ok(Box::new(S3BlobReadSession::new(
+                    ReadSessionInfo {
                         digest: digest.clone(),
                         total_length: total,
                         offset: 0,
                         length: total,
                     },
-                    stream: Some(got.body),
-                    range_stall_timeout: None,
-                    counters: Arc::clone(&self.read_counters),
-                    read: 0,
-                    open: true,
-                }))
+                    Some(got.body),
+                    None,
+                    Arc::clone(&self.read_counters),
+                )))
             }
             Some(the_range) if the_range.length == 0 => {
                 // An empty interval: the GET would be a protocol oddity for
@@ -2148,19 +901,17 @@ impl BlobStore for S3BlobStore {
                         found: total.saturating_sub(the_range.offset),
                     });
                 }
-                Ok(Box::new(S3BlobReadSession {
-                    info: ReadSessionInfo {
+                Ok(Box::new(S3BlobReadSession::new(
+                    ReadSessionInfo {
                         digest: digest.clone(),
                         total_length: total,
                         offset: the_range.offset,
                         length: 0,
                     },
-                    stream: None,
-                    range_stall_timeout: None,
-                    counters: Arc::clone(&self.read_counters),
-                    read: 0,
-                    open: true,
-                }))
+                    None,
+                    None,
+                    Arc::clone(&self.read_counters),
+                )))
             }
             Some(the_range) => {
                 // The response must establish this interval on every request,
@@ -2237,18 +988,18 @@ impl BlobStore for S3BlobStore {
                         found: total,
                     });
                 }
-                Ok(Box::new(S3BlobReadSession {
-                    info: ReadSessionInfo {
+                Ok(Box::new(S3BlobReadSession::new(
+                    ReadSessionInfo {
                         digest: digest.clone(),
                         total_length: total,
                         offset: the_range.offset,
                         length: the_range.length,
                     },
-                    stream: Some(got.body),
+                    Some(got.body),
                     // Use the client's configured grace when present. An
                     // unconfigured or disabled client still needs a finite
                     // range budget; the SDK builder supplies its default.
-                    range_stall_timeout: Some(
+                    Some(
                         self.client
                             .config()
                             .stalled_stream_protection()
@@ -2259,10 +1010,8 @@ impl BlobStore for S3BlobStore {
                                     .grace_period()
                             }),
                     ),
-                    counters: Arc::clone(&self.read_counters),
-                    read: 0,
-                    open: true,
-                }))
+                    Arc::clone(&self.read_counters),
+                )))
             }
         }
     }
@@ -2295,10 +1044,10 @@ impl BlobStore for S3BlobStore {
     }
 
     fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
-        Some(&self.counters.hash_ledger)
+        Some(self.counters.the_hash_ledger())
     }
 
-    // -- The sidecars of the manifest (HSP-417): the evidence lives in
+    // -- The sidecars of the manifest: the evidence lives in
     // the SAME bucket, under the convention of the manifest module
     // (`manifests/<hex>`). No second database: the census lists only
     // `blobs/`, so the evidence is never offered to the collector, and
@@ -2429,531 +1178,8 @@ impl BlobStore for S3BlobStore {
     }
 }
 
-/// Whether the service error is the `If-Match` precondition (412): the
-/// current version is not the one the collector marked.
-fn is_conditional_mismatch(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> bool {
-    match ProvideErrorMetadata::code(error) {
-        Some("PreconditionFailed") => true,
-        // The concurrent-writer conflict of the conditional family
-        // (AWS documents it for writes; a marker that lost the race is
-        // `NotApplied`, never released).
-        Some("Conflict") => true,
-        // S3 also returns 412 as a pure `If-Match` depending on the endpoint.
-        Some(status) => status.contains("Precondition"),
-        None => false,
-    }
-}
-
-#[async_trait::async_trait]
-impl ConditionalBlob for S3BlobStore {
-    /// The DECLARED verdict, not an assumption. The collector's ladder
-    /// (conditional / quarantine / refuse) walks from here: a profile
-    /// whose matrix does not accredit `If-Match` on DELETE is answered
-    /// `false`, and the pass limits itself instead of releasing a key
-    /// it cannot prove untouched. The old unconditional `true` was the
-    /// silent degradation: a backend that accepts and ignores the
-    /// condition deletes the unmarked version and is told `Applied`.
-    fn supports_conditional_delete(&self) -> bool {
-        self.accredits(S3Operation::ConditionalDelete)
-    }
-
-    fn quarantine_key_of(&self, digest: &ContentDigest, run_id: &str) -> String {
-        format!("quarantine/{run_id}/{}", digest.value)
-    }
-
-    async fn head_marker(
-        &self,
-        digest: &ContentDigest,
-    ) -> Result<Option<VersionMarker>, BlobError> {
-        // The marker is the ETag a condition is built on: without the
-        // declaration of a version marker there is no mark, and the
-        // collector is told so instead of conditioning on a guess.
-        if !self.accredits(S3Operation::VersionMarker) {
-            return Err(Self::unavailable(
-                "look up the blob version",
-                format!(
-                    "the backend profile '{}' does not accredit a `version marker` \
-                     (declared state: {}); the collector cannot condition on it",
-                    self.config.profile.name(),
-                    self.capabilities.state(S3Operation::VersionMarker).as_str()
-                ),
-            ));
-        }
-        let key = self.the_key_of(digest);
-        match self
-            .client
-            .head_object()
-            .bucket(&self.config.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(head) => {
-                let Some(marker) = head.e_tag().map(|etag| etag.to_string()) else {
-                    return Err(Self::unavailable(
-                        "look up the blob version",
-                        "the object store served no ETag to condition on",
-                    ));
-                };
-                Ok(Some(VersionMarker {
-                    key,
-                    marker,
-                    length: head.content_length.unwrap_or(0).max(0) as u64,
-                }))
-            }
-            Err(error) if is_not_found(&error) => Ok(None),
-            Err(error) => Err(Self::unavailable("look up the blob version", error)),
-        }
-    }
-
-    async fn delete_if_untouched(
-        &self,
-        digest: &ContentDigest,
-        marker: &VersionMarker,
-    ) -> Result<ConditionalOutcome, BlobError> {
-        // Defense in depth: the collector's ladder already asks
-        // `supports_conditional_delete` before walking this path, and
-        // an unaccredited profile must not delete even if a caller
-        // bypasses the ladder. The key stays; the pass reports
-        // `NotApplied` and the profile is reconciled or limited.
-        if !self.accredits(S3Operation::ConditionalDelete) {
-            return Ok(ConditionalOutcome::NotApplied);
-        }
-        let key = self.the_key_of(digest);
-        match self
-            .client
-            .delete_object()
-            .bucket(&self.config.bucket)
-            .key(&key)
-            .set_if_match(Some(marker.marker.clone()))
-            .send()
-            .await
-        {
-            Ok(_) => Ok(ConditionalOutcome::Applied {
-                length: marker.length,
-            }),
-            Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::Gone),
-            Err(error) if is_conditional_mismatch(&error) => Ok(ConditionalOutcome::NotApplied),
-            Err(error) => Err(Self::unavailable("delete the blob conditionally", error)),
-        }
-    }
-
-    async fn quarantine_if_untouched(
-        &self,
-        digest: &ContentDigest,
-        marker: &VersionMarker,
-        quarantine_key: &str,
-    ) -> Result<ConditionalOutcome, BlobError> {
-        if marker.marker.is_empty() {
-            return Err(Self::unavailable(
-                "quarantine the blob version",
-                "the marked version has no ETag to condition on",
-            ));
-        }
-        let source = self.the_key_of(digest);
-        // The two-step quarantine is built on two conditions: the
-        // source's version (`copy-source-if-match`) and the release
-        // (`If-Match`). Where either is not accredited, the steps
-        // cannot prove what they claim: the original key is NOT
-        // released, the current bytes are preserved under the
-        // quarantine name as best effort, and the honest verdict is
-        // `NotApplied` -- the pass forbids the key's reuse until the
-        // profile is reconciled or accredited.
-        let accredits_source = self.accredits(S3Operation::ConditionalCopySource);
-        let accredits_delete = self.accredits(S3Operation::ConditionalDelete);
-        if !accredits_source || !accredits_delete {
-            let preserved = self
-                .client
-                .copy_object()
-                .bucket(&self.config.bucket)
-                .copy_source(format!("{}/{}", self.config.bucket, source))
-                .key(quarantine_key)
-                .send()
-                .await;
-            match preserved {
-                Ok(_) => Ok(ConditionalOutcome::NotApplied),
-                Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::NotApplied),
-                Err(error) => Err(Self::unavailable("preserve the blob version", error)),
-            }
-        } else {
-            // Step 1: COPY conditional on the marked version. A 412 here
-            // means that the original key is NOT what the pass saw:
-            // nothing is touched. A 404 means it is no longer there.
-            let copied = self
-                .client
-                .copy_object()
-                .bucket(&self.config.bucket)
-                .copy_source(format!("{}/{}", self.config.bucket, source))
-                .set_copy_source_if_match(Some(marker.marker.clone()))
-                .key(quarantine_key)
-                .send()
-                .await;
-            match copied {
-                Ok(_) => {}
-                Err(error) if is_conditional_mismatch(&error) => {
-                    return Ok(ConditionalOutcome::NotApplied);
-                }
-                Err(error) if is_not_found(&error) => {
-                    return Ok(ConditionalOutcome::Gone);
-                }
-                Err(error) => {
-                    return Err(Self::unavailable("quarantine the marked version", error));
-                }
-            }
-            // Step 2: DELETE conditional on the same ETag. If between the copy
-            // and the delete someone rewrote the key, the delete fails with
-            // 412 and the quarantine remains as an exact copy of the marked
-            // version: reconcilable, never lost.
-            match self
-                .client
-                .delete_object()
-                .bucket(&self.config.bucket)
-                .key(&source)
-                .set_if_match(Some(marker.marker.clone()))
-                .send()
-                .await
-            {
-                Ok(_) => Ok(ConditionalOutcome::Applied {
-                    length: marker.length,
-                }),
-                Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::Gone),
-                Err(error) if is_conditional_mismatch(&error) => Ok(ConditionalOutcome::NotApplied),
-                Err(error) => Err(Self::unavailable("release the quarantined key", error)),
-            }
-        }
-    }
-}
-
-impl S3BlobStore {
-    /// The blob header: length and date, or `NotFound`.
-    async fn head(&self, digest: &ContentDigest) -> Result<Option<u64>, BlobError> {
-        // The HEAD is counted at the attempt: an operation spent,
-        // whatever its verdict (HSP-415 AC#1).
-        self.read_counters.the_head();
-        match self
-            .client
-            .head_object()
-            .bucket(&self.config.bucket)
-            .key(self.the_key_of(digest))
-            .send()
-            .await
-        {
-            Ok(head) => Ok(head.content_length.map(|l| l.max(0) as u64)),
-            Err(error) if is_not_found(&error) => Err(BlobError::NotFound),
-            Err(error) => Err(Self::unavailable("look up the content", error)),
-        }
-    }
-
-    /// Read the content, whole or by range.
-    async fn read(
-        &self,
-        digest: &ContentDigest,
-        range: Option<&str>,
-    ) -> Result<Vec<u8>, BlobError> {
-        let mut request = self
-            .client
-            .get_object()
-            .bucket(&self.config.bucket)
-            .key(self.the_key_of(digest));
-        if let Some(range) = range {
-            request = request.range(range);
-        }
-        // The GET is counted at the attempt, whole or ranged: an
-        // operation spent, whatever its verdict (HSP-415 AC#1).
-        if range.is_some() {
-            self.read_counters.the_range_get();
-        } else {
-            self.read_counters.the_get();
-        }
-        let got = match request.send().await {
-            Ok(got) => got,
-            Err(error) if is_not_found(&error) => return Err(BlobError::NotFound),
-            Err(error) => return Err(Self::unavailable("read the content", error)),
-        };
-        let body = got
-            .body
-            .collect()
-            .await
-            .map_err(|error| Self::unavailable("stream the content", error))?;
-        let bytes = body.into_bytes();
-        // Counted when the body is collected, BEFORE the Verify verdict: a
-        // corrupted GET still reports its bytes here even though the caller
-        // receives none (the refusal is counted apart as an integrity
-        // failure).
-        self.read_counters.the_bytes_served(bytes.len() as u64);
-        Ok(bytes.to_vec())
-    }
-
-    /// The one GET of a read session, whole or ranged. The body is NOT
-    /// collected: it goes to the session as the transport's own stream,
-    /// and the session consumes it in parts. A range the server cannot
-    /// satisfy at all (an offset past the end) comes back as the
-    /// unsatisfiable-range failure, with the length that was asked.
-    async fn get_the_object(
-        &self,
-        digest: &ContentDigest,
-        range: Option<&str>,
-        asked_length: Option<u64>,
-    ) -> Result<GetObjectOutput, BlobError> {
-        let mut request = self
-            .client
-            .get_object()
-            .bucket(&self.config.bucket)
-            .key(self.the_key_of(digest));
-        if let Some(range) = range {
-            request = request.range(range);
-        }
-        // The session's GET is counted at the attempt, whole or ranged
-        // (HSP-415 AC#1).
-        if range.is_some() {
-            self.read_counters.the_range_get();
-        } else {
-            self.read_counters.the_get();
-        }
-        match request.send().await {
-            Ok(got) => Ok(got),
-            Err(error) if is_not_found(&error) => Err(BlobError::NotFound),
-            Err(error)
-                if (range.is_some()
-                    && error
-                        .raw_response()
-                        .is_some_and(|response| response.status().as_u16() == 416))
-                    || ProvideErrorMetadata::code(&error) == Some("InvalidRange")
-                    || ProvideErrorMetadata::code(&error) == Some("InvalidArgument") =>
-            {
-                self.read_counters.the_integrity_failure();
-                Err(BlobError::LengthMismatch {
-                    expected: asked_length.unwrap_or(0),
-                    found: 0,
-                })
-            }
-            Err(error) => Err(Self::unavailable("read the content", error)),
-        }
-    }
-
-    /// The digest of the content at its own key, proven over ONE
-    /// streamed GET: the transport's own buffers, never the object
-    /// whole. The body is consumed chunk by chunk, the SHA-256 is
-    /// computed inside that pass and the length is settled against the
-    /// content-length the response declared -- a body that ends short
-    /// or runs long is a length lie, and the content's verdict is not
-    /// taken from it.
-    ///
-    /// This is the verification the store offers: it settles the
-    /// content by its BYTES, never by what the server wrote about it.
-    /// The verification starts a hasher, and the start is counted like
-    /// every other one.
-    async fn verify_the_content_by_stream(&self, digest: &ContentDigest) -> Result<(), BlobError> {
-        let key = self.the_key_of(digest);
-        // The GET is counted at the attempt, whatever its verdict.
-        self.read_counters.the_get();
-        let got = match self
-            .client
-            .get_object()
-            .bucket(&self.config.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(got) => got,
-            Err(error) if is_not_found(&error) => return Err(BlobError::NotFound),
-            Err(error) => return Err(Self::unavailable("read the content", error)),
-        };
-        let declared = got.content_length.map(|length| length.max(0) as u64);
-        self.counters.hash_ledger.one_more_hasher();
-        let mut hasher = Sha256::new();
-        let mut streamed = 0u64;
-        let mut body = got.body;
-        loop {
-            match body.try_next().await {
-                Ok(Some(chunk)) => {
-                    hasher.update(&chunk);
-                    streamed += chunk.len() as u64;
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    return Err(Self::unavailable("stream the content", error));
-                }
-            }
-        }
-        if let Some(declared) = declared
-            && streamed != declared
-        {
-            self.read_counters.the_integrity_failure();
-            return Err(BlobError::LengthMismatch {
-                expected: declared,
-                found: streamed,
-            });
-        }
-        let found = ContentDigest::sha256(hex_of(&hasher.finalize()));
-        if found != *digest {
-            self.read_counters.the_integrity_failure();
-            return Err(BlobError::Corrupted {
-                expected: digest.clone(),
-                found,
-            });
-        }
-        Ok(())
-    }
-}
-
-/// The range a response declares -- `bytes=start-end/total`, and the
-/// shape real S3 serves, `bytes start-end/total` -- as the three numbers.
-/// Anything else --the `*` forms, a shape the server invented-- does not
-/// parse, and what does not declare itself is not served.
-fn the_content_range_of(header: &str) -> Option<(u64, u64, u64)> {
-    let rest = header
-        .trim()
-        .strip_prefix("bytes")?
-        .trim_start_matches(['=', ' ']);
-    let (inclusive, total) = rest.split_once('/')?;
-    let (start, end) = inclusive.split_once('-')?;
-    let start = start.trim().parse().ok()?;
-    let end = end.trim().parse().ok()?;
-    let total = total.trim().parse().ok()?;
-    Some((start, end, total))
-}
-
-/// A native read in progress over the object store (HSP-401).
-///
-/// The session owns the body of the **one** GET its store spent at open:
-/// the transport's own stream, consumed part by part, so the process
-/// never holds the blob whole. Response headers declare the requested
-/// range before the first byte; body length is checked through its end.
-/// A consistent but dishonest response is not detected by these checks:
-/// the session does not verify the digest.
-pub struct S3BlobReadSession {
-    info: ReadSessionInfo,
-    stream: Option<ByteStream>,
-    range_stall_timeout: Option<Duration>,
-    /// The read route's counters (HSP-415 AC#1): the bytes the session
-    /// delivers are served bytes, and a length lie it refuses is an
-    /// observable integrity failure.
-    counters: Arc<ReadRouteCounters>,
-    read: u64,
-    open: bool,
-}
-
-async fn read_body_chunk(
-    stream: &mut ByteStream,
-    timeout: Option<Duration>,
-) -> Result<Option<Bytes>, BlobError> {
-    let next = async {
-        loop {
-            match stream.try_next().await {
-                Ok(Some(chunk)) if chunk.is_empty() => continue,
-                result => break result,
-            }
-        }
-    };
-    let result = match timeout {
-        Some(grace) => tokio::time::timeout(grace, next).await.map_err(|_| {
-            S3BlobStore::unavailable(
-                "stream the content",
-                "the response body stalled beyond the grace period",
-            )
-        })?,
-        None => next.await,
-    };
-    result.map_err(|error| S3BlobStore::unavailable("stream the content", error))
-}
-
-#[async_trait::async_trait]
-impl BlobReadSession for S3BlobReadSession {
-    fn the_info(&self) -> &ReadSessionInfo {
-        &self.info
-    }
-
-    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
-        if !self.open {
-            return Err(BlobError::SessionClosed);
-        }
-        if self.read == self.info.length {
-            return Ok(None);
-        }
-        let stream = match self.stream.as_mut() {
-            Some(stream) => stream,
-            // An open session with bytes still owed and no body is a half
-            // state that must not exist: if it does, it is closed.
-            None => {
-                self.open = false;
-                return Err(BlobError::SessionClosed);
-            }
-        };
-        match read_body_chunk(stream, self.range_stall_timeout).await {
-            Ok(Some(chunk)) => {
-                let next_read = self.read.saturating_add(chunk.len() as u64);
-                if next_read > self.info.length {
-                    // The transport served more than the interval it
-                    // declared: a length lie. It is not served.
-                    self.counters.the_integrity_failure();
-                    let error = BlobError::LengthMismatch {
-                        expected: self.info.length,
-                        found: next_read,
-                    };
-                    self.open = false;
-                    self.stream = None;
-                    return Err(error);
-                }
-                if next_read == self.info.length {
-                    let end = read_body_chunk(stream, self.range_stall_timeout).await;
-                    match end {
-                        Ok(None) => {}
-                        Ok(Some(extra)) => {
-                            self.counters.the_integrity_failure();
-                            self.open = false;
-                            self.stream = None;
-                            return Err(BlobError::LengthMismatch {
-                                expected: self.info.length,
-                                found: next_read.saturating_add(extra.len() as u64),
-                            });
-                        }
-                        Err(error) => {
-                            self.open = false;
-                            self.stream = None;
-                            return Err(error);
-                        }
-                    }
-                    self.stream = None;
-                }
-                self.read = next_read;
-                // The bytes the caller receives are the served bytes
-                // (HSP-415 AC#1).
-                self.counters.the_bytes_served(chunk.len() as u64);
-                Ok(Some(chunk))
-            }
-            // The transport closed cleanly before the promised length: a
-            // short response is a length lie, and it is named as such.
-            Ok(None) => {
-                self.counters.the_integrity_failure();
-                let error = BlobError::LengthMismatch {
-                    expected: self.info.length,
-                    found: self.read,
-                };
-                self.open = false;
-                Err(error)
-            }
-            Err(error) => {
-                self.open = false;
-                self.stream = None;
-                Err(error)
-            }
-        }
-    }
-
-    fn bytes_read(&self) -> u64 {
-        self.read
-    }
-
-    async fn close(&mut self) -> Result<(), BlobError> {
-        self.open = false;
-        self.stream = None;
-        Ok(())
-    }
-}
-
 /// The key of a content item inside the blob prefix.
-fn blob_key(digest: &ContentDigest) -> String {
+pub(crate) fn blob_key(digest: &ContentDigest) -> String {
     let hex = &digest.value;
     format!("{BLOB_PREFIX}/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
@@ -3052,7 +1278,7 @@ impl Drop for PartWorker {
     }
 }
 
-/// The write route a session was opened for (HSP-412). The route is
+/// The write route a session was opened for. The route is
 /// decided once, at the session's open -- staging by default, direct
 /// only through `begin_declared` over a profile that accredits the
 /// conditional complete -- and the commit reads it; nothing re-decides
@@ -3078,7 +1304,7 @@ enum WriteRoute {
 /// is the session's memory budget, and exceeding it means waiting, not
 /// accumulating.
 ///
-/// The upload itself is LAZY (HSP-412): it materializes when the first
+/// The upload itself is LAZY: it materializes when the first
 /// part flies. A write that ends under the small threshold never
 /// materializes it -- the commit publishes the buffer with one
 /// conditional PUT -- so a small object, an empty one included, creates
@@ -3091,14 +1317,16 @@ enum WriteRoute {
 pub struct S3BlobWriteSession {
     client: Client,
     config: S3BlobConfig,
-    /// The declared matrix of the session's profile: which
-    /// preconditions travel and which verdicts are believed.
-    capabilities: S3Capabilities,
+    /// The policy of the store that opened this session: the declared
+    /// matrix bound to the version the deployment declares it runs. The
+    /// session asks the SAME policy its store asks, so a session and
+    /// its store can never disagree about what is accredited.
+    policy: S3Policy,
     gate: Arc<tokio::sync::Mutex<()>>,
-    /// The route's counters (HSP-412 AC4), shared with the store: every
+    /// The route's counters, shared with the store: every
     /// operation the session spends is one increment the snapshot sees.
     counters: Arc<WriteRouteCounters>,
-    /// The read route's counters (HSP-415 AC#1), shared with the store:
+    /// The read route's counters, shared with the store:
     /// the reads the session's own paths spend (a stamp's HEAD, a
     /// verification) count where every other read counts.
     read_counters: Arc<ReadRouteCounters>,
@@ -3114,7 +1342,7 @@ pub struct S3BlobWriteSession {
     /// the CAS key with it and the commit proves the complete hash
     /// against it.
     expected: Option<ContentDigest>,
-    /// The budget the session draws from (HSP-403); `None` keeps the
+    /// The budget the session draws from; `None` keeps the
     /// store as it always was.
     budget: Option<std::sync::Arc<dyn TransferBudget>>,
     /// The sessions-class slot the session holds: it dies with the
@@ -3150,25 +1378,15 @@ impl S3BlobWriteSession {
         S3BlobStore {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
         }
     }
 
-    /// Whether THIS session may send the operation and believe its
-    /// verdict: the matrix's accreditation bound to the version the
-    /// deployment declares it runs -- the same question the store view
-    /// asks, answered the same way, so a session and its store never
-    /// disagree about what is accredited.
-    fn accredits(&self, operation: S3Operation) -> bool {
-        self.capabilities
-            .accredits_on(operation, self.config.the_backend_version())
-    }
-
     /// Materializes the multipart upload, the first time a part needs it
-    /// (HSP-412). Before that moment there is nothing in the store: no
+    ///. Before that moment there is nothing in the store: no
     /// object, no upload, nothing to clean. The direct route's create
     /// carries the digest stamp -- the complete publishes in place and
     /// no later copy stamps the object.
@@ -3211,7 +1429,7 @@ impl S3BlobWriteSession {
 
     /// The upload dies here, whatever route it was born on: the abort is
     /// best effort -- a failed abort leaves a leftover the reaper
-    /// collects -- but it is always counted (HSP-412 AC4).
+    /// collects -- but it is always counted.
     async fn drop_the_upload(&mut self) {
         let Some(upload_id) = self.upload_id.take() else {
             return;
@@ -3238,7 +1456,7 @@ impl S3BlobWriteSession {
     async fn flush_part(&mut self, last: bool) -> Result<(), BlobError> {
         if self.buffer.is_empty() {
             // Nothing is being built: the reservation of the part being
-            // built returns (HSP-403). A part already flew its own
+            // built returns. A part already flew its own
             // reservation, tied to its PendingPart.
             drop(self.buffer_budget.take());
             return Ok(());
@@ -3257,7 +1475,7 @@ impl S3BlobWriteSession {
                 .await?;
         }
         // The upload materializes HERE, the first time a part flies --
-        // never at open (HSP-412): a write that ends small never creates
+        // never at open: a write that ends small never creates
         // one, and opening a session touches no object store. A failed
         // materialization leaves the buffer whole, exactly where it was.
         self.ensure_upload().await?;
@@ -3265,7 +1483,7 @@ impl S3BlobWriteSession {
         // The part being built hands its reservation to the part flying;
         // the NEXT part being built reserves its own bytes BEFORE the
         // part spawns, so a saturated class is a named refusal and the
-        // buffer goes back where it was (HSP-403).
+        // buffer goes back where it was.
         let flying_budget = self.buffer_budget.take();
         if !last {
             match &self.budget {
@@ -3278,7 +1496,7 @@ impl S3BlobWriteSession {
                         // `flying_budget` here would leave a live buffer
                         // unreserved, and a retried append would fly a
                         // part with `_budget: None`, undercounting the
-                        // class for good (HSP-403 goldfish P2-A).
+                        // class for good.
                         self.buffer = bytes;
                         self.buffer_budget = flying_budget;
                         return Err(S3BlobStore::the_budget_saturated(
@@ -3301,9 +1519,9 @@ impl S3BlobWriteSession {
         // refuse it cannot kill the part with an unnamed error -- and
         // the authority on the bytes remains the in-process hasher the
         // commit checks before completing.
-        let accredits_checksum = self.accredits(S3Operation::PartChecksum);
-        // The part's attempt is counted where it is launched (HSP-412
-        // AC4): a lost or failed part is an operation spent, and the
+        let accredits_checksum = self.policy.the_part_checksum().travels();
+        // The part's attempt is counted where it is launched: a lost or
+        // failed part is an operation spent, and the
         // route's witness does not lose it.
         self.counters.the_part_uploaded();
         let handle = tokio::spawn(async move {
@@ -3367,7 +1585,7 @@ impl S3BlobWriteSession {
     }
 
     /// The cold session's verification of the completed staging, **by
-    /// stream** (HSP-406).
+    /// stream**.
     ///
     /// One GET over the staging key, whose own body is consumed chunk by
     /// chunk -- the transport's buffers, never the object whole --, the
@@ -3397,8 +1615,8 @@ impl S3BlobWriteSession {
                 )
             })?;
         // The cold publication's verification hasher is a deliberate
-        // start (HSP-414 AC4): counted, never hidden.
-        self.counters.hash_ledger.one_more_hasher();
+        // start: counted, never hidden.
+        self.counters.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = staged.body;
@@ -3446,7 +1664,7 @@ impl S3BlobWriteSession {
     /// bucket lifecycle, never by the blob collector.
     ///
     /// The copy goes with the no-overwrite condition that the backend
-    /// offers (measured, HSP-139: `If-None-Match: *` on the destination in
+    /// offers (measured: `If-None-Match: *` on the destination in
     /// RustFS and LocalStack; if a backend does not support it, the backend
     /// degrades to the copy without condition: deduplicating by content remains
     /// true, not overwriting does not). The 412 is not a failure: two
@@ -3454,7 +1672,7 @@ impl S3BlobWriteSession {
     /// that the condition resolves, and the loser checks the winner with
     /// the same honest criterion as the `put` path.
     /// Publishes the validated content under its digest key -- the
-    /// STAGING route (HSP-412): the multipart was born on a staging key,
+    /// STAGING route: the multipart was born on a staging key,
     /// so the publication is two atomic server-side steps, the complete
     /// and the copy. The direct route's publication is
     /// [`S3BlobWriteSession::publish_direct`]; the small route's is
@@ -3466,7 +1684,7 @@ impl S3BlobWriteSession {
     /// collector.
     ///
     /// The copy goes with the no-overwrite condition that the backend
-    /// offers (measured, HSP-139: `If-None-Match: *` on the destination in
+    /// offers (measured: `If-None-Match: *` on the destination in
     /// RustFS and LocalStack; if a backend does not support it, the backend
     /// degrades to the copy without condition: deduplicating by content remains
     /// true, not overwriting does not). The 412 is not a failure: two
@@ -3474,7 +1692,7 @@ impl S3BlobWriteSession {
     /// that the condition resolves, and the loser checks the winner with
     /// the same honest criterion as the `put` path.
     async fn publish(&self, target: &str, digest: &ContentDigest) -> Result<(), BlobError> {
-        // PHASE ONE, OFF THE BARRIER (HSP-414 AC2): the complete and the
+        // PHASE ONE, OFF THE BARRIER: the complete and the
         // cold verification live on the STAGING key, which the collector
         // never lists -- the fence only concerns the CAS key. An
         // independent publication's complete, a concurrent cold
@@ -3508,7 +1726,7 @@ impl S3BlobWriteSession {
         // parts that another replica uploaded, so the commit could not
         // compare a partial digest against what was declared (it would give a false
         // `DigestMismatch` and abort a good upload). The already completed
-        // staging object is verified BY STREAM (HSP-406) **before** it is
+        // staging object is verified BY STREAM **before** it is
         // copied to the blob key: the GET's own body is consumed chunk by
         // chunk, the digest is computed incrementally inside that pass and
         // the length is settled against the content-length the store
@@ -3535,7 +1753,7 @@ impl S3BlobWriteSession {
             }
             return Err(error);
         }
-        // PHASE TWO, UNDER THE BARRIER (HSP-414 AC2): what travels
+        // PHASE TWO, UNDER THE BARRIER: what travels
         // conditioned is what the declaration accredits -- the
         // destination condition of the simple copy and the complete
         // condition of the multipart copy. Unaccredited, the write is
@@ -3547,14 +1765,13 @@ impl S3BlobWriteSession {
         // The copy AND its settle are the CAS key's mutations -- write,
         // renew, or repair -- and that is exactly what the collector's
         // look-and-delete has to be atomic against. The barrier covers
-        // no more than that, and the passage is counted with its wait
-        // (HSP-414 AC4).
+        // no more than that, and the passage is counted with its wait.
         let gate = Arc::clone(&self.gate);
         let wait_started = std::time::Instant::now();
         let barrier = gate.lock().await;
         self.counters.the_gate_waited(wait_started.elapsed());
-        let conditional_copy = self.accredits(S3Operation::ConditionalCopyDestination);
-        let conditional_complete = self.accredits(S3Operation::ConditionalMultipartComplete);
+        let conditional_copy = self.policy.the_conditional_copy_destination().travels();
+        let conditional_complete = self.policy.the_conditional_complete().travels();
         let attempt: Result<TheWrite, BlobError> = if self.written > MAX_SIMPLE_COPY {
             self.copy_as_multipart(target, digest, conditional_complete)
                 .await
@@ -3672,7 +1889,7 @@ impl S3BlobWriteSession {
         }
     }
 
-    /// The SMALL route's publication (HSP-412 AC1): the whole content is
+    /// The SMALL route's publication: the whole content is
     /// still in this process -- no part ever flew -- and ONE conditional
     /// PUT publishes it directly on the CAS key. No multipart upload was
     /// ever created, the complete and the copy do not exist: one write,
@@ -3685,10 +1902,10 @@ impl S3BlobWriteSession {
     /// does not add up is repaired, never presented as a dedupe; the
     /// healthy object of another publisher is proven and not touched.
     ///
-    /// THE BARRIER (HSP-414 AC2): the PUT and its settle ARE the CAS
+    /// THE BARRIER: the PUT and its settle ARE the CAS
     /// key's mutations -- write, renew, or repair --, so the phase takes
     /// the publication barrier for exactly that, and its passage is
-    /// counted with its wait (HSP-414 AC4).
+    /// counted with its wait.
     async fn publish_small(&self, digest: &ContentDigest, bytes: Bytes) -> Result<(), BlobError> {
         let gate = Arc::clone(&self.gate);
         let wait_started = std::time::Instant::now();
@@ -3700,7 +1917,7 @@ impl S3BlobWriteSession {
         outcome
     }
 
-    /// The DIRECT route's publication (HSP-412 AC2): the multipart was
+    /// The DIRECT route's publication: the multipart was
     /// born on the CAS key the declared digest names, every byte passed
     /// through this session's hasher, and the publication is ONE
     /// conditioned complete -- `If-None-Match: *` on the final key, the
@@ -3761,12 +1978,12 @@ impl S3BlobWriteSession {
                 found,
             });
         }
-        // THE BARRIER (HSP-414 AC2), taken after the local
+        // THE BARRIER, taken after the local
         // preconditions and held through the resolution: the conditioned
         // complete IS the CAS key's write -- the one mutation the
         // collector's look-and-delete has to be atomic against -- and
         // the loser's verdict settles what that write raced with. The
-        // passage is counted with its wait (HSP-414 AC4). The barrier is
+        // passage is counted with its wait. The barrier is
         // a local guard: whatever way this function leaves, the
         // publication is over before the collector can act.
         let gate = Arc::clone(&self.gate);
@@ -3858,7 +2075,7 @@ impl S3BlobWriteSession {
                     .set_parts(Some(parts))
                     .build(),
             );
-        if self.accredits(S3Operation::ConditionalMultipartComplete) {
+        if self.policy.the_conditional_complete().travels() {
             request = request.if_none_match("*");
         }
         self.counters.the_complete_attempted();
@@ -3915,7 +2132,7 @@ impl S3BlobWriteSession {
     }
 
     /// The session's own upload dies: the bounded loser's cleanup, and
-    /// the abort is counted (HSP-412 AC4).
+    /// the abort is counted.
     async fn abort_the_upload(&self, key: &str, upload_id: &str) {
         self.counters.the_aborted();
         let _ = self
@@ -3970,7 +2187,7 @@ impl S3BlobWriteSession {
         only_if_absent: bool,
     ) -> Result<TheWrite, BlobError> {
         // The copy draws the sessions class first, and every copy part
-        // draws its bytes while it flies (HSP-403): the copies are parts
+        // draws its bytes while it flies: the copies are parts
         // in preparation like any other.
         let _session_slot = match &self.config.budget {
             Some(budget) => match budget.try_open_session() {
@@ -4163,7 +2380,7 @@ impl BlobWriteSession for S3BlobWriteSession {
                 expectation.digest.algorithm.to_string(),
             ));
         }
-        // THE ROUTE DECISION (HSP-412), taken once, at the commit, with
+        // THE ROUTE DECISION, taken once, at the commit, with
         // the facts settled: how many bytes the content has and whether
         // any of them ever flew.
         //
@@ -4178,7 +2395,7 @@ impl BlobWriteSession for S3BlobWriteSession {
         // is the multipart one and the buffer flies NOW, as the parts it
         // would have flown anyway: an unknown size never grows outside
         // the budget, because the buffer was always the same
-        // `part_size`-bounded reservation (HSP-403).
+        // `part_size`-bounded reservation.
         //
         // Already-flying sessions -- parts flew, or the journal reopened
         // a cold one -- keep their route: staging (or the direct
@@ -4227,7 +2444,7 @@ impl BlobWriteSession for S3BlobWriteSession {
             }
         }
         // The direct route's key was fixed at OPEN, with the digest the
-        // caller declared THEN (HSP-412): a commit naming another digest
+        // caller declared THEN: a commit naming another digest
         // is refused here, because completing the session's upload would
         // publish content-Y under key-X with the stamp of X -- the exact
         // corruption the route exists to forbid. The upload dies and the
@@ -4242,7 +2459,7 @@ impl BlobWriteSession for S3BlobWriteSession {
             });
         }
 
-        // THE BARRIER IS EACH ROUTE'S OWN (HSP-414 AC2): the fence the
+        // THE BARRIER IS EACH ROUTE'S OWN: the fence the
         // collector needs is "the CAS key's mutations are atomic against
         // the collector's look-and-delete", and that is exactly what each
         // publication phase takes the barrier for -- the small PUT, the
@@ -4272,7 +2489,7 @@ impl BlobWriteSession for S3BlobWriteSession {
         };
         self.open = false;
         // The session's life ends at the commit: the sessions-class slot
-        // returns (HSP-403).
+        // returns.
         drop(self._session_slot.take());
         drop(self.buffer_budget.take());
         outcome?;
@@ -4286,7 +2503,7 @@ impl BlobWriteSession for S3BlobWriteSession {
         self.open = false;
         self.buffer.clear();
         // The part being built dies with the abort: its reservation
-        // returns, and with it the sessions-class slot (HSP-403).
+        // returns, and with it the sessions-class slot.
         drop(self.buffer_budget.take());
         drop(self._session_slot.take());
         // The parts in flight are stopped AND joined before the abort
@@ -4297,7 +2514,7 @@ impl BlobWriteSession for S3BlobWriteSession {
             worker.stop().await;
         }
         // Nothing ever materialized: there is also nothing to abort in
-        // the store (HSP-412). A materialized upload dies here even with
+        // the store. A materialized upload dies here even with
         // zero collected parts -- a journaled session's empty staging is
         // an explicit abort, and the store must hear of it.
         let Some(upload_id) = self.upload_id.take() else {
@@ -4336,7 +2553,7 @@ impl BlobWriteSession for S3BlobWriteSession {
 
     /// The journal handle: the upload's key and its id, joined by a zero
     /// that neither of the two can carry. `None` while the upload never
-    /// materialized (HSP-412): nothing durable exists, and a journal that
+    /// materialized: nothing durable exists, and a journal that
     /// needs durability asks [`BlobWriteSession::the_durable_handle`],
     /// which materializes it.
     fn the_staging_handle(&self) -> Option<String> {
@@ -4346,7 +2563,7 @@ impl BlobWriteSession for S3BlobWriteSession {
     }
 
     /// The handle the journal persists, materializing the upload first
-    /// when it is still lazy (HSP-412).
+    /// when it is still lazy.
     ///
     /// A journal that takes ownership of a session needs the handle to
     /// name a REAL upload: another replica resumes by it, and a handle
@@ -4444,7 +2661,7 @@ impl Drop for S3BlobWriteSession {
             return;
         }
         // A session whose upload never materialized leaves nothing behind:
-        // there is no upload to abort (HSP-412).
+        // there is no upload to abort.
         let Some(upload_id) = self.upload_id.take() else {
             return;
         };
@@ -4467,125 +2684,8 @@ impl Drop for S3BlobWriteSession {
     }
 }
 
-#[async_trait::async_trait]
-impl BlobReclaim for S3BlobStore {
-    async fn list_blobs(&self) -> Result<Vec<StoredBlob>, BlobError> {
-        let mut blobs = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let mut request = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.config.bucket)
-                .prefix(format!("{BLOB_PREFIX}/"))
-                .max_keys(1000);
-            if let Some(token) = &token {
-                request = request.continuation_token(token);
-            }
-            let page = request
-                .send()
-                .await
-                .map_err(|error| Self::unavailable("list the blobs", error))?;
-            for object in page.contents() {
-                // What has no blob shape of this store is not of
-                // this store: it is not listed and, therefore, not deleted.
-                let Some(key) = object.key() else { continue };
-                let Some(digest) = Self::digest_of_key(key) else {
-                    continue;
-                };
-                // Without a date there is no age, and without age nothing is decided:
-                // an object without Last-Modified is not offered to the collector.
-                let Some(age) = Self::age_of(object.last_modified()) else {
-                    continue;
-                };
-                blobs.push(StoredBlob {
-                    digest,
-                    length: object.size.unwrap_or(0).max(0) as u64,
-                    age,
-                });
-            }
-            if page.is_truncated() == Some(true) {
-                token = page.next_continuation_token.map(|t| t.to_string());
-                if token.is_none() {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-        Ok(blobs)
-    }
-
-    async fn delete_if_older_than(
-        &self,
-        digest: &ContentDigest,
-        grace: Duration,
-    ) -> Result<Reclaimed, BlobError> {
-        if digest.algorithm != DigestAlgorithm::Sha256 || digest.value.len() != 64 {
-            return Err(BlobError::UnsupportedAlgorithm(
-                digest.algorithm.to_string(),
-            ));
-        }
-        let key = self.the_key_of(digest);
-        // The collector's own passage through the barrier is counted
-        // with its wait (HSP-414 AC4).
-        let wait_started = std::time::Instant::now();
-        let _barrier = self.gate.lock().await;
-        self.counters.the_gate_waited(wait_started.elapsed());
-        let head = match self
-            .client
-            .head_object()
-            .bucket(&self.config.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(head) => head,
-            Err(error) if is_not_found(&error) => return Ok(Reclaimed::Gone),
-            Err(error) => return Err(Self::unavailable("look up the blob", error)),
-        };
-        // The age is checked with the barrier held: what is checked here
-        // remains true when it is deleted below.
-        let Some(age) = Self::age_of(head.last_modified()) else {
-            return Err(Self::unavailable(
-                "check the blob age",
-                "the object store served no last-modified",
-            ));
-        };
-        if age < grace {
-            return Ok(Reclaimed::Fresh);
-        }
-        let length = head.content_length.unwrap_or(0).max(0) as u64;
-        match self
-            .client
-            .delete_object()
-            .bucket(&self.config.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(_) => {
-                // The sidecar dies with its content (HSP-417): the
-                // collector's path is the lifecycle of the evidence. An
-                // isolated failure is NOT a failure of the reclaim --
-                // the blob is gone, the verdict stands --: an orphan
-                // sidecar is fail-closed (evidence without content
-                // refuses, and content without evidence takes the
-                // strict route), and `remove_sidecar` stays available
-                // for reconciliation.
-                let _ = self
-                    .remove_sidecar(&the_manifest_sidecar_name(digest))
-                    .await;
-                Ok(Reclaimed::Deleted { length })
-            }
-            Err(error) if is_not_found(&error) => Ok(Reclaimed::Gone),
-            Err(error) => Err(Self::unavailable("delete the blob", error)),
-        }
-    }
-}
-
 /// The hexadecimal of the bytes.
-fn hex_of(bytes: &[u8]) -> String {
+pub(crate) fn hex_of(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -4594,8 +2694,8 @@ fn hex_of(bytes: &[u8]) -> String {
     out
 }
 
-/// The offline unit coverage of the part reservation under refusal
-/// (HSP-403 goldfish P2-A): the seam lives in the session's own flush,
+/// The offline unit coverage of the part reservation under refusal:
+/// the seam lives in the session's own flush,
 /// and the LocalStack suites only see it from afar -- here it is
 /// exercised with deterministic counters and no network at all.
 #[cfg(test)]
@@ -4702,7 +2802,7 @@ mod hsp403_flush_part_reservation_tests {
         S3BlobWriteSession {
             client,
             config,
-            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            policy: S3Policy::new(S3Capabilities::for_profile(S3BackendProfile::Unknown), None),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
             read_counters: Arc::new(ReadRouteCounters::default()),
@@ -4864,7 +2964,7 @@ mod hsp424_part_limits_tests {
         S3BlobWriteSession {
             client,
             config,
-            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            policy: S3Policy::new(S3Capabilities::for_profile(S3BackendProfile::Unknown), None),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
             read_counters: Arc::new(ReadRouteCounters::default()),
@@ -4938,7 +3038,7 @@ mod hsp424_part_limits_tests {
     }
 }
 
-/// The offline unit coverage of the write strategy itself (HSP-412): the
+/// The offline unit coverage of the write strategy itself: the
 /// route decision's invariants that need no network at all -- the
 /// threshold's budget bound and the lazy session's empty durability.
 #[cfg(test)]
@@ -5012,8 +3112,8 @@ mod hsp412_write_strategy_tests {
         );
         // And the snapshot of a store whose sessions never flew: the
         // OBJECT-STORE operations are zeros -- the route witness starts
-        // honest --, and the hasher ledger (HSP-414 AC4) counts exactly
-        // the session's own hasher, the single owner (HSP-414 AC1).
+        // honest --, and the hasher ledger counts exactly
+        // the session's own hasher, the single owner.
         // Nobody crossed the publication barrier: nothing was published.
         let snapshot = store.the_write_route_snapshot();
         assert_eq!(
@@ -5032,7 +3132,7 @@ mod hsp412_write_strategy_tests {
     }
 
     /// The direct route's key is fixed at OPEN, with the digest the
-    /// caller declared THEN (HSP-412): a commit naming ANOTHER digest is
+    /// caller declared THEN: a commit naming ANOTHER digest is
     /// refused with `DigestMismatch` -- content-Y under key-X with the
     /// stamp of X is exactly the corruption the route exists to forbid --
     /// and the offline witness proves nothing reached the object store.
@@ -5078,7 +3178,7 @@ mod hsp412_write_strategy_tests {
 
         // The offline witness: the refusal cost zero operations -- the
         // guard fires before anything flies, so nothing was published
-        // anywhere. The extended witness (HSP-414 AC4) agrees: the
+        // anywhere. The extended witness agrees: the
         // session's own hasher is the ledger's only count, and the
         // refusal never reached the publication barrier.
         let snapshot = store.the_write_route_snapshot();
@@ -5088,7 +3188,7 @@ mod hsp412_write_strategy_tests {
     }
 
     /// The route's limits report names the memory bounds the decision
-    /// lives under (AC4): the threshold, the part shape and the ceiling.
+    /// lives under: the threshold, the part shape and the ceiling.
     #[test]
     fn the_route_limits_name_the_memory_bounds_of_the_decision() {
         let config = S3BlobConfig::new("b")

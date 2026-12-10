@@ -1,0 +1,123 @@
+HSP-444 - [CNR-08] Desprofundizar cambios sin crear otra capa de storage
+=====================================================================
+
+Fecha: 2026-12-10. Worker: HSP-444. Rama: feat/hsp-444-seams-storage.
+Base: rebase sobre origin/main (52b4f0e, PR #408 / HSP-441 ya fusionado),
+limpio, sin conflictos de seam.
+Commits de la rama (el ultimo es el commit del codigo; este fichero de
+evidencia se committea encima):
+  f1f20d9  refactor(s3): la politica del backend se decide en un solo modulo
+  af0a662  refactor(s3): los contadores de las rutas viven en su propio modulo
+  5dc5d50  refactor(s3): las rutas de lectura, publicacion y ciclo de vida
+           viven en su propio modulo   <-- commit del codigo
+
+Que se entrega
+--------------
+La rama extrae cuatro costuras internas del backend S3, cada una con UNA
+razon de cambio, y deja la API publica intacta:
+
+  crates/hodei-hub-s3/src/policy.rs       la politica: una respuesta por
+                                         pregunta, tipada.
+  crates/hodei-hub-s3/src/observability.rs  los contadores y las
+                                         instantaneas de las rutas.
+  crates/hodei-hub-s3/src/read.rs        la ruta de lectura: HEAD, GET,
+                                         verificacion por bytes y la sesion
+                                         de lectura.
+  crates/hodei-hub-s3/src/publication.rs la ruta de publicacion: el
+                                         vocabulario del acuerdo y la
+                                         resolucion unica.
+  crates/hodei-hub-s3/src/lifecycle.rs   el ciclo de vida: el reaper de
+                                         staging, el borrado condicional y
+                                         el reclamo.
+
+store.rs baja de 5114 a 3214 lineas: el codigo se mudó, no se reescribio.
+El diff completo son 9 ficheros, todos bajo crates/hodei-hub-s3/src/.
+
+Veredictos
+----------
+| Criterio de aceptacion                                   | Veredicto | Como se demuestra |
+|----------------------------------------------------------|-----------|-------------------|
+| AC#1 modulos que encapsulan read/publication/lifecycle/  | PASS      | grep -n "^mod " crates/hodei-hub-s3/src/lib.rs  ->  budget, capabilities, lifecycle, observability, policy, publication, read, store.  Sin API duplicada: el conjunto de re-exports publicos de lib.rs es IDENTICO al de origin/main (32 nombres, sin altas ni bajas).  BlobStore estable: impl BlobStore for S3BlobStore sigue en store.rs:453 y BlobReadSession estable: impl BlobReadSession for S3BlobReadSession sigue en read.rs:302; clean_staging sigue siendo pub y lo llaman crates/hodei-hub-s3/tests/hsp412_write_strategy.rs y crates/hodei-hub-s3/tests/common/conformity.rs. |
+| AC#2 sin configuracion por proveedor repetida, sin mas   | PASS      | grep -c S3Operation crates/hodei-hub-s3/src/{store,read,publication,lifecycle,observability}.rs  ->  0 en los cinco modulos de ruta: la matriz solo se lee en capabilities.rs y policy.rs.  Puntos de decision: la regla "acredita esta operacion para la version declarada" estaba escrita DOS veces (origin/main store.rs:692 en S3BlobStore y store.rs:3165 en S3BlobWriteSession, que ademas guardaba su propia copia de la matriz); ahora esta escrita UNA vez (policy.rs:124) y la sesion de escritura guarda la politica compartida.  Los handlers y src/upload_budget.rs no se tocan: git diff --stat origin/main -- src/handlers/migration.rs src/upload_budget.rs  ->  vacio.  Tests: comparacion nombre+suite de todos los tests de src/ entre origin/main y la rama -> 0 eliminados, 0 renombrados, 5 nuevos en policy::tests.  git diff --stat origin/main -- crates/hodei-hub-s3/tests/  ->  vacio (ningun target nuevo, ningun nombre cambiado). |
+| AC#3 cambios incrementales por seam, diff limitado, sin   | PASS      | git diff --stat origin/main  ->  9 ficheros, todos en crates/hodei-hub-s3/src/; Cargo.toml, pipeline.kts y tests/ci_suites.rs intactos; bounded cargo fmt -p hodei-hub-s3 --check  ->  limpio.  Sin reforma cosmetica global: el texto de las mudanzas es el que ya estaba, y lo unico editado del texto son los comentarios que nombraban tickets. |
+
+Comandos ejecutados (todos con CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp444)
+---------------------------------------------------------------------------
+1. bounded cargo check -p hodei-hub-s3 --all-targets
+   -> Finished dev profile. 0 errores, 0 avisos.
+2. bounded cargo clippy -p hodei-hub-s3 --all-targets -- -D warnings
+   -> Finished dev profile. 0 avisos (clippy con -D warnings).
+3. bounded cargo fmt -p hodei-hub-s3 --check
+   -> sin diferencias.
+4. bounded cargo test -p hodei-hub-s3 --lib
+   -> test result: ok. 20 passed; 0 failed.
+   Suites intactos: store::hsp403_flush_part_reservation_tests,
+   store::hsp424_part_limits_tests, store::hsp412_write_strategy_tests,
+   policy::tests, capabilities::tests.
+5. bounded cargo test -p hodei-hub-s3 --test hsp428_cas_publication
+   --test hsp428_evidence_and_staging --test hsp428_staging_cleanup_accounting
+   --test hsp428_verification_by_bytes --test hsp424_multipart_ownership
+   --test hsp116_parity_suite
+   -> 5 + 7 + 9 + 4 + 1 + 1 = 27 passed; 0 failed.  Todos estos targets
+   hablan con un doble S3 en proceso: no necesitan contenedor.
+
+Los comandos 1-5 se repitieron DESPUES del rebase sobre origin/main, con
+el mismo resultado.
+
+Limites (lo que NO se ha ejecutado)
+-----------------------------------
+- NO se ha ejecutado "bounded cargo test -p hodei-hub-s3" entero. Los
+  targets hsp401_read_session_transport, hsp402_s3_capabilities,
+  hsp406_resume_stream, hsp412_write_strategy, hsp414_write_route,
+  hsp415_data_plane_diagnostic, hsp417_sidecar_manifest,
+  hsp139_localstack_conformance, hsp139_rustfs_conformance,
+  hsp116_localstack_fidelity, hsp116_s3_contract y hsp116_s3_bench
+  necesitan el carril vivo de 19621 (LocalStack) y/o contenedores; ese
+  carril lo esta usando la pipeline en curso y no se levanta podman.  Son
+  NOT_RUN, no PASS.
+- NO se ha ejecutado la pipeline local (pipelinek), ni Dgraph, ni
+  benchmark.  No se ha modificado pipeline.kts ni tests/ci_suites.rs.
+- NO se ha anadido ningun target de prueba nuevo ni renombrado alguno
+  (AC#2).  Si el supervisor quiere cubrir el carril de LocalStack, es una
+  decision suya: desde aqui no se puede declarar PASS.
+- El rebase se hizo sobre origin/main ya avanzado (HSP-441 fusionado).  No
+  hubo conflicto: HSP-441 toco crates/hodei-hub y src/*.rs, y esta rama
+  solo toca crates/hodei-hub-s3/src/.
+- El texto de los comentarios se reescribio unicamente donde nombraba
+  tickets o criterios de aceptacion.  El resto es el mismo texto que
+  estaba, mudado de sitio: grep -rn "HSP-\|CNR-\|LST-\|AC#" en
+  crates/hodei-hub-s3/src/  ->  sin resultados.
+
+La pregunta falsable
+--------------------
+"Un cambio de politica S3 puede implementarse sin tocar simultaneamente
+reaper, write-session, metricas, streaming y los handlers?"
+
+SI, y la rama lo deja demostrado con la misma pregunta que se hace hoy:
+
+- La matriz declarada ya no la consultan las rutas: S3Operation no
+  aparece ni una vez en store.rs, read.rs, publication.rs, lifecycle.rs ni
+  observability.rs.  Solo la leen capabilities.rs (la declaracion) y
+  policy.rs (la regla).  Un cambio de politica se toca ahi, y las rutas
+  leen la respuesta nueva sin editarse.
+- El reaper (lifecycle.rs) pregunta policy.the_conditional_complete(); la
+  sesion de escritura (store.rs) pregunta las mismas preguntas con la
+  MISMA politica (ya no guarda su propia copia de la matriz); los
+  contadores viven en observability.rs y no conocen al proveedor; el
+  streaming (read.rs) no tiene ninguna decision por proveedor; y los
+  handlers no se tocan.
+- Lo que queda por comprobar en el futuro: una PREGUNTA nueva (una
+  acreditacion que todavia no existe) obliga a anadirla en policy.rs y a
+  preguntarla en la ruta que la necesite.  Eso es una ruta, no cinco a la
+  vez, y sigue siendo la misma costura.
+
+Lo que queda sin hacer
+----------------------
+- La suite que habla con LocalStack (12 targets) no se ha ejecutado: la
+  reporta el supervisor cuando el carril 19621 este libre.
+- No se ha anadido ningun test propio de las costuras nuevas.  Las
+  costuras no cambian comportamiento: el comportamiento que las sostiene
+  ya lo cubren las suites existentes (hsp428_cas_publication,
+  hsp428_evidence_and_staging, hsp428_staging_cleanup_accounting,
+  hsp428_verification_by_bytes, hsp424_multipart_ownership), y esas han
+  pasado sin cambiar de nombre ni de suite.
