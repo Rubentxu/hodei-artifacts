@@ -1,0 +1,281 @@
+HSP-453 - La matriz de capacidades declara el estado real de la superficie Helm-OCI
+===============================================================================
+
+Fecha: 2026-12-10. Worker: HSP-453.
+Worktree: hodei-artifacts-wt-hsp453. Rama: fix/hsp-453-estado-helm-oci (base origin/main = 936fae7).
+Fichero tocado: UN SOLO. docs/community/ecosystems.md, y SOLO la sección "### Helm-OCI
+(`oci` + `helm`)". Ningún fichero de src/, de crates/, de tests/ ni de pipeline.kts fue
+tocado. No se compiló nada: hay una pipeline local en marcha en el worktree de destino
+que comparte el target dir de cargo.
+Commits de esta entrega:
+  97e1bc7 docs(ecosystems): la superficie Helm-OCI declara VERIFIED y el cliente que habla su layout
+  (el commit de la evidencia se añade al final de este fichero)
+
+Este fichero lo introduce el commit que sigue al texto que se verificó: no cambia ni un
+byte del texto medido.
+
+
+Qué cambió y por qué
+---------------------
+
+La sección Helm-OCI de docs/community/ecosystems.md declaraba:
+
+    - **Estado:** `NOT_RUN` (acreditado en workspace por `hsp121_helm_oci`)
+    - **Versión de cliente:** `helm` `3.14+` (soporte OCI nativo)
+
+Eso ya no era verdad. Desde el commit de fusión 936fae7 (PR #415) la suite
+tests/hsp121_helm_oci.rs se ejecuta en la etapa de integración de la CI local con el
+cliente `helm` 3.19 real: publica un chart en la superficie OCI del hub y lo vuelve a
+bajar byte a byte (3/3 en verde). El `NOT_RUN` era un estado heredado de antes de que el
+cliente real existiera en la máquina.
+
+La sección tampoco decía qué versión de cliente habla el layout del hub, que es la
+pregunta que se va a encontrar quien instale un cliente y quiera publicar por OCI. Ahora
+lo dice, con la medición de la sonda.
+
+
+El texto exacto que queda en la sección
+----------------------------------------
+
+    ### Helm-OCI (`oci` + `helm`)
+
+    - **Estado:** `VERIFIED` con el cliente `helm` real: la suite `tests/hsp121_helm_oci.rs` publica un chart en la superficie OCI del hub y lo vuelve a bajar byte a byte (3/3 en verde). La suite está en la etapa de integración de la CI local y, desde el commit de fusión `936fae7`, busca el cliente que declara su contrato (`HELM_BIN`), de modo que corre con el `helm` 3.19 real.
+    - **Versión de cliente:** `helm` `3.14+` (soporte OCI nativo). La CI la ejercita con la 3.19 porque el registro del laboratorio es HTTP plano y `helm registry login --plain-http` no existe antes de la 3.18 (3.15, 3.16 y 3.17 lo rechazan con `unknown flag: --plain-http`).
+    - **Layout del hub y cliente que lo habla:** el hub sirve los charts en `/v2/{repo}/manifests/{tag}` y `/v2/{repo}/blobs/{digest}`. Lo habla la serie `helm` 3.x, que es la que declara esta superficie; medido con una sonda (un registro OCI falso que registra cada petición):
+      - `helm` 3.19 publica en un solo nivel, `POST /v2/{repo}/blobs/uploads/` y `PUT /v2/{repo}/manifests/sha256:...`, cuando la referencia nombra solo el registro (`oci://{host}`): en la serie 3 el nombre del chart es el del repositorio OCI, así que ese `{repo}` es el nombre del chart y el chart aterriza en el repositorio del hub que se llama como él. Si la referencia sí trae repositorio, la serie 3 añade el nombre del chart y escribe en `/v2/{repo}/{chart}/...`, igual que la v4.
+      - `helm` v4 (el cliente de la superficie clásica, documentada como `v4.x`) **no** lo habla: exige que la referencia traiga repositorio —con la referencia del solo registro ni siquiera parsea: `invalid reference: missing registry or repository`— y añade siempre el nombre del chart al final de la ruta, de modo que escribe `POST /v2/{repo}/{chart}/blobs/uploads/` y `PUT /v2/{repo}/{chart}/manifests/sha256:...`, un nivel más abajo del layout del hub. El nombre que resuelve el hub es `{repo}/{chart}`, no `{repo}`: los bytes no aterrizan en el repositorio que nombra la referencia.
+      - El pull es idéntico en los dos clientes: `GET /v2/{repo}/manifests/{version}`.
+    - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (nota: `helm` no tiene superficie HTTP propia en `serves_modes()`; los charts se publican y descargan sobre la superficie `oci` en `/v2/{repo}/...`)
+    - **Rutas reales:**
+      - `hosted`: `/v2/{repo}/manifests/{tag}` y `/v2/{repo}/blobs/{digest}` (mismo repositorio `format: "oci", mode: "hosted"`)
+      - `group`: `/v2/{repo}/...`
+    - **Credenciales seguras:** `helm registry login artifacts.example.com` (sobre HTTPS en producción; verifica provenance/digests y no uses `--insecure` en producción).
+
+El ejemplo offline de la sección (los dos `curl` contra `/api/v1/catalog/repositories` y
+`/v2/`) y el separador que lo sigue quedan sin tocar, como manda el encargo.
+
+
+Verificación del vocabulario contra las otras secciones de la matriz
+-------------------------------------------------------------------
+
+La comprobación es la misma que se le puede hacer a cualquier otra sección: la línea
+`**Estado:**` de la matriz completa, y la línea `**Versión de cliente:**` completa.
+
+    $ grep -n "^- \*\*Estado:\*\*" docs/community/ecosystems.md
+    158:- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, ...)
+    216:- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, ...)
+    271:- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, ...)
+    336:- **Estado:** `NOT_RUN` (acreditado en workspace por `oci_push_contract`, ...)
+    362:- **Estado:** `NOT_RUN` (el grupo de Cargo se acreditó en workspace ...)
+    388:- **Estado:** `NOT_RUN` (experimental; el `hosted`, el `proxy` y el `group` ...)
+    446:- **Estado:** `VERIFIED` para el proxy v3 directo y el hosted con el cliente real. ...
+    472:- **Estado:** `VERIFIED` con el cliente real para `hosted` y para `proxy` directo, ...
+    501:- **Estado:** `VERIFIED` con el cliente `apt-get` real (`apt 2.6.2 (amd64)` ...)
+    534:- **Estado:** `VERIFIED` con cliente DNF5 real de un contenedor Fedora: ...
+    565:- **Estado:** `VERIFIED` con cliente `helm` v4 real en `hosted` por `hsp364_helm_client`, ...
+    611:- **Estado:** `VERIFIED` con el cliente `hf` real (`huggingface_hub` 1.2.3) ...
+    651:- **Estado:** `VERIFIED` con el cliente `helm` real: la suite `tests/hsp121_helm_oci.rs` ...
+
+El recuento queda en 10 superficies `VERIFIED` y 3 `NOT_RUN`. Antes del cambio eran 9 y 4:
+la que se corrige es la décima `VERIFIED`, y las que siguen `NOT_RUN` (la OCI de
+contenedores, la de Cargo y la del APM Registry) son superficies cuya aceptación en el
+destino sigue pendiente y no se tocan.
+
+De la misma forma, la línea `**Versión de cliente:**` de la sección queda con la misma
+forma que las otras: cliente, rango o versión acreditada, y el matiz de con qué versión
+se ejercitó. La sección de `apt` (línea 501) dice `VERIFIED` con el cliente real y
+detalla la versión; la de `rpm` (línea 534) idem; la de `helm` clásico (línea 565) dice
+`VERIFIED` con cliente real y nombra las suites por las que se acreditó. La sección
+Helm-OCI hace lo mismo: `VERIFIED` con el cliente real, la suite por la que se acreditó
+y la versión con la que corrió.
+
+Palabras del vocabulario de la casa que se comproban que ya se usan en docs/community/:
+"en verde" (galaxy-group.md:312, galaxy-proxy.md:284, conan-proxy.md:173), "byte a byte"
+(mise-aqua.md:497, conan-proxy.md:36, hf-hosted.md:100), "la superficie" (galaxy-proxy.md:261),
+"el cliente real". "El pull" es la forma corta que ya usa la evidencia del repo
+(evidence/hsp452-validacion.txt:86 y 209) para la operación de bajada. La sección no
+introduce un término nuevo.
+
+Identificadores de ticket: la sección no lleva ninguno. Nombra la suite
+(`tests/hsp121_helm_oci.rs`), el commit de fusión (`936fae7`) y las rutas; no lleva
+ningún `HSP-`.
+
+
+Las rutas que cita la sección son las que declara el producto y las que midió la sonda
+----------------------------------------------------------------------------------
+
+Del producto (src/oci/target.rs), que es la autoridad del layout:
+
+    $ grep -n "manifests\|blobs\|uploads" src/oci/target.rs | head
+    4://! `/v2/<name>/blobs/<digest>`, `/v2/<name>/manifests/<reference>`,
+    5://! `/v2/<name>/blobs/uploads/<uuid>`.
+    10://! `/v2/team/demo/blobs/sha256:...`.
+    12://! That is why the split does not look for the **first** `blobs` or `manifests`, but the
+    107:/// It is the **last** level that is `blobs`, `manifests`, `tags` or `referrers`
+    116:            matches!(**level, "blobs" | "manifests" | "tags" | "referrers")
+
+Y de ahí sale la frase del texto que dice que "el nombre que resuelve el hub es
+`{repo}/{chart}`, no `{repo}`": el reparto del hub toma el ÚLTIMO nivel `blobs` o
+`manifests` como la clase de recurso, así que en `/v2/{repo}/{chart}/manifests/{tag}` el
+nombre del repositorio es `{repo}/{chart}`, un repositorio distinto del `{repo}` que
+nombró la referencia. Por eso los bytes de un cliente v4 no aterrizan donde el usuario
+cree.
+
+De la sonda: se repite la medición de evidence/hsp452-validacion.txt (el registro OCI
+falso que responde 404 a todo y registra cada petición), con el chart `demo-chart` y las
+referencias `oci://{host}` y `oci://{host}/repo` para cada cliente:
+
+    $ python3 -I registry_falso.py     # registro OCI falso, en /tmp, fuera del repo
+    "v3.19 push oci://host":
+      HEAD /v2/demo-chart/manifests/sha256:736ad9e1...
+      HEAD /v2/demo-chart/blobs/sha256:302ce9e3...
+      POST /v2/demo-chart/blobs/uploads/
+    "v3.19 push oci://host/repo":
+      HEAD /v2/repo/demo-chart/manifests/sha256:736ad9e1...
+      POST /v2/repo/demo-chart/blobs/uploads/
+    "v4 push oci://host":
+      Error: parsing remote: invalid reference: missing registry or repository
+      (CERO peticiones: ni siquiera llega a hablar con el registro)
+    "v4 push oci://host/repo":
+      HEAD /v2/repo/demo-chart/manifests/sha256:736ad9e1...
+      POST /v2/repo/demo-chart/blobs/uploads/
+    "v3.19 pull oci://host/repo --version 0.1.0":
+      GET /v2/repo/manifests/0.1.0
+    "v4 pull oci://host/repo --version 0.1.0":
+      GET /v2/repo/manifests/0.1.0
+
+Lo que dice esa medición, y que es lo que dice el texto de la sección:
+
+- El pull es IDENTICO en los dos clientes: `GET /v2/{repo}/manifests/{version}`. El
+  layout del hub se lee igual con los dos.
+- El push es lo que cambia. La serie 3.x publica en un solo nivel cuando la referencia
+  nombra solo el registro: entonces el nombre del chart es el del repositorio OCI, y el
+  chart aterriza en el repositorio del hub que se llama como el chart. Es la forma que
+  usa la suite (referencia `oci://{registry}`).
+- La v4 no tiene ninguna referencia que publique en un solo nivel: con la referencia del
+  solo registro no parsea ("invalid reference: missing registry or repository"), y con
+  la referencia que trae repositorio añade el nombre del chart y escribe un nivel más
+  abajo, en `/v2/{repo}/{chart}/...`.
+- Matiz que el encargo resumía en dos frases y que la sonda precisa: la serie 3.x
+  también añade el nombre del chart cuando la referencia trae repositorio, y en ese caso
+  escribe EXACTAMENTE lo mismo que la v4 (`/v2/{repo}/{chart}/...`). Lo que distingue a
+  la v4 no es el camino cuando hay repositorio, es que no hay ninguna forma de que
+  publique en `/v2/{repo}/`. El texto dice las dos cosas, para que nadie lea "la serie 3
+  siempre publica en un nivel" y se lleve una sorpresa.
+
+El `--plain-http` del login, medido contra el código upstream de helm:
+
+    $ for v in release-3.15 release-3.16 release-3.17 release-3.18 release-3.19; do
+        ... grep -c "plain-http" en cmd/helm/registry_login.go de $v ...
+      done
+    release-3.15: 0
+    release-3.16: 0
+    release-3.17: 0
+    release-3.18: 1
+    release-3.19: 1
+
+Por eso el texto dice que la CI la ejercita con la 3.19 porque el registro del laboratorio
+es HTTP plano, y que la bandera no existe antes de la 3.18 (3.15, 3.16 y 3.17 la
+rechazan con `unknown flag: --plain-http`). En la v4 la bandera vive en otro fichero
+(`pkg/cmd/registry_login.go`), lo que confirma que el cambio de ruta del fichero no
+tiene nada que ver con el rango útil de la serie 3.
+
+
+La suite y el cliente en la CI local
+-----------------------------------
+
+Que la suite está en la etapa de integración, con su medida:
+
+    $ grep -n "hsp121_helm_oci" pipeline.kts
+    867:                        "--test hsp121_helm_oci",
+    $ grep -n "formats-b" pipeline.kts
+    856:                            "integration (dgraph):formats-b",
+
+El cliente con el que corre la pipeline local que está en marcha ahora mismo:
+
+    $ tr '\0' '\n' < /proc/2163074/environ | grep '^HELM_BIN='
+    HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm
+    $ /var/mnt/DiscoAgentic/tools/helm-v3/bin/helm version --short
+    v3.19.0+g3d8990f
+
+Y el rojo anterior, que es el que dejó la sección en `NOT_RUN` (informe de la corrida
+del worktree de destino, commit 1fdc005):
+
+    $ python3 -I -c "..." target/reports/runs/20261210T123542Z-1fdc005.json
+    stage: integration (dgraph):formats-b
+    exit_code: 101
+    summary: FAILED; thread 'a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved'
+      (1657324) panicked at tests/hsp121_helm_oci.rs:159:5:; test result: FAILED. 2 passed;
+      1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.17s
+
+El verde que lo sustituye está en evidence/hsp452-validacion.txt: dos corridas seguidas
+del target completo con `HELM_BIN` apuntando al cliente que declara su contrato, 3
+passed y 0 failed en las dos, con el round trip de bytes comprobado por sha256 dentro
+del propio test.
+
+Y el patrón que usa la suite para buscar el cliente es el de las demás superficies con
+cliente real del repo (`CONAN_BIN` en hsp159_conan_client.rs, `GALAXY_BIN`, `HF_BIN`):
+
+    $ grep -n "HELM_BIN" tests/hsp121_helm_oci.rs
+    31:fn the_helm_binary() -> String {
+    32:    if let Ok(path) = std::env::var("HELM_BIN") {
+    33:        return path;
+    34:    }
+    35:    "helm".to_string()
+
+
+Que no cambió ninguna línea de código
+-------------------------------------
+
+    $ git diff --stat 936fae7..97e1bc7
+     docs/community/ecosystems.md | 8 ++++++--
+     1 file changed, 6 insertions(+), 2 deletions(-)
+
+Un solo fichero de documentación, y dentro de él solo las dos líneas del estado y de la
+versión de cliente, sustituidas por las seis líneas nuevas del bloque (el estado, la
+versión, la línea del layout y sus tres viñetas). El ejemplo offline, el separador y las
+otras doce secciones de la matriz están intactos. El diff completo son 8 líneas y
+ninguna toca `src/`, `crates/`, `tests/` ni `pipeline.kts`.
+
+Sobre el árbol completo de la rama (texto + este fichero de evidencia) el `--stat` es:
+
+     docs/community/ecosystems.md | 8 ++++++--
+     evidence/hsp453-validacion.txt | 281 +++++++++++++++++++++++++++++
+     2 files changed, 287 insertions(+), 2 deletions(-)
+
+y sigue sin haber ningún fichero de código en el diff.
+
+
+Límites
+-------
+
+- No se compiló nada y no se ejecutó ninguna suite. El encargo lo pedía así (hay una
+  pipeline local en marcha en el worktree de destino que comparte el target dir de
+  cargo), y la certificación de que la superficie funciona no es de este trabajo: es la
+  pipeline local verde sobre el SHA final. Lo que se verificó aquí es la redacción y las
+  medidas de la sonda.
+- `pipeline.kts` NO exporta `HELM_BIN`: la suite lo hereda del proceso (en la corrida en
+  marcha viene del entorno de la pipeline, como se ve arriba). Si alguien lanza la
+  pipeline sin esa variable en el entorno, la suite usa el `helm` del PATH, que es la v4,
+  y falla con el mensaje del punto anterior. Es el comportamiento honesto y ya lo
+ describe la evidencia de HSP-452, pero conviene que el supervisor lo sepa: la variable
+  está en el entorno, no en el fichero de la pipeline.
+- El rango de `--plain-http`: el encargo lo resumía como "solo existe desde 3.19", y el
+  código upstream dice que existe desde 3.18 (`release-3.18` ya lo tiene, `release-3.17`
+  no). El texto de la sección dice 3.18, que es lo que se ha medido, y es coherente con
+  lo que ya dice evidence/hsp452-validacion.txt ("el rango útil es 3.18+ dentro de la
+  serie 3.x"). La versión que declara la superficie sigue siendo `3.14+`, que es lo que
+  declara el producto y no se ha tocado.
+- La serie 3.x con la referencia que trae repositorio escribe en `/v2/{repo}/{chart}/...`, un
+  nivel más abajo que el layout de un solo nivel. El texto lo dice, pero conviene
+  tenerlo presente para quien lo lea: la forma que usa la suite y la que aterriza en
+  `/v2/{repo}/` es la referencia con el solo registro.
+- La sección sigue declarando en "Rutas reales" que el repositorio `hosted` es de
+  `format: "oci"`, mientras que la suite siembra el repositorio con formato `helm`
+  (`deployment.seed_helm(...)`). Son formatos que el hub acepta sobre la misma
+  superficie OCI, así que el round trip funciona; pero la redacción de "Rutas reales"
+  no se ha tocado porque queda fuera del encargo. Se anota por si el supervisor quiere
+  mirar ese matiz.
+- La sonda es de medición, no de producto: es un servidor http que responde 404 a todo
+  y anota las URLs pedidas. No se tocó el hub para obtener los datos. Vive en /tmp,
+  fuera del repo.
