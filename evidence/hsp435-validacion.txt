@@ -1,0 +1,93 @@
+# HSP-435: la CI declara los targets que la segmentacion habia dejado fuera
+#
+# corrida ejecutada en: 936fae7f612cc5d0ae31e176958023d8ee8feaa4 (origin/main)
+# fecha real de la corrida: 2026-12-10T12:36Z (UTC)
+#
+# Este fichero lo introduce el supervisor al cerrar la ficha: no cambia ni un
+# byte del codigo ni de la CI que la corrida midio.
+#
+# cargo: 1.99.0 (5f94df478 2026-08-27)
+# maquina: 64 nucleos; carga ajena simultanea (demo JVM de PipelineK y
+#          maquinas virtuales de qemu): load 16-28 durante toda la sesion
+#
+# comando:
+#   CARGO_TARGET_DIR=/var/mnt/DiscoChino2-fast/cargo-targets \
+#   cargo test --test ci_suites
+#
+# ---------------------------------------------------------------------
+# 1. QUE COMPRUEBA EL GUARDIAN
+# ---------------------------------------------------------------------
+#
+# `tests/ci_suites.rs` comprueba la segmentacion de `pipeline.kts` contra los
+# ficheros que hay en disco, en las DOS direcciones:
+#
+#   - todo target de prueba del workspace pertenece a exactamente una suite
+#     (si pertenece a ninguna, la CI no lo ejecuta nunca; si pertenece a dos,
+#     la segmentacion no describe nada);
+#   - toda suite de `pipeline.kts` nombra targets que existen (una suite que
+#     nombra un target inexistente hace fallar el job sin motivo).
+#
+# ---------------------------------------------------------------------
+# 2. LA SEGMENTACION ANTES Y AHORA
+# ---------------------------------------------------------------------
+#
+# El fallo que abrio la ficha: cuatro targets de prueba del workspace no
+# estaban en ninguna suite, asi que la CI no los ejecutaba. Medido con el
+# propio guardian, los cuatro huerfanos eran:
+#
+#   crates/hodei-hub-s3/tests/hsp428_evidence_and_staging.rs
+#   crates/hodei-hub-s3/tests/hsp428_staging_cleanup_accounting.rs
+#   crates/hodei-hub-s3/tests/hsp428_verification_by_bytes.rs
+#   tests/hsp434_migration_mapping.rs   (el de migracion)
+#
+# El commit 64bc65f ("ci(pipeline): declara los targets de prueba que la
+# segmentacion dejo fuera") los declaro, cada uno junto a su familia:
+#
+#   pipeline.kts:382  "--test hsp428_cas_publication"          (referencia)
+#   pipeline.kts:390  "--test hsp428_evidence_and_staging"
+#   pipeline.kts:391  "--test hsp428_staging_cleanup_accounting"
+#   pipeline.kts:392  "--test hsp428_verification_by_bytes"
+#   pipeline.kts:397  "--test hsp123_migration_pure"           (referencia)
+#   pipeline.kts:396  "--test hsp434_migration_mapping"         (el de migracion)
+#
+# El commit 9fe7220 (PR #410) declaro ademas `--test manifest_fragments`
+# (pipeline.kts:327), un quinto huerfano que la segmentacion tambien habia
+# dejado fuera y que nadie habia visto porque el guardian no se ejecutaba.
+#
+# ---------------------------------------------------------------------
+# 3. LA MEDICION
+# ---------------------------------------------------------------------
+#
+# 3.1 Sin mutacion: el guardian pasa entero.
+#
+#   test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+#
+# 3.2 Mutacion focal (UNA sola declaracion quitada de pipeline.kts):
+#
+#   cp pipeline.kts pipeline.kts.bak
+#   grep -v -- "--test hsp428_evidence_and_staging" pipeline.kts.bak > pipeline.kts
+#
+# Con la mutacion el guardian FALLA, y dice exactamente cual es el target
+# huerfano y por que importa:
+#
+#   the test target `hsp428_evidence_and_staging` belongs to 0 suites ([]);
+#   it must belong to exactly one, or the segmentation does not describe the suite
+#
+#   these test targets are in no suite, so the CI would not run them:
+#   ["hsp428_evidence_and_staging"]
+#
+#   test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+#
+# 3.3 Restaurado (`git checkout -- pipeline.kts`): vuelve a 15/15.
+#
+#   test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+#
+# ---------------------------------------------------------------------
+# 4. LIMITE
+# ---------------------------------------------------------------------
+#
+# El guardian comprueba la SEGMENTACION, no el contenido de las pruebas: dice
+# que cada target se ejecuta en una suite y solo en una, no que la prueba
+# pase. La certificacion de que la suite completa corre verde es de la
+# pipeline local (una corrida suelta de `cargo test` no ejecuta los targets
+# por carril: LocalStack, Dgraph, contenedores).
