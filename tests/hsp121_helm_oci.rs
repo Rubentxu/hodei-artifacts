@@ -5,9 +5,10 @@
 //! paths speak standard OCI distribution, with no surface of their own,
 //! and the `.tgz` that comes back is byte for byte the one that left.
 //!
-//! `helm` is required on the PATH: without it, the suite **fails** saying it
-//! is missing. The credential goes via stdin, never in argv, and each run uses
-//! its own `HOME` and its own `DOCKER_CONFIG`: nothing is read or written
+//! `helm` is required: in `HELM_BIN` (the lab toolchain) or on the PATH;
+//! without it, the suite **fails** naming the client it looked for. The
+//! credential goes via stdin, never in argv, and each run uses its own
+//! `HOME` and its own `DOCKER_CONFIG`: nothing is read or written
 //! outside the deployment directory.
 
 mod support;
@@ -26,16 +27,27 @@ fn the_catalog_can_be_seeded() {
     support::seed_if_asked();
 }
 
-fn require_helm() {
-    let found = Command::new("helm")
+/// The helm client: `HELM_BIN` if it is set, otherwise `helm` from the PATH.
+fn the_helm_binary() -> String {
+    if let Ok(path) = std::env::var("HELM_BIN") {
+        return path;
+    }
+    "helm".to_string()
+}
+
+/// Requires the helm client and returns its path.
+fn require_helm() -> String {
+    let binary = the_helm_binary();
+    let found = Command::new(&binary)
         .args(["version", "--short"])
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false);
     assert!(
         found,
-        "the helm CLI is not installed: the Helm suite needs `helm` in the PATH"
+        "the helm CLI is not installed: the Helm suite needs `{binary}` in HELM_BIN or in the PATH"
     );
+    binary
 }
 
 /// The result of a client run.
@@ -47,22 +59,24 @@ struct Run {
 /// An isolated `helm`: its home, its registry config, its cache.
 struct Client {
     root: std::path::PathBuf,
+    binary: String,
 }
 
 impl Client {
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, binary: &str) -> Self {
         let home = root.join("helm-home");
         std::fs::create_dir_all(home.join("config")).expect("the helm home");
         std::fs::create_dir_all(home.join("cache")).expect("the helm cache");
         std::fs::create_dir_all(root.join("work")).expect("the work directory");
         Self {
             root: home.parent().expect("the root").to_path_buf(),
+            binary: binary.to_string(),
         }
     }
 
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Run {
         let home = self.root.join("helm-home");
-        let mut command = Command::new("helm");
+        let mut command = Command::new(&self.binary);
         command
             .args(args)
             .current_dir(self.root.join("work"))
@@ -106,7 +120,7 @@ fn sha_of(path: &Path) -> String {
 
 #[test]
 fn a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved() {
-    require_helm();
+    let binary = require_helm();
     let deployment = Deployment::new();
     // The helm repository lives for the OCI channel: a chart over OCI is an
     // OCI artifact, and the hub is the same.
@@ -115,7 +129,7 @@ fn a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved() {
     let service = deployment.start(&[]);
     let port = service.port;
 
-    let client = Client::new(deployment.directory.path());
+    let client = Client::new(deployment.directory.path(), &binary);
     let registry = format!("127.0.0.1:{port}");
 
     // A real chart, created and packaged by helm itself.
@@ -146,7 +160,8 @@ fn a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved() {
     assert!(login.ok, "helm registry login: {}", login.output);
 
     // `helm push` uploads the .tgz as a layer of an OCI artifact, with the
-    // chart version as tag.
+    // chart version as tag. The reference names the registry: the repository
+    // is the chart name, and the `helm pull` below reads it back from there.
     let pushed = client.run(
         &[
             "push",
@@ -204,14 +219,14 @@ fn a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved() {
 
 #[test]
 fn a_helm_chart_does_not_live_where_it_was_not_published() {
-    require_helm();
+    let binary = require_helm();
     let deployment = Deployment::new();
     deployment.seed_helm(&[("demo-chart", Value::Null)]);
     let token = support::token(support::FIRST_ACCOUNT, "alice");
     let service = deployment.start(&[]);
     let port = service.port;
 
-    let client = Client::new(deployment.directory.path());
+    let client = Client::new(deployment.directory.path(), &binary);
     let registry = format!("127.0.0.1:{port}");
     std::fs::create_dir_all(deployment.directory.path().join("work/pull")).expect("the pull dir");
     let login = client.run(
@@ -252,7 +267,7 @@ fn a_helm_chart_does_not_live_where_it_was_not_published() {
     // before opening the house. Another house is another client: here there is no
     // saved login session.
     let anonymous_root = deployment.directory.path().join("anonymous");
-    let anonymous = Client::new(&anonymous_root);
+    let anonymous = Client::new(&anonymous_root, &binary);
     let denied = anonymous.run(
         &[
             "pull",
