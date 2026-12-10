@@ -919,6 +919,34 @@ pub async fn the_authenticated_verified_range(
 ) -> Result<VerifiedManifestWindow, IntegrityManifestError> {
     let trusted_length =
         the_trusted_interval(store, digest, trusted_length, offset, length).await?;
+    let evidence = the_authenticated_evidence(store, authority, digest, trusted_length).await?;
+    the_verified_window(store, digest, &evidence, trusted_length, offset, length).await
+}
+
+/// The evidence of a digest, authenticated against the authority and
+/// bound to the trusted digest and length.
+///
+/// The order is the promise's, and every step is a named verdict:
+///
+/// 1. The registration: without a record there is no evidence --
+///    [`IntegrityManifestError::Absent`], the conservative strict
+///    route's signal -- and a record of a version this reader does not
+///    support is [`IntegrityManifestError::Stale`], never a parse
+///    attempt.
+/// 2. The evidence, fetched under the bound.
+/// 3. The authentication: the fetched bytes must BE the bytes the
+///    authority registered. A block and its table hash rewritten
+///    together -- the header's digest and length left honest -- change
+///    the sidecar's bytes, and the registration no longer matches: a
+///    refusal before any byte of the content is read, never a fallback.
+/// 4. The parse, and the binding against the trusted digest and length:
+///    a manifest of ANOTHER blob cannot vouch for this content.
+pub(crate) async fn the_authenticated_evidence(
+    store: &dyn BlobStore,
+    authority: &dyn ManifestAuthority,
+    digest: &ContentDigest,
+    trusted_length: u64,
+) -> Result<IntegrityManifest, IntegrityManifestError> {
     // The registration comes before the evidence: what the authority
     // has not registered is evidence this reader does not hold.
     let record = match authority.the_manifest_record(digest).await? {
@@ -951,7 +979,7 @@ pub async fn the_authenticated_verified_range(
             found_length: evidence.total_length,
         });
     }
-    the_verified_window(store, digest, &evidence, trusted_length, offset, length).await
+    Ok(evidence)
 }
 
 /// The savings evidence BY COUNTER (AC#3): what the manifest route cost,

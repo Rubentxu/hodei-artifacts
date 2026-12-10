@@ -47,6 +47,7 @@ pub mod hub;
 pub mod integrity_manifest;
 pub mod oci;
 pub mod reclaim;
+pub mod verified_manifest;
 pub mod verified_read;
 
 pub use blob::{
@@ -68,3 +69,4 @@ pub use oci::{OciDescriptor, OciError, OciManifest, OciSupport};
 pub use reclaim::{
     BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
 };
+pub use verified_manifest::{VerifiedBlockStream, VerifiedManifestSource, VerifiedWindowStream};

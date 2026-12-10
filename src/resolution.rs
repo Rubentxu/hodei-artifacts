@@ -1521,6 +1521,52 @@ pub(crate) fn the_verified_window_body(
     }
 }
 
+/// The verified blocks of a serving: the whole content or a window of
+/// it.
+///
+/// The blocks come from the per-fragment route: each one is verified
+/// WHOLE against the sealed table before it is handed out, and the
+/// memory the serving holds is one block. There is no spool and no
+/// disk: a content of any size is served with the same memory.
+pub(crate) enum TheVerifiedBlocks {
+    /// The whole content, block by block.
+    Whole(hodei_hub::verified_manifest::VerifiedBlockStream),
+    /// A window of the content, block by block.
+    Window(hodei_hub::verified_manifest::VerifiedWindowStream),
+}
+
+impl TheVerifiedBlocks {
+    /// The next verified chunk of the serving, or `None` when it is
+    /// over.
+    async fn the_next(
+        &mut self,
+    ) -> Result<Option<Vec<u8>>, hodei_hub::integrity_manifest::IntegrityManifestError> {
+        match self {
+            Self::Whole(stream) => stream.the_next_block().await,
+            Self::Window(stream) => stream.the_next_chunk().await,
+        }
+    }
+}
+
+/// The body of a serving that comes from verified blocks.
+///
+/// Every frame of the stream is a block that was verified before it
+/// left the route, and the frames are the only bytes the client sees.
+/// A block that does not check ends the transfer with an error: the
+/// client sees a cut body, never a padded one, and never a byte of the
+/// block that failed.
+pub(crate) fn the_verified_blocks_body(blocks: TheVerifiedBlocks) -> Body {
+    use bytes::Bytes;
+    let stream = futures_util::stream::unfold(blocks, |mut blocks| async move {
+        match blocks.the_next().await {
+            Ok(Some(chunk)) => Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), blocks)),
+            Ok(None) => None,
+            Err(error) => Some((Err(std::io::Error::other(error.to_string())), blocks)),
+        }
+    });
+    Body::from_stream(stream)
+}
+
 /// The serving state of one spool window: the spool until its ONE
 /// descriptor is opened, and the descriptor from then on -- whatever
 /// the exit, the dropped state takes the private file with it, and the
@@ -1601,7 +1647,7 @@ pub(crate) async fn write_content(
     refuse_replacement: Option<&ContentDigest>,
 ) -> Result<WrittenContent, ResolutionError> {
     let store = the_content_store(state)?;
-    write_the_stream(
+    let written = write_the_stream(
         store.as_ref(),
         &state.quota,
         account,
@@ -1610,7 +1656,68 @@ pub(crate) async fn write_content(
         refuse_replacement,
         state.max_body_size,
     )
+    .await?;
+    // The per-fragment evidence of the published content: sealed and
+    // registered when the deployment opted in. The seal reads the
+    // content once, after the publication committed, and the
+    // registration is the anchor the reads will check the evidence
+    // against.
+    seal_the_evidence(state, store.as_ref(), &written.digest, written.length).await;
+    Ok(written)
+}
+
+/// Seals the per-fragment evidence of a published content and
+/// registers it in the authority.
+///
+/// The evidence is written only after the seal's verdicts -- the full
+/// SHA-256 and the length -- and the registration is the last word: a
+/// seal that cannot be registered leaves the content with no evidence,
+/// and its reads take the strict route.
+///
+/// A failure here never unpublishes anything: the content is
+/// published, and the strict route is the conservative answer for a
+/// content without evidence. The failure is recorded, never swallowed.
+async fn seal_the_evidence(
+    state: &AppState,
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    length: u64,
+) {
+    let route = state.manifest_route;
+    if !route.enabled || length < route.min_bytes {
+        return;
+    }
+    let Some(authority) = state.manifest_authority.as_ref() else {
+        return;
+    };
+    match hodei_hub::integrity_manifest::seal_registered(
+        store,
+        authority.as_ref(),
+        digest,
+        length,
+        route.block_bytes,
+    )
     .await
+    {
+        Ok(manifest) => {
+            tracing::info!(
+                digest = %digest.value,
+                length,
+                blocks = manifest.block_hashes.len(),
+                block_bytes = route.block_bytes,
+                "the per-fragment evidence of the published content is sealed and registered"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                digest = %digest.value,
+                length,
+                %error,
+                "the per-fragment evidence of the published content could not be sealed: the \
+                 content keeps the strict route for its reads"
+            );
+        }
+    }
 }
 
 /// The write itself, store against store: the piece [`write_content`]

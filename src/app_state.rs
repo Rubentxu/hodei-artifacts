@@ -23,6 +23,7 @@ use hodei_catalog::{
     AptSnapshotStore, CatalogReader, CatalogSearch, CatalogWriter, RpmSnapshotStore,
 };
 use hodei_hub::blob::BlobStore;
+use hodei_hub::integrity_manifest::ManifestAuthority;
 use hodei_iam::register_iam_schema::ports::RegisterIamSchemaPort;
 use hodei_policies::build_schema::ports::BuildSchemaPort;
 use hodei_policies::evaluate_policies::ports::EvaluatePoliciesPort;
@@ -157,6 +158,20 @@ pub struct AppState {
     /// falling back to anything unverified or to a world-readable temp
     /// directory.
     pub(crate) verified_spool_dir: Option<std::path::PathBuf>,
+    /// The authority of the per-fragment evidence.
+    ///
+    /// It is the deployment's own registry of the integrity manifests it
+    /// sealed: a registration that is NOT the byte store, so a manifest
+    /// whose table was rewritten together with a block does not match
+    /// what was registered. It is optional because a deployment without
+    /// one keeps the strict route for every read.
+    pub(crate) manifest_authority: Option<Arc<dyn ManifestAuthority>>,
+    /// The opt-in of the per-fragment route.
+    ///
+    /// Off by default: a deployment that does not declare it serves
+    /// exactly what it served before -- the strict reader and its
+    /// private spool.
+    pub(crate) manifest_route: crate::manifest_route::ManifestRoute,
     /// The deployment's readiness probe.
     ///
     /// It is a port and not a check: the `/health/ready` handler does not
@@ -425,6 +440,8 @@ impl AppState {
             rpm_snapshot_store: None,
             content_store: None,
             verified_spool_dir: None,
+            manifest_authority: None,
+            manifest_route: crate::manifest_route::ManifestRoute::off(),
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
             scrub: None,
@@ -525,6 +542,8 @@ impl AppState {
             rpm_snapshot_store: None,
             content_store: None,
             verified_spool_dir: None,
+            manifest_authority: None,
+            manifest_route: crate::manifest_route::ManifestRoute::off(),
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
             scrub: None,
@@ -919,6 +938,24 @@ impl AppState {
     /// `VerifiedSpoolUnwired` refusal -- it never falls back.
     pub fn with_verified_spool_dir(mut self, spool_dir: std::path::PathBuf) -> Self {
         self.verified_spool_dir = Some(spool_dir);
+        self
+    }
+
+    /// Inject the authority of the per-fragment evidence.
+    ///
+    /// Without it the serving path keeps the strict route: the evidence
+    /// of a content would have nothing to authenticate itself against.
+    pub fn with_manifest_authority(mut self, authority: Arc<dyn ManifestAuthority>) -> Self {
+        self.manifest_authority = Some(authority);
+        self
+    }
+
+    /// Inject the opt-in of the per-fragment route.
+    pub(crate) fn with_manifest_route(
+        mut self,
+        route: crate::manifest_route::ManifestRoute,
+    ) -> Self {
+        self.manifest_route = route;
         self
     }
 

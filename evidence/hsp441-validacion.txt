@@ -1,0 +1,141 @@
+HSP-441 - [CNR-05] Leer grandes artefactos con manifiesto autentico sin spool completo
+=====================================================================================
+
+Fecha: 2026-12-10. Worker: HSP-441. Rama: feat/hsp-441-manifiesto-autentico.
+Base: rebase sobre origin/main (f9dddef), limpio, sin conflictos.
+Commits: 7caa0ba (la ruta por fragmentos), 866061e (el generador
+virtual), y el head de la rama, "fix(manifest): la version de la
+evidencia sobrevive al viaje por la autoridad" (las correcciones de la
+revision). Ese head es el commit final.
+
+Que se entrega
+--------------
+- crates/hodei-hub/src/verified_manifest.rs: la mitad servidora de la
+  ruta por fragmentos. VerifiedManifestSource abre la evidencia
+  autenticada contra la autoridad y la ata al digest y la longitud de
+  confianza; VerifiedBlockStream sirve el contenido entero bloque a
+  bloque por UNA sesion nativa; VerifiedWindowStream sirve una ventana
+  leyendo solo los bloques que toca. Ninguno de los dos toca el spool.
+- src/manifest_route.rs: la decision de la ruta. Apagada, por debajo del
+  suelo, sin autoridad o con la evidencia ausente u obsoleta, el
+  contenido toma la ruta ESTRICTA (que verifica el artefacto entero y
+  lo rechaza cuando no cabe en el techo del spool). La evidencia que no
+  comprueba es un RECHAZO, nunca un salto silencioso.
+- src/integrity_registry.rs: la autoridad de la evidencia sobre el grafo
+  durable, con su propio namespace (hodei.integrity.manifest.*).
+- src/config.rs: la seccion `content.manifest`, opt-in y apagada por
+  defecto. Un despliegue que no la declara paga nada.
+- crates/hodei-hub/tests/manifest_fragments.rs: el generador virtual de
+  mas de dos gibibytes, con la memoria contabilizada.
+
+Tabla AC -> veredicto
+----------------------
+| AC | Veredicto | Comando que lo demuestra |
+|---|---|---|
+| AC#1 | PASS | cargo test -p hodei-hub --test manifest_fragments; cargo test -p hodei-artifacts-api --lib manifest_route |
+| AC#2 | PASS | cargo test -p hodei-hub --test manifest_fragments (medidor de memoria); cargo test -p hodei-artifacts-api --lib manifest_route |
+| AC#3 | PASS | cargo test -p hodei-hub --test manifest_fragments (generador virtual + cambio conjunto) |
+
+Comandos ejecutados y resultado
+--------------------------------
+1) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo test -p hodei-hub --test manifest_fragments -- --nocapture
+   -> 6 passed; 0 failed; 38 s.
+   Salida relevante:
+     served=2148532224 blocks=513 peak_extra=4194304 block=4194304
+   (2148532224 bytes = 2 GiB + 1 MiB servidos en 513 bloques de 4 MiB;
+   peak_extra = 4194304 = exactamente un bloque de memoria extra.)
+
+2) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo test -p hodei-artifacts-api --lib manifest_route -- --nocapture
+   -> 7 passed; 0 failed.
+   Casos: opt-in apagado -> ruta estricta; opt-in sin autoridad -> ruta
+   estricta; sin registro -> ruta estricta; bajo el suelo -> ruta
+   estricta; manifiesto registrado -> servido por bloques verificados
+   con el digest del cliente intacto; bloque cambiado CON su hash ->
+   RECHAZO (Untrustworthy) en la costura de produccion; el cuerpo de
+   la ruta opt-in lleva solo los bloques verificados.
+
+3) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo test -p hodei-artifacts-api --lib
+   -> 787 passed; 0 failed; 4 ignored.
+
+4) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo test -p hodei-hub
+   -> 166 passed; 0 failed (todas las binarias).
+
+5) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo test -p hodei-hub --test hsp417_range_integrity_manifest --test hsp405_verified_read
+   -> 5 passed + 6 passed; 0 failed.
+
+6) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo test -p hodei-artifacts-api --test hsp410_raw_verified_read --test hsp434_migration_mapping --test hsp418_storage_migration_tiering --test hsp422_verified_spool
+   -> 8 + 12 + 5 + 12 passed; 0 failed.
+
+7) CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp441 bounded cargo clippy -p hodei-artifacts-api -p hodei-hub --all-targets -- -D warnings
+   -> sin avisos ni errores.
+
+8) bounded cargo fmt --check
+   -> limpio.
+
+Que se corrigio respecto a lo que ya estaba
+-------------------------------------------
+- El testigo de memoria era una CARRERA: el contador es global del binario
+  y solo el test que media tomaba el cerrojo, asi que los picos de los
+  tests en paralelo caian dentro de la ventana del que media. Con todos
+  los tests del fichero bajo el mismo cerrojo, el pico observado es
+  determinista (4194304 = un bloque).
+- clippy: result_large_err en DgraphManifestAuthority::open.
+- La version de la evidencia se escribia como CADENA en un predicado
+  declarado int, y se leia con as_i64 con 0 por defecto: una version que
+  se perdia en el viaje se tomaba por un formato obsoleto, y TODAS las
+  lecturas caian de vuelta a la ruta estricta sin que nadie lo notara.
+  Ahora se escribe como literal entero, se lee admitiendo numero o
+  cadena, y una version ilegible es un RECHAZO, nunca un cero.
+- Mas de un registro bajo una misma clave se resolvia como "no hay
+  evidencia" (caida silenciosa a la ruta estricta); ahora es un
+  rechazo explicito, que es lo que decia el comentario.
+- El LocatedStore no implementaba los sidecars: el sello fallaba en el
+  carril de la migracion y el opt-in quedaba inerte ahi. Ahora la
+  evidencia se escribe en el origen (donde se publican los bytes) y se
+  lee de donde este.
+- El tamano de bloque no se contrastaba con el alcance de la tabla: con
+  1024 bytes la tabla solo cubria ~2 MiB y los artefactos grandes se
+  quedaban sin evidencia. El suelo del bloque es ahora 2 MiB (alcance
+  de ~4 GiB) y un valor por debajo se rechaza al arrancar.
+- El doc de la configuracion prometia "las lecturas de un contenido con
+  evidencia registrada" sin nombrar el carril; ahora nombra el carril
+  (el almacen de contenido).
+- La diferencia de firma del fallo entre las dos rutas (estricta:
+  estado HTTP antes del primer byte; opt-in: cuerpo cortado) estaba
+  sin documentar; ahora esta en el doc del modulo y hay un test que
+  ata que el cuerpo lleva solo bloques verificados.
+
+Limites conocidos
+-----------------
+- El carril opt-in exige una autoridad de la evidencia. El perfil de
+  grafo la monta; un despliegue sin grafo no la tiene y conserva la
+  ruta estricta. Documentado en el doc del modulo.
+- El sello de la evidencia ocurre en la escritura (write_content). Una
+  migracion que copie bytes a otro destino no copia la evidencia: la
+  lectura la busca en el origen y en el destino, y el registro de la
+  autoridad es el ancla, no el byte store.
+- El cuerpo HTTP de la ruta opt-in se prueba en la costura de
+  produccion (la decision de ruta y el cuerpo construido), no con un
+  router completo montado en el test. El camino completo por HTTP del
+  camino opt-in no tiene suite propia.
+- No se ejecuto la pipeline local (pipelinek) ni ningun target *_it
+  (carril de Dgraph compartido con la pipeline en paralelo), por
+  indicacion del encargo.
+
+Respuesta a la pregunta falsable
+---------------------------------
+"¿Un artefacto legitimo mayor de 2GiB solo puede descargarse si
+ampliamos el disco temporal de cada replica?"
+
+NO. Con el opt-in declarado (content.manifest.enabled) y una autoridad
+de la evidencia montada, el artefacto se sirve por bloques verificados
+sin escribir NADA en disco temporal: el generador virtual sirve
+2148532224 bytes (2 GiB + 1 MiB) con un pico de memoria extra de
+4194304 bytes (un solo bloque de 4 MiB) y sin ningun volumen gigante.
+La evidencia es una tabla de hashes de bloque, anclada al
+SHA-256 completo por un registro en la autoridad del despliegue (que NO
+es el almacen de bytes), de modo que cambiar un bloque y su hash a la
+vez rompe la autenticidad antes de mover un byte del contenido.
+El disco temporal sigue siendo necesario para la ruta ESTRICTA
+(que es la de por defecto y la que verifica el artefacto entero); lo
+que la ruta opt-in elimina es la obligacion de AMPLIARLO.

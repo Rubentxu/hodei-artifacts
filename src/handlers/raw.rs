@@ -51,11 +51,12 @@ const CHECKSUM_HEADER: &str = "x-checksum-sha256";
 pub use crate::resolution::ResolutionError as RawApiError;
 #[allow(unused_imports)]
 pub(super) use crate::resolution::{
-    ProxyServed, Resolved, apply_cache_headers, apply_common_headers, apply_group_headers, hex_of,
-    the_admission_error, the_admitted, the_blob_error, the_catalog, the_content_store, the_context,
-    the_current_asset, the_decision, the_proxy_asset, the_proxy_asset_at, the_proxy_asset_verified,
-    the_publication_error, the_repository_in, the_resolved_asset, the_verified_body,
-    the_verified_error, the_verified_reader, the_verified_window_body, write_the_content,
+    ProxyServed, Resolved, TheVerifiedBlocks, apply_cache_headers, apply_common_headers,
+    apply_group_headers, hex_of, the_admission_error, the_admitted, the_blob_error, the_catalog,
+    the_content_store, the_context, the_current_asset, the_decision, the_proxy_asset,
+    the_proxy_asset_at, the_proxy_asset_verified, the_publication_error, the_repository_in,
+    the_resolved_asset, the_verified_blocks_body, the_verified_body, the_verified_error,
+    the_verified_reader, the_verified_window_body, write_the_content,
 };
 
 /// The requested path, with its rules.
@@ -1097,6 +1098,19 @@ async fn the_content_of(
     // the client asked for; neither happens here.
     let reader = the_verified_reader(state)?;
 
+    // The per-fragment route: when the deployment opted in and the
+    // content's evidence is registered in its authority, the content is
+    // served from its VERIFIED BLOCKS -- one block at a time, with no
+    // spool at all. A content without evidence keeps the strict route
+    // below (which refuses it when it does not fit the declared spool
+    // ceiling), and evidence that does not check is a refusal: doubt
+    // never serves.
+    let manifest = if head {
+        crate::manifest_route::TheRoute::NotApplicable
+    } else {
+        crate::manifest_route::the_route(state, &asset.digest, length).await?
+    };
+
     // `HEAD` brings no body, but it brings **the same headers** that
     // `GET` would bring: the length it states is that of the response, which
     // with a chunk is the chunk's, and not that of the whole content. A
@@ -1107,12 +1121,28 @@ async fn the_content_of(
             if head {
                 (Body::empty(), StatusCode::OK, None, length)
             } else {
-                let content = reader
-                    .the_whole(&asset.digest, Some(length))
-                    .await
-                    .map_err(|error| the_verified_error(&error))?;
-                let served = content.the_length();
-                (the_verified_body(content), StatusCode::OK, None, served)
+                match manifest {
+                    crate::manifest_route::TheRoute::Source(source) => {
+                        let blocks = source
+                            .the_whole()
+                            .await
+                            .map_err(crate::manifest_route::the_refusal)?;
+                        (
+                            the_verified_blocks_body(TheVerifiedBlocks::Whole(blocks)),
+                            StatusCode::OK,
+                            None,
+                            length,
+                        )
+                    }
+                    crate::manifest_route::TheRoute::NotApplicable => {
+                        let content = reader
+                            .the_whole(&asset.digest, Some(length))
+                            .await
+                            .map_err(|error| the_verified_error(&error))?;
+                        let served = content.the_length();
+                        (the_verified_body(content), StatusCode::OK, None, served)
+                    }
+                }
             }
         }
         range::RangeRequest::Single { first, last } => {
@@ -1126,16 +1156,32 @@ async fn the_content_of(
                     served,
                 )
             } else {
-                let content = reader
-                    .the_range(&asset.digest, Some(length), first, served)
-                    .await
-                    .map_err(|error| the_verified_error(&error))?;
-                (
-                    the_verified_window_body(content, Some((first, served))),
-                    StatusCode::PARTIAL_CONTENT,
-                    Some(content_range),
-                    served,
-                )
+                match manifest {
+                    crate::manifest_route::TheRoute::Source(source) => {
+                        let blocks = source
+                            .the_window(first, served)
+                            .await
+                            .map_err(crate::manifest_route::the_refusal)?;
+                        (
+                            the_verified_blocks_body(TheVerifiedBlocks::Window(blocks)),
+                            StatusCode::PARTIAL_CONTENT,
+                            Some(content_range),
+                            served,
+                        )
+                    }
+                    crate::manifest_route::TheRoute::NotApplicable => {
+                        let content = reader
+                            .the_range(&asset.digest, Some(length), first, served)
+                            .await
+                            .map_err(|error| the_verified_error(&error))?;
+                        (
+                            the_verified_window_body(content, Some((first, served))),
+                            StatusCode::PARTIAL_CONTENT,
+                            Some(content_range),
+                            served,
+                        )
+                    }
+                }
             }
         }
     };

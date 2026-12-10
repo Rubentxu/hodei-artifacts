@@ -400,6 +400,120 @@ pub struct ContentConfig {
     /// data plane admits.
     #[serde(default = "the_default_located_read_max_bytes")]
     pub located_read_max_bytes: u64,
+    // The per-fragment route, appended after the located read ceiling:
+    // nothing above is reordered.
+    /// The per-fragment integrity route: the reads of a content whose
+    /// evidence is registered are served block by block, each block
+    /// verified before it is served, with NO spool proportional to the
+    /// object.
+    ///
+    /// It is OPT-IN and OFF by default: without this section the
+    /// serving path is exactly what it was -- the strict reader, which
+    /// verifies the whole artifact and stages it in the private spool.
+    /// The route exists for artifacts that do not fit that spool, and a
+    /// deployment that does not have them pays nothing for declaring it
+    /// off.
+    ///
+    /// Turning it on changes WHAT IS SERVED, never the identity: the
+    /// content the client receives is the content the digest names, and
+    /// the evidence is anchored to that digest by a registration in the
+    /// deployment's authority. A content without evidence keeps the
+    /// strict route, and evidence that does not check is a refusal.
+    ///
+    /// The lane it covers is the CONTENT store: the evidence is sealed
+    /// at publication, into the store that holds the bytes, and read
+    /// back from it. A deployment whose content store keeps no
+    /// sidecars has no evidence to seal and no evidence to read, and
+    /// every read of it keeps the strict route -- which is the
+    /// conservative answer, never a degraded one, but it is also not
+    /// the fragment route. The migration destination is such a lane
+    /// unless it keeps sidecars of its own.
+    ///
+    /// Default: absent (the strict route only).
+    #[serde(default)]
+    pub manifest: ManifestRouteConfig,
+}
+
+/// The opt-in of the per-fragment integrity route.
+///
+/// The route serves a content from its verified blocks instead of from
+/// a spool that holds the whole object. It needs an AUTHORITY for the
+/// evidence -- a registration that is not the byte store -- and a
+/// deployment without one keeps the strict route whatever this section
+/// says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestRouteConfig {
+    /// Whether the route is in force. OFF by default.
+    ///
+    /// Default: false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The size of one block of the sealed evidence, in bytes.
+    ///
+    /// It bounds the memory one serving holds: the route keeps ONE
+    /// block at a time, and the source's bytes for a range are bounded
+    /// by the range plus twice this size.
+    ///
+    /// It ALSO bounds how far the route reaches: a manifest names at
+    /// most [`THE_MANIFEST_TABLE_BLOCKS`] blocks, so a block of this
+    /// size covers at most `block_bytes × THE_MANIFEST_TABLE_BLOCKS`
+    /// bytes of content. A content past that ceiling has no manifest
+    /// that fits, is not sealed at all, and its reads keep the strict
+    /// route -- which refuses it when it does not fit the spool
+    /// ceiling. The ceiling is why the block size has a floor.
+    ///
+    /// Must be at least [`THE_MINIMUM_MANIFEST_BLOCK_BYTES`] and at
+    /// most 64 MiB. A value outside the bounds is refused at boot,
+    /// never clamped silently.
+    ///
+    /// Default: 4194304 (4 MiB).
+    #[serde(default = "the_default_manifest_block_bytes")]
+    pub block_bytes: u64,
+    /// The smallest content the route takes, in bytes.
+    ///
+    /// Below it, the reserved buffer of the strict route is cheaper
+    /// than a block of evidence, and the route stays out of the way.
+    ///
+    /// Default: 1048576 (1 MiB), the size of the small route's buffer.
+    #[serde(default = "the_default_manifest_min_bytes")]
+    pub min_bytes: u64,
+}
+
+/// The most blocks a manifest may name: the table of a manifest is
+/// bounded, and the bound is what decides how far the route reaches.
+const THE_MANIFEST_TABLE_BLOCKS: u64 = hodei_hub::integrity_manifest::MAX_MANIFEST_BLOCKS as u64;
+
+/// The smallest block the route accepts.
+///
+/// The floor is the REACH of the route, not the size of a buffer: a
+/// manifest names at most [`THE_MANIFEST_TABLE_BLOCKS`] blocks, so a
+/// block of this size covers about four gibibytes of content -- past
+/// the two gibibytes the route exists for, with margin. A smaller
+/// block would leave the large artifacts -- the ONLY ones the route is
+/// for -- without evidence, and their reads would keep the strict route
+/// that cannot hold them.
+const THE_MINIMUM_MANIFEST_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
+
+impl Default for ManifestRouteConfig {
+    /// The route is off, and its sizes are the declared ones: a
+    /// deployment that says nothing pays nothing.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            block_bytes: the_default_manifest_block_bytes(),
+            min_bytes: the_default_manifest_min_bytes(),
+        }
+    }
+}
+
+/// The default size of one block of the sealed evidence.
+fn the_default_manifest_block_bytes() -> u64 {
+    4 * 1024 * 1024
+}
+
+/// The default smallest content the per-fragment route takes.
+fn the_default_manifest_min_bytes() -> u64 {
+    1024 * 1024
 }
 
 fn the_default_verified_spool_path() -> String {
@@ -506,9 +620,67 @@ fn the_default_hot_cache_entry_lease_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod hot_cache_config_tests {
+mod manifest_route_config_tests {
     use super::*;
 
+    /// The shipped shape: the per-fragment route is OFF, and an off
+    /// route imposes nothing. A deployment that never heard of it boots
+    /// exactly as before, with the strict reader and its spool.
+    #[test]
+    fn the_per_fragment_route_is_off_by_default_and_imposes_nothing() {
+        let content = ContentConfig::default();
+        assert!(!content.manifest.enabled);
+        assert!(content.validate().is_ok());
+        let config = AppConfig::default();
+        assert!(!config.content.manifest.enabled);
+        assert!(config.content.validate().is_ok());
+    }
+
+    /// The block size is the REACH of the route as well as the memory
+    /// one serving holds: a manifest names at most so many blocks, so a
+    /// block that is too small leaves the large artifacts -- the only
+    /// ones the route is for -- without evidence. A value below the
+    /// floor is refused at boot, never clamped silently.
+    #[test]
+    fn a_block_size_that_cannot_reach_the_large_artifacts_is_refused() {
+        let mut content = ContentConfig::default();
+        content.manifest.enabled = true;
+        content.manifest.block_bytes = 1024;
+        let error = content.validate().expect_err("the block is too small");
+        assert!(
+            error.to_string().contains("manifest.block_bytes"),
+            "{error}"
+        );
+
+        // The floor itself is fine, and so is the ceiling.
+        content.manifest.block_bytes = THE_MINIMUM_MANIFEST_BLOCK_BYTES;
+        assert!(content.validate().is_ok());
+        content.manifest.block_bytes = 64 * 1024 * 1024;
+        assert!(content.validate().is_ok());
+        content.manifest.block_bytes = 64 * 1024 * 1024 + 1;
+        let error = content.validate().expect_err("the block is too big");
+        assert!(
+            error.to_string().contains("manifest.block_bytes"),
+            "{error}"
+        );
+    }
+
+    /// The reach of the route is the block size times the blocks a
+    /// manifest may name: with the floor, it covers more than the two
+    /// gibibytes the route exists for, with margin.
+    #[test]
+    fn the_reach_of_the_route_covers_the_large_artifacts() {
+        let reach = THE_MINIMUM_MANIFEST_BLOCK_BYTES * THE_MANIFEST_TABLE_BLOCKS;
+        assert!(
+            reach > 3 * 1024 * 1024 * 1024,
+            "the floor covers {reach} bytes, and the route exists for the artifacts past 2 GiB"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hot_cache_config_tests {
+    use super::*;
     /// The shipped shape: the cache is OFF, and an off cache imposes
     /// nothing. This is the opt-in guarantee of LST-13 — a deployment
     /// that never heard of the cache boots exactly as before.
@@ -1051,6 +1223,21 @@ impl ContentConfig {
                 )));
             }
         }
+        // The per-fragment route: the block size is the memory ONE
+        // serving holds AND the reach of the route -- a manifest names
+        // at most so many blocks, so a block of this size covers at
+        // most this many bytes of content. A value outside the bounds
+        // is refused at boot instead of being clamped silently.
+        if !(THE_MINIMUM_MANIFEST_BLOCK_BYTES..=64 * 1024 * 1024)
+            .contains(&self.manifest.block_bytes)
+        {
+            return Err(ConfigError::Message(format!(
+                "Invalid content configuration: manifest.block_bytes is {} and the bounds are [{}, 67108864]: the block size is the memory one serving of the per-fragment route holds, and the reach of the route is the block size times the {} blocks a manifest may name",
+                self.manifest.block_bytes,
+                THE_MINIMUM_MANIFEST_BLOCK_BYTES,
+                THE_MANIFEST_TABLE_BLOCKS
+            )));
+        }
         // The second destination by reference (HSP-418): the same rules as the
         // path form, plus the S3 checks, plus the one rule the reference adds:
         // a deployment declares ONE migration destination, and an ambiguous
@@ -1423,6 +1610,7 @@ impl Default for ContentConfig {
             migration_destination: None,
             verified_spool_path: the_default_verified_spool_path(),
             located_read_max_bytes: the_default_located_read_max_bytes(),
+            manifest: ManifestRouteConfig::default(),
         }
     }
 }
