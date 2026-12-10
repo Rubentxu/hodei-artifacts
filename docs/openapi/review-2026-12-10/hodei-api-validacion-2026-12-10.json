@@ -1,0 +1,63 @@
+{
+  "current": {
+    "status": "PASS",
+    "paths": 189,
+    "operations": 317,
+    "schemas": 312,
+    "unique_operation_ids": 317,
+    "resolved_local_refs": 1362,
+    "elapsed_seconds": 8.863,
+    "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
+    "runtime": "NOT_RUN"
+  },
+  "target": {
+    "status": "PASS",
+    "paths": 208,
+    "operations": 339,
+    "schemas": 394,
+    "unique_operation_ids": 339,
+    "resolved_local_refs": 1681,
+    "elapsed_seconds": 8.306,
+    "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
+    "runtime": "NOT_RUN"
+  },
+  "evolution": {
+    "status": "PASS",
+    "paths": 20,
+    "operations": 22,
+    "schemas": 108,
+    "unique_operation_ids": 22,
+    "resolved_local_refs": 317,
+    "elapsed_seconds": 0.669,
+    "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
+    "runtime": "NOT_RUN"
+  },
+  "clients": {
+    "status": "PASS",
+    "paths": 90,
+    "operations": 101,
+    "schemas": 343,
+    "unique_operation_ids": 101,
+    "resolved_local_refs": 883,
+    "elapsed_seconds": 2.921,
+    "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
+    "runtime": "NOT_RUN"
+  },
+  "clients_current": {
+    "status": "PASS",
+    "paths": 71,
+    "operations": 79,
+    "schemas": 263,
+    "unique_operation_ids": 79,
+    "resolved_local_refs": 574,
+    "elapsed_seconds": 2.267,
+    "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
+    "runtime": "NOT_RUN"
+  },
+  "router_declarations": {
+    "total": 128,
+    "covered": 128,
+    "missing": [],
+    "note": "Static declaration/grammar coverage. Implicit HEAD, dispatch fallbacks and plugin-internal documentation/console routes are recorded separately; this is not runtime conformance."
+  }
+}
