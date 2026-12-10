@@ -1,6 +1,6 @@
 # Contrato S3 del almacén de contenido — capacidades declaradas
 
-> HSP-402 (LST-05A). Declaración fechada el **2026-12-06**. La fuente de
+> HSP-402 (LST-05A). Declaración fechada el **2026-12-10**. La fuente de
 > verdad ejecutable de esta matriz es `hodei_hub_s3::capabilities`; las
 > sondas que miden el banco viven en `crates/hodei-hub-s3/tests/hsp402_s3_capabilities.rs`
 > y el informe de cada ejecución se escribe en `target/uat/hsp402-s3-capabilities.md`.
@@ -38,13 +38,13 @@ verifica el destino después de escribir en lugar de creerse el éxito.
 | Escritura condicional (`If-None-Match` en PutObject) | documented | unknown | observed | unknown | unknown | observed | unknown |
 | Complete condicional (`If-None-Match` en CompleteMultipartUpload) | documented | unknown | unknown | unknown | unknown | observed | unknown |
 | Copia condicional de destino (`If-None-Match` en CopyObject) | documented | unknown | unknown | unknown | unknown | observed | unknown |
-| Condición de origen (`copy-source-if-match`) | documented | unknown | unknown | unknown | unknown | observed | unknown |
-| Borrado condicional (`If-Match` en DeleteObject) | documented | unknown | unknown | unknown | unknown | **unsupported** | unknown |
+| Condición de origen (`copy-source-if-match`) | documented | unknown | observed | unknown | unknown | observed | unknown |
+| Borrado condicional (`If-Match` en DeleteObject) | documented | unknown | observed | unknown | unknown | **unsupported** | unknown |
 | Reanudación *multipart* (ListParts) | documented | documented | observed | unknown | unknown | observed | unknown |
 | Rango (`Range` en GetObject) | documented | unknown | observed | unknown | unknown | observed | unknown |
 | *Checksum* de partes (`Content-MD5`) | documented | unknown | observed | unknown | unknown | observed | unknown |
 | Sello del *digest* (metadatos `hodei-sha256`) | documented | unknown | observed | unknown | unknown | observed | unknown |
-| Marcador de versión (ETag por versión) | documented | unknown | unknown | unknown | unknown | observed | unknown |
+| Marcador de versión (ETag por versión) | documented | unknown | observed | unknown | unknown | observed | unknown |
 
 Fuentes y fecha de cada familia:
 
@@ -59,8 +59,14 @@ Fuentes y fecha de cada familia:
   página consultada: quedan `unknown` hasta que una sonda o el fabricante
   los acredite. Consultado el 2026-12-06.
 - **`rustfs`** — batería HSP-139 (`hsp139_rustfs_conformance`) contra
-  `rustfs/rustfs` fijado por *digest* `0dff1515`. Lo que la batería no
-  midió queda `unknown`.
+  `rustfs/rustfs` fijado por *digest* `0dff1515`. **Hallazgo medido el
+  2026-12-10**: el banco **honra la condición** en las tres operaciones
+  de la familia condicional del recolector —el borrado con `If-Match` y
+  la copia con `copy-source-if-match` **rechazan con 412** una marca que
+  no es la del objeto (y no tocan nada), y con la marca propia borran y
+  copian— y el **ETag sirve como marca de versión**: existe, es estable
+  para los mismos bytes y cambia cuando cambian los bytes. Lo que la
+  batería no midió queda `unknown`.
 - **`seaweedfs`**, **`ceph`** — sin auditoría en esta declaración:
   `unknown` no es falso ni es un pase.
 - **`localstack`** — baterías HSP-116/HSP-139 y las sondas HSP-402 contra

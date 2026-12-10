@@ -11,7 +11,7 @@ crates/hodei-hub-s3/tests/hsp139_rustfs_conformance.rs tests/hsp138_s3_arranque_
 
 Que se entrega
 --------------
-Tres ficheros, nada mas:
+Cuatro ficheros, nada mas:
 
   crates/hodei-hub-s3/tests/hsp139_rustfs_conformance.rs
       La bateria del banco rustfs extiende su medicion: mide y atestigua el
@@ -35,6 +35,17 @@ Tres ficheros, nada mas:
       del backend: HODEI_CONTENT__S3__PROFILE=rustfs. Sin ese nombre el
       backend se resuelve como el perfil conservador `unknown`, que no
       acredita nada.
+
+  docs/community/contrato-s3.md
+      La declaracion que lee la comunidad: las tres celdas de la columna
+      `rustfs` pasan a `observed` (copia condicional de origen, borrado
+      condicional y marcador de version), la fuente de la familia dice que
+      la bateria los midio el 2026-12-10 contra el digest `0dff1515` y que
+      lo que la bateria no midio sigue `unknown`, y la fecha de la
+      declaracion pasa a 2026-12-10. Las filas de los demas perfiles no se
+      tocan. Un contraste celda a celda de la tabla del documento contra la
+      matriz del codigo (10 operaciones x 7 perfiles = 70 celdas) no
+      encuentra ninguna discrepancia.
 
 La semantica del barrido NO se toca: sigue degradando/fallando como la
 decidio el producto, y el camino conservador (perfil ausente o `unknown`)
@@ -177,12 +188,13 @@ Limites (lo que NO se ha ejecutado o lo que queda fuera)
   (32 bytes aleatorios), con lo que la clave de firma de los JWT es nueva;
   la contraseña del guardian groot/password y los datos (y los volumenes)
   siguen siendo los de antes. El target hsp138 necesita ese alpha.
-- `docs/community/contrato-s3.md` sigue mostrando la tabla de la declaracion
-  del 2026-12-06, donde la fila `rustfs` dice `unknown` en las tres
-  capacidades ahora medidas. Queda fuera del alcance de esta ficha (tres
-  ficheros); el propio documento dice que la fuente de verdad ejecutable es
-  `hodei_hub_s3::capabilities` y que, si discrepan, manda el codigo. Es lo
-  primero que habria que alinear en una ficha aparte.
+- `docs/community/contrato-s3.md` queda ALINEADO en esta misma rama: las
+  tres celdas de la columna `rustfs` pasan a `observed`, la fuente de la
+  familia cita la medicion del 2026-12-10 contra el digest `0dff1515` y la
+  fecha de la declaracion pasa a 2026-12-10. El contraste celda a celda de
+  la tabla del documento contra la matriz del codigo (70 celdas) no
+  encuentra discrepancias. Las filas de los demas perfiles y el resto del
+  documento no se han tocado.
 - La declaracion sigue anclada al digest `0dff1515`: otro digest de la
   misma familia no hereda nada y corre el camino conservador. La matriz no
   se ha "desanclado" en ningun sentido.
