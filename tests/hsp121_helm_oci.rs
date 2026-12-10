@@ -5,8 +5,11 @@
 //! paths speak standard OCI distribution, with no surface of their own,
 //! and the `.tgz` that comes back is byte for byte the one that left.
 //!
-//! `helm` is required: in `HELM_BIN` (the lab toolchain) or on the PATH;
-//! without it, the suite **fails** naming the client it looked for. The
+//! `helm` is required: the client is looked for in `HELM_OCI_BIN` first,
+//! then in `HELM_BIN`, and finally in the PATH; without it, the suite
+//! **fails** naming the client it looked for. The OCI surface has its own
+//! variable because the classic Helm suites read `HELM_BIN` and pin it to
+//! v4, a client that does not speak the OCI layout declared here. The
 //! credential goes via stdin, never in argv, and each run uses its own
 //! `HOME` and its own `DOCKER_CONFIG`: nothing is read or written
 //! outside the deployment directory.
@@ -27,27 +30,42 @@ fn the_catalog_can_be_seeded() {
     support::seed_if_asked();
 }
 
-/// The helm client: `HELM_BIN` if it is set, otherwise `helm` from the PATH.
-fn the_helm_binary() -> String {
-    if let Ok(path) = std::env::var("HELM_BIN") {
-        return path;
+/// The candidates in order: the OCI client the caller names, the client the
+/// classic Helm surface names, and whatever the PATH holds. The first one
+/// has its own variable because the classic suites read `HELM_BIN` and pin
+/// it to v4, which does not speak the OCI layout this surface declares.
+fn the_helm_candidates() -> Vec<String> {
+    let mut candidates = Vec::new();
+    for variable in ["HELM_OCI_BIN", "HELM_BIN"] {
+        if let Ok(path) = std::env::var(variable)
+            && !path.is_empty()
+        {
+            candidates.push(path);
+        }
     }
-    "helm".to_string()
+    candidates.push("helm".to_string());
+    candidates
 }
 
 /// Requires the helm client and returns its path.
 fn require_helm() -> String {
-    let binary = the_helm_binary();
-    let found = Command::new(&binary)
-        .args(["version", "--short"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    assert!(
-        found,
-        "the helm CLI is not installed: the Helm suite needs `{binary}` in HELM_BIN or in the PATH"
-    );
-    binary
+    let mut candidates = the_helm_candidates();
+    candidates.dedup();
+    candidates
+        .iter()
+        .find(|candidate| {
+            Command::new(candidate)
+                .args(["version", "--short"])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "the helm CLI is not installed: the Helm suite needs a real `helm` binary in HELM_OCI_BIN, in HELM_BIN or in the PATH"
+            )
+        })
 }
 
 /// The result of a client run.
