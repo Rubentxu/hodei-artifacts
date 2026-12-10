@@ -1,0 +1,297 @@
+HSP-450 - La asercion del laboratorio de Helm sigue al grupo clasico que el release sirve
+============================================================================================
+
+Fecha: 2026-12-10. Worker: HSP-450.
+Worktree: hodei-artifacts-wt-hsp450. Rama: fix/hsp-450-asercion-helm (base origin/main = 0c39c36).
+Fichero tocado: UN SOLO. tests/hsp230_oci_helm_public.rs.
+Ningun fichero de src/ ni de crates/ fue tocado.
+
+
+Que se cambio y por que
+-----------------------
+
+El target tests/hsp230_oci_helm_public.rs tenia un rojo real en la funcion
+ac2_helm_pull_oci_chart_through_proxy_and_group. La asercion de apertura del
+caso de laboratorio afirmaba que el formato clasico de Helm servia solamente
+hosted y proxy, y que el grupo quedaba rehusado:
+
+    assert!(
+        hodei_catalog::RepositoryFormat::Helm.serves_modes()
+            == [
+                hodei_catalog::RepositoryMode::Hosted,
+                hodei_catalog::RepositoryMode::Proxy,
+            ],
+        "RepositoryFormat::Helm serves hosted and proxy: group stays refused"
+    );
+
+El codigo del producto, en crates/hodei-catalog/src/model.rs (rama
+RepositoryFormat::Helm de serves_modes), declara desde hace tiempo:
+
+    RepositoryFormat::Helm => &[
+        RepositoryMode::Hosted,
+        RepositoryMode::Proxy,
+        RepositoryMode::Group,
+    ],
+
+La asercion del test era OBSOLETA, no el codigo. El grupo clasico de Helm
+existe y se sirve: el indice clasico (index.yaml) se monta en /helm/, el
+hosted deriva su indice de los assets publicados, el proxy espeja un
+index.yaml aguas arriba con verificacion de digest y .prov, y el grupo
+compone ambos en un indice unico en el que cada version del chart pertenece
+a un solo miembro, sin publicar nada. La integracion del grupo clasico
+llego al catalogo y anadio Group a los modos servidos, pero no actualizo
+esta asercion del test: el test seguia defendiendo un mundo (el grupo
+clasico rehusado) que el release ya no tiene.
+
+El cambio alinea la asercion con lo que el codigo declara hoy: los tres
+modos que el formato clasico de Helm sirve. La forma pasa de assert! con
+comparacion manual a assert_eq!, que imprime los dos lados en el panico: al
+volver a la forma obsoleta el fallo nombra de forma explicita el modo Group
+(izquierda [Hosted, Proxy, Group], derecha [Hosted, Proxy]) y no solo una
+frase generica. El comentario que la acompana se reescribe para decir la
+verdad de hoy y explica el porque sin citar identificadores de ticket: el
+comentario anterior citaba HSP-364 y HSP-365 y afirmaba que la superficie
+clasica rehusaba el grupo, cosa que ya no es verdad.
+
+No se toco el nombre del test, ni el nombre de la funcion, ni su suite, ni el
+contrato del laboratorio: el caso ac2-helm-pull-oci-chart-through-proxy-and-group
+y su expectativa Succeeds se quedan tal cual.
+
+Diff (unico fichero, unico bloque):
+
+    @@ -1065,17 +1065,20 @@ fn ac2_helm_pull_oci_chart_through_proxy_and_group() {
+             Scope::Product,
+             Expectation::Succeeds,
+             || {
+    -            // The classic Helm (index.yaml) hosted (HSP-364) and proxy (HSP-365)
+    -            // adapters exist on `/helm/`; Helm OCI keeps riding `oci`, whose
+    -            // proxy and group are the cells this lab exercises. The classic
+    -            // surface refuses group.
+    -            assert!(
+    -                hodei_catalog::RepositoryFormat::Helm.serves_modes()
+    -                    == [
+    -                        hodei_catalog::RepositoryMode::Hosted,
+    -                        hodei_catalog::RepositoryMode::Proxy,
+    -                    ],
+    -                "RepositoryFormat::Helm serves hosted and proxy: group stays refused"
+    +            // The classic Helm surface (`index.yaml`) serves the hosted and the
+    +            // proxy modalities on `/helm/`, and the classic group composes
+    +            // them into one index whose chart versions each belong to one
+    +            // member, so the classic format serves the three modalities. Helm
+    +            // OCI keeps riding `oci`, whose proxy and group are the cells this
+    +            // lab exercises.
+    +            assert_eq!(
+    +                hodei_catalog::RepositoryFormat::Helm.serves_modes(),
+    +                [
+    +                    hodei_catalog::RepositoryMode::Hosted,
+    +                    hodei_catalog::RepositoryMode::Proxy,
+    +                    hodei_catalog::RepositoryMode::Group,
+    +                ],
+    +                "the classic Helm format serves hosted, proxy and group"
+             );
+
+
+Entorno de las corridas
+-----------------------
+
+    cd /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp450
+    export CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp450
+    export HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19621
+    export HODEI_GRAPH_IT_USER=groot
+    export HODEI_GRAPH_IT_PASSWORD=password
+    export HODEI_GRAPH_IT_ADMIN=127.0.0.1:19620
+    export DOCKER_HOST="unix:///run/user/$(id -u)/podman/podman.sock"
+
+Target dir aislado en /var/tmp/hodei-target-hsp450 (el global esta en uso por
+otra corrida). Cliente helm real en ~/.local/bin/helm. Toolchain: cargo 1.99.0.
+
+
+PRUEBA DISCRIMINANTE (DoD #1)
+-----------------------------
+
+Secuencia de tres corridas sobre el MISMO target, cambiando solo la forma de
+la asercion entre ellas.
+
+(1) FORMA CORRECTA - el target entero pasa.
+
+    $ cargo test --test hsp230_oci_helm_public -- --test-threads=1
+
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 0.52s
+         Running tests/hsp230_oci_helm_public.rs (/var/tmp/hodei-target-hsp450/debug/deps/hsp230_oci_helm_public-a55fd1c93212ee1f)
+
+    running 9 tests
+    test ac1_podman_pull_through_oci_proxy_and_group ...
+    running 1 test
+    test the_catalog_can_be_seeded ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 1.53s
+
+    ...
+
+    ok
+    test ac3_the_count_does_not_lie ... ok
+    test the_catalog_can_be_seeded ... ok
+
+    test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.04s
+
+    codigo de salida: 0
+
+(2) FORMA OBSOLETA - se restaura la expectativa vieja (== [Hosted, Proxy]) y
+el target FALLA nombrando el modo Group.
+
+    $ cargo test --test hsp230_oci_helm_public ac2_helm_pull_oci_chart_through_proxy_and_group -- --test-threads=1
+
+       Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp450)
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 6.06s
+         Running tests/hsp230_oci_helm_public.rs (/var/tmp/hodei-target-hsp450/debug/deps/hsp230_oci_helm_public-a55fd1c93212ee1f)
+
+    running 1 test
+    test ac2_helm_pull_oci_chart_through_proxy_and_group ... FAILED
+
+    failures:
+
+    ---- ac2_helm_pull_oci_chart_through_proxy_and_group stdout ----
+
+    thread 'ac2_helm_pull_oci_chart_through_proxy_and_group' (36813) panicked at tests/hsp230_oci_helm_public.rs:1074:13:
+    assertion `left == right` failed: the classic Helm format serves hosted, proxy and group
+      left: [Hosted, Proxy, Group]
+     right: [Hosted, Proxy]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    failures:
+        ac2_helm_pull_oci_chart_through_proxy_and_group
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.17s
+
+    error: test failed, to rerun pass `--test hsp230_oci_helm_public`
+
+    codigo de salida: 101
+
+    El modo Group queda nombrado de forma literal en la linea left: del panico.
+
+(2b) FORMA ORIGINAL EXACTA - se restaura ademas el assert! con su mensaje
+antiguo, para dejar constancia de que el rojo original era real y no un
+artefacto de la forma nueva de la asercion.
+
+    $ cargo test --test hsp230_oci_helm_public ac2_helm_pull_oci_chart_through_proxy_and_group -- --test-threads=1
+
+       Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp450)
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 8.31s
+         Running tests/hsp230_oci_helm_public.rs (/var/tmp/hodei-target-hsp450/debug/deps/hsp230_oci_helm_public-a55fd1c93212ee1f)
+
+    running 1 test
+    test ac2_helm_pull_oci_chart_through_proxy_and_group ... FAILED
+
+    failures:
+
+    ---- ac2_helm_pull_oci_chart_through_proxy_and_group stdout ----
+
+    thread 'ac2_helm_pull_oci_chart_through_proxy_and_group' (123366) panicked at tests/hsp230_oci_helm_public.rs:1074:13:
+    RepositoryFormat::Helm serves hosted and proxy: group stays refused
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    failures:
+        ac2_helm_pull_oci_chart_through_proxy_and_group
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.18s
+
+    error: test failed, to rerun pass `--test hsp230_oci_helm_public`
+
+    codigo de salida: 101
+
+(3) FORMA CORRECTA RESTAURADA - vuelve a pasar.
+
+    $ cargo test --test hsp230_oci_helm_public -- --test-threads=1
+
+       Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp450)
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 5.68s
+         Running tests/hsp230_oci_helm_public.rs (/var/tmp/hodei-target-hsp450/debug/deps/hsp230_oci_helm_public-a55fd1c93212ee1f)
+
+    running 9 tests
+    test ac1_podman_pull_through_oci_proxy_and_group ...
+    running 1 test
+    test the_catalog_can_be_seeded ... ok
+    test the_catalog_can_be_seeded ... ok
+
+    test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.24s
+
+    codigo de salida: 0
+
+Conclusion de la prueba discriminante: el fallo depende UNICAMENTE de la
+expectativa de la asercion. Con la expectativa que el release ya no tiene
+falla nombrando Group; con la expectativa que el release si tiene pasa el
+target entero.
+
+
+TARGET DEL GRUPO CLASICO (no se debe romper)
+--------------------------------------------
+
+    $ cargo test --test hsp374_helm_group -- --test-threads=1
+
+       Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp450)
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 5.45s
+         Running tests/hsp374_helm_group.rs (/var/tmp/hodei-target-hsp450/debug/deps/hsp374_helm_group-ecba49722f9b4d17)
+
+    running 7 tests
+    test a_member_that_fails_stops_the_composition ...
+    running 1 test
+    test the_catalog_can_be_seeded ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 3.49s
+
+    ...
+
+    ok
+
+    test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 60.92s
+
+    codigo de salida: 0
+
+
+LINT Y FORMATO
+--------------
+
+    $ rustfmt --edition 2024 --check tests/hsp230_oci_helm_public.rs
+    (sin salida, codigo de salida 0)
+
+    $ cargo clippy --test hsp230_oci_helm_public -- -D warnings
+        Checking hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp450)
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 27s
+    (sin avisos, codigo de salida 0)
+
+Nota: `cargo fmt --check` (sin --edition) falla en este repo con "let chains
+are only allowed in Rust 2024 or later" al resolver tests/support/lab.rs. Es
+un problema preexistente del invocado, no del fichero tocado: la comprobacion
+con `rustfmt --edition 2024 --check` sobre tests/hsp230_oci_helm_public.rs da
+limpio.
+
+
+LIMITES (lo que NO se ejecuto)
+------------------------------
+
+- No se ejecuto la suite completa del repo ni pipeline.kts: solo los dos
+  targets indicados y el clippy/rustfmt del target tocado. El alcance de la
+  tarea es un unico fichero de test.
+- No se ejecutaron los casos reales del laboratorio (HODEI_LAB_REAL=1 contra
+  registry.k8s.io y ghcr.io): quedan como NOT_RUN por diseno del propio
+  laboratorio, que es offline por defecto.
+- No se ejecuto `cargo test` sobre la libreria hodei-catalog ni sobre la
+  API: no se toco codigo de producto.
+- No se hizo push, ni se abrio PR, ni se hizo merge: la integracion la hace
+  el supervisor.
+- No se toco hodei-home ni el backlog.
+
+Observaciones fuera de alcance (NO corregidas, para que las decida quien
+gobierna la ficha):
+
+- El doc de modulo del propio tests/hsp230_oci_helm_public.rs sigue
+  diciendo que "Classic Helm (index.yaml) is NOT announced
+  (RepositoryFormat::Helm stays &[])". Esa frase ya era falsa antes de este
+  cambio (el formato servia hosted y proxy), y hoy es mas falsa todavia.
+  No se toco porque el encargo limita el diff a la asercion y su comentario.
+- La constante THE_CASES sigue describiendo el caso como "classic Helm
+  stays unannounced". Esa descripcion es parte del contrato del laboratorio
+  (se usa como expectativa del caso) y no se toco.
+- tests/fixtures/hsp230_external_lab_recipe.json declara "serves_modes": []
+  para el recipe externo. Es una fixture, no la asercion, y queda fuera del
+  alcance de esta entrega.
