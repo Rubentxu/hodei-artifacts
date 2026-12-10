@@ -247,6 +247,12 @@ pipeline {
                                     "--test har01_cas_contract",
                                     "--test hsp104_reclaim_contract",
                                     "--test ci_suites",
+                                    // HSP-456: the guard of the comments of the code. It
+                                    // reads every .rs file of src/, tests/ and crates/
+                                    // with its own lexer and fails when a comment is
+                                    // in Spanish. It is a file scan: no container, no
+                                    // port, no shared state.
+                                    "--test code_comments_english",
                                     "--test compose_smoke_contract",
                                     "--test test_affected_selection",
                                     "--test evidence_contract",
