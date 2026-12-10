@@ -710,6 +710,16 @@ fn next(name: &str) -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{n}"))
 }
 
+/// The scratch tree of this run. The counter of `next` restarts with every
+/// process, so the tree of a rerun (or of a concurrent run) would be the
+/// tree of the previous one: the dnf client cache of one run would
+/// inherit the metadata of the others, and the leftovers of the earlier
+/// runs would decide what the witnesses find. The per-run suffix keeps
+/// every run apart.
+fn the_scratch(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", nonce()))
+}
+
 fn call(port: u16, method: &str, path: &str, body: Option<&[u8]>) -> Answer {
     let sent = body.map(|bytes| {
         let target = next("sent");
@@ -859,7 +869,7 @@ async fn the_real_dnf_clients_verify_the_signed_repodata_over_dgraph() {
 
     // The scratch tree the container shares: the package the pinned
     // rpmbuild will really build, plus the hub key and the dnf config.
-    let work = next("stage");
+    let work = the_scratch("stage");
     std::fs::create_dir_all(&work).expect("the scratch dir");
     std::fs::write(work.join("hello.spec"), RPM_SPEC).expect("the spec");
     std::fs::write(work.join("greeting.txt"), "hola desde hodei\n").expect("the payload");
@@ -1022,18 +1032,33 @@ async fn the_real_dnf_clients_verify_the_signed_repodata_over_dgraph() {
                 "{binary} must refresh the signed metadata over Dgraph:\n{stdout}\n{stderr}"
             );
             let cache = work.join("cache");
-            let cached_repomd = find_under(&cache, "repomd.xml")
+            // The repomd the client cached: the bytes the hub served. The
+            // client cache is not a single file: it holds the detached
+            // signature next to the repomd, and a client that refreshes
+            // twice leaves a copy of the previous metadata behind. The
+            // witness therefore asks for the content and not for the
+            // first file the tree walk happens to reach: what the
+            // contract says is that the cache of the client holds the
+            // bytes the hub served.
+            let cached_repomds: Vec<(PathBuf, Vec<u8>)> = find_under(&cache, "repomd.xml")
                 .into_iter()
-                .find(|path| {
+                .filter(|path| {
                     path.file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| name.ends_with("repomd.xml"))
                 })
-                .expect("dnf cached the repomd");
-            assert_eq!(
-                std::fs::read(&cached_repomd).expect("the cached repomd"),
-                repomd.body,
-                "the cached repomd must be the served bytes"
+                .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
+                .collect();
+            assert!(
+                cached_repomds
+                    .iter()
+                    .any(|(_, bytes)| bytes == &repomd.body),
+                "the cached repomd must be the served bytes: the dnf cache holds no repomd with sha256 {} (cached: {:?})",
+                sha256_hex(&repomd.body),
+                cached_repomds
+                    .iter()
+                    .map(|(_, bytes)| sha256_hex(bytes))
+                    .collect::<Vec<_>>()
             );
             let cached_primary = find_under(&cache, "-primary.xml.gz")
                 .into_iter()
@@ -1460,7 +1485,7 @@ async fn foreign_and_broken_yum_state_is_never_valid() {
     let stranger =
         hodei_artifacts_api::openpgp::MetadataSigner::generate("Stranger <x@example.local>")
             .expect("a second key");
-    let work = next("stage-stranger");
+    let work = the_scratch("stage-stranger");
     std::fs::create_dir_all(&work).expect("the scratch dir");
     std::fs::write(
         work.join("stranger.asc"),
