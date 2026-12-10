@@ -318,6 +318,13 @@ pipeline {
                                     // pequeno es un numero y las corrupciones se rechazan antes
                                     // de emitir bytes.
                                     "--test hsp417_range_integrity_manifest",
+                                    // HSP-441: la lectura por fragmentos con manifiesto
+                                    // autenticado, en proceso sobre un generador virtual: un
+                                    // artefacto de mas de dos gibibytes se sirve con un solo
+                                    // bloque de memoria extra y sin disco temporal, y un
+                                    // cambio conjunto de bloque y hash se rechaza antes de
+                                    // emitir bytes. Sin contenedores.
+                                    "--test manifest_fragments",
                                     // HSP-416: la cache caliente local de contenido
                                     // verificado por digest (LST-13), opt-in, en proceso
                                     // sobre el doble contable de la fuente; el oraculo es
