@@ -175,6 +175,14 @@ CODE_DIRECTORIES = ("src", "tests", "benches", "examples")
 # Special repository gates.
 OPENAPI_GATE = "openapi"
 FRONTEND_GATE = "frontend"
+FRONTEND_TYPES_GATE = "frontend:type-check"
+INSTALLER_GATE = "scripts:installer"
+# These are the release inputs exercised by the offline installer shell suite.
+INSTALLER_INPUTS = frozenset({
+    "Cargo.toml", "scripts/install.sh", "scripts/test-install.sh",
+    "scripts/generate-homebrew-formula.sh", "scripts/package-release.sh",
+    "scripts/package-oci.sh",
+})
 CI_SUITES_GATE = "ci_suites"
 COMPOSE_GATE = "compose-smoke"
 HELM_GATE = "helm-chart"
@@ -1309,6 +1317,11 @@ def detect_causes(files, packages, root):
         "global toolchain/workspace configuration changed: escalating fail-closed to all workspace crates",
     )
     add(
+        "installer",
+        [path for path in files if path in INSTALLER_INPUTS],
+        "release installer and packaging inputs require the offline shell suite",
+    )
+    add(
         "scripts",
         [path for path in files if is_python_ci_script(path)],
         "local CI planner or cost-history scripts changed: Python contract tests must run",
@@ -1857,6 +1870,13 @@ def build_plan(args, files):
             "cd frontend && npm test",
             "el frontend cambio: sus componentes tienen que seguir pasando",
         )
+        add_gate(
+            FRONTEND_TYPES_GATE,
+            "frontend",
+            None,
+            "cd frontend && npm run type-check",
+            "frontend changes must also pass the TypeScript compiler",
+        )
         # The fixture of the console is a second truth about the matrix of
         # capabilities, and the guard that ties it to the backend is a test of
         # this package. No Rust package owns a file of the frontend, so without
@@ -1875,6 +1895,16 @@ def build_plan(args, files):
                 "del backend y su guarda tiene que seguir verde",
                 target_name=CONSOLE_FIXTURE_GATE,
             )
+    # Explicit ownership avoids treating these known release inputs as unknown;
+    # global inputs such as Cargo.toml still trigger their conservative causes.
+    if "installer" in cause_names:
+        add_gate(
+            INSTALLER_GATE,
+            "installer",
+            None,
+            "bash scripts/test-install.sh",
+            "release installer and packaging inputs require the offline shell suite",
+        )
     if "deploy" in cause_names:
         add_gate(
             COMPOSE_GATE,
@@ -2207,6 +2237,8 @@ def _gate_input_paths(gate, root, by_name):
     if gate_name == OPENAPI_GATE or kind == "openapi":
         rels.extend(["docs/openapi", "scripts/check-openapi.sh"])
         return rels
+    if kind == "installer" or gate_name == INSTALLER_GATE:
+        return sorted(INSTALLER_INPUTS)
     if kind == "scripts" or gate_name == SCRIPTS_GATE:
         scripts_dir = os.path.join(root, "scripts")
         if os.path.isdir(scripts_dir):

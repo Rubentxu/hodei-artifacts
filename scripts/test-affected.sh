@@ -575,6 +575,11 @@ receipt_credit_ok() {
     local gate="$1" compile_group="$2"
     [ "${PREFLIGHT_FAILED}" -eq 0 ] || return 1
     [ "${PREFLIGHT_STATUS[${gate}]:-OK}" = "OK" ] || return 1
+    # An excluded installer gate must not bypass the same preflight as an
+    # executed gate when composing a partial run from previous receipts.
+    if [ "${gate}" = "scripts:installer" ] && ! command -v gpg >/dev/null 2>&1; then
+        return 1
+    fi
     [ "${RECEIPT_DECISION[${gate}]:-}" = "reuse" ] || return 1
     if [ "${compile_group}" = "-" ] || [ -z "${compile_group}" ]; then
         return 0
@@ -1098,6 +1103,14 @@ run_gate() {
             if [ ! -f "${GIT_ROOT}/scripts/test-helm-chart.sh" ]; then
                 write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 0 "falta scripts/test-helm-chart.sh"
                 printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "falta scripts/test-helm-chart.sh"
+                return 0
+            fi
+            ;;
+        installer)
+            if ! command -v gpg >/dev/null 2>&1; then
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "gpg no esta disponible"
+                append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "gpg no esta disponible"
                 return 0
             fi
             ;;

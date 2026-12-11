@@ -153,7 +153,7 @@ const CASES: &[Case] = &[
         // guard of the fixture of the console is a test of the API package
         // all the same, because no Rust package owns a file of the
         // frontend.
-        gates: &["frontend", "hsp385_console_fixture"],
+        gates: &["frontend", "frontend:type-check", "hsp385_console_fixture"],
         crates: &[],
     },
 ];
