@@ -310,7 +310,7 @@ mod retained_graph_http {
     async fn retained_graph_http_preserves_denied_neighbors_and_truncation_uncertainty() {
         let world = RetainedWorld::connect().await;
         let visible_text = "the visible SBOM declares a public component";
-        let (visible_id, _) = world
+        let (visible_id, visible_digest) = world
             .seed(
                 "visible",
                 &world.visible,
@@ -377,6 +377,14 @@ mod retained_graph_http {
                     assert!(
                         !report.to_string().contains(&visible_id),
                         "truncated evidence identifiers must not leak"
+                    );
+                    assert!(
+                        !report.to_string().contains(visible_text),
+                        "truncated evidence content must not leak even without identifiers or citations"
+                    );
+                    assert!(
+                        !report.to_string().contains(&visible_digest),
+                        "truncated evidence digests must not leak"
                     );
                 }
             }
