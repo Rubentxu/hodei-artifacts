@@ -2724,6 +2724,25 @@ mod publication_tests {
         assert!(grant_operation_id(&long, &format!("{} unsafe", decision)).is_err());
     }
 
+    #[test]
+    fn grant_operation_keys_keep_the_exact_128_byte_boundary_and_compact_129_bytes() {
+        const REGISTRY_ID_LIMIT: usize = 128;
+        let aggregate = "a/b/c/d";
+        let prefix = format!("grant-{aggregate}-");
+        let decision = "d".repeat(REGISTRY_ID_LIMIT - prefix.len());
+        let at_limit = grant_operation_id(aggregate, &decision).unwrap();
+        assert_eq!(at_limit.as_str(), format!("{prefix}{decision}"));
+        assert_eq!(at_limit.as_str().len(), REGISTRY_ID_LIMIT);
+        let oversized = format!("{decision}d");
+        assert_eq!(format!("{prefix}{oversized}").len(), REGISTRY_ID_LIMIT + 1);
+        let compact = grant_operation_id(aggregate, &oversized).unwrap();
+        assert!(compact.as_str().len() <= REGISTRY_ID_LIMIT);
+        assert!(
+            !compact.as_str().contains('/'),
+            "compact keys cannot equal a legacy aggregate composition"
+        );
+    }
+
     fn marker(phase: &str, cause: &str) -> Value {
         serde_json::json!({"hodei.operation.result": format!("snapshot-publication:{phase}:{cause}")})
     }
