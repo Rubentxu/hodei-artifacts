@@ -558,9 +558,28 @@ fn s8_the_version_of_the_normalizer_is_part_of_the_facts() {
         cyclonedx.format, spdx.format,
         "each format has its own normalizer"
     );
+    assert_eq!(cyclonedx.normalizer_version, "2.0.0");
+    assert_eq!(spdx.normalizer_version, "1.0.0");
+}
+
+#[test]
+fn cyclonedx_preserves_explicit_empty_dependencies_but_not_undeclared_ones() {
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"dependencies":[{"ref":"empty","dependsOn":[]},{"ref":"unknown"},{"ref":"invalid","dependsOn":[null]},{"ref":"root","dependsOn":["empty"]}]}"#;
+    let inventory = read_cyclonedx_17(document).unwrap();
+    assert_eq!(inventory.declared_dependencies_of("empty"), Some(&[][..]));
+    assert_eq!(inventory.declared_dependencies_of("unknown"), None);
+    assert_eq!(inventory.declared_dependencies_of("invalid"), None);
+    assert_eq!(inventory.declared_dependencies_of("absent"), None);
+    assert_eq!(inventory.dependencies_of("root"), vec!["empty"]);
+    let roundtrip = serde_json::from_str::<hodei_evidence::domain::standards::sbom::Sbom>(
+        &serde_json::to_string(&inventory).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(roundtrip.declared_dependencies_of("empty"), Some(&[][..]));
+    assert_eq!(roundtrip.declared_dependencies_of("unknown"), None);
     assert_eq!(
-        cyclonedx.normalizer_version, spdx.normalizer_version,
-        "and the version of each one is its own"
+        roundtrip.source_digest,
+        hodei_evidence::ContentDigest::of_bytes(document.as_bytes())
     );
 }
 

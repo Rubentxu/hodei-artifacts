@@ -331,7 +331,7 @@ fn c3_the_four_states_of_no_evidence_are_different() {
             .dimension(&DimensionName::Integrity)
             .expect("the dimension is there")
             .state,
-        DimensionState::Contradictory
+        DimensionState::Invalid
     );
 }
 
@@ -443,7 +443,14 @@ fn c5_the_contradicting_claims_stay_visible() {
         .profile
         .dimension(&DimensionName::Integrity)
         .expect("the dimension is there");
-    assert_eq!(dimension.state, DimensionState::Contradictory);
+    assert_eq!(dimension.state, DimensionState::Invalid);
+    assert!(
+        dimension
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("verification results conflict")
+    );
     assert_eq!(
         dimension.evidence.len(),
         2,
@@ -465,6 +472,27 @@ fn a_profile_without_evidence_says_so_dimension_by_dimension() {
         assert_ne!(dimension.state, DimensionState::Verified);
         assert!(!dimension.is_satisfied());
     }
+}
+
+#[test]
+fn verified_inventory_does_not_imply_complete_coverage() {
+    let capsule = assembler().assemble(&subject(), &complete_evidence(), moment(0));
+    let inventory = capsule
+        .profile
+        .dimension(&DimensionName::InventoryCompleteness)
+        .unwrap();
+    assert_eq!(inventory.state, DimensionState::Unknown);
+    assert_eq!(
+        inventory.evidence[0].verification.status,
+        hodei_evidence::domain::evidence::VerificationStatus::Verified
+    );
+    assert!(inventory.reason.is_some());
+    let json = serde_json::to_value(&capsule).unwrap();
+    assert_eq!(json["version"], "2.0.0");
+    assert_eq!(
+        serde_json::from_value::<TrustCapsule>(json).unwrap(),
+        capsule
+    );
 }
 
 /// The capsule is a value that can be sent and received whole.

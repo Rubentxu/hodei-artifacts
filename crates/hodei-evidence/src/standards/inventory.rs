@@ -30,7 +30,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// The version of the CycloneDX normalizer.
-pub const CYCLONEDX_NORMALIZER_VERSION: &str = "1.0.0";
+pub const CYCLONEDX_NORMALIZER_VERSION: &str = "2.0.0";
 
 /// The version of the SPDX normalizer.
 pub const SPDX_NORMALIZER_VERSION: &str = "1.0.0";
@@ -137,30 +137,16 @@ pub fn read_cyclonedx_17(document: &str) -> Result<Sbom, InventoryError> {
         .map(|dependencies| {
             dependencies
                 .iter()
-                .map(|dependency| SbomDependency {
-                    reference: dependency
-                        .get("ref")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    depends_on: dependency
-                        .get("dependsOn")
-                        .and_then(Value::as_array)
-                        .map(|refs| {
-                            refs.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                .filter_map(|dependency| {
+                    let refs = dependency.get("dependsOn")?.as_array()?;
+                    Some(SbomDependency {
+                        reference: dependency.get("ref")?.as_str()?.to_string(),
+                        depends_on: refs
+                            .iter()
+                            .map(|value| value.as_str().map(str::to_string))
+                            .collect::<Option<Vec<_>>>()?,
+                    })
                 })
-                // CycloneDX writes an entry for every component, and an
-                // entry with nothing in it says that the component depends
-                // on nothing. The native model records the edges that
-                // exist: a component that is not the start of an edge
-                // depends on nothing, and that is already said by its
-                // absence.
-                .filter(|dependency| !dependency.depends_on.is_empty())
                 .collect()
         })
         .unwrap_or_default();

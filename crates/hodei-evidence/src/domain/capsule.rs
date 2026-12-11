@@ -27,7 +27,7 @@
 //! - `UNVERIFIED`: the evidence is there and nobody checked it. A
 //!   declaration.
 //! - `INVALID`: the evidence is there, it was checked, and it does not
-//!   hold. A contradiction.
+//!   hold. This does not establish a contradiction between claims.
 //! - `CONTRADICTORY`: the evidence is there and it says more than one
 //!   thing. Every claim stays visible.
 //! - `STALE`: the evidence is there and it is older than the threshold.
@@ -348,7 +348,7 @@ impl TrustCapsule {
 /// The version takes part in the hash, so a capsule assembled by a different
 /// version is a different capsule and the two cannot be compared as if they
 /// were the same reading.
-pub const CAPSULE_VERSION: &str = "1.0.0";
+pub const CAPSULE_VERSION: &str = "2.0.0";
 
 /// The state of a dimension that has evidence, read from the evidence.
 ///

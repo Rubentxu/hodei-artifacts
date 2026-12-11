@@ -244,8 +244,8 @@ impl EvidenceVerification {
     /// Whether the evidence can be weighed as a proof.
     ///
     /// Only verified evidence is a proof. Unverified evidence is a claim,
-    /// and invalid evidence is a contradiction: both exist in the record, and
-    /// neither counts as a verification.
+    /// and invalid evidence failed verification; neither establishes a
+    /// contradiction between contents or counts as a verification.
     pub fn proves(&self) -> bool {
         self.status == VerificationStatus::Verified
     }

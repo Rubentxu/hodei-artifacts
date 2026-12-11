@@ -106,12 +106,14 @@ impl CapsuleAssembler {
         // The freshness of the evidence is its own dimension, and it says
         // whether the reading is current at all.
         let oldest = evidence.iter().map(|record| record.observed_at()).min();
+        let mut freshness_evidence: Vec<_> = evidence.iter().map(EvidenceLink::of).collect();
+        freshness_evidence.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
         let freshness = match oldest {
             Some(oldest) if now.signed_duration_since(oldest) > self.freshness.maximum_age => {
                 Dimension {
                     name: DimensionName::EvidenceFreshness,
                     state: DimensionState::Stale,
-                    evidence: Vec::new(),
+                    evidence: freshness_evidence,
                     reason: Some(format!(
                         "the oldest evidence is {} old and the threshold is {}",
                         humandays(now.signed_duration_since(oldest)),
@@ -122,8 +124,8 @@ impl CapsuleAssembler {
             Some(_) => Dimension {
                 name: DimensionName::EvidenceFreshness,
                 state: DimensionState::Fresh,
-                evidence: Vec::new(),
-                reason: None,
+                evidence: freshness_evidence,
+                reason: Some("all observed evidence is within the freshness threshold".to_string()),
             },
             None => Dimension::missing(
                 DimensionName::EvidenceFreshness,
@@ -150,23 +152,10 @@ impl CapsuleAssembler {
 
     /// The state of one dimension, read from the evidence that holds it up.
     ///
-    /// The rules are fixed and they are few. The most consequential fact
-    /// wins, and the reason says what happened:
-    ///
-    /// - A piece of evidence that was checked and does not hold, together
-    ///   with another that was checked and holds: the two contradict each
-    ///   other, and **both stay visible**.
-    /// - A piece of evidence that was checked and does not hold, and
-    ///   nothing that holds: `INVALID`.
-    /// - Evidence that is older than the threshold: `STALE`. An old reading
-    ///   is not a current one, and the historical reading stays visible.
-    /// - Evidence that was not checked: `UNVERIFIED`. A declaration is not
-    ///   a proof.
-    /// - Evidence that was checked and holds: `VERIFIED`.
-    ///
-    /// The inventory is a dimension of its own kind: what it says of itself
-    /// is whether it names everything, and that is `COMPLETE` or `PARTIAL`
-    /// and not `VERIFIED`.
+    /// Invalid verification takes precedence over verified material. A mixture
+    /// is a verification conflict, not proof of contradictory content.
+    /// Inventory coverage is unknown when no coverage facts are available;
+    /// verification alone cannot establish completeness.
     fn dimension_of(
         &self,
         name: DimensionName,
@@ -199,20 +188,10 @@ impl CapsuleAssembler {
         let age = now.signed_duration_since(oldest);
         let old = age > self.freshness.maximum_age;
 
-        let state = if does_not_hold && holds {
-            DimensionState::Contradictory
-        } else if does_not_hold {
+        let state = if does_not_hold {
             DimensionState::Invalid
         } else if name == DimensionName::InventoryCompleteness {
-            // What an inventory says of itself is how complete it is, and
-            // that is not the same question as whether it was verified.
-            if old {
-                DimensionState::Stale
-            } else if holds {
-                DimensionState::Complete
-            } else {
-                DimensionState::Partial
-            }
+            DimensionState::Unknown
         } else if old {
             DimensionState::Stale
         } else if holds {
@@ -224,9 +203,8 @@ impl CapsuleAssembler {
         };
 
         let reason = match state {
-            DimensionState::Contradictory => Some(
-                "one of the pieces of evidence was checked and it does not hold, and another one \
-                 was checked and it does; both claims stay visible"
+            DimensionState::Invalid if holds => Some(
+                "verification results conflict; content contradiction was not evaluated"
                     .to_string(),
             ),
             DimensionState::Invalid => {

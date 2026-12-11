@@ -251,7 +251,21 @@ impl Sbom {
             .find(|component| component.reference == reference)
     }
 
+    /// The dependencies declared for a component, or `None` if not declared.
+    ///
+    /// An empty slice is an explicit empty list, not an unknown dependency set.
+    /// Older normalized records that discarded empty lists cannot recover that fact.
+    pub fn declared_dependencies_of(&self, reference: &str) -> Option<&[String]> {
+        self.dependencies
+            .iter()
+            .find(|dependency| dependency.reference == reference)
+            .map(|dependency| dependency.depends_on.as_slice())
+    }
+
     /// What a component depends on, by reference.
+    ///
+    /// This legacy convenience method treats an undeclared list as empty; use
+    /// `declared_dependencies_of` when that distinction matters.
     pub fn dependencies_of(&self, reference: &str) -> Vec<String> {
         self.dependencies
             .iter()
