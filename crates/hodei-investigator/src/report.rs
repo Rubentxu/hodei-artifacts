@@ -259,11 +259,8 @@ fn are_canonical_positives(statement: &str, assertions: &[(String, String, Strin
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    let body = normalized
-        .strip_prefix("¿está ")
-        .and_then(|text| text.strip_suffix('?'))
-        .unwrap_or(&normalized);
-    let clauses: Vec<_> = body.split(" and ").collect();
+    // A question asks whether a relation holds; it does not assert it.
+    let clauses: Vec<_> = normalized.split(" and ").collect();
     let matches = |clause: &str, (relation, from, to): &(String, String, String)| {
         let phrases: &[&str] = match relation.as_str() {
             "depends_on" => &["depends on", "depends", "depends_on"],
@@ -784,6 +781,63 @@ mod tests {
         assert_eq!(
             verify_statement(&twice, &["evd-1".into()], &world),
             VerificationStatus::Verified
+        );
+    }
+
+    #[test]
+    fn questions_are_neither_verified_nor_contradicted() {
+        let world = the_world();
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/app";
+        let known = "hrn:hodei:artifacts:eu-west-1:acme:Component/lib-v1";
+        let absent = "hrn:hodei:artifacts:eu-west-1:acme:Component/lib-v2";
+        let scope = RetrievalScope::new(subject(), subject());
+        let citations = vec!["evd-1".to_string()];
+        for to in [known, absent] {
+            let negative = vec![format!("depends_on|{from}|{to}")];
+            let closed = vec![format!("depends_on|{from}")];
+            for question in [
+                format!("¿está {from} depends on {to}?"),
+                format!("{from} depends on {to}?"),
+                format!("Does {from} depends on {to}?"),
+            ] {
+                assert_eq!(
+                    verify_statement_in_scope(
+                        &question,
+                        &citations,
+                        &world,
+                        Coverage::Complete,
+                        &negative,
+                        &closed,
+                        &scope
+                    ),
+                    VerificationStatus::Unverifiable,
+                    "{question}"
+                );
+                let report = build_scoped_report(
+                    &scope,
+                    &[claim(&question, ClaimKind::Fact, &["evd-1"])],
+                    &world,
+                    Coverage::Complete,
+                );
+                assert_ne!(report.findings[0].kind, FindingKind::VerifiedFact);
+                assert_ne!(report.findings[0].status, VerificationStatus::Contradicted);
+            }
+        }
+        assert_eq!(
+            verify_statement(&format!("{from} depends on {known}"), &citations, &world),
+            VerificationStatus::Verified
+        );
+        assert_eq!(
+            verify_statement_in_scope(
+                &format!("{from} depends on {absent}"),
+                &citations,
+                &world,
+                Coverage::Complete,
+                &[],
+                &[format!("depends_on|{from}")],
+                &scope
+            ),
+            VerificationStatus::Contradicted
         );
     }
 
