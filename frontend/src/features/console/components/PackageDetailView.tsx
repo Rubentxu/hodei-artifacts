@@ -299,10 +299,11 @@ export const PackageDetailView = ({
   };
 
   const download = async () => {
+    if (asset.download?.kind !== 'direct') return;
     setDownloading(true);
     setDownloadFailure(null);
     try {
-      const blob = await downloadAsset(asset.repository, asset.asset_path);
+      const blob = await downloadAsset(asset.download);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -345,14 +346,22 @@ export const PackageDetailView = ({
               Updating…
             </span>
           )}
-          <Button
-            variant="outline"
-            onClick={download}
-            isLoading={downloading}
-            leftIcon={<Download />}
-          >
-            Download
-          </Button>
+          {asset.download?.kind === 'direct' ? (
+            <Button
+              variant="outline"
+              onClick={download}
+              isLoading={downloading}
+              leftIcon={<Download />}
+            >
+              Download
+            </Button>
+          ) : (
+            <span className="text-sm text-gray-600">
+              {asset.download?.kind === 'unavailable'
+                ? asset.download.reason
+                : 'Direct download is unavailable for this asset.'}
+            </span>
+          )}
           {asset.trust.state === 'trusted' ? (
             <Button
               variant="destructive"
