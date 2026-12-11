@@ -442,50 +442,45 @@ mod tests {
     use crate::config::GraphTlsConfig;
     use std::path::PathBuf;
 
-    // Reserve the path with create_new: concurrent processes and stale files
-    // cannot overwrite or delete each other's test material. Keep the public
-    // fixtures rather than unlinking an identity that may have been replaced.
-    fn private_ca(contents: &[u8]) -> PathBuf {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "hodei-graph-client-ca-{}-{}.crt",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    file.write_all(contents).expect("write private CA fixture");
-                    return path;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("reserve private CA fixture: {error}"),
-            }
-        }
+    // Versioned public fixtures are shared read-only across processes. Tests
+    // never create, overwrite, or remove CA files, on any supported platform.
+    fn declared_ca() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ca.pem")
+    }
+
+    fn invalid_ca() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
     }
 
     #[test]
-    fn concurrent_ca_fixtures_are_distinct_and_keep_their_own_bytes() {
+    fn concurrent_ca_fixture_reads_preserve_valid_and_invalid_material() {
+        let expected = include_bytes!("../tests/fixtures/ca.pem");
+        let invalid = include_bytes!("../Cargo.toml");
         let threads: Vec<_> = (0..16)
-            .map(|index| {
+            .map(|_| {
                 std::thread::spawn(move || {
-                    let bytes = format!("fixture-{index}");
-                    (private_ca(bytes.as_bytes()), bytes)
+                    assert_eq!(
+                        read_pem(&declared_ca()).expect("public CA fixture"),
+                        expected
+                    );
+                    assert_eq!(
+                        std::fs::read(invalid_ca()).expect("invalid fixture"),
+                        invalid
+                    );
+                    assert!(matches!(
+                        read_pem(&invalid_ca()),
+                        Err(GraphClientError::TlsMaterialInvalid {
+                            source: TlsMaterialInvalidReason::NotPemText { .. }
+                        })
+                    ));
                 })
             })
             .collect();
-        let fixtures: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-        let unique: std::collections::HashSet<_> = fixtures.iter().map(|(path, _)| path).collect();
-        assert_eq!(unique.len(), fixtures.len());
-        for (path, expected) in fixtures {
-            assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+        for thread in threads {
+            thread.join().expect("concurrent fixture read");
         }
+        assert_eq!(std::fs::read(declared_ca()).unwrap(), expected);
+        assert_eq!(std::fs::read(invalid_ca()).unwrap(), invalid);
     }
 
     fn plaintext_config(endpoint: &str, connect_timeout_ms: u64) -> GraphClientConfig {
@@ -564,29 +559,6 @@ mod tests {
         );
     }
 
-    /// A throwaway CA certificate: public material, without a private key and
-    /// without any authority outside this test. The client loads a real
-    /// certificate, not text that merely looks like PEM.
-    const A_CA_CERTIFICATE: &str = r#"-----BEGIN CERTIFICATE-----
-MIIDDDCCAfSgAwIBAgIUFTDIrjT2dnpswsQA5PrLaXwZiSYwDQYJKoZIhvcNAQEL
-BQAwJTEjMCEGA1UEAwwaaG9kZWktZ3JhcGgtY2xpZW50LXRlc3QtY2EwIBcNMjYx
-MjA5MDkxNTM1WhgPMjEyNjExMTUwOTE1MzVaMCUxIzAhBgNVBAMMGmhvZGVpLWdy
-YXBoLWNsaWVudC10ZXN0LWNhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
-AQEAqO+vQPihJmS2kynOS92UHEcKfcMXFObJgMO3Pczm7MGpX3RankI8OcxflIUP
-Qgs/zo/Cp0RznjFW/XsL0yxKliVsGb2eLrkNePSzHx+kx2iA0c+oxECDwj0H8VOW
-/O7OqrC5jxBKzgjNsNnlOXl0zwS5kqtg6JlnlL8MrdTMxKDnKhrZE0LpLvxD5KxD
-r/6WDV1oZEas6lhh95M85F3zZFe/terIwuLqCHG1MISuf00H6Q6mdvUX8IO2vuFO
-GQkhrUYVg2CGkMkxno9z88/Tl0I8Oovgy7fk90AMtPZVKubNjqzX4y0+g6qsYCzb
-s/L5vPEi7+uAJVP37DjAJ+h/OwIDAQABozIwMDAdBgNVHQ4EFgQUPKpPmSDsHXBm
-2opOQmAN70fn0eEwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEA
-KrH/ABDFjqAB8BddgtF9wadWWHCWTYdv4QJu7POgT8fnJU+dWuH9cDKA0bDPvadk
-94ZT65/utY+j6l+eW8Dg5geN8iMyCZ7Y2HqsFMDsYTuJvIVIGo83GKcYT0fw/CuT
-1hJPWT6i4P3yOUML9/R7y/Vh6/GgYICgEPhsbGHJg2ld8HtpUT7hKzs7puuZwp/9
-LMUGKbs9FSNucQJp5cdmqojh4/WnMaIr/f0IGcIbzYl7pmfbpqV6mspab98jo5Jz
-T4SzmMysNxW4Gj5KcwkJFZk4b/hKfNtNshqLJyl9ZbnpSN4btYbwoNktNjg9e9jn
-NTIRPIiTabDj5Fyn/FLRtw==
------END CERTIFICATE-----"#;
-
     #[tokio::test]
     async fn a_declared_ca_certificate_is_loaded_before_the_connection_is_attempted() {
         // The declared CA exists and is a real certificate: the client must
@@ -594,7 +566,7 @@ NTIRPIiTabDj5Fyn/FLRtw==
         // at the material. A failure at the material would mean the file was
         // never loaded, and a deployment would fail with a broken CA instead
         // of an unreachable alpha.
-        let ca = private_ca(A_CA_CERTIFICATE.as_bytes());
+        let ca = declared_ca();
         let mut config = plaintext_config("127.0.0.1:1", 500);
         config.tls.enabled = true;
         config.tls.ca_cert_path = Some(ca.clone());
@@ -614,11 +586,10 @@ NTIRPIiTabDj5Fyn/FLRtw==
     async fn tls_material_that_is_not_pem_text_is_a_typed_error() {
         let mut config = plaintext_config("127.0.0.1:1", 500);
         config.tls.enabled = true;
-        let ca = private_ca(b"\x00\x01\x02definitely not a pem document");
-        config.tls.ca_cert_path = Some(ca);
+        config.tls.ca_cert_path = Some(invalid_ca());
         let error = GraphClient::connect(config)
             .await
-            .expect_err("binary CA must fail");
+            .expect_err("non-PEM CA fixture must fail");
         assert!(
             matches!(
                 error,
