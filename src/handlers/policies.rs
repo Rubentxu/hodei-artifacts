@@ -467,7 +467,7 @@ mod tests {
             http::{Request, header},
         };
         use hodei_catalog::RepositoryFormat;
-        use hodei_policies::validate_policy::use_case::ValidatePolicyUseCase;
+        use hodei_policies::features::validate_policy::use_case::ValidatePolicyUseCase;
         use tower::ServiceExt;
 
         let fragment = cedar_policy::SchemaFragment::from_cedarschema_str(
