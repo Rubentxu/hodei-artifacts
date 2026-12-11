@@ -1,6 +1,7 @@
 import {
   createBrowserRouter,
   Navigate,
+  Link,
   type RouteObject,
 } from 'react-router-dom';
 
@@ -15,7 +16,6 @@ import { ProfilePage } from '@/pages/profile';
 import { TokensPage } from '@/pages/settings/tokens';
 import { AdminPage, UsersPage } from '@/pages/admin';
 import { PoliciesPage } from '@/pages/settings/policies';
-import { OpenAPIDemoPage } from '@/pages/OpenAPIDemoPage';
 import Artifacts from '@/pages/Artifacts/Artifacts';
 import ConsoleRepositoriesPage from '@/pages/console/ConsoleRepositoriesPage';
 import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
@@ -43,7 +43,19 @@ export const routeConfig: RouteObject[] = [
     children: [
       {
         path: '/', // Overview (primary landing)
-        element: <Dashboard />,
+        element: (
+          <>
+            <nav
+              aria-label="Access management"
+              className="container mx-auto px-4 pt-4"
+            >
+              <Link to="/settings/policies" className="text-blue-700 underline">
+                IAM access policies
+              </Link>
+            </nav>
+            <Dashboard />
+          </>
+        ),
       },
       {
         path: '/dashboard',
@@ -132,11 +144,9 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/settings/policies',
-        element: (
-          <AdministrativeRequired>
-            <PoliciesPage />
-          </AdministrativeRequired>
-        ),
+        // Each IAM operation is authorized separately by the service; a
+        // denied list request must not suppress a separately permitted create.
+        element: <PoliciesPage />,
       },
       {
         path: '/policies',
@@ -148,7 +158,15 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/openapi-demo',
-        element: <OpenAPIDemoPage />,
+        element: (
+          <main>
+            <h1>OpenAPI demo unavailable</h1>
+            <p>
+              This demonstration used simulated data and is not available in the
+              production console.
+            </p>
+          </main>
+        ),
       },
       {
         path: '/console/usage',
