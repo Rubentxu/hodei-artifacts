@@ -29,6 +29,87 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_selective_runner_histories_are_disjoint_under_concurrency(self):
+        spec = importlib.util.spec_from_file_location('affected_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = {'gate': 'scripts:fixture', 'kind': 'scripts', 'package': None,
+                'command': 'bash scripts/fixture.sh', 'reason': 'fixture',
+                'isolation': 'isolated', 'parallelizable': True,
+                'shared_resources': [], 'test_threads': None}
+        plan = {'gates': [gate], 'compile_plan': [],
+                'lanes': {'parallel_isolated': [gate['gate']], 'serial_exclusive': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(
+                root, plan, 'import sys\nsys.exit(0)\n',
+                {'scripts/fixture.sh': '#!/bin/sh\nsleep 1\nprintf "fixture-%s\\n" "$FIXTURE_MARK"\n'})
+            reports = [root / 'target/pipeline-runs' / name / 'target/reports' for name in ('first', 'second')]
+            processes = [fixture._start_affected_sh(root, bin_dir, trace_dir, extra_env={
+                'HODEI_TEST_COST_REPORTS_DIR': str(report), 'FIXTURE_MARK': mark,
+            }) for report, mark in zip(reports, ('first', 'second'))]
+            results = [p.communicate(timeout=40) for p in processes]
+            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+            for report, mark, other in zip(reports, ('first', 'second'), ('second', 'first')):
+                self.assertEqual(len(list((report / 'runs').glob('*.json'))), 1)
+                logs = '\n'.join(path.read_text() for path in (report / 'inputs').rglob('*.log'))
+                self.assertIn(f'fixture-{mark}', logs)
+                self.assertNotIn(f'fixture-{other}', logs)
+            self.assertFalse((root / 'target/reports').exists())
+            outside = root / 'outside/target/reports'
+            refused = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env={
+                'HODEI_TEST_COST_REPORTS_DIR': str(outside)})
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn('invalid HODEI_TEST_COST_REPORTS_DIR', refused.stderr)
+            self.assertFalse(outside.exists())
+            link = root / 'target/pipeline-runs/alias'
+            link.symlink_to(root / 'target/pipeline-runs/first', target_is_directory=True)
+            refused_link = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env={
+                'HODEI_TEST_COST_REPORTS_DIR': str(link / 'target/reports')})
+            self.assertEqual(refused_link.returncode, 2, refused_link.stdout + refused_link.stderr)
+            self.assertIn('invalid HODEI_TEST_COST_REPORTS_DIR', refused_link.stderr)
+
+    def test_selective_history_override_preserves_gpg_receipt_preflight(self):
+        spec = importlib.util.spec_from_file_location('affected_gpg_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = {'gate': 'scripts:installer', 'kind': 'installer', 'package': None,
+                'command': 'bash scripts/test-install.sh', 'reason': 'fixture',
+                'isolation': 'exclusive', 'parallelizable': False,
+                'shared_resources': [], 'test_threads': 1}
+        plan = {'gates': [gate], 'compile_plan': [],
+                'lanes': {'parallel_isolated': [], 'serial_exclusive': [gate['gate']]}}
+        installer = '#!/bin/sh\ncommand -v gpg >/dev/null 2>&1 || exit 77\nprintf "executed\\n" >> "$TRACE_DIR/installer-runs"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(
+                root, plan, 'import sys\nsys.exit(0)\n', {'scripts/test-install.sh': installer})
+            system_bin = root / 'system-bin'
+            system_bin.mkdir()
+            for executable in Path('/usr/bin').iterdir():
+                if executable.name not in {'gpg', 'gpg2'} and not executable.is_dir():
+                    (system_bin / executable.name).symlink_to(executable)
+            (root / '.git/info/exclude').write_text('system-bin/\n')
+            gpg = bin_dir / 'gpg'
+            gpg.write_text('#!/bin/sh\nexit 0\n')
+            gpg.chmod(0o755)
+            env = {'PATH': f'{bin_dir}:{system_bin}', 'HODEI_TEST_COST_REPORTS_DIR': str(root / 'target/pipeline-runs/first/target/reports')}
+            first = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            gpg.unlink()
+            env['HODEI_TEST_COST_REPORTS_DIR'] = str(root / 'target/pipeline-runs/second/target/reports')
+            second = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+            report = json.loads(fixture._only_report(root).read_text())
+            installer_result = next(item for item in report['gates'] if item['gate'] == 'scripts:installer')
+            self.assertEqual(installer_result['status'], 'NOT_RUN')
+            self.assertNotEqual(installer_result.get('accreditation'), 'receipt')
+            self.assertEqual((trace_dir / 'installer-runs').read_text().splitlines(), ['executed'])
+            for name in ('first', 'second'):
+                self.assertEqual(len(list((root / 'target/pipeline-runs' / name / 'target/reports/runs').glob('*.json'))), 1)
+
     def test_package_release_refuses_existing_or_concurrent_output(self):
         source = SCRIPT_PATH.parent / 'package-release.sh'
         with tempfile.TemporaryDirectory() as tmp:

@@ -148,6 +148,35 @@ if ! GIT_ROOT="$(git -C "${ROOT}" rev-parse --show-toplevel 2>/dev/null)"; then
 fi
 cd "${GIT_ROOT}"
 
+# A pipeline may isolate its history under its own run root. Refuse paths
+# outside this checkout, aliases through symlinks, and ambiguous run IDs
+# before creating or deleting any run state. The default remains unchanged.
+HISTORY_DIR="${GIT_ROOT}/target/reports"
+if [ -n "${HODEI_TEST_COST_REPORTS_DIR:-}" ]; then
+    if ! HISTORY_DIR="$(python3 -I - "${GIT_ROOT}" "${HODEI_TEST_COST_REPORTS_DIR}" <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
+
+repo = Path(sys.argv[1]).resolve()
+requested = Path(os.path.abspath(sys.argv[2]))
+resolved = requested.resolve()
+try:
+    parts = requested.relative_to(repo / 'target' / 'pipeline-runs').parts
+except ValueError:
+    parts = ()
+if (resolved != requested or len(parts) != 3 or parts[1:] != ('target', 'reports')
+        or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', parts[0])):
+    print('invalid HODEI_TEST_COST_REPORTS_DIR: expected target/pipeline-runs/<run-id>/target/reports without symlinks', file=sys.stderr)
+    sys.exit(2)
+print(requested)
+PY
+    )"; then
+        exit 2
+    fi
+fi
+
 # ───────────────────────── lo que ha cambiado ─────────────────────────
 
 # La rama base tiene que EXISTIR. Sin ella no hay diff, y sin diff no hay
@@ -1738,7 +1767,6 @@ echo "  ${REPORT_PATH}"
 # the staging is namespaced per run (HSP-397): two concurrent runs never
 # overwrite each other's staged inputs.
 if [ -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
-    HISTORY_DIR="${GIT_ROOT}/target/reports"
     INPUTS_DIR="${HISTORY_DIR}/inputs/${RUN_ID}"
     if mkdir -p "${INPUTS_DIR}/logs" \
         && cp "${REPORT_PATH}" "${INPUTS_DIR}/report.json" \
