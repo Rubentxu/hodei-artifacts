@@ -622,6 +622,97 @@ async fn an_accepted_advisory_opens_the_case_measures_the_facts_and_takes_back_t
     assert!(again.duplicate, "a redelivery is not a new event");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reactor_admission_preserves_inventory_and_scoped_coverage() {
+    use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+    use hodei_evidence::domain::evidence::{
+        EvidenceRecord, EvidenceType, EvidenceVerification, Normalization,
+    };
+    use hodei_evidence::ports::EvidenceStore;
+    use hodei_hub::BlobStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut stack = stack(connect_to(&endpoint).await, "sbom").await;
+    let promoted = promote(&stack, "releases", false, None).await;
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    let mut json: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
+    let root = json["metadata"]["component"]["bom-ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    json["compositions"] = serde_json::json!([{"aggregate":"incomplete","assemblies":[root]}]);
+    let document = json.to_string();
+    let raw_digest = ContentDigest::of_bytes(document.as_bytes());
+    let legacy = EvidenceRecord::builder(
+        EvidenceId::new(format!("legacy-{}", stack.account)),
+        stack.tenant.clone(),
+    )
+    .subjects(vec![promoted.subject.clone()])
+    .evidence_type(EvidenceType::Sbom)
+    .content(hodei_evidence::ContentRef::by_digest(raw_digest.clone()))
+    .verification(EvidenceVerification::verified("signature"))
+    .normalization(Normalization::new("cyclonedx", "1.0.0"))
+    .build();
+    records.put(legacy.clone()).await.unwrap();
+    stack.reactor = stack
+        .reactor
+        .with_inventory_writer(records.clone(), blobs.clone());
+    for _ in 0..2 {
+        stack
+            .reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &promoted.digest,
+                &osv(&stack.advisory_id),
+                Some(&document),
+            )
+            .await
+            .expect("admission succeeds");
+    }
+    assert_eq!(blobs.get(&raw_digest).await.unwrap(), document.as_bytes());
+    let found = records
+        .evidence_of_subject(&stack.account, &promoted.subject)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.len(),
+        2,
+        "retry adds no duplicate and preserves historical evidence"
+    );
+    assert_eq!(records.get(legacy.id()).await.unwrap(), Some(legacy));
+    let new = found
+        .iter()
+        .find(|r| r.normalization().version == "2.0.0")
+        .unwrap();
+    assert_eq!(new.verification(), &EvidenceVerification::unverified());
+    let capsule =
+        CapsuleAssembler::new().assemble(&promoted.subject, std::slice::from_ref(new), Utc::now());
+    assert_eq!(
+        capsule
+            .profile
+            .dimension(&DimensionName::InventoryCompleteness)
+            .unwrap()
+            .state,
+        DimensionState::Partial
+    );
+    assert!(
+        records
+            .evidence_of_subject("another-account", &promoted.subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// HSP-318 (M6-UAT-01): a new CVE does not rewrite the past. The prior ALLOW
 /// stays in the history and a NEW DENY decision is written next to it that
 /// names the decision it supersedes (its correlation is the prior id).
