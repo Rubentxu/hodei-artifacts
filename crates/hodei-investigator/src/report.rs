@@ -207,10 +207,10 @@ fn verify_scoped(
     let mut statuses = Vec::new();
     for (relation, from, to) in asserted {
         let within_scope = scope.is_some_and(|scope| {
-            let Ok(from) = Hrn::from_string(&from) else {
+            let Some(from) = Hrn::from_string(&from) else {
                 return false;
             };
-            let Ok(to) = Hrn::from_string(&to) else {
+            let Some(to) = Hrn::from_string(&to) else {
                 return false;
             };
             !scope.crosses_accounts()
