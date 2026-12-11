@@ -24,6 +24,7 @@ import ConsoleAccountUsagePage from '@/pages/console/ConsoleAccountUsagePage';
 import ConsolePolicyStudioPage from '@/pages/console/ConsolePolicyStudioPage';
 
 import { readRuntimeConfig } from '@/shared/lib/runtimeConfig';
+import { setApiRedirectHandler } from '@/shared/api/client';
 import { MainLayout } from '@/components/templates/MainLayout';
 import {
   AdministrativeRequired,
@@ -186,6 +187,19 @@ export const routeConfig: RouteObject[] = [
   },
 ];
 
-export const router = createBrowserRouter(routeConfig, {
-  basename: readRuntimeConfig().basePath,
+const basename = readRuntimeConfig().basePath;
+
+export const router = createBrowserRouter(routeConfig, { basename });
+
+// Session expiry uses the same router as guards and sign-in, never a root-level
+// document assignment. Return locations stay logical so sign-in adds the prefix once.
+setApiRedirectHandler(path => {
+  const location = router.state.location;
+  const pathname =
+    basename === '/'
+      ? location.pathname
+      : location.pathname.slice(basename.length) || '/';
+  const from =
+    pathname === path ? location.state?.from : { ...location, pathname };
+  void router.navigate(path, { replace: true, state: { from } });
 });

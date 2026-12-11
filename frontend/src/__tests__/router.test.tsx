@@ -304,6 +304,80 @@ describe('Route authentication guard', () => {
 });
 
 describe('Published browser router', () => {
+  it('keeps an expired session redirect and reauthentication return under the runtime prefix', async () => {
+    const errors = vi.spyOn(console, 'error');
+    let policyRequests = 0;
+    server.use(
+      http.get('/api/v1/iam/policies', () => {
+        policyRequests += 1;
+        return policyRequests === 1
+          ? HttpResponse.json({ message: 'Expired session' }, { status: 401 })
+          : HttpResponse.json({ policies: [] });
+      }),
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json({ account: 'acme' })
+      )
+    );
+    try {
+      act(() =>
+        useAuthStore.getState().login(authenticatedUser, 'expired-token')
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      );
+      await act(async () => {
+        await router.navigate('/settings/policies?view=mine#selected');
+      });
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      expect(policyRequests).toBe(1);
+      expect(useAuthStore.getState().isAuthenticated).toBe(false);
+      expect(window.location.pathname).toBe('/portal/tools/login');
+      expect(router.state.location.state?.from).toMatchObject({
+        pathname: '/settings/policies',
+        search: '?view=mine',
+        hash: '#selected',
+      });
+      const encode = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString('base64url');
+      const credential = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: 'alice', account: 'acme' })}.signature`;
+      await userEvent.type(screen.getByLabelText('Access token'), credential);
+      await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Access Policies',
+          level: 1,
+        })
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          window.location.pathname +
+            window.location.search +
+            window.location.hash
+        ).toBe('/portal/tools/settings/policies?view=mine#selected')
+      );
+      // jsdom reports real cross-document assignments instead of committing them.
+      // Observe that seam without replacing the client's production redirect port.
+      expect(
+        errors.mock.calls
+          .flat()
+          .map(String)
+          .filter(message => /Not implemented: navigation/.test(message))
+      ).toEqual([]);
+    } finally {
+      errors.mockRestore();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
   it('keeps the native skip link on the current document despite the runtime base', async () => {
     const base = document.createElement('base');
     base.href = '/portal/tools/';
