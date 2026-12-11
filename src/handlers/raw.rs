@@ -2871,6 +2871,7 @@ mod tests {
             timeout_secs: 5,
             max_concurrent: 1,
             placement_enabled: false,
+            usage_guard: None,
         };
         let base_state = harness.state.clone().with_gc(std::sync::Arc::new(gc));
         let state = base_state.clone().with_tiering(std::sync::Arc::new(
@@ -2906,6 +2907,83 @@ mod tests {
                 .unwrap()
                 .contains("not measured")
         );
+        let mut guarded = ladder.clone();
+        guarded.tiers.push(crate::tiering::TierConfig {
+            name: "cold".into(),
+            monthly_cost_micro_per_gib: 0,
+            min_age_secs: 0,
+            min_size_bytes: 0,
+            max_references: None,
+        });
+        guarded.usage_guard = Some(crate::tiering::UsageGuard {
+            recent_access_secs: 60,
+            frequency_window_secs: 3600,
+            min_observed_starts: 2,
+        });
+        let guard_minimum = crate::tiering::usage_guard_min_response_bytes();
+        let mut too_small = guarded.clone();
+        too_small.max_response_bytes = 1024;
+        let error = crate::tiering::TieringAdvisor::new(too_small).unwrap_err();
+        assert!(error.contains("usage_guard requires max_response_bytes"));
+        println!("usage_guard_min_response_bytes={guard_minimum}");
+        let mut budget_failures = Vec::new();
+        for (isolate, expected) in [(false, "deferred"), (true, "unknown")] {
+            for budget in [16384, guard_minimum] {
+                let mut selected = guarded.clone();
+                selected.max_response_bytes = budget;
+                let mut state = base_state.clone().with_tiering(std::sync::Arc::new(
+                    crate::tiering::TieringAdvisor::new(selected).unwrap(),
+                ));
+                if isolate {
+                    state.usage = std::sync::Arc::new(crate::tiering::UsageObservations::default());
+                    state
+                        .usage
+                        .update("acme", "secret-repo", &digest, |w| w.started = 999);
+                    state
+                        .usage
+                        .update("other-account", "raw-hosted", &digest, |w| w.started = 777);
+                }
+                let router = crate::router::build_router(state, &config);
+                let request = Request::builder()
+                    .uri("/api/v1/storage/tiering/advice?repository=raw-hosted")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), budget).await.unwrap();
+                println!(
+                    "guard_state={expected} budget={budget} status={status} bytes={}",
+                    bytes.len()
+                );
+                if status != StatusCode::OK {
+                    budget_failures.push((expected, budget, status));
+                    continue;
+                }
+                let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if budget == 16384 {
+                    let mut compact = result.clone();
+                    let entry = &mut compact["entries"][0];
+                    let windows = entry["observed_usage"]["window_count"].clone();
+                    let totals = entry["observed_usage"]["totals"].clone();
+                    entry.as_object_mut().unwrap().remove("read_facts");
+                    entry["observed_usage"] = serde_json::json!({"window_count": windows, "totals": totals, "coverage": "partial; process/repo; server only"});
+                    println!(
+                        "guard_state={expected} compact_required_bytes={}",
+                        serde_json::to_vec(&compact).unwrap().len()
+                    );
+                }
+                let item = &result["entries"][0];
+                assert_eq!(item["base_recommended_tier"], "cold");
+                assert_eq!(item["usage_guard"]["state"], expected);
+                if isolate {
+                    assert!(item["recommended_tier"].is_null());
+                } else {
+                    assert_eq!(item["recommended_tier"], "hot");
+                }
+            }
+        }
+        assert!(budget_failures.is_empty(), "{budget_failures:?}");
         harness
             .state
             .usage

@@ -4,8 +4,9 @@
 //! repository references, the answer recommends a tier from the ladder the
 //! deployment configured and cites every fact it used (size, age, references,
 //! cost). Process-local observations are cited separately with partial coverage;
-//! global access frequency and recency remain missing. Counts do not alter the
-//! configured eligibility rules. Nothing is placed, moved or written. The rules:
+//! global access frequency and recency remain missing. An optional, explicitly
+//! configured usage guard can defer cold advice or declare it unknown; absent
+//! that guard the legacy eligibility rules are unchanged. Nothing is placed. The rules:
 //!
 //! - Cedar decides **who** with the dedicated action `ExploreStorageTiering` on
 //!   the repository, **before** the ledger or the store are read; no other
@@ -40,7 +41,7 @@ use crate::handlers::correlation_id;
 use crate::handlers::freezes::{FreezeFailure, audit, gate};
 use crate::handlers::repair::ANY_FORMAT;
 use crate::resolution::{ResolutionError, the_context, the_repository_in};
-use crate::tiering::{Facts, MISSING_FACTS, advise_observed};
+use crate::tiering::{Facts, advice_entry, advice_envelope};
 
 /// The query of `GET /api/v1/storage/tiering/advice`.
 #[derive(Debug, Deserialize)]
@@ -61,39 +62,6 @@ fn parse_digest(text: &str) -> Option<ContentDigest> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then(|| ContentDigest::sha256(hex))
-}
-
-fn summarize_usage(windows: &[crate::tiering::UsageWindow]) -> Value {
-    if windows.is_empty() {
-        return json!({"window_count": 0, "coverage": "partial; no observations"});
-    }
-    let mut total = crate::tiering::UsageWindow::default();
-    for w in windows {
-        total.authorized = total.authorized.saturating_add(w.authorized);
-        total.heads = total.heads.saturating_add(w.heads);
-        total.started = total.started.saturating_add(w.started);
-        total.ranges = total.ranges.saturating_add(w.ranges);
-        total.cache_hits = total.cache_hits.saturating_add(w.cache_hits);
-        total.cache_misses = total.cache_misses.saturating_add(w.cache_misses);
-        total.cache_mixed = total.cache_mixed.saturating_add(w.cache_mixed);
-        total.cache_unknown = total.cache_unknown.saturating_add(w.cache_unknown);
-        total.completed = total.completed.saturating_add(w.completed);
-        total.failed = total.failed.saturating_add(w.failed);
-        total.cancelled = total.cancelled.saturating_add(w.cancelled);
-        total.bytes_emitted = total.bytes_emitted.saturating_add(w.bytes_emitted);
-        total.last_access = total.last_access.max(w.last_access);
-    }
-    total.window_start = windows.first().map_or(0, |w| w.window_start);
-    json!({
-        "window_count": windows.len(),
-        "window_seconds": crate::tiering::USAGE_WINDOW_SECS,
-        "retention_seconds": crate::tiering::USAGE_RETENTION_SECS,
-        "first_window": windows.first().map(|w| w.window_start),
-        "last_window": windows.last().map(|w| w.window_start),
-        "totals": total,
-        "coverage": "partial; one process/repository asset route; loss or restart possible",
-        "completion": "server body only",
-    })
 }
 
 fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
@@ -208,14 +176,16 @@ pub async fn advice(
                 .unwrap_or(0)
                 .max(71);
             let needs_cursor = scan.digests.len() > 1 || scan.next_after.is_some();
-            let envelope = json!({
-                "repository": repository, "read_only": true, "cost_unit": config.cost_unit,
-                "tiers": config.tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-                "entries": [], "truncated": false,
-                "truncated_by": if needs_cursor { Some("digests") } else { None },
-                "next_after": if needs_cursor { Some("f".repeat(cursor_len)) } else { None },
-                "rows_read": scan.rows_read, "missing_facts": MISSING_FACTS,
-            });
+            let reserved_cursor = needs_cursor.then(|| "f".repeat(cursor_len));
+            let mut envelope = advice_envelope(
+                &repository,
+                config,
+                Vec::new(),
+                scan.rows_read,
+                reserved_cursor.as_deref(),
+                needs_cursor.then_some("digests"),
+            );
+            envelope["truncated"] = json!(false);
             let budget = config.max_response_bytes.saturating_sub(
                 serde_json::to_vec(&envelope)
                     .map(|v| v.len())
@@ -240,7 +210,12 @@ pub async fn advice(
                                 state
                                     .usage
                                     .snapshot(&account, &repository, &digest.to_string());
-                            let Some(advice) = advise_observed(&config.tiers, facts, &windows)
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|time| time.as_secs());
+                            let Some(entry) =
+                                advice_entry(config, facts, &windows, now, &digest.to_string())
                             else {
                                 return Err((
                                     StatusCode::SERVICE_UNAVAILABLE,
@@ -248,12 +223,6 @@ pub async fn advice(
                                     "the configured ladder gave no advice",
                                 ));
                             };
-                            let mut entry = serde_json::to_value(&advice).unwrap_or_default();
-                            entry["observed_usage"] = summarize_usage(&windows);
-                            entry["cost_provenance"] =
-                                Value::String("estimate; not measured or billed".to_string());
-                            entry["digest"] = Value::String(digest.to_string());
-                            entry["status"] = Value::String("advised".to_string());
                             entry
                         }
                         // The ledger names bytes the store does not have: that is a
@@ -325,18 +294,14 @@ pub async fn advice(
                     AuditResult::Allowed,
                     &format!("entries={} rows={rows_read}", entries.len()),
                 );
-                let body = json!({
-                    "repository": repository,
-                    "read_only": true,
-                    "cost_unit": config.cost_unit,
-                    "tiers": config.tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-                    "entries": entries,
-                    "truncated": cut_by.is_some(),
-                    "truncated_by": cut_by,
-                    "next_after": next_after,
-                    "rows_read": rows_read,
-                    "missing_facts": MISSING_FACTS,
-                });
+                let body = advice_envelope(
+                    &repository,
+                    config,
+                    entries,
+                    rows_read,
+                    next_after.as_deref(),
+                    cut_by,
+                );
                 Ok((StatusCode::OK, Json(body)).into_response())
             }
         }
