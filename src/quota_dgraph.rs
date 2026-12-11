@@ -814,6 +814,19 @@ impl DgraphQuotaStore {
         account: &str,
         ticket_id: &str,
     ) -> Result<bool, QuotaGraphError> {
+        self.release_if_expired(tenant, account, ticket_id, None)
+            .await
+    }
+
+    /// An explicit abort has no expiry condition. Reconciliation retains its
+    /// original cutoff through every retry and revalidates it in the CAS.
+    async fn release_if_expired(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        expired_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, QuotaGraphError> {
         Self::validate_id("ticket", ticket_id)?;
         let scope = Self::scope_of(tenant, account)?;
         let ledger_key = Self::ledger_key(&scope);
@@ -828,6 +841,14 @@ impl DgraphQuotaStore {
             if ticket.state != "reserved" {
                 return Ok(false);
             }
+            if let Some(cutoff) = expired_at {
+                let until = ticket.lease_until.ok_or_else(|| {
+                    QuotaGraphError::Corrupt("a reserved ticket has no valid lease".into())
+                })?;
+                if until > cutoff {
+                    return Ok(false);
+                }
+            }
             if self
                 .advance_scope(
                     &ledger_key,
@@ -837,6 +858,7 @@ impl DgraphQuotaStore {
                     None,
                     ScopeAdvance::Release {
                         ticket_bytes: ticket.bytes,
+                        expired_at,
                     },
                 )
                 .await?
@@ -854,7 +876,10 @@ impl DgraphQuotaStore {
     /// The reconciler: releases every reserved ticket whose lease died,
     /// returning what the dead workers left. A ticket that settled before
     /// its lease died is not touched -- its bytes are already stored, and
-    /// releasing them would un-count real content.
+    /// releasing them would un-count real content. The cutoff is revalidated
+    /// in the conditional commit, so a concurrent renewal is not released.
+    /// Returns only keys actually released; authority failures and exhausted
+    /// revision conflicts are explicit errors.
     pub async fn release_expired(
         &self,
         now: DateTime<Utc>,
@@ -888,7 +913,10 @@ impl DgraphQuotaStore {
                     "the ticket '{key}' names an invalid tenant: {error}"
                 ))
             })?;
-            if self.release(&tenant, &account, &ticket_id).await? {
+            if self
+                .release_if_expired(&tenant, &account, &ticket_id, Some(now))
+                .await?
+            {
                 released.push(key);
             }
         }
@@ -937,10 +965,21 @@ impl DgraphQuotaStore {
             "  tick as var(func: eq(hodei.quota.ticket.key, {ticket}))",
             ticket = dql_string(ticket_graph_key),
         ));
-        query.push_str(match advance {
-            ScopeAdvance::Reserve { .. } => "\n",
-            _ => " @filter(eq(hodei.quota.ticket.state, \"reserved\"))\n",
-        });
+        match advance {
+            ScopeAdvance::Reserve { .. } => query.push('\n'),
+            ScopeAdvance::Release {
+                expired_at: Some(cutoff),
+                ..
+            } => {
+                // The listing is only a candidate set: a renewal between the
+                // read and commit must make the release condition false.
+                query.push_str(&format!(
+                    " @filter(eq(hodei.quota.ticket.state, \"reserved\") AND le(hodei.quota.ticket.lease_until, {}))\n",
+                    dql_string(&cutoff.to_rfc3339()),
+                ));
+            }
+            _ => query.push_str(" @filter(eq(hodei.quota.ticket.state, \"reserved\"))\n"),
+        }
         query.push_str(&format!(
             "  tok as var(func: eq(hodei.quota.token.key, {next_token}))\n",
             next_token = dql_string(&next_token),
@@ -1096,7 +1135,7 @@ impl DgraphQuotaStore {
                 ));
                 quads
             }
-            ScopeAdvance::Release { ticket_bytes } => {
+            ScopeAdvance::Release { ticket_bytes, .. } => {
                 let in_flight = basis.in_flight.saturating_sub(*ticket_bytes);
                 let active = basis.active.saturating_sub(1);
                 format!(
@@ -1207,7 +1246,10 @@ enum ScopeAdvance<'a> {
         stored_after: u64,
     },
     /// An abort: the ticket's reservation comes back.
-    Release { ticket_bytes: u64 },
+    Release {
+        ticket_bytes: u64,
+        expired_at: Option<DateTime<Utc>>,
+    },
 }
 
 /// The N-Quads that write one ticket row.
@@ -1570,7 +1612,10 @@ mod transition_tests {
                     &before_pin,
                     &ticket_key,
                     None,
-                    ScopeAdvance::Release { ticket_bytes: 10 }
+                    ScopeAdvance::Release {
+                        ticket_bytes: 10,
+                        expired_at: None
+                    }
                 )
                 .await
                 .unwrap()

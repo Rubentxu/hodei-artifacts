@@ -916,10 +916,12 @@ impl ResponseBarrier {
                     assert!(length <= 16_777_215);
                     let mut payload = vec![0; length];
                     server_read.read_exact(&mut payload).await.unwrap();
+                    let count = remaining.load(Ordering::SeqCst);
                     if header[3] == 0
                         && payload.windows(needle.len()).any(|part| part == needle)
+                        && count > 0
                         && remaining
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .compare_exchange(count, count - 1, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                     {
                         reached.notify_one();
@@ -950,6 +952,11 @@ impl ResponseBarrier {
             .expect("the selected authority response must reach the barrier");
     }
 
+    async fn close(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+
     async fn store(&self) -> Arc<DgraphQuotaStore> {
         let mut config = config_from_env().expect("Dgraph endpoint is required");
         config.endpoint = self.endpoint.clone();
@@ -961,15 +968,20 @@ impl ResponseBarrier {
 
 #[tokio::test]
 async fn renewed_ticket_survives_an_expired_listing() {
+    assert_renewal_survives(b"hodei.quota.ticket.key").await;
+}
+
+#[tokio::test]
+async fn renewed_ticket_survives_an_expired_read_before_cas() {
+    assert_renewal_survives(b"\"led\"").await;
+}
+
+async fn assert_renewal_survives(needle: &'static [u8]) {
     let _guard = SERIAL.lock().await;
-    let Some((_client, direct)) = open_store().await else {
+    let Some((client, direct)) = open_store().await else {
         return;
     };
-    let relay = ResponseBarrier::start(
-        config_from_env().unwrap().endpoint,
-        b"hodei.quota.ticket.key",
-    )
-    .await;
+    let relay = ResponseBarrier::start(config_from_env().unwrap().endpoint, needle).await;
     let reconciler = relay.store().await;
     let tenant = run_tenant("renewed-listing");
     let limits = the_limits();
@@ -987,8 +999,10 @@ async fn renewed_ticket_survives_an_expired_listing() {
         )
         .await
         .unwrap();
+    let cutoff = now + ChronoDuration::seconds(2);
+    let own_key = format!("{}/tickets/ticket", ledger_key_of(&tenant, "account"));
     relay.armed.store(1, Ordering::SeqCst);
-    let sweep = reconciler.release_expired(now + ChronoDuration::seconds(2));
+    let sweep = reconciler.release_expired(cutoff);
     let interleave = async {
         relay.wait().await;
         direct
@@ -1007,14 +1021,107 @@ async fn renewed_ticket_survives_an_expired_listing() {
             direct.observe(&tenant, "account").await.unwrap().in_flight,
             20
         );
+        let query = format!(
+            "{{ q(func: eq(hodei.quota.ticket.key, {})) {{ hodei.quota.ticket.lease_until }} }}",
+            dql_string(&own_key)
+        );
+        let response = client.execute_dql(&query).await.unwrap();
+        let renewed_until = chrono::DateTime::parse_from_rfc3339(
+            response.json["q"][0]["hodei.quota.ticket.lease_until"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(renewed_until > cutoff);
+        eprintln!(
+            "barrier reached; renewal confirmed: cutoff={cutoff}, lease={renewed_until}, in_flight=20"
+        );
         relay.resume.add_permits(1);
     };
     let (result, ()) = tokio::join!(sweep, interleave);
-    let own_key = format!("{}/tickets/ticket", ledger_key_of(&tenant, "account"));
+    let after = direct.observe(&tenant, "account").await.unwrap();
+    let state = the_ticket_state(&client, &own_key).await;
+    eprintln!("reconciliation={result:?}, after={after:?}, ticket_state={state}");
+    relay.close().await;
     assert!(
         !result.unwrap().contains(&own_key),
         "a renewed ticket must not be reconciled"
     );
-    let after = direct.observe(&tenant, "account").await.unwrap();
     assert_eq!((after.in_flight, after.active), (20, 1));
+    assert_eq!(state, "reserved");
+}
+
+#[tokio::test]
+async fn pin_and_release_exhaustion_is_explicit_after_eight_fresh_conflicts() {
+    let _guard = SERIAL.lock().await;
+    let Some((_client, direct)) = open_store().await else {
+        return;
+    };
+    let limits = the_limits();
+    let now = Utc::now();
+    let until = now + ChronoDuration::minutes(2);
+    for releasing in [false, true] {
+        let relay = ResponseBarrier::start(config_from_env().unwrap().endpoint, b"\"led\"").await;
+        let contender = relay.store().await;
+        let tenant = run_tenant("exhaustion");
+        direct
+            .reserve(
+                &tenant,
+                "account",
+                "ticket",
+                &QuotaObserved::fresh(),
+                Some(10),
+                &limits,
+                "owner",
+                until,
+            )
+            .await
+            .unwrap();
+        relay.armed.store(8, Ordering::SeqCst);
+        let operation = async {
+            if releasing {
+                contender.release(&tenant, "account", "ticket").await
+            } else {
+                contender
+                    .pin(&tenant, "account", "ticket", 100, &limits, until, now)
+                    .await
+                    .map(|()| true)
+                    .map_err(|failure| match failure {
+                        QuotaFailure::Graph(error) => error,
+                        QuotaFailure::Refusal(error) => panic!("unexpected refusal: {error}"),
+                    })
+            }
+        };
+        let invalidate_each_basis = async {
+            for round in 1..=8 {
+                relay.wait().await;
+                direct
+                    .pin(
+                        &tenant,
+                        "account",
+                        "ticket",
+                        10 + round,
+                        &limits,
+                        until,
+                        now,
+                    )
+                    .await
+                    .unwrap();
+                relay.resume.add_permits(1);
+            }
+        };
+        let (result, ()) = tokio::join!(operation, invalidate_each_basis);
+        let after = direct.observe(&tenant, "account").await.unwrap();
+        eprintln!("release={releasing}, result={result:?}, after={after:?}");
+        assert_eq!(relay.armed.load(Ordering::SeqCst), 0);
+        relay.close().await;
+        assert!(matches!(
+            result,
+            Err(QuotaGraphError::RetryExhausted { attempts: 8, .. })
+        ));
+        assert_eq!(
+            (after.stored, after.in_flight, after.active, after.revision),
+            (0, 18, 1, 9)
+        );
+    }
 }
