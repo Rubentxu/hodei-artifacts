@@ -20,8 +20,9 @@
 #
 # # The tools it needs
 #
-# helm, curl, tar and podman (for the Dgraph of the smoke). A tool that is
-# missing is NOT_RUN with the reason, never a PASS.
+# helm, curl, tar, Bubblewrap with tmp-overlay/bind-fd/json-status support,
+# and podman (for Dgraph). Missing or unsupported isolation is NOT_RUN;
+# it is never replaced with an unisolated build.
 #
 # Usage: scripts/test-console-distribution.sh [work-directory]
 
@@ -31,6 +32,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_BASE="${1:-${TMPDIR:-/tmp}}"
 mkdir -p "$WORK_BASE"
 WORK="$(mktemp -d "$WORK_BASE/hodei-console-smoke-XXXXXXXX")"
+WORK="$(cd "$WORK" && pwd -P)"
 printf 'console smoke evidence: %s\n' "$WORK"
 CHART="$ROOT/charts/hodei-artifacts"
 # A workspace may provide lab-doctor; standalone checkouts can point to an
@@ -112,6 +114,17 @@ console_cleanup() {
   return "$result"
 }
 
+# This gate requires an ephemeral overlay, not a shared frontend checkout.
+# Test setup itself before invoking npm or touching the host build tree.
+console_sandbox_preflight() {
+  command -v bwrap >/dev/null 2>&1 || return 1
+  [ -d "$ROOT/frontend" ] || return 1
+  bwrap --ro-bind / / --overlay-src "$ROOT/frontend" --tmp-overlay "$ROOT/frontend" \
+    --bind-fd "$work_fd" "$WORK" --unshare-pid --die-with-parent --dev /dev --proc /proc \
+    --json-status-fd 8 -- /bin/true 8>"$WORK/bwrap-preflight-status.jsonl" \
+    >"$WORK/bwrap-preflight.log" 2>&1
+}
+
 console_identity_valid() {
   [[ "$1" =~ ^[0-9a-f]{64}$ ]]
 }
@@ -147,17 +160,48 @@ fi
 # --- 2. The release carries the console -------------------------------------
 
 echo "==> the release carries the console"
+package_completed=0
 if ! command -v tar >/dev/null 2>&1; then
   not_run "the release: tar is not installed"
 else
-  HODEI_PACKAGE_PROFILE="${HODEI_PACKAGE_PROFILE:-debug}" \
-    "$ROOT/scripts/package-release.sh" "$WORK/dist" >"$WORK/package.log" 2>&1 || {
-    ko "the packaging of the release fails (see $WORK/package.log)"
-    tail -20 "$WORK/package.log" >&2
-  }
-  archive="$(find "$WORK/dist" -maxdepth 1 -name '*.tar.gz' | head -n 1)"
-  if [ -z "$archive" ]; then
-    ko "the release produced no archive"
+  exec {work_fd}<"$WORK"
+  if ! console_sandbox_preflight; then
+    not_run "the release: bwrap tmp-overlay or bind-fd is unavailable (see $WORK/bwrap-preflight.log)"
+  else
+    # The writable bind is the already-open work directory, not a path whose
+    # ownership could change while the sandbox is being created.
+    if ! bwrap --ro-bind / / --overlay-src "$ROOT/frontend" --tmp-overlay "$ROOT/frontend" \
+      --bind-fd "$work_fd" "$WORK" --unshare-pid --die-with-parent --dev /dev --proc /proc \
+      --setenv HODEI_PACKAGE_PROFILE "${HODEI_PACKAGE_PROFILE:-debug}" \
+      --setenv CARGO_TARGET_DIR "$WORK/cargo-target" --setenv CARGO_HOME "$WORK/cargo-home" \
+      --setenv RUSTUP_HOME "${RUSTUP_HOME:-$HOME/.rustup}" \
+      --setenv HOME "$ROOT/frontend/.hodei-home" --setenv TMPDIR "$ROOT/frontend/.hodei-tmp" \
+      --setenv npm_config_cache "$ROOT/frontend/.hodei-npm-cache" \
+      --json-status-fd 8 -- /bin/bash -c '
+        set -euo pipefail
+        mkdir -p "$HOME" "$TMPDIR"
+        cd "$1"
+        npm ci --no-audit --no-fund
+        exec "$2" "$3"
+      ' console-sandbox "$ROOT/frontend" "$ROOT/scripts/package-release.sh" "$WORK/dist" \
+      8>"$WORK/bwrap-package-status.jsonl" >"$WORK/package.log" 2>&1; then
+      if grep -qE '"(exit-code|child-pid)"' "$WORK/bwrap-package-status.jsonl"; then
+        ko "the packaging of the release fails (see $WORK/package.log)"
+      else
+        not_run "the release: bwrap setup failed (see $WORK/package.log)"
+      fi
+    else
+      package_completed=1
+    fi
+    if [ -d "$WORK/dist" ]; then
+      archive="$(find "$WORK/dist" -maxdepth 1 -name '*.tar.gz' | head -n 1)"
+    fi
+  fi
+  exec {work_fd}<&-
+  if [ -z "${archive:-}" ]; then
+    if [ "$package_completed" = 1 ]; then
+      ko "the release produced no archive"
+    fi
   else
     mkdir -p "$WORK/extracted"
     tar -xzf "$archive" -C "$WORK/extracted"

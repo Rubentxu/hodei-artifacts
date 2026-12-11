@@ -1338,45 +1338,10 @@ pipeline {
 
         stage("frontend (components)") {
             timestamps {
-                dir("frontend") {
-                    sh(
-                        measureCmd(
-                            "frontend:npm-ci",
-                            "setup",
-                            "npm ci --ignore-scripts",
-                            reportsDir = "../$pipelineReportsDir",
-                            scriptPath = "../scripts/test-cost-history.py",
-                        )
-                    )
-                    sh(
-                        measureCmd(
-                            "frontend:unit",
-                            "execution",
-                            "npm test",
-                            reportsDir = "../$pipelineReportsDir",
-                            scriptPath = "../scripts/test-cost-history.py",
-                        )
-                    )
-                    sh(
-                        measureCmd(
-                            "frontend:type-check",
-                            "compile",
-                            "npm run type-check",
-                            reportsDir = "../$pipelineReportsDir",
-                            scriptPath = "../scripts/test-cost-history.py",
-                        )
-                    )
-                    sh("npx playwright install chromium")
-                    sh(
-                        measureCmd(
-                            "frontend:playwright",
-                            "execution",
-                            "npx playwright test",
-                            reportsDir = "../$pipelineReportsDir",
-                            scriptPath = "../scripts/test-cost-history.py",
-                        )
-                    )
-                }
+                // The gate requires Bubblewrap's tmp-overlay and bind-fd support.
+                // Its failure is recorded as NOT_RUN, never as a successful gate.
+                // npm and browser caches live only for the sandbox lifetime.
+                sh("python3 scripts/test-cost-history.py frontend-sandbox --out-dir $pipelineReportsDir")
             }
         }
         }

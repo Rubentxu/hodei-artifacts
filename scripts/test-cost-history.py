@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1779,6 +1780,92 @@ def cmd_measure(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _frontend_not_run(root: Path, reason: str) -> int:
+    """Record an unexecuted mandatory gate rather than a false pass."""
+    print(f"NOT_RUN: frontend overlay: {reason}", file=sys.stderr)
+    _, record = measure_command(
+        [sys.executable, "-c", "raise SystemExit(77)"],
+        stage="frontend:overlay", phase="setup", stream_output=False,
+    )
+    record["failure_summary"] = reason
+    _append_recorded_phase(root / PHASES_LOG_NAME, record)
+    return 77
+
+
+def cmd_frontend_sandbox(args: argparse.Namespace) -> int:
+    """Run the frontend gate in an ephemeral overlay, or record NOT_RUN.
+
+    Bubblewrap is a gate capability, not a requirement of the standalone
+    build. The report directory is pinned by descriptor; no host frontend
+    state is removed, and the kernel releases the overlay with the sandbox.
+    """
+    try:
+        reports = reports_root(args.out_dir)
+    except ConfinementError as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    reports.mkdir(parents=True, exist_ok=True)
+    frontend = Path.cwd().resolve() / "frontend"
+    bwrap = shutil.which("bwrap")
+    if not bwrap or not frontend.is_dir():
+        return _frontend_not_run(reports, "bwrap or the frontend directory is unavailable")
+    try:
+        report_fd = os.open(reports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        return _frontend_not_run(reports, f"cannot pin the report directory: {error}")
+    try:
+        common = [
+            bwrap, "--ro-bind", "/", "/", "--overlay-src", str(frontend),
+            "--tmp-overlay", str(frontend), "--bind-fd", str(report_fd), str(reports),
+            "--unshare-pid", "--die-with-parent", "--dev", "/dev", "--proc", "/proc",
+        ]
+        probe = subprocess.run(common + ["--", "/bin/true"], pass_fds=(report_fd,),
+                               capture_output=True, text=True, check=False)
+        if probe.returncode != 0:
+            return _frontend_not_run(reports, f"bwrap tmp-overlay/bind-fd setup failed: {probe.stderr.strip()}")
+        inner = r'''set -euo pipefail
+mkdir -p "$HOME" "$TMPDIR" "$PLAYWRIGHT_BROWSERS_PATH"
+cd "$4"
+"$1" "$2" measure --out-dir "$3" --stage frontend:npm-ci --phase setup -- npm ci --ignore-scripts
+"$1" "$2" measure --out-dir "$3" --stage frontend:unit --phase execution -- npm test
+"$1" "$2" measure --out-dir "$3" --stage frontend:type-check --phase compile -- npm run type-check
+npx playwright install chromium
+"$1" "$2" measure --out-dir "$3" --stage frontend:playwright --phase execution -- npx playwright test
+'''
+        try:
+            status_fd = os.open("frontend-bwrap-status.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                0o600, dir_fd=report_fd)
+        except OSError as error:
+            return _frontend_not_run(reports, f"cannot reserve bwrap status: {error}")
+        try:
+            sandbox = common + [
+                "--setenv", "HOME", str(frontend / ".hodei-home"),
+                "--setenv", "TMPDIR", str(frontend / ".hodei-tmp"),
+                "--setenv", "npm_config_cache", str(frontend / ".hodei-npm-cache"),
+                "--setenv", "PLAYWRIGHT_BROWSERS_PATH", str(frontend / ".hodei-browsers"),
+                "--json-status-fd", str(status_fd), "--", "/bin/bash", "-c", inner,
+                "frontend-sandbox", sys.executable, str(Path(__file__).resolve()), str(reports), str(frontend),
+            ]
+            result = subprocess.run(sandbox, pass_fds=(report_fd, status_fd), check=False)
+        finally:
+            os.close(status_fd)
+        if result.returncode != 0:
+            try:
+                read_fd = os.open("frontend-bwrap-status.jsonl", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=report_fd)
+                with os.fdopen(read_fd, encoding="utf-8") as handle:
+                    statuses = [json.loads(line) for line in handle]
+            except (OSError, ValueError):
+                statuses = []
+            if not any("exit-code" in status for status in statuses if isinstance(status, dict)):
+                if any("child-pid" in status for status in statuses if isinstance(status, dict)):
+                    print("FAILED: frontend sandbox child started but has no terminal outcome", file=sys.stderr)
+                    return 1
+                return _frontend_not_run(reports, "bwrap failed before starting the child")
+        return result.returncode
+    finally:
+        os.close(report_fd)
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     """Print phase-level p50/p95 and CPU/RSS metrics across recorded runs as JSON."""
     try:
@@ -1954,6 +2041,10 @@ def main() -> int:
     meas.add_argument("--shell", default="", help="shell command string executed via bash -c")
     meas.add_argument("cmd", nargs=argparse.REMAINDER)
     meas.set_defaults(handler=cmd_measure)
+
+    frontend = subparsers.add_parser("frontend-sandbox", help="run frontend gates in an ephemeral overlay")
+    frontend.add_argument("--out-dir", required=True)
+    frontend.set_defaults(handler=cmd_frontend_sandbox)
 
     enf = subparsers.add_parser("enforce-verdict", help="exit non-zero when a recorded delivery verdict refuses accreditation")
     enf.add_argument("--out-dir", default="target/reports")
