@@ -1100,6 +1100,20 @@ impl DgraphTrustStore {
     }
 }
 
+fn require_complete_publication_page(rows: &[Value], limit: usize) -> Result<(), CatalogError> {
+    if rows.len() > limit {
+        return Err(CatalogError::unavailable(
+            "the publication operation page is truncated",
+        ));
+    }
+    if !publication_is_stable(rows)? {
+        return Err(CatalogError::unavailable(
+            "the snapshot publication is incomplete",
+        ));
+    }
+    Ok(())
+}
+
 fn publication_is_stable(rows: &[Value]) -> Result<bool, CatalogError> {
     let mut pending = std::collections::BTreeSet::new();
     let mut published = std::collections::BTreeSet::new();
@@ -1152,11 +1166,7 @@ impl TrustLedger for DgraphTrustStore {
             .get("q")
             .and_then(Value::as_array)
             .ok_or_else(|| CatalogError::unavailable("the publication state did not answer"))?;
-        if rows.len() > MAX_SCOPE_OPERATIONS || !publication_is_stable(rows)? {
-            return Err(CatalogError::unavailable(
-                "the snapshot publication is incomplete or exceeds the read bound",
-            ));
-        }
+        require_complete_publication_page(rows, MAX_SCOPE_OPERATIONS)?;
         if self.aggregate_revision(account, repository, digest).await? != revision {
             return Err(CatalogError::unavailable(
                 "the snapshot publication changed during the fence read",
@@ -2707,6 +2717,14 @@ mod publication_tests {
         assert!(publication_is_stable(&[marker("pending", "malformed")]).is_err());
     }
 
+    #[test]
+    fn a_truncated_scope_page_is_never_a_stable_snapshot() {
+        let rows = vec![serde_json::json!({"hodei.operation.result":"dec-old"}); 2];
+        assert!(require_complete_publication_page(&rows, 1).is_err());
+        assert!(require_complete_publication_page(&rows, 2).is_ok());
+        assert!(require_complete_publication_page(&[serde_json::json!({})], 1).is_err());
+    }
+
     async fn current_client() -> Arc<GraphClient> {
         use hodei_graph_client::{
             GraphClientConfig,
@@ -2760,7 +2778,7 @@ mod publication_tests {
             .get("schema")
             .and_then(Value::as_array)
             .expect("schema answer");
-        for spec in specs {
+        for spec in &specs {
             let (name, definition) = spec.split_once(':').unwrap();
             let row = rows
                 .iter()
