@@ -31,6 +31,97 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_selective_frontend_does_not_run_on_host_if_overlay_is_unavailable(self):
+        spec = importlib.util.spec_from_file_location('frontend_fail_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = {'gate': 'frontend', 'kind': 'frontend', 'package': None, 'command': 'cd frontend && npm test',
+                'reason': 'fixture', 'isolation': 'isolated', 'parallelizable': True,
+                'shared_resources': [], 'test_threads': None}
+        plan = {'gates': [gate], 'compile_plan': [],
+                'lanes': {'parallel_isolated': [gate['gate']], 'serial_exclusive': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(root, plan, 'import sys\nsys.exit(0)\n',
+                {'frontend/package.json': '{}', 'frontend/node_modules/sentinel': 'keep'})
+            for name, body in {'bwrap': '#!/bin/sh\nexit 1\n',
+                               'npm': '#!/bin/sh\ntouch "$TRACE_DIR/npm-called"\n'}.items():
+                path = bin_dir / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = {'HODEI_TEST_COST_REPORTS_DIR': str(root / 'target/pipeline-runs/isolated/target/reports')}
+            result = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            report = json.loads(fixture._only_report(root).read_text())
+            frontend = next(g for g in report['gates'] if g['gate'] == 'frontend')
+            self.assertEqual(frontend['status'], 'NOT_RUN')
+            self.assertNotEqual(frontend.get('accreditation'), 'receipt')
+            self.assertFalse((trace_dir / 'npm-called').exists())
+            self.assertEqual((root / 'frontend/node_modules/sentinel').read_text(), 'keep')
+
+    def test_selective_and_full_frontend_gates_run_concurrently_in_separate_overlays(self):
+        spec = importlib.util.spec_from_file_location('frontend_affected_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gates = [
+            {'gate': 'frontend', 'kind': 'frontend', 'package': None, 'command': 'cd frontend && npm test',
+             'reason': 'fixture', 'isolation': 'isolated', 'parallelizable': True, 'shared_resources': [], 'test_threads': None},
+            {'gate': 'frontend:type-check', 'kind': 'frontend', 'package': None, 'command': 'cd frontend && npm run type-check',
+             'reason': 'fixture', 'isolation': 'isolated', 'parallelizable': True, 'shared_resources': [], 'test_threads': None},
+        ]
+        plan = {'gates': gates, 'compile_plan': [],
+                'lanes': {'parallel_isolated': [gate['gate'] for gate in gates], 'serial_exclusive': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(
+                root, plan, 'import sys\nsys.exit(0)\n',
+                {'frontend/package.json': '{}', 'frontend/node_modules/sentinel': 'keep'})
+            npm = bin_dir / 'npm'
+            npm.write_text('''#!/bin/sh
+set -e
+if [ "$1" = ci ]; then
+  rm -rf node_modules
+  mkdir node_modules
+  printf full > node_modules/full
+else
+  test -f node_modules/full || test -f node_modules/sentinel
+  printf private > node_modules/selected
+fi
+sleep 0.3
+printf 'frontend fixture passed\\n'
+''')
+            npm.chmod(0o755)
+            npx = bin_dir / 'npx'
+            npx.write_text('''#!/bin/sh
+set -e
+if [ "$2" = install ]; then printf browser > "$PLAYWRIGHT_BROWSERS_PATH/installed"; else test -f "$PLAYWRIGHT_BROWSERS_PATH/installed"; fi
+printf 'playwright fixture passed\\n'
+''')
+            npx.chmod(0o755)
+            selective = root / 'target/pipeline-runs/selective/target/reports'
+            full = root / 'target/pipeline-runs/full/target/reports'
+            env = fixture._affected_sh_env(root, bin_dir, trace_dir, {'HODEI_TEST_COST_REPORTS_DIR': str(selective)})
+            selective_proc = subprocess.Popen(fixture._affected_sh_cmd(root), cwd=root, env=env,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            full_proc = subprocess.Popen([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(full)],
+                                        cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            results = [selective_proc.communicate(timeout=45), full_proc.communicate(timeout=45)]
+            if full_proc.returncode == 77 and 'bwrap' in results[1][1]:
+                self.skipTest('real bubblewrap overlay is unavailable')
+            self.assertEqual(full_proc.returncode, 0, results)
+            self.assertEqual(selective_proc.returncode, 0, results)
+            report = json.loads(fixture._only_report(root).read_text())
+            self.assertTrue(all(gate['status'] == 'PASS' for gate in report['gates']), report)
+            self.assertEqual(len(list(selective.glob('frontend-bwrap-*.jsonl'))), 2)
+            phases = [json.loads(line) for line in (full / '.pipeline-phases.jsonl').read_text().splitlines()]
+            self.assertEqual(len(phases), 4)
+            self.assertEqual((root / 'frontend/node_modules/sentinel').read_text(), 'keep')
+            self.assertFalse((root / 'frontend/node_modules/full').exists())
+            self.assertFalse((root / 'frontend/node_modules/selected').exists())
+            self.assertFalse((root / 'frontend/.hodei-home').exists())
+
     def test_frontend_overlay_distinguishes_setup_from_uncertain_child(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -44,17 +135,17 @@ args = sys.argv[1:]
 if '--json-status-fd' not in args: sys.exit(0)
 fd = int(args[args.index('--json-status-fd') + 1])
 if os.environ.get('CHILD_STARTED') == '1': os.write(fd, b'{{"child-pid":123}}\\n')
-sys.exit(1)
+sys.exit(0 if os.environ.get('CHILD_STARTED') == 'fake-success' else 1)
 ''')
             fake.chmod(0o755)
-            for name, started, expected in (('setup', '0', 77), ('uncertain', '1', 1)):
+            for name, started, expected in (('setup', '0', 77), ('uncertain', '1', 1), ('fake-success', 'fake-success', 77)):
                 reports = root / 'target/pipeline-runs' / name / 'target/reports'
                 env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', CHILD_STARTED=started)
                 result = subprocess.run([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(reports)],
                                         cwd=root, env=env, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 if started == '1':
-                    self.assertIn('child started but has no terminal outcome', result.stderr)
+                    self.assertIn('child started but has no consistent terminal outcome', result.stderr)
                     self.assertNotIn('NOT_RUN:', result.stderr)
                 else:
                     self.assertIn('NOT_RUN:', result.stderr)
@@ -1434,8 +1525,11 @@ class RealScriptTests(unittest.TestCase):
 
     def test_the_script_has_no_silent_swallow_of_the_registration(self):
         text = (Path(__file__).resolve().parent / "test-affected.sh").read_text(encoding="utf-8")
-        tail = text[text.index("test-cost-history.py"):]
-        self.assertNotIn("|| true", tail)
+        start = text.index('# Register the run in the local cost history.')
+        end = text.index('# Presupuesto agotado', start)
+        registration = text[start:end]
+        self.assertNotIn('|| true', registration)
+        self.assertIn('aviso: no se pudo registrar el historico', registration)
 
 
 class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):

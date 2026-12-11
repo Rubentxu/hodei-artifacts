@@ -1325,7 +1325,30 @@ run_gate() {
             fmt|openapi) phase="setup" ;;
             clippy) phase="compile" ;;
         esac
-        run_step "${command}" "${log}"
+        local execution_command="${command}"
+        if [ "${kind}" = "frontend" ] && [ -n "${HODEI_TEST_COST_REPORTS_DIR:-}" ]; then
+            # The pipeline's selective mode must not execute a frontend gate
+            # against mutable host state. Receipt identity still uses the
+            # planner's original command; only execution is sandboxed.
+            local frontend_gate
+            case "${gate}" in
+                frontend) frontend_gate="unit" ;;
+                frontend:type-check) frontend_gate="type-check" ;;
+                *)
+                    write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "unknown isolated frontend gate"
+                    append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                    return 0
+                    ;;
+            esac
+            if [ ! -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "frontend sandbox unavailable"
+                append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                return 0
+            fi
+            printf -v execution_command 'python3 %q frontend-sandbox --out-dir %q --gate %q' \
+                "${SCRIPT_DIR}/test-cost-history.py" "${HISTORY_DIR}" "${frontend_gate}"
+        fi
+        run_step "${execution_command}" "${log}"
         exit_code="${STEP_EXIT}"
         duration="${STEP_MS}"
         if [ "${exit_code}" -eq 0 ]; then

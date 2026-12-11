@@ -119,10 +119,14 @@ console_cleanup() {
 console_sandbox_preflight() {
   command -v bwrap >/dev/null 2>&1 || return 1
   [ -d "$ROOT/frontend" ] || return 1
-  bwrap --ro-bind / / --overlay-src "$ROOT/frontend" --tmp-overlay "$ROOT/frontend" \
+  if ! bwrap --ro-bind / / --overlay-src "$ROOT/frontend" --tmp-overlay "$ROOT/frontend" \
     --bind-fd "$work_fd" "$WORK" --unshare-pid --die-with-parent --dev /dev --proc /proc \
     --json-status-fd 8 -- /bin/true 8>"$WORK/bwrap-preflight-status.jsonl" \
-    >"$WORK/bwrap-preflight.log" 2>&1
+    >"$WORK/bwrap-preflight.log" 2>&1; then
+    return 1
+  fi
+  grep -q '"child-pid"' "$WORK/bwrap-preflight-status.jsonl" &&
+    grep -qE '"exit-code"[[:space:]]*:[[:space:]]*0([[:space:]]|[,}])' "$WORK/bwrap-preflight-status.jsonl"
 }
 
 console_identity_valid() {
@@ -191,7 +195,14 @@ else
         not_run "the release: bwrap setup failed (see $WORK/package.log)"
       fi
     else
-      package_completed=1
+      if grep -q '"child-pid"' "$WORK/bwrap-package-status.jsonl" &&
+        grep -qE '"exit-code"[[:space:]]*:[[:space:]]*0([[:space:]]|[,}])' "$WORK/bwrap-package-status.jsonl"; then
+        package_completed=1
+      elif grep -q '"child-pid"' "$WORK/bwrap-package-status.jsonl"; then
+        ko "the packaging child has no consistent terminal outcome (see $WORK/package.log)"
+      else
+        not_run "the release: bwrap did not start the packaging child (see $WORK/package.log)"
+      fi
     fi
     if [ -d "$WORK/dist" ]; then
       archive="$(find "$WORK/dist" -maxdepth 1 -name '*.tar.gz' | head -n 1)"

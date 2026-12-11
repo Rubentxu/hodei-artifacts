@@ -1780,9 +1780,11 @@ def cmd_measure(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def _frontend_not_run(root: Path, reason: str) -> int:
+def _frontend_not_run(root: Path, reason: str, *, record: bool = True) -> int:
     """Record an unexecuted mandatory gate rather than a false pass."""
     print(f"NOT_RUN: frontend overlay: {reason}", file=sys.stderr)
+    if not record:
+        return 77
     _, record = measure_command(
         [sys.executable, "-c", "raise SystemExit(77)"],
         stage="frontend:overlay", phase="setup", stream_output=False,
@@ -1805,14 +1807,17 @@ def cmd_frontend_sandbox(args: argparse.Namespace) -> int:
         print(f"refused: {error}", file=sys.stderr)
         return 2
     reports.mkdir(parents=True, exist_ok=True)
+    def not_run(reason: str) -> int:
+        return _frontend_not_run(reports, reason, record=args.gate == "all")
+
     frontend = Path.cwd().resolve() / "frontend"
     bwrap = shutil.which("bwrap")
     if not bwrap or not frontend.is_dir():
-        return _frontend_not_run(reports, "bwrap or the frontend directory is unavailable")
+        return not_run("bwrap or the frontend directory is unavailable")
     try:
         report_fd = os.open(reports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as error:
-        return _frontend_not_run(reports, f"cannot pin the report directory: {error}")
+        return not_run(f"cannot pin the report directory: {error}")
     try:
         common = [
             bwrap, "--ro-bind", "/", "/", "--overlay-src", str(frontend),
@@ -1822,7 +1827,7 @@ def cmd_frontend_sandbox(args: argparse.Namespace) -> int:
         probe = subprocess.run(common + ["--", "/bin/true"], pass_fds=(report_fd,),
                                capture_output=True, text=True, check=False)
         if probe.returncode != 0:
-            return _frontend_not_run(reports, f"bwrap tmp-overlay/bind-fd setup failed: {probe.stderr.strip()}")
+            return not_run(f"bwrap tmp-overlay/bind-fd setup failed: {probe.stderr.strip()}")
         inner = r'''set -euo pipefail
 mkdir -p "$HOME" "$TMPDIR" "$PLAYWRIGHT_BROWSERS_PATH"
 cd "$4"
@@ -1832,11 +1837,21 @@ cd "$4"
 npx playwright install chromium
 "$1" "$2" measure --out-dir "$3" --stage frontend:playwright --phase execution -- npx playwright test
 '''
+        if args.gate != "all":
+            # Selective mode keeps the planner's one-gate semantics and
+            # lets the caller record the phase once, rather than nesting
+            # measurement wrappers or reinstalling shared dependencies.
+            inner = r'''set -euo pipefail
+mkdir -p "$HOME" "$TMPDIR" "$PLAYWRIGHT_BROWSERS_PATH"
+cd "$4"
+if [ "$5" = unit ]; then npm test; else npm run type-check; fi
+'''
+        status_name = f"frontend-bwrap-{os.urandom(16).hex()}.jsonl"
         try:
-            status_fd = os.open("frontend-bwrap-status.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            status_fd = os.open(status_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                 0o600, dir_fd=report_fd)
         except OSError as error:
-            return _frontend_not_run(reports, f"cannot reserve bwrap status: {error}")
+            return not_run(f"cannot reserve bwrap status: {error}")
         try:
             sandbox = common + [
                 "--setenv", "HOME", str(frontend / ".hodei-home"),
@@ -1844,23 +1859,32 @@ npx playwright install chromium
                 "--setenv", "npm_config_cache", str(frontend / ".hodei-npm-cache"),
                 "--setenv", "PLAYWRIGHT_BROWSERS_PATH", str(frontend / ".hodei-browsers"),
                 "--json-status-fd", str(status_fd), "--", "/bin/bash", "-c", inner,
-                "frontend-sandbox", sys.executable, str(Path(__file__).resolve()), str(reports), str(frontend),
+                "frontend-sandbox", sys.executable, str(Path(__file__).resolve()), str(reports), str(frontend), args.gate,
             ]
             result = subprocess.run(sandbox, pass_fds=(report_fd, status_fd), check=False)
         finally:
             os.close(status_fd)
-        if result.returncode != 0:
-            try:
-                read_fd = os.open("frontend-bwrap-status.jsonl", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=report_fd)
-                with os.fdopen(read_fd, encoding="utf-8") as handle:
-                    statuses = [json.loads(line) for line in handle]
-            except (OSError, ValueError):
-                statuses = []
-            if not any("exit-code" in status for status in statuses if isinstance(status, dict)):
-                if any("child-pid" in status for status in statuses if isinstance(status, dict)):
-                    print("FAILED: frontend sandbox child started but has no terminal outcome", file=sys.stderr)
-                    return 1
-                return _frontend_not_run(reports, "bwrap failed before starting the child")
+        try:
+            read_fd = os.open(status_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=report_fd)
+            with os.fdopen(read_fd, encoding="utf-8") as handle:
+                statuses = [json.loads(line) for line in handle]
+        except (OSError, ValueError):
+            statuses = []
+        children = [status for status in statuses if isinstance(status, dict) and "child-pid" in status]
+        outcomes = [status["exit-code"] for status in statuses if isinstance(status, dict) and "exit-code" in status]
+        if not children:
+            return not_run("bwrap failed before starting the child")
+        if len(outcomes) != 1 or outcomes[0] != result.returncode:
+            reason = "frontend sandbox child started but has no consistent terminal outcome"
+            print(f"FAILED: {reason}", file=sys.stderr)
+            if args.gate == "all":
+                _, failure = measure_command(
+                    [sys.executable, "-c", "raise SystemExit(1)"],
+                    stage="frontend:overlay", phase="setup", stream_output=False,
+                )
+                failure["failure_summary"] = reason
+                _append_recorded_phase(reports / PHASES_LOG_NAME, failure)
+            return 1
         return result.returncode
     finally:
         os.close(report_fd)
@@ -2044,6 +2068,7 @@ def main() -> int:
 
     frontend = subparsers.add_parser("frontend-sandbox", help="run frontend gates in an ephemeral overlay")
     frontend.add_argument("--out-dir", required=True)
+    frontend.add_argument("--gate", choices=("all", "unit", "type-check"), default="all")
     frontend.set_defaults(handler=cmd_frontend_sandbox)
 
     enf = subparsers.add_parser("enforce-verdict", help="exit non-zero when a recorded delivery verdict refuses accreditation")
