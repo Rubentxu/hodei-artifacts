@@ -92,11 +92,19 @@ pub enum ConsoleError {
     MissingRoot(PathBuf),
     /// The declared directory holds no document to serve.
     MissingIndex(PathBuf),
+    /// The prefix cannot safely identify a path inside this origin.
+    InvalidBasePath(String),
 }
 
 impl std::fmt::Display for ConsoleError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ConsoleError::InvalidBasePath(path) => {
+                write!(
+                    formatter,
+                    "the console prefix {path:?} must identify a path inside this origin"
+                )
+            }
             ConsoleError::MissingRoot(root) => {
                 write!(formatter, "the console directory {root:?} does not exist")
             }
@@ -139,6 +147,17 @@ impl ConsoleAssets {
             return Ok(None);
         }
 
+        let base_path = normalize_base_path(&config.base_path);
+        if !base_path.starts_with('/')
+            || base_path.starts_with("//")
+            || base_path.contains('\\')
+            || base_path.chars().any(char::is_control)
+            || base_path
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
+        {
+            return Err(ConsoleError::InvalidBasePath(base_path));
+        }
         let root = PathBuf::from(root);
         if !root.is_dir() {
             return Err(ConsoleError::MissingRoot(root));
@@ -152,7 +171,7 @@ impl ConsoleAssets {
             root,
             resolved_root,
             api_base_url: config.api_base_url.trim().to_string(),
-            base_path: normalize_base_path(&config.base_path),
+            base_path,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }))
     }
@@ -253,8 +272,22 @@ impl ConsoleAssets {
     /// The document that opens the console, with the configuration of the
     /// runtime written into it.
     fn document_with_runtime_config(&self, document: &str) -> String {
-        let script = self.runtime_config_script();
-        match position_of_head_end(document) {
+        // A trailing slash and an origin-absolute base keep relative build URLs
+        // stable on both a slashless entry and arbitrarily nested application routes.
+        let mut href = String::new();
+        for byte in self.base_path.bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+                href.push(byte as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(href, "%{byte:02X}");
+            }
+        }
+        if !href.ends_with('/') {
+            href.push('/');
+        }
+        let script = format!("<base href=\"{href}\">{}", self.runtime_config_script());
+        match position_of_head_start(document) {
             Some(position) => {
                 let mut result = String::with_capacity(document.len() + script.len());
                 result.push_str(&document[..position]);
@@ -337,7 +370,10 @@ async fn serve(assets: ConsoleAssets, request: Request) -> Response {
         return not_found();
     }
 
-    match assets.file_of(&relative) {
+    match assets
+        .file_of(&relative)
+        .filter(|file| file != &assets.root.join(INDEX_FILE))
+    {
         Some(file) => match tokio::fs::read(&file).await {
             Ok(bytes) => {
                 let content_type = content_type_of(&file);
@@ -384,13 +420,17 @@ pub fn is_reserved_path(path: &str) -> bool {
     })
 }
 
-/// The position of the end of the head of a document.
+/// The position immediately after the opening head tag.
 ///
-/// The name of the tag is compared without case, because the grammar of
-/// HTML does not fix it.
-fn position_of_head_end(document: &str) -> Option<usize> {
+/// The base and runtime configuration must precede every build asset URL.
+fn position_of_head_start(document: &str) -> Option<usize> {
     let lowercase = document.to_ascii_lowercase();
-    lowercase.find("</head>")
+    let start = lowercase.find("<head")?;
+    let rest = &lowercase[start + "<head".len()..];
+    if !rest.starts_with('>') && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    rest.find('>').map(|end| start + "<head".len() + end + 1)
 }
 
 /// The path of a request, decoded.
@@ -461,7 +501,7 @@ fn content_type_of(path: &Path) -> &'static str {
 
 /// The cache of a file of the build.
 fn cache_control_of(relative: &str) -> &'static str {
-    if relative == "/" || relative == INDEX_FILE {
+    if relative == "/" || relative.trim_start_matches('/') == INDEX_FILE {
         return INDEX_CACHE_CONTROL;
     }
     if relative.starts_with("/assets/") {
