@@ -28,6 +28,56 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_console_work_directory_is_unique_under_concurrency(self):
+        smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
+        setup = smoke[smoke.index('WORK_BASE='):smoke.index('CHART=')]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = 'set -euo pipefail\n' + setup + '\nprintf "%s" "$WORK" > "$WORK/marker"\n'
+            processes = [subprocess.Popen(['bash', '-c', script, 'smoke', tmp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            outputs = [process.communicate(timeout=10) for process in processes]
+            self.assertTrue(all(process.returncode == 0 for process in processes), outputs)
+            dirs = list(Path(tmp).glob('hodei-console-smoke-*'))
+            self.assertEqual(len(dirs), 2)
+            self.assertEqual({p.joinpath('marker').read_text() for p in dirs}, {str(p) for p in dirs})
+
+    def test_console_service_failure_calls_fenced_doctor_with_manifest(self):
+        smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
+        helpers = smoke[smoke.index('console_cleanup() {'):smoke.index('# --- 1. The render')]
+        launch = smoke[smoke.index('    mkdir -p "$WORK/cas"'):smoke.index('    ready=0')]
+        doctor = '''#!/usr/bin/env python3
+import os, signal, sys
+from pathlib import Path
+args = sys.argv[1:]
+manifest = Path(args[args.index('--manifest') + 1]).read_text().splitlines()
+run = manifest[0].split('=', 1)[1]
+fields = dict(item.split('=', 1) for item in manifest[1].split())
+pid = int(fields['pid']); fd = os.pidfd_open(pid)
+stat = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
+assert stat[19] == fields['start_ticks']
+assert ('HODEI_LAB_RUN_ID=' + run).encode() in Path(f'/proc/{pid}/environ').read_bytes().split(b'\\0')
+signal.pidfd_send_signal(fd, signal.SIGTERM)
+os.close(fd)
+Path(os.environ['DOCTOR_CALLED']).write_text(manifest[1])
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'package/bin/hodei-artifacts-api'
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\nexec sleep 20\n')
+            binary.chmod(0o755)
+            doctor_path = root / 'doctor'
+            doctor_path.write_text(doctor)
+            doctor_path.chmod(0o755)
+            script = ('set -euo pipefail\n' + helpers +
+                      '\nWORK="$PWD"; ROOT="$PWD"; package="$PWD/package"; LAB_DOCTOR="$PWD/doctor"; run_token=fixture123; api_port=1; grpc_port=2; service_started=0\n' +
+                      "trap 'rc=$?; console_cleanup || rc=1; exit \"$rc\"' EXIT\n" + launch + '\nfalse\n')
+            marker = root / 'doctor.called'
+            env = dict(os.environ, DOCTOR_CALLED=str(marker))
+            result = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(marker.exists(), result.stderr)
+            self.assertIn('start_ticks=', marker.read_text())
+
     def test_console_cleanup_uses_owned_immutable_ids_with_a_simulated_runner(self):
         smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
         helpers = smoke[smoke.index('console_cleanup() {'):smoke.index('# --- 1. The render')]
@@ -46,13 +96,17 @@ if a[:2] == ['network', 'create']:
 elif a[:2] == ['network', 'inspect']:
     key = a[-1]; found = next(((i, x) for i, x in s['networks'].items() if key in (i, x['name'])), None)
     if not found: sys.exit(1)
-    i, x = found; print(i, x['token'])
+    i, x = found
+    if os.environ.get('FAKE_NETWORK_INSPECT_FAIL') == '1' and key == x['name']: sys.exit(1)
+    print(i, x['token'])
 elif a[:2] == ['network', 'rm']:
     s['removed'].append(a[-1]); s['networks'].pop(a[-1]); save()
 elif a[0] == 'run':
     name = a[a.index('--name') + 1]; token = a[a.index('--label') + 1].split('=', 1)[1]
     if os.environ.get('FAKE_FAIL_ALPHA') == '1' and '-alpha-' in name: sys.exit(1)
-    i = identity(name); s['containers'][i] = {'name': name, 'token': token}; save(); print(i)
+    i = identity(name); s['containers'][i] = {'name': name, 'token': token}; save()
+    if os.environ.get('FAKE_LOST_ALPHA') == '1' and '-alpha-' in name: sys.exit(1)
+    print(i)
 elif a[:2] == ['container', 'inspect']:
     i = a[-1]; x = s['containers'].get(i)
     if not x: sys.exit(1)
@@ -73,7 +127,7 @@ else: sys.exit('unexpected podman command: ' + repr(a))
             foreign_id = 'f' * 64
             state.write_text(json.dumps({'containers': {foreign_id: {'name': 'hodei-console-zero', 'token': 'foreign'}}, 'networks': {}, 'removed': []}), encoding='utf-8')
             script = ("set -euo pipefail\n" + helpers +
-                      '\nlab="$PWD/lab"; mkdir -p "$lab"; DGRAPH_IMAGE=fake; alpha_port=1; grpc_port=2\n' +
+                      '\nWORK="$PWD"; lab="$PWD/lab"; mkdir -p "$lab"; DGRAPH_IMAGE=fake; alpha_port=1; grpc_port=2\n' +
                       start + '\n')
             env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FAKE_STATE=str(state))
             subprocess.run(['bash', '-c', script], cwd=root, env=env, check=True, capture_output=True, text=True)
@@ -86,7 +140,8 @@ else: sys.exit('unexpected podman command: ' + repr(a))
             self.assertNotEqual(failed.returncode, 0)
             after_failure = json.loads(state.read_text())
             self.assertEqual(list(after_failure['containers']), [foreign_id])
-            self.assertEqual(len(after_failure['removed']), 5)
+            self.assertEqual(len(after_failure['removed']), 4)
+            self.assertIn('POSSIBLE_ORPHAN kind=alpha', failed.stderr)
             del env['FAKE_FAIL_ALPHA']
             env['FAKE_TAMPER'] = '1'
             result = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
@@ -97,6 +152,21 @@ else: sys.exit('unexpected podman command: ' + repr(a))
             self.assertEqual(len(second['containers']), 2)
             self.assertNotIn(foreign_id, second['removed'])
             self.assertEqual(len(set(second['removed'])), len(second['removed']))
+            del env['FAKE_TAMPER']
+            for variable, kind, collection in (
+                ('FAKE_NETWORK_INSPECT_FAIL', 'network', 'networks'),
+                ('FAKE_LOST_ALPHA', 'alpha', 'containers'),
+            ):
+                before = json.loads(state.read_text())
+                env[variable] = '1'
+                failure = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
+                del env[variable]
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn(f'POSSIBLE_ORPHAN kind={kind}', failure.stderr)
+                after = json.loads(state.read_text())
+                self.assertGreater(len(after[collection]), len(before[collection]))
+                self.assertNotIn(foreign_id, after['removed'])
+                self.assertIn(f'kind={kind}', (root / 'uncertain-resources.log').read_text())
 
     def test_pipeline_archives_published_raw_report_without_losing_failed_copies(self):
         pipeline = (SCRIPT_PATH.parent.parent / "pipeline.kts").read_text(encoding="utf-8")

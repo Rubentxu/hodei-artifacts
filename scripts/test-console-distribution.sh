@@ -28,8 +28,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORK="${1:-$(mktemp -d -t hodei-console-smoke-XXXXXX)}"
+WORK_BASE="${1:-${TMPDIR:-/tmp}}"
+mkdir -p "$WORK_BASE"
+WORK="$(mktemp -d "$WORK_BASE/hodei-console-smoke-XXXXXXXX")"
+printf 'console smoke evidence: %s\n' "$WORK"
 CHART="$ROOT/charts/hodei-artifacts"
+LAB_DOCTOR="${HODEI_LAB_DOCTOR:-$ROOT/../hodei-home/scripts/lab-doctor.sh}"
 
 fail=0
 skip=0
@@ -51,7 +55,34 @@ mkdir -p "$WORK"
 # A successful create returns the immutable container ID. A name is never
 # enough to authorize removal: another run may have acquired it since then.
 console_cleanup() {
-  local id observed expected result=0
+  local id observed expected result=0 kind pending name
+  # A failed create or lost acknowledgement is not proof of no effect.
+  for kind in network zero alpha; do
+    pending="${kind}_pending"
+    name="${kind}_name"
+    if [ "${!pending:-0}" = 1 ]; then
+      printf 'POSSIBLE_ORPHAN kind=%s name=%s run=%s; no immutable identity established\n' \
+        "$kind" "${!name}" "$run_token" | tee -a "$WORK/uncertain-resources.log" >&2
+      result=1
+    fi
+  done
+  if [ "${service_started:-0}" = 1 ]; then
+    local -a doctor_args=(--clean --run-id "$run_token" --artifacts-dir "$ROOT")
+    if [ -f "$WORK/service.manifest" ]; then
+      doctor_args+=(--manifest "$WORK/service.manifest")
+    else
+      printf 'POSSIBLE_ORPHAN kind=service run=%s; launch identity not recorded\n' "$run_token" | tee -a "$WORK/uncertain-resources.log" >&2
+      result=1
+    fi
+    if [ ! -x "$LAB_DOCTOR" ]; then
+      printf 'service cleanup unavailable: lab-doctor missing; run=%s\n' "$run_token" >&2
+      result=1
+    elif ! "$LAB_DOCTOR" "${doctor_args[@]}"; then
+      printf 'service cleanup failed or ownership unverifiable; run=%s\n' "$run_token" >&2
+      result=1
+    fi
+    service_started=0
+  fi
   for id in "${alpha_id:-}" "${zero_id:-}"; do
     [ -n "$id" ] || continue
     expected="$id $run_token"
@@ -63,7 +94,10 @@ console_cleanup() {
       result=1
     fi
   done
-  if [ -n "${network_id:-}" ]; then
+  if [ -n "${network_id:-}" ] && { [ "${zero_pending:-0}" = 1 ] || [ "${alpha_pending:-0}" = 1 ]; }; then
+    printf 'network %s preserved: a container may still exist\n' "$network_id" >&2
+    result=1
+  elif [ -n "${network_id:-}" ]; then
     expected="$network_id $run_token"
     observed="$(podman network inspect --format '{{.ID}} {{index .Labels "io.hodei.console.run"}}' "$network_id" 2>/dev/null)" || { printf 'cannot verify network %s\n' "$network_id" >&2; return 1; }
     if [ "$observed" = "$expected" ]; then
@@ -182,9 +216,14 @@ else
   zero_id=""
   alpha_id=""
   network_id=""
+  network_pending=0
+  zero_pending=0
+  alpha_pending=0
+  service_started=0
   trap 'rc=$?; console_cleanup || rc=1; exit "$rc"' EXIT
 
   echo "==> starting the Dgraph of the smoke"
+  network_pending=1
   podman network create --internal --label "io.hodei.console.run=$run_token" "$network_name" >/dev/null
   network_identity="$(podman network inspect --format '{{.ID}} {{index .Labels "io.hodei.console.run"}}' "$network_name")"
   read -r candidate_network_id candidate_network_owner <<<"$network_identity"
@@ -193,6 +232,7 @@ else
     exit 1
   fi
   network_id="$candidate_network_id"
+  network_pending=0
   # The key of the ACL has to carry 256 bits for HS256: a shorter one is
   # refused by the alpha before it answers anything. This key belongs to
   # the laboratory and to nothing else.
@@ -200,11 +240,14 @@ else
     >"$lab/hmac-secret"
   # The data is private to each container and disappears with that exact
   # container; named volumes have no immutable identity for safe cleanup.
+  zero_pending=1
   zero_id="$(podman run -d --name "$zero_name" --label "io.hodei.console.run=$run_token" \
     --hostname dgraph-zero --network "$network_id" --tmpfs /dgraph-data:rw,mode=1777 \
     "$DGRAPH_IMAGE" dgraph zero --my=dgraph-zero:5080 --wal=/dgraph-data/zero \
     --telemetry reports=false)"
   console_identity_valid "$zero_id" || { printf 'invalid zero container identity\n' >&2; zero_id=""; exit 1; }
+  zero_pending=0
+  alpha_pending=1
   alpha_id="$(podman run -d --name "$alpha_name" --label "io.hodei.console.run=$run_token" \
     --hostname dgraph-alpha --network "$network_id" \
     -p "127.0.0.1:${alpha_port}:8080" -p "127.0.0.1:${grpc_port}:9080" \
@@ -214,6 +257,7 @@ else
     --acl "secret-file=/dgraph/secrets/hmac-secret; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256" \
     --security "whitelist=0.0.0.0/0" --telemetry reports=false)"
   console_identity_valid "$alpha_id" || { printf 'invalid alpha container identity\n' >&2; alpha_id=""; exit 1; }
+  alpha_pending=0
 
   healthy=0
   for _ in $(seq 1 60); do
@@ -258,9 +302,15 @@ else
     not_run "the HTTP smoke: the Dgraph of the smoke did not admit the login"
   else
     mkdir -p "$WORK/cas" "$WORK/spool"
+    if [ ! -x "$LAB_DOCTOR" ]; then
+      printf 'cannot start service without fenced lab-doctor cleanup: %s\n' "$LAB_DOCTOR" >&2
+      exit 1
+    fi
+    service_started=1
     (
+      export HODEI_LAB_RUN_ID="$run_token"
       cd "$package"
-      RUN_MODE=dgraph \
+      exec env RUN_MODE=dgraph \
       HODEI_SERVER__HOST=127.0.0.1 \
       HODEI_SERVER__PORT="$api_port" \
       HODEI_GRAPH__ENDPOINT="127.0.0.1:${grpc_port}" \
@@ -276,6 +326,28 @@ else
       ./bin/hodei-artifacts-api >"$WORK/service.log" 2>&1
     ) &
     service_pid=$!
+    # Record both the run token and start ticks before allowing normal work.
+    # If the identity cannot be established, the trap reports uncertainty.
+    service_ticks=""
+    for _ in $(seq 1 100); do
+      if grep -Fzxq "HODEI_LAB_RUN_ID=$run_token" "/proc/$service_pid/environ" 2>/dev/null &&
+        IFS= read -r service_stat <"/proc/$service_pid/stat"; then
+        service_fields="${service_stat##*) }"
+        read -r -a service_parts <<<"$service_fields"
+        service_ticks="${service_parts[19]:-}"
+        if [[ "$service_ticks" =~ ^[0-9]+$ ]] &&
+          grep -Fzxq "HODEI_LAB_RUN_ID=$run_token" "/proc/$service_pid/environ" 2>/dev/null; then
+          break
+        fi
+        service_ticks=""
+      fi
+      sleep 0.01
+    done
+    if [ -z "$service_ticks" ]; then
+      printf 'cannot establish service process identity\n' >&2
+      exit 1
+    fi
+    printf 'run_id=%s\npid=%s start_ticks=%s\n' "$run_token" "$service_pid" "$service_ticks" >"$WORK/service.manifest"
 
     ready=0
     for _ in $(seq 1 60); do
@@ -334,8 +406,6 @@ else
       done
     fi
 
-    kill "$service_pid" 2>/dev/null || true
-    wait "$service_pid" 2>/dev/null || true
   fi
 
   trap - EXIT
