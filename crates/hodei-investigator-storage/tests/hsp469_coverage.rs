@@ -9,10 +9,15 @@ use hodei_evidence::domain::evidence::{
 use hodei_evidence::domain::graph::{GraphRelation, RelationType};
 use hodei_evidence::{ContentDigest, ContentRef, ContentStore, EvidenceStore, StoreError};
 use hodei_evidence_storage::InMemoryContentStore;
-use hodei_investigator::investigator::EvidenceRetriever;
+use hodei_investigator::freshness::{
+    ChangeKind, ChangedReference, CurrentWorld, Freshness, GRAPH_SOURCE, judge,
+};
+use hodei_investigator::investigator::{EvidenceRetriever, ReachabilityFacts};
 use hodei_investigator::read_set::ReadKind;
 use hodei_investigator::report::{VerificationStatus, verify_statement};
-use hodei_investigator::scope::{Coverage, EvidenceReadAuthorizer, FactStatus, RetrievalScope};
+use hodei_investigator::scope::{
+    Coverage, EvidenceReadAuthorizer, FactStatus, RetrievalScope, ScopedFact,
+};
 use hodei_investigator_storage::{GraphSource, InvestigationRetriever};
 use kernel::Hrn;
 
@@ -278,8 +283,68 @@ async fn inaccessible_content_never_resolves_a_citation_even_with_a_shared_relat
         );
         if !loaded {
             assert_eq!(result.coverage, Coverage::Partial { omitted: 0 });
+            // Restored metadata at the same graph generation cannot establish
+            // what unavailable content was at the time of this report.
+            let mut world = CurrentWorld {
+                generations: vec![(GRAPH_SOURCE.into(), 42)],
+                digests: vec![(
+                    "shared".into(),
+                    ContentDigest::of_bytes(b"data").to_string(),
+                )],
+                ..CurrentWorld::default()
+            };
+            assert!(judge(&result.read_set, &world).is_unknown());
+            world.generations[0].1 = 43;
+            world.changes.push(ChangedReference {
+                source: GRAPH_SOURCE.into(),
+                kind: ReadKind::Relation,
+                resource: edge(&subject, &target).identity(),
+                evidence: "shared".into(),
+                what: ChangeKind::Removed,
+            });
+            assert!(matches!(
+                judge(&result.read_set, &world),
+                Freshness::Stale { .. }
+            ));
         }
     }
+}
+
+struct DeepReachability;
+#[async_trait]
+impl ReachabilityFacts for DeepReachability {
+    async fn facts_of(&self, subject: &Hrn) -> Result<Vec<ScopedFact>, String> {
+        Ok(vec![ScopedFact::untrusted(
+            "secret-evidence",
+            "secret-content",
+            vec![subject.clone(), hrn("deep")],
+        )])
+    }
+}
+
+#[tokio::test]
+async fn out_of_scope_reachability_does_not_change_the_response() {
+    let subject = hrn("app");
+    let mut scope = RetrievalScope::new(subject.clone(), subject.clone());
+    scope.max_depth = 0;
+    let make = || {
+        InvestigationRetriever::new(
+            Arc::new(EmptyEvidence),
+            Arc::new(InMemoryContentStore::new()),
+            Graph(vec![]),
+            Arc::new(DenySecret),
+            subject.clone(),
+        )
+    };
+    let baseline = make().retrieve(&scope).await.unwrap();
+    let deep = make()
+        .with_reachability(Arc::new(DeepReachability))
+        .retrieve(&scope)
+        .await
+        .unwrap();
+    assert_eq!(baseline, deep);
+    assert_eq!(deep.coverage, Coverage::Complete);
+    assert!(!format!("{deep:?}").contains("secret"));
 }
 
 #[tokio::test]

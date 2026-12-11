@@ -471,8 +471,11 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
         // Check every path before it affects the output or omission count.
         let mut visible = Vec::new();
         for fact in facts {
-            let mut allowed = fact.path.first() == Some(&scope.subject)
-                && fact.path.len() <= scope.max_depth.saturating_add(1);
+            // Out-of-scope paths must not influence coverage or authorization.
+            if fact.path.len() > scope.max_depth.saturating_add(1) {
+                continue;
+            }
+            let mut allowed = fact.path.first() == Some(&scope.subject);
             for node in &fact.path {
                 if node.account_id() != scope.subject.account_id()
                     || self.authorizer.can_read(&scope.actor, node).await.is_err()
@@ -527,6 +530,9 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
             )
         }) {
             hidden = true;
+            // No unavailable content identifier is needed to prevent a false
+            // Current; the reserved marker preserves this uncertainty.
+            read_set.generation(hodei_investigator::freshness::INCOMPLETE_CONTENT_SOURCE, 0);
         }
 
         // Consistency is checked AGAINST THE WORLD: if the graph
