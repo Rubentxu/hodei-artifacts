@@ -29,6 +29,54 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_oci_conformance_builds_are_owned_and_isolated(self):
+        source = SCRIPT_PATH.parent / 'oci-conformance.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            product = root / 'product'
+            scripts = product / 'scripts'
+            scripts.mkdir(parents=True)
+            entry = scripts / source.name
+            entry.write_text(source.read_text())
+            subprocess.run(['git', 'init', '-q', str(product)], check=True)
+            tree = root / 'distribution/conformance'
+            tree.mkdir(parents=True)
+            (tree / 'main.go').write_text('fixture')
+            archive = root / 'fixture.tar.gz'
+            subprocess.run(['tar', '-czf', str(archive), '-C', str(root), 'distribution'], check=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            commands = {
+                'curl': '#!/bin/sh\ncat "$FIXTURE_ARCHIVE"\n',
+                'sha256sum': '#!/bin/sh\nif [ "$#" = 0 ]; then cat >/dev/null; fi\nprintf "%s  fixture\\n" "${FAKE_DIGEST:-898a7fc644c5eae0accd6fc96fc019196ddd4c56eac72d1e14b0450c70a52ff5}"\n',
+                'go': '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$3"\nchmod +x "$3"\n',
+            }
+            for name, body in commands.items():
+                path = fake_bin / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FIXTURE_ARCHIVE=str(archive))
+            processes = [subprocess.Popen(['bash', str(entry)], cwd=product,
+                         env=dict(env, HODEI_UAT_ROOT=f'target/uat/runs/{name}'),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in ('first', 'second')]
+            results = [p.communicate(timeout=20) for p in processes]
+            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+            roots = [product / 'target/uat/runs' / name / 'oci-conformance-build' for name in ('first', 'second')]
+            for directory in roots:
+                self.assertTrue((directory / 'oci-conformance').is_file())
+            (roots[0] / 'foreign').write_text('preserve')
+            repeat = subprocess.run(['bash', str(entry)], cwd=product,
+                                    env=dict(env, HODEI_UAT_ROOT='target/uat/runs/first'),
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertEqual((roots[0] / 'foreign').read_text(), 'preserve')
+            bad = subprocess.run(['bash', str(entry)], cwd=product,
+                                 env=dict(env, HODEI_UAT_ROOT='target/uat/runs/bad', FAKE_DIGEST='0' * 64),
+                                 capture_output=True, text=True, timeout=20)
+            self.assertEqual(bad.returncode, 2, bad.stderr)
+            self.assertTrue((product / 'target/uat/runs/bad/oci-conformance-build/conformance/main.go').is_file())
+            self.assertTrue((roots[1] / 'oci-conformance').is_file())
+
     def test_dgraph_gate_writes_status_only_in_its_run_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

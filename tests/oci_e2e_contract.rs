@@ -1740,10 +1740,16 @@ fn the_repository_with_levels_is_published_by_its_own_account() {
 /// there, the official suite has **not** been run: and a suite that has not been
 /// run is not a suite that passes, it is a suite that has not been looked at.
 fn the_conformance_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("oci-conformance")
-        .join("oci-conformance")
+    if std::env::var_os("HODEI_UAT_ROOT").is_some() {
+        support::the_uat_root()
+            .join("oci-conformance-build")
+            .join("oci-conformance")
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("oci-conformance")
+            .join("oci-conformance")
+    }
 }
 
 /// Where the suite leaves its results.
