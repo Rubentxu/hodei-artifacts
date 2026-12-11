@@ -854,6 +854,19 @@ async fn writer_failure_after_graph_write_is_recovered_by_retry() {
         active(&stack, &promoted).await.is_none(),
         "the vulnerable grant is revoked before the writer retry"
     );
+    let grants = stack
+        .trust
+        .grants_of(&stack.account, "releases")
+        .await
+        .unwrap();
+    let revoked = grants
+        .iter()
+        .find(|grant| grant.decision_id == promoted.grant.decision_id)
+        .unwrap();
+    assert_eq!(
+        revoked.revoke_reason.as_deref(),
+        Some("inventory evidence persistence failed")
+    );
     assert!(
         !stack
             .view
@@ -885,6 +898,125 @@ async fn writer_failure_after_graph_write_is_recovered_by_retry() {
             .len(),
         1
     );
+}
+
+struct FailedRebuild;
+#[async_trait]
+impl ImpactMaterializer for FailedRebuild {
+    async fn rebuild_advisory(&self, _: &Hrn, _: &Hrn) -> Result<ImpactSnapshot, String> {
+        Err("injected rebuild failure".into())
+    }
+    async fn invalidated_by(&self, _: &RelationDelta) -> Result<Vec<Hrn>, String> {
+        Err("injected rebuild failure".into())
+    }
+    async fn apply_delta(&self, _: &RelationDelta) -> Result<Vec<Hrn>, String> {
+        Err("injected rebuild failure".into())
+    }
+}
+
+struct FailedOutbox(Arc<AtomicUsize>);
+#[async_trait]
+impl hodei_reactive::intent::IntentOutbox for FailedOutbox {
+    async fn put_pending(&self, _: &hodei_reactive::intent::Intent) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("injected outbox failure".into())
+    }
+    async fn claim(
+        &self,
+        _: &str,
+        _: &str,
+        _: chrono::DateTime<Utc>,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Option<hodei_reactive::intent::Intent>, String> {
+        Err("injected outbox failure".into())
+    }
+    async fn record_receipt(
+        &self,
+        _: &str,
+        _: &hodei_reactive::intent::Receipt,
+    ) -> Result<(), String> {
+        Err("injected outbox failure".into())
+    }
+    async fn recover_pending(
+        &self,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<hodei_reactive::intent::Intent>, String> {
+        Err("injected outbox failure".into())
+    }
+    async fn reconcile(&self, _: &str) -> Result<(), String> {
+        Err("injected outbox failure".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writer_failure_revokes_only_target_even_if_rebuild_or_dispatch_fails() {
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    for fail_rebuild in [true, false] {
+        let stack = stack(
+            connect_to(&endpoint).await,
+            if fail_rebuild { "sfview" } else { "sfdispatch" },
+        )
+        .await;
+        let target = promote(&stack, "releases", false, None).await;
+        let other = promote(&stack, "other", false, None).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let view: Arc<dyn ImpactMaterializer> = if fail_rebuild {
+            Arc::new(FailedRebuild)
+        } else {
+            stack.view.clone()
+        };
+        let catalog: Arc<dyn AdvisoryCatalog> = Arc::new(MemoryCatalog::new([(
+            stack.advisory.to_string(),
+            AdvisorySeverity::Critical,
+        )]));
+        let facts: Arc<dyn RiskFactsReader> =
+            Arc::new(DgraphRiskFacts::new(stack.view.clone(), catalog));
+        let mut ports = reactor_ports(&stack, view, facts).await;
+        if !fail_rebuild {
+            ports.outbox = Arc::new(FailedOutbox(calls.clone()));
+        }
+        let records = Arc::new(
+            DgraphEvidenceStore::open(stack.client.clone())
+                .await
+                .unwrap(),
+        );
+        let failing = Arc::new(FailFirstEvidenceWrite {
+            inner: records,
+            first: std::sync::atomic::AtomicBool::new(true),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+        let reactor = VulnerabilityReactor::from_ports(ports).with_inventory_writer(failing, blobs);
+        assert!(active(&stack, &target).await.is_some());
+        assert!(active(&stack, &other).await.is_some());
+        let result = reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &target.digest,
+                &osv(&stack.advisory_id),
+                Some(INVENTORY),
+            )
+            .await;
+        assert!(matches!(result, Err(ReactorError::Unavailable(_))));
+        assert!(
+            active(&stack, &target).await.is_none(),
+            "target closes even when a downstream operation fails"
+        );
+        assert!(
+            active(&stack, &other).await.is_some(),
+            "another repository and digest remain untouched"
+        );
+        if !fail_rebuild {
+            assert!(
+                calls.load(Ordering::SeqCst) > 0,
+                "dispatch actually reached the failed outbox"
+            );
+        }
+    }
 }
 
 /// HSP-318 (M6-UAT-01): a new CVE does not rewrite the past. The prior ALLOW

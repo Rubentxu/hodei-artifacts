@@ -1082,6 +1082,25 @@ impl VulnerabilityReactor {
             } else {
                 Ok(())
             };
+        if inventory_result.is_err() {
+            // Fail closed on the explicitly named subject even if subsequent
+            // risk reconstruction or evaluation also becomes unavailable.
+            self.ledger
+                .revoke_digest(
+                    account,
+                    repository,
+                    digest,
+                    "reactor",
+                    "inventory evidence persistence failed",
+                    at,
+                )
+                .await
+                .map_err(|error| {
+                    ReactorError::Unavailable(format!(
+                        "inventory evidence failed and the safety revocation failed: {error}"
+                    ))
+                })?;
+        }
 
         // The view is the authority of the reevaluation's context, and
         // the graph just said the relation that reaches the subject. A
