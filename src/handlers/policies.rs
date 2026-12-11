@@ -25,7 +25,10 @@ use std::collections::HashMap;
 pub struct ValidatePolicyRequest {
     /// Cedar policy content to validate
     pub content: String,
-    /// Whether to use schema-based validation
+    /// Use the configured schema policy (default: true). False checks Cedar
+    /// syntax only, without reading schema storage or asserting compatibility.
+    /// With true, no ordinary schema preserves syntax-only validation; an
+    /// explicitly authoritative schema that cannot be loaded remains an error.
     #[serde(default = "default_use_schema")]
     pub use_schema: bool,
 }
@@ -143,10 +146,12 @@ pub async fn validate_policy(
         content: request.content,
     };
 
-    let result =
-        state.validate_policy.validate(command).await.map_err(|e| {
-            ApiError::InternalServerError(format!("Failed to validate policy: {}", e))
-        })?;
+    let result = if request.use_schema {
+        state.validate_policy.validate(command).await
+    } else {
+        state.validate_policy.validate_syntax(command).await
+    }
+    .map_err(|e| ApiError::InternalServerError(format!("Failed to validate policy: {}", e)))?;
 
     Ok(Json(ValidatePolicyResponse {
         is_valid: result.is_valid,
