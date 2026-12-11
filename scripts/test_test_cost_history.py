@@ -28,6 +28,39 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_pipeline_archives_published_raw_report_without_losing_failed_copies(self):
+        pipeline = (SCRIPT_PATH.parent.parent / "pipeline.kts").read_text(encoding="utf-8")
+        commands = []
+        for match in re.finditer(r'sh\(\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+)\)', pipeline):
+            parts = re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1))
+            command = "".join(part.replace(r'\$', '$').replace(r'\"', '"') for part in parts)
+            if 'cp -f target/uat/raw-conformity.md' in command:
+                commands.append(command)
+        self.assertEqual(len(commands), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            uat = root / 'target/uat'
+            uat.mkdir(parents=True)
+            report = uat / 'raw-conformity.md'
+            for run in ('first', 'second'):
+                report.write_text(run, encoding='utf-8')
+                env = dict(os.environ, HODEI_UAT_RUN_ID=run)
+                subprocess.run(['bash', '-c', commands[0]], cwd=root, env=env, check=True)
+                archived = root / 'target/uat-archive' / run / 'published/raw-conformity.md'
+                self.assertEqual(archived.read_text(encoding='utf-8'), run)
+                self.assertFalse(report.exists())
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            cp = fake_bin / 'cp'
+            cp.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+            cp.chmod(0o755)
+            report.write_text('preserved', encoding='utf-8')
+            env = dict(os.environ, HODEI_UAT_RUN_ID='failure', PATH=f'{fake_bin}:{os.environ["PATH"]}')
+            result = subprocess.run(['bash', '-c', commands[0]], cwd=root, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(report.read_text(encoding='utf-8'), 'preserved')
+            self.assertFalse(any('$HODEI_UAT_RUN_ID' in str(path) for path in root.rglob('*')))
+
     def test_two_commit_fixture_and_html_reproducibility(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

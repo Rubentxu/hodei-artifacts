@@ -176,11 +176,11 @@ pipeline {
                     // the previous run is still there, under the archive of
                     // this run.
                     sh(
-                        "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/inherited' && " +
+                        "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/inherited\" && " +
                             "for entry in target/uat/*; do " +
                             "if [ ! -e \"\$entry\" ]; then continue; fi; " +
                             "if [ \"\$entry\" = 'target/uat/runs' ]; then continue; fi; " +
-                            "mv \"\$entry\" 'target/uat-archive/\$HODEI_UAT_RUN_ID/inherited/'; done"
+                            "mv \"\$entry\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/inherited/\" || exit 1; done"
                     )
                 }
             }
@@ -921,10 +921,10 @@ pipeline {
                 // correr la suite, y sus bytes se archivan en vez de
                 // destruirse.
                     sh(
-                        "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/published' && " +
+                        "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
                             "if [ -f target/uat/raw-conformity.md ]; then " +
-                            "cp -f target/uat/raw-conformity.md 'target/uat-archive/\$HODEI_UAT_RUN_ID/published/raw-conformity.md'; fi; " +
-                            "rm -f target/uat/raw-conformity.md"
+                            "cp -f target/uat/raw-conformity.md \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/raw-conformity.md\" && " +
+                            "rm -f target/uat/raw-conformity.md; fi"
                     )
                     sh(
                         measureCmd(
@@ -977,10 +977,10 @@ pipeline {
                 // that passes without writing them shows, and the bytes that
                 // were there are archived instead of destroyed.
                 sh(
-                    "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/published' && " +
+                    "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
                         "for report in oci-index-conformity.md doc9.md oci-push-conformity.md; do " +
                         "if [ -f \"target/uat/\$report\" ]; then " +
-                        "cp -f \"target/uat/\$report\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/\$report\"; " +
+                        "cp -f \"target/uat/\$report\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/\$report\" || exit 1; " +
                         "rm -f \"target/uat/\$report\"; fi; done"
                 )
                     sh(
@@ -1346,11 +1346,11 @@ pipeline {
                     // compatibility are cleared before the suite runs, and
                     // their bytes are archived instead of destroyed.
                     sh(
-                        "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/published' && " +
+                        "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
                             "if [ -d target/uat/oci-conformance ]; then " +
-                            "mv -f target/uat/oci-conformance 'target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-conformance'; fi; " +
+                            "mv -f target/uat/oci-conformance \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-conformance\" || exit 1; fi; " +
                             "if [ -f target/uat/oci-compatibility.md ]; then " +
-                            "cp -f target/uat/oci-compatibility.md 'target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-compatibility.md'; " +
+                            "cp -f target/uat/oci-compatibility.md \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-compatibility.md\" || exit 1; " +
                             "rm -f target/uat/oci-compatibility.md; fi"
                     )
                     sh("mkdir -p target/uat")
