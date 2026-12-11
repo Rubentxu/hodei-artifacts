@@ -583,6 +583,21 @@ fn cyclonedx_preserves_explicit_empty_dependencies_but_not_undeclared_ones() {
     );
 }
 
+#[test]
+fn cyclonedx_compositions_keep_subject_and_scope_without_inferring_completeness() {
+    use hodei_evidence::standards::inventory::read_cyclonedx_compositions;
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"compositions":[{"aggregate":"incomplete","assemblies":["root"]},{"aggregate":"complete","dependencies":["other"]},{"aggregate":"complete","assemblies":[null]}]}"#;
+    let compositions = read_cyclonedx_compositions(document).unwrap();
+    assert_eq!(compositions.len(), 2);
+    assert_eq!(compositions[0].aggregate, "incomplete");
+    assert_eq!(compositions[0].assemblies, ["root"]);
+    assert!(compositions[0].dependencies.is_empty());
+    assert_eq!(compositions[1].aggregate, "complete");
+    assert!(compositions[1].assemblies.is_empty());
+    assert_eq!(compositions[1].dependencies, ["other"]);
+    assert!(read_cyclonedx_compositions(CYCLONEDX).unwrap().is_empty());
+}
+
 /// The pre-authentication encoding is the one DSSE defines.
 ///
 /// The test spells it out so that a change in the encoding cannot pass

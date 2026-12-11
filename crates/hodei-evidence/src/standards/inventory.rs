@@ -14,10 +14,10 @@
 //!
 //! # The version of the normalizer
 //!
-//! The version is part of the facts. A different version of the normalizer
-//! is a different reading of the same document, and it takes part in the
-//! idempotency key of the evidence: the same document read by two versions
-//! is two pieces of evidence, not one.
+//! The version identifies the reading of the document. The ingestion path
+//! currently deduplicates by content digest and does not guarantee that a
+//! different normalizer version produces a separate persisted record. Existing
+//! evidence is immutable; coexistence requires a separately designed migration.
 
 use crate::domain::content::ContentDigest;
 use crate::domain::standards::identity::{
@@ -165,6 +165,57 @@ pub fn read_cyclonedx_17(document: &str) -> Result<Sbom, InventoryError> {
             .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
             .map(|timestamp| timestamp.with_timezone(&chrono::Utc)),
     })
+}
+
+/// A declared CycloneDX composition, scoped by the references in the document.
+///
+/// This is a producer assertion, not a verification or a global completeness
+/// verdict. The two reference lists describe distinct kinds of coverage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InventoryComposition {
+    /// The aggregate value exactly as declared by the producer.
+    pub aggregate: String,
+    /// Components whose structural composition is described.
+    pub assemblies: Vec<String>,
+    /// Components whose dependency relationships are described.
+    pub dependencies: Vec<String>,
+}
+
+/// Reads the declared compositions of a CycloneDX inventory.
+///
+/// An empty result means no usable declaration was found; it does not mean
+/// that the inventory is empty or complete. Malformed declarations are not
+/// promoted to coverage claims. The source document remains authoritative.
+/// The format, version and subject are checked by the existing normalizer.
+pub fn read_cyclonedx_compositions(
+    document: &str,
+) -> Result<Vec<InventoryComposition>, InventoryError> {
+    read_cyclonedx_17(document)?;
+    let value: Value = serde_json::from_str(document)
+        .map_err(|error| InventoryError::MalformedJson(error.to_string()))?;
+    fn references(value: Option<&Value>) -> Option<Vec<String>> {
+        match value {
+            None => Some(Vec::new()),
+            Some(value) => value
+                .as_array()?
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect(),
+        }
+    }
+    Ok(value
+        .get("compositions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|composition| {
+            Some(InventoryComposition {
+                aggregate: composition.get("aggregate")?.as_str()?.to_string(),
+                assemblies: references(composition.get("assemblies"))?,
+                dependencies: references(composition.get("dependencies"))?,
+            })
+        })
+        .collect())
 }
 
 /// Reads an SPDX 3.0 document into the native model.
