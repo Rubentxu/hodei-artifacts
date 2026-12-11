@@ -150,9 +150,10 @@ pub enum Coverage {
     /// Everything that exists was delivered.
     #[default]
     Complete,
-    /// A part was delivered, and it says how much was left out.
+    /// A part was delivered. The count includes only authorized budget omissions;
+    /// zero may also mean that coverage is unknown without disclosing why.
     Partial {
-        /// How many facts were left out by the budget.
+        /// How many authorized facts were left out by the budget.
         omitted: usize,
     },
 }

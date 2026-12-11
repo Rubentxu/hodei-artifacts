@@ -22,7 +22,7 @@ use kernel::Hrn;
 use crate::claim::{AIClaim, ClaimError, ClaimKind, InvestigationTrace, check_the_claim};
 use crate::guard::{ActionKind, CapabilityGuard, ProposedAction};
 use crate::model::{ModelProvider, PROMPT_VERSION, the_prompt};
-use crate::report::{InvestigationReport, build_report};
+use crate::report::{InvestigationReport, build_scoped_report};
 use crate::scope::{
     RetrievalError, RetrievalScope, RetrievedContext, ScopeViolation, ScopedFact, check_the_scope,
 };
@@ -196,7 +196,7 @@ impl Investigator {
         // finding classes, with their deterministic verification status,
         // their origin and their limits. The same claims and the same
         // read-set give the same report.
-        let report = build_report(&scope.subject, &claims, &context.read_set, context.coverage);
+        let report = build_scoped_report(scope, &claims, &context.read_set, context.coverage);
 
         // 5. The trace, with the coverage: how much of what exists was given
         // to the model. A partial context is declared, never hidden.
@@ -255,7 +255,7 @@ impl Investigator {
         cited.sort();
         cited.dedup();
 
-        let report = build_report(&scope.subject, &claims, &context.read_set, context.coverage);
+        let report = build_scoped_report(scope, &claims, &context.read_set, context.coverage);
 
         let trace = InvestigationTrace::new(
             investigation,

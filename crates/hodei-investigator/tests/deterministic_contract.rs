@@ -241,9 +241,8 @@ async fn a_canonical_relation_spelling_is_a_verified_fact() {
     );
 }
 
-/// A statement with accents does not break the verifier: the cut is by
-/// character, not by byte. A statement is written by a model, and a model
-/// writes with accents.
+/// An accented question does not break the verifier or become an assertion;
+/// the equivalent affirmative relation is still verified.
 #[test]
 fn a_statement_with_accents_does_not_break_the_verifier() {
     let mut read_set = ReadSet::empty();
@@ -255,7 +254,12 @@ fn a_statement_with_accents_does_not_break_the_verifier() {
 
     let statement = format!("¿está {} affected_by {}?", subject(), library());
     let status = verify_statement(&statement, &["ev-relation-1".to_string()], &read_set);
-    assert_eq!(status, VerificationStatus::Verified);
+    assert_eq!(status, VerificationStatus::Unverifiable);
+    let affirmative = format!("{} affected_by {}", subject(), library());
+    assert_eq!(
+        verify_statement(&affirmative, &["ev-relation-1".to_string()], &read_set),
+        VerificationStatus::Verified
+    );
 }
 
 /// The text of the evidence is NOT published: a third party wrote it and
