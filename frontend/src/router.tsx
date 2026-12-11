@@ -131,11 +131,9 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/settings/policies',
-        element: (
-          <AdministrativeRequired>
-            <PoliciesPage />
-          </AdministrativeRequired>
-        ),
+        // Each IAM operation is authorized separately by the service; a
+        // denied list request must not suppress a separately permitted create.
+        element: <PoliciesPage />,
       },
       {
         path: '/policies',

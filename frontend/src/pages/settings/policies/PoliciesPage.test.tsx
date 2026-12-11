@@ -49,6 +49,30 @@ describe('IAM policy route', () => {
       'IAM policy created'
     );
   });
+  it('allows an independently authorized create when listing is denied', async () => {
+    vi.mocked(iamPolicyService.list).mockRejectedValue({
+      status: 403,
+      message: 'List denied',
+    });
+    vi.mocked(iamPolicyService.create).mockResolvedValue({
+      hrn: 'policy-hrn',
+      content: 'permit;',
+      description: null,
+    });
+    render(<PoliciesPage />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('List denied');
+    fireEvent.change(screen.getByLabelText('Policy ID'), {
+      target: { value: 'sample' },
+    });
+    fireEvent.change(screen.getByLabelText('Cedar content'), {
+      target: { value: 'permit;' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'IAM policy created'
+    );
+    expect(iamPolicyService.create).toHaveBeenCalledOnce();
+  });
   it('shows refusal without a success message', async () => {
     vi.mocked(iamPolicyService.create).mockRejectedValue({
       status: 403,
