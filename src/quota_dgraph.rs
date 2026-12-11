@@ -17,9 +17,10 @@
 //! the loser re-reads, re-decides with the same rules and reports the
 //! refusal it now deserves. Writing the counters as absolutes computed
 //! from an observed revision is only safe because the transaction
-//! revalidates that revision inside its own snapshot; and the verdict of
-//! every operation is read from the state AFTER the commit, never inferred
-//! from the response's snapshot.
+//! revalidates that revision inside its own snapshot. A committed upsert
+//! returns the same snapshot used by its conditional gate, so its witnesses
+//! distinguish an applied mutation from a skipped one; aborts are retried
+//! only after re-reading the scope.
 //!
 //! The lifecycle is the crash-receipt pattern: a reservation is a keyed
 //! ticket with a lease; the consumption settles it and writes its receipt
@@ -52,10 +53,6 @@ const MAX_ATTEMPTS: usize = 8;
 
 /// Base delay of the conflict backoff; it grows per conflict round.
 const RETRY_BASE: Duration = Duration::from_millis(10);
-
-/// The backoff ceiling: under a wide race the exponential schedule would
-/// outgrow the caller's patience.
-const RETRY_CAP: Duration = Duration::from_millis(100);
 
 /// The longest ticket or receipt identifier accepted. The identifiers
 /// become parts of graph keys, so they obey the same charset a scope
@@ -654,57 +651,64 @@ impl DgraphQuotaStore {
         let scope = Self::scope_of(tenant, account)?;
         let ledger_key = Self::ledger_key(&scope);
         let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
-        let read = self
-            .read_scope(&ledger_key, Some(&ticket_graph_key), None)
-            .await?;
-        let Some(ticket) = &read.ticket else {
-            return Err(QuotaGraphError::NoSuchTicket {
-                ticket: ticket_id.to_owned(),
-                account: account.to_owned(),
+        for _ in 0..MAX_ATTEMPTS {
+            let read = self
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None)
+                .await?;
+            let Some(ticket) = &read.ticket else {
+                return Err(QuotaGraphError::NoSuchTicket {
+                    ticket: ticket_id.to_owned(),
+                    account: account.to_owned(),
+                }
+                .into());
+            };
+            if ticket.state != "reserved" {
+                // A pin re-drive that finds its own bytes already pinned is
+                // a constata; a pin that wants NEW bytes on a settled or
+                // released ticket has nothing to pin onto.
+                if ticket.state == "settled" && total_so_far <= ticket.bytes {
+                    return Ok(());
+                }
+                return Err(QuotaGraphError::NotReserved {
+                    ticket: ticket_id.to_owned(),
+                    state: ticket.state.clone(),
+                }
+                .into());
             }
-            .into());
-        };
-        if ticket.state != "reserved" {
-            // A pin re-drive that finds its own bytes already pinned is
-            // a constata; a pin that wants NEW bytes on a settled or
-            // released ticket has nothing to pin onto.
-            if ticket.state == "settled" && total_so_far <= ticket.bytes {
+            if ticket.lease_until.is_none_or(|until| until <= now) {
+                return Err(QuotaGraphError::LeaseDead {
+                    ticket: ticket_id.to_owned(),
+                }
+                .into());
+            }
+            let more = decide_pin(&read.ledger, limits, ticket.bytes, total_so_far)?;
+            if more == 0 {
                 return Ok(());
             }
-            return Err(QuotaGraphError::NotReserved {
-                ticket: ticket_id.to_owned(),
-                state: ticket.state.clone(),
+            if self
+                .advance_scope(
+                    &ledger_key,
+                    &read.ledger,
+                    &read,
+                    &ticket_graph_key,
+                    None,
+                    ScopeAdvance::Pin {
+                        total_so_far,
+                        more,
+                        lease_until,
+                    },
+                )
+                .await?
+            {
+                return Ok(());
             }
-            .into());
         }
-        if ticket.lease_until.is_none_or(|until| until <= now) {
-            return Err(QuotaGraphError::LeaseDead {
-                ticket: ticket_id.to_owned(),
-            }
-            .into());
+        Err(QuotaGraphError::RetryExhausted {
+            account: account.to_owned(),
+            attempts: MAX_ATTEMPTS,
+            last: "pin conflicted".into(),
         }
-        let more = decide_pin(&read.ledger, limits, ticket.bytes, total_so_far)?;
-        if more == 0 {
-            return Ok(());
-        }
-        // The pass is single: a lost revision CAS is retried inside
-        // `advance_scope`, whose upsert gate revalidates the read state in
-        // the commit snapshot. Re-running the decision here would re-read
-        // a state the gate already refused.
-        self.advance_scope(
-            &ledger_key,
-            &read.ledger,
-            &read,
-            &ticket_graph_key,
-            None,
-            ScopeAdvance::Pin {
-                total_so_far,
-                more,
-                lease_until,
-            },
-        )
-        .await?;
-        Ok(())
+        .into())
     }
 
     /// Settles a reservation into stored bytes and writes the receipt of
@@ -814,30 +818,37 @@ impl DgraphQuotaStore {
         let scope = Self::scope_of(tenant, account)?;
         let ledger_key = Self::ledger_key(&scope);
         let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
-        let read = self
-            .read_scope(&ledger_key, Some(&ticket_graph_key), None)
-            .await?;
-        let Some(ticket) = &read.ticket else {
-            return Ok(false);
-        };
-        if ticket.state != "reserved" {
-            return Ok(false);
+        for _ in 0..MAX_ATTEMPTS {
+            let read = self
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None)
+                .await?;
+            let Some(ticket) = &read.ticket else {
+                return Ok(false);
+            };
+            if ticket.state != "reserved" {
+                return Ok(false);
+            }
+            if self
+                .advance_scope(
+                    &ledger_key,
+                    &read.ledger,
+                    &read,
+                    &ticket_graph_key,
+                    None,
+                    ScopeAdvance::Release {
+                        ticket_bytes: ticket.bytes,
+                    },
+                )
+                .await?
+            {
+                return Ok(true);
+            }
         }
-        // The pass is single: a lost revision CAS is retried inside
-        // `advance_scope` against the same gate, and the release is a
-        // constata that advances nothing when the ticket no longer holds.
-        self.advance_scope(
-            &ledger_key,
-            &read.ledger,
-            &read,
-            &ticket_graph_key,
-            None,
-            ScopeAdvance::Release {
-                ticket_bytes: ticket.bytes,
-            },
-        )
-        .await?;
-        Ok(true)
+        Err(QuotaGraphError::RetryExhausted {
+            account: account.to_owned(),
+            attempts: MAX_ATTEMPTS,
+            last: "release conflicted".into(),
+        })
     }
 
     /// The reconciler: releases every reserved ticket whose lease died,
@@ -900,7 +911,7 @@ impl DgraphQuotaStore {
         ticket_graph_key: &str,
         receipt_graph_key: Option<&str>,
         advance: ScopeAdvance<'_>,
-    ) -> Result<(), QuotaGraphError> {
+    ) -> Result<bool, QuotaGraphError> {
         let current = basis.revision;
         let next = current + 1;
         let next_token = Self::token_key(ledger_key, next);
@@ -945,6 +956,10 @@ impl DgraphQuotaStore {
                 "  rec as var(func: eq(hodei.quota.receipt.key, {receipt}))\n",
                 receipt = dql_string(receipt),
             ));
+        }
+        query.push_str("  check_led(func: uid(led)) { uid }\n  check_tick(func: uid(tick)) { uid }\n  check_tok(func: uid(tok)) { uid }\n");
+        if receipt_graph_key.is_some() {
+            query.push_str("  check_rec(func: uid(rec)) { uid }\n");
         }
         query.push('}');
 
@@ -1117,34 +1132,52 @@ impl DgraphQuotaStore {
                 String::new()
             },
         }];
-        let mut last = String::new();
-        for conflict_round in 1..=MAX_ATTEMPTS {
-            match self
-                .client
-                .upsert(GraphUpsertTransaction {
-                    query: query.clone(),
-                    blocks: blocks.clone(),
-                    commit_now: true,
-                })
-                .await
-            {
-                Ok(response) => {
-                    require_no_errors(&response.json)?;
-                    return Ok(());
-                }
-                Err(GraphClientError::UpsertConflict { detail }) => {
-                    last = detail;
-                    let delay = (RETRY_BASE * conflict_round as u32).min(RETRY_CAP);
-                    tokio::time::sleep(delay).await;
-                }
-                Err(error) => return Err(QuotaGraphError::unavailable(error)),
+        match self
+            .client
+            .upsert(GraphUpsertTransaction {
+                query,
+                blocks,
+                commit_now: true,
+            })
+            .await
+        {
+            Ok(response) => {
+                require_no_errors(&response.json)?;
+                // These are the same variables used by the conditional gate;
+                // an acknowledged commit alone does not establish its effect.
+                let count = |key: &str| {
+                    response
+                        .json
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                };
+                let expected_ledger = usize::from(current > 0);
+                let expected_ticket = usize::from(!matches!(advance, ScopeAdvance::Reserve { .. }));
+                let ledger = count("check_led").ok_or_else(|| {
+                    QuotaGraphError::Corrupt("missing transaction ledger witness".into())
+                })?;
+                let ticket = count("check_tick").ok_or_else(|| {
+                    QuotaGraphError::Corrupt("missing transaction ticket witness".into())
+                })?;
+                let token = count("check_tok").ok_or_else(|| {
+                    QuotaGraphError::Corrupt("missing transaction token witness".into())
+                })?;
+                let receipt = if receipt_graph_key.is_some() {
+                    count("check_rec").ok_or_else(|| {
+                        QuotaGraphError::Corrupt("missing transaction receipt witness".into())
+                    })?
+                } else {
+                    0
+                };
+                Ok(ledger == expected_ledger
+                    && ticket == expected_ticket
+                    && token == 0
+                    && receipt == 0)
             }
+            Err(GraphClientError::UpsertConflict { .. }) => Ok(false),
+            Err(error) => Err(QuotaGraphError::unavailable(error)),
         }
-        Err(QuotaGraphError::RetryExhausted {
-            account: ledger_key.to_owned(),
-            attempts: MAX_ATTEMPTS,
-            last,
-        })
     }
 }
 

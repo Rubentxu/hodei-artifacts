@@ -822,3 +822,53 @@ fn the_admission_rules_are_the_same_rules_the_memory_ledger_applies() {
         Err(QuotaRefusal::UploadsSaturated { .. })
     ));
 }
+
+#[tokio::test]
+async fn concurrent_pins_and_releases_confirm_only_durable_effects() {
+    let Some((_client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("pin-release");
+    let account = "account";
+    let now = Utc::now();
+    let until = now + ChronoDuration::seconds(120);
+    store
+        .reserve(
+            &tenant,
+            account,
+            "ticket",
+            &QuotaObserved::fresh(),
+            Some(10),
+            &the_limits(),
+            "worker",
+            until,
+        )
+        .await
+        .unwrap();
+    let limits = the_limits();
+    let (a, b) = tokio::join!(
+        store.pin(&tenant, account, "ticket", 100, &limits, until, now),
+        store.pin(&tenant, account, "ticket", 200, &limits, until, now),
+    );
+    a.unwrap();
+    b.unwrap();
+    let pinned = store.observe(&tenant, account).await.unwrap();
+    assert_eq!(pinned.in_flight, 200);
+    assert_eq!(pinned.active, 1);
+    let (a, b) = tokio::join!(
+        store.release(&tenant, account, "ticket"),
+        store.release(&tenant, account, "ticket")
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    let released = store.observe(&tenant, account).await.unwrap();
+    assert_eq!(released.in_flight, 0);
+    assert_eq!(released.active, 0);
+    assert!(!store.release(&tenant, account, "ticket").await.unwrap());
+    assert!(matches!(
+        store
+            .pin(&tenant, account, "ticket", 300, &the_limits(), until, now)
+            .await,
+        Err(QuotaFailure::Graph(QuotaGraphError::NotReserved { .. }))
+    ));
+}
