@@ -1613,6 +1613,52 @@ mod port_tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn inventory_writer_persists_separate_reading_and_deduplicates() {
+        use hodei_evidence::ports::EvidenceStore;
+        use hodei_evidence::domain::evidence::{EvidenceRecord, EvidenceType, EvidenceVerification, Normalization};
+        use hodei_hub::BlobStore;
+        let Ok(endpoint) = std::env::var("HODEI_GRAPH_IT_ENDPOINT") else {
+            eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+            return;
+        };
+        let ca = std::env::var("HODEI_GRAPH_IT_CA").unwrap_or_default();
+        let server_name = std::env::var("HODEI_GRAPH_IT_SERVER_NAME").unwrap_or_default();
+        let user = std::env::var("HODEI_GRAPH_IT_USER").unwrap_or_default();
+        let password = std::env::var("HODEI_GRAPH_IT_PASSWORD").unwrap_or_default();
+        let mut config = format!("endpoint = \"{endpoint}\"\n\n[tls]\nenabled = {}\nca_cert_path = \"{ca}\"\n", !ca.is_empty());
+        if !server_name.is_empty() { config.push_str(&format!("server_name = \"{server_name}\"\n")); }
+        if !user.is_empty() { config.push_str(&format!("\n[credentials]\nuserid = \"{user}\"\npassword = \"{password}\"\n")); }
+        let mut client = GraphClient::connect(hodei_graph_client::GraphClientConfig::from_toml_str(&config).unwrap()).await.unwrap();
+        client.login().await.unwrap();
+        let records = Arc::new(hodei_evidence_storage::DgraphEvidenceStore::open(Arc::new(client)).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+        let writer = InventoryWriter { records: records.clone(), blobs: blobs.clone() };
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap();
+        let subject = Hrn::from_string(&format!("hrn:hodei:artifacts:eu:acme:Artifact/hsp468-{nonce}")).unwrap();
+        let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"compositions":[{"aggregate":"incomplete","assemblies":["root"]}]}"#;
+        let digest = ContentDigest::of_bytes(document.as_bytes());
+        let old = EvidenceRecord::builder(EvidenceId::new(format!("legacy-{nonce}")), subject.clone())
+            .subjects(vec![subject.clone()]).evidence_type(EvidenceType::Sbom)
+            .content(hodei_evidence::ContentRef::by_digest(digest.clone()))
+            .verification(EvidenceVerification::verified("signature"))
+            .normalization(Normalization::new("cyclonedx", "1.0.0")).build();
+        records.put(old.clone()).await.unwrap();
+        let (first, second) = tokio::join!(writer.persist(&subject, &subject, document, Utc::now()), writer.persist(&subject, &subject, document, Utc::now()));
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(blobs.get(&digest).await.unwrap(), document.as_bytes());
+        let found = records.evidence_of_subject("acme", &subject).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(records.get(old.id()).await.unwrap(), Some(old));
+        let new = found.iter().find(|r| r.normalization().version == "2.0.0").unwrap();
+        assert_eq!(new.verification(), &EvidenceVerification::unverified());
+        assert_eq!(new.inventory_scope().unwrap().compositions[0].aggregate, "incomplete");
+        let profile = CapsuleAssembler::new().assemble(&subject, std::slice::from_ref(new), Utc::now());
+        assert_eq!(profile.profile.dimension(&hodei_evidence::domain::capsule::DimensionName::InventoryCompleteness).unwrap().state, hodei_evidence::domain::capsule::DimensionState::Partial);
+    }
+
     const ADVISORY: &str = "hrn:hodei:artifacts:eu:acme:Vulnerability/GHSA-0001";
 
     /// A sink that remembers which tenant it was built for.
