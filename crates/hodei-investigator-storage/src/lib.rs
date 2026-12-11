@@ -230,7 +230,7 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 // DECLARED as omitted, and its content is NOT downloaded.
                 *omitted += 1;
                 facts.push(ScopedFact {
-                    evidence_id: record.id().to_string(),
+                    evidence_id: String::new(),
                     text: String::new(),
                     path: vec![subject.clone()],
                     kind: NodeKind::Evidence,
@@ -239,14 +239,6 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 });
                 continue;
             }
-
-            // The read seal: the content digest is what
-            // allows the origin to be checked, and the record carries it,
-            // regardless of whether the content was read.
-            read_set.read(ReadStamp::evidence(
-                record.id().to_string(),
-                record.content().digest.to_string(),
-            ));
 
             let size = self
                 .content
@@ -263,7 +255,7 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 // blob is not downloaded to be truncated afterwards.
                 *omitted += 1;
                 facts.push(ScopedFact {
-                    evidence_id: record.id().to_string(),
+                    evidence_id: String::new(),
                     text: String::new(),
                     path: vec![subject.clone()],
                     kind: NodeKind::Evidence,
@@ -273,6 +265,10 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 continue;
             }
 
+            read_set.read(ReadStamp::evidence(
+                record.id().to_string(),
+                record.content().digest.to_string(),
+            ));
             let bytes = self.content.get(&record.content().digest).await;
             let fact = match bytes {
                 Err(_) => ScopedFact {
@@ -328,11 +324,13 @@ impl<G: GraphSource> InvestigationRetriever<G> {
     /// same view of the same graph gives the same list.
     async fn the_relations(
         &self,
-        subject: &Hrn,
+        scope: &RetrievalScope,
         budget: usize,
         omitted: &mut usize,
+        hidden: &mut bool,
         read_set: &mut ReadSet,
     ) -> Result<Vec<ScopedFact>, String> {
+        let subject = &scope.subject;
         let mut facts = Vec::new();
 
         let mut relations = self.graph.relations_from(&self.tenant, subject).await?;
@@ -348,12 +346,20 @@ impl<G: GraphSource> InvestigationRetriever<G> {
 
         let mut kept = 0usize;
         for relation in relations {
-            // The relation seal: its identity and the evidence that
-            // supports it, which is what allows the origin to be checked.
-            read_set.read(ReadStamp::relation(
-                relation.identity(),
-                relation.evidence_id.to_string(),
-            ));
+            let other = if relation.from == *subject {
+                &relation.to
+            } else if relation.to == *subject {
+                &relation.from
+            } else {
+                *hidden = true;
+                continue;
+            };
+            if other.account_id() != subject.account_id()
+                || self.authorizer.can_read(&scope.actor, other).await.is_err()
+            {
+                *hidden = true;
+                continue;
+            }
             let path = if relation.from == *subject {
                 vec![subject.clone(), relation.to.clone()]
             } else {
@@ -362,9 +368,9 @@ impl<G: GraphSource> InvestigationRetriever<G> {
             if kept >= budget {
                 *omitted += 1;
                 facts.push(ScopedFact {
-                    evidence_id: relation.evidence_id.to_string(),
+                    evidence_id: String::new(),
                     text: String::new(),
-                    path,
+                    path: vec![subject.clone()],
                     kind: NodeKind::Artifact,
                     trust: TrustLevel::Untrusted,
                     status: FactStatus::OmittedByBudget,
@@ -372,6 +378,10 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 continue;
             }
             kept += 1;
+            read_set.read(ReadStamp::relation(
+                relation.identity(),
+                relation.evidence_id.to_string(),
+            ));
             facts.push(ScopedFact {
                 evidence_id: relation.evidence_id.to_string(),
                 text: format!(
@@ -397,6 +407,12 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
         // must be able to read the subject, and a denial or an error
         // from the Authorizer is a closed door. The subject's account is NOT
         // inferred from the scope text: it is its canonical component.
+        if scope.crosses_accounts() || self.tenant.account_id() != scope.the_account() {
+            return Err(RetrievalError::NotAuthorized {
+                actor: scope.actor.to_string(),
+                resource: scope.subject.to_string(),
+            });
+        }
         self.authorizer
             .can_read(&scope.actor, &scope.subject)
             .await
@@ -420,6 +436,7 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
         read_set.generation("graph", generation_before);
 
         let mut omitted = 0usize;
+        let mut hidden = false;
         let mut used_bytes = 0u64;
         let mut facts = self
             .the_evidence(scope, &mut used_bytes, &mut omitted, &mut read_set)
@@ -427,9 +444,10 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
             .map_err(RetrievalError::Unavailable)?;
         facts.extend(
             self.the_relations(
-                &scope.subject,
+                scope,
                 scope.budget.max_relations,
                 &mut omitted,
+                &mut hidden,
                 &mut read_set,
             )
             .await
@@ -444,21 +462,65 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
             );
         }
 
-        // Paths that touch a resource of ANOTHER account are not
-        // delivered: the asker does not receive them, even if the graph
-        // has them. The investigator's check remains as the last
-        // line: a fact that slips in here does not pass.
-        let account = scope.subject.account_id().to_string();
-        facts.retain(|fact| {
-            fact.path
+        // Check every path before it affects the output or omission count.
+        let mut visible = Vec::new();
+        for fact in facts {
+            let mut allowed = fact.path.first() == Some(&scope.subject)
+                && fact.path.len() <= scope.max_depth.saturating_add(1);
+            for node in &fact.path {
+                if node.account_id() != scope.subject.account_id()
+                    || self.authorizer.can_read(&scope.actor, node).await.is_err()
+                {
+                    allowed = false;
+                    break;
+                }
+            }
+            if allowed {
+                visible.push(fact);
+            } else {
+                hidden = true;
+            }
+        }
+        if visible.len() > scope.max_nodes {
+            omitted += visible[scope.max_nodes..]
                 .iter()
-                .all(|node| node.account_id() == account.as_str())
-        });
+                .filter(|fact| fact.status != FactStatus::OmittedByBudget)
+                .count();
+            visible.truncate(scope.max_nodes);
+        }
+        let facts = visible;
 
-        // And the scope is respected here too: a retriever that
-        // returns too much cannot slip anything through, because the investigator
-        // checks it again.
-        facts.truncate(scope.max_nodes);
+        // The freshness manifest must contain only facts actually returned. A
+        // relation is matched by its complete identity, not its evidence id:
+        // distinct relations may share the same supporting evidence.
+        read_set.stamps.retain(|stamp| match stamp.kind {
+            hodei_investigator::read_set::ReadKind::Evidence => facts.iter().any(|fact| {
+                fact.kind == NodeKind::Evidence
+                    && !fact.evidence_id.is_empty()
+                    && fact.evidence_id == stamp.resource
+            }),
+            hodei_investigator::read_set::ReadKind::Relation => facts.iter().any(|fact| {
+                if fact.status != FactStatus::Loaded || fact.evidence_id != stamp.verified_by {
+                    return false;
+                }
+                let mut words = fact.text.split_whitespace();
+                match (words.next(), words.next(), words.next(), words.next()) {
+                    (Some(from), Some(relation), Some(to), None) => {
+                        stamp.resource == format!("{relation}|{from}|{to}")
+                    }
+                    _ => false,
+                }
+            }),
+            hodei_investigator::read_set::ReadKind::Policy => false,
+        });
+        if facts.iter().any(|fact| {
+            matches!(
+                fact.status,
+                FactStatus::Unavailable | FactStatus::Missing | FactStatus::Undecodable
+            )
+        }) {
+            hidden = true;
+        }
 
         // Consistency is checked AGAINST THE WORLD: if the graph
         // generation changed while being read, there is no coherent snapshot
@@ -479,7 +541,7 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
         // Coverage is DECLARED: what did not fit in the budget is not
         // hidden. A known but incomplete scope is not presented
         // as an exhaustive answer.
-        let coverage = if omitted == 0 {
+        let coverage = if omitted == 0 && !hidden {
             Coverage::Complete
         } else {
             Coverage::Partial { omitted }
