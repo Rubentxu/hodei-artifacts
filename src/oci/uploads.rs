@@ -357,9 +357,6 @@ impl UploadRegistry {
         writer: Box<dyn BlobWriteSession>,
         mut ticket: crate::quota::QuotaTicket,
     ) -> Result<Arc<tokio::sync::Mutex<UploadSession>>, OciFailure> {
-        ticket.renew_session(self.ttl).await.map_err(|_| {
-            OciFailure::unavailable("the session quota lease could not be established")
-        })?;
         let quota_ticket = ticket.durable_identity().map(str::to_owned);
         let id = uuid::Uuid::new_v4().hyphenated().to_string();
         // The handle the journal persists (HSP-412): a durable session
@@ -385,6 +382,12 @@ impl UploadRegistry {
             closed: false,
             touched_at_millis: self.now_millis(),
         };
+        // Sample the journal touch before the quota renewal, so its promised
+        // TTL never extends past the lease because staging creation waited.
+        ticket.renew_session(self.ttl).await.map_err(|_| {
+            OciFailure::unavailable("the session quota lease could not be established")
+        })?;
+        let quota_lease = ticket.session_lease();
         let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
             id: id.clone(),
             writer: Some(writer),
@@ -420,6 +423,7 @@ impl UploadRegistry {
                     account: account.to_string(),
                     repository: repository.to_string(),
                     session: Arc::clone(&session),
+                    quota_lease,
                 },
             );
         }
@@ -566,6 +570,7 @@ impl UploadRegistry {
             None => quota.begin(account, None).await,
         }
         .map_err(|_| OciFailure::unavailable("the quota ledger is saturated"))?;
+        let quota_lease = ticket.session_lease();
         let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
             id: record.id.clone(),
             writer: Some(writer),
@@ -582,6 +587,7 @@ impl UploadRegistry {
                 account: account.to_owned(),
                 repository: repository.to_owned(),
                 session: Arc::clone(&session),
+                quota_lease,
             },
         );
         Ok(Some(session))
@@ -664,11 +670,24 @@ impl UploadRegistry {
     /// —it is the protocol's `416`: the other writer won, the authority
     /// says where to continue—.
     pub async fn advance(&self, id: &str, expected_version: u64, offset: u64) -> Advance {
+        let touched_at = self.now_millis();
+        let quota = self
+            .lock()
+            .get(id)
+            .and_then(|entry| entry.quota_lease.clone());
+        // The caller can hold the session lock while flushing. Renew through
+        // the cached handle without taking that lock, before admitting a touch
+        // whose TTL the quota must cover, including a zero-byte advance.
+        if let Some(quota) = quota
+            && let Err(error) = quota.renew(offset).await
+        {
+            return Advance::Unavailable(error.to_string());
+        }
         let Some(journal) = &self.journal else {
             return Advance::Admitted(expected_version);
         };
         match journal
-            .advance(id, expected_version, offset, self.now_millis())
+            .advance(id, expected_version, offset, touched_at)
             .await
         {
             Ok(version) => Advance::Admitted(version),
@@ -825,6 +844,8 @@ struct Entry {
     repository: String,
     /// The session.
     session: Arc<tokio::sync::Mutex<UploadSession>>,
+    /// A renewal-only reference, not another reservation or ownership claim.
+    quota_lease: Option<crate::quota::SessionQuotaLease>,
 }
 
 fn clock_millis(clock: &dyn Clock) -> u64 {

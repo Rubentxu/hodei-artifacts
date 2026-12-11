@@ -533,6 +533,17 @@ impl DurableReservation {
     }
 }
 
+/// A renewal-only handle: it carries no independent counters or ownership.
+/// The registry can refresh a lease while the caller holds its session lock.
+#[derive(Clone)]
+pub(crate) struct SessionQuotaLease(DurableReservation);
+
+impl SessionQuotaLease {
+    pub(crate) async fn renew(&self, total_so_far: u64) -> Result<(), QuotaAuthorityFailure> {
+        self.0.pin(total_so_far).await
+    }
+}
+
 /// The quota of a deployment: the shaping device and the authority.
 ///
 /// The two are different guarantees and the gate says which is which:
@@ -723,6 +734,10 @@ pub struct QuotaTicket {
 }
 
 impl QuotaTicket {
+    pub(crate) fn session_lease(&self) -> Option<SessionQuotaLease> {
+        self.durable.clone().map(SessionQuotaLease)
+    }
+
     pub(crate) fn durable_identity(&self) -> Option<&str> {
         self.durable
             .as_ref()

@@ -129,6 +129,9 @@ async fn journaled_resumes_share_one_reservation_until_finish_and_expiry() {
             .unwrap()
             .unwrap();
         let mut session = shared.lock().await;
+        // Flushing can take time after the last body pin or warm resume.
+        // The accepted advance must cover the journal's later idle deadline.
+        clock.set(base + chrono::Duration::seconds(650));
         let Advance::Admitted(version) = first
             .advance(&id, session.the_journal_version(), offset)
             .await
@@ -142,7 +145,7 @@ async fn journaled_resumes_share_one_reservation_until_finish_and_expiry() {
     first.remove(&id);
     let usage = second_gate.durable_usage("acme").await.unwrap().unwrap();
     assert_eq!((usage.in_flight_bytes, usage.active_uploads), (offset, 1));
-    clock.set(base + chrono::Duration::seconds(700));
+    clock.set(base + chrono::Duration::seconds(1100));
     {
         let shared = second
             .find_or_resume("acme", "releases", &id, &store, &second_gate)
@@ -194,7 +197,7 @@ async fn journaled_resumes_share_one_reservation_until_finish_and_expiry() {
     let abandoned_id = shared.lock().await.the_id().to_owned();
     drop(shared);
     short.remove(&abandoned_id);
-    clock.set(base + chrono::Duration::seconds(731));
+    clock.set(base + chrono::Duration::seconds(1131));
     second_authority.reconcile().await.unwrap();
     second_authority.reconcile().await.unwrap();
     let usage = first_gate
