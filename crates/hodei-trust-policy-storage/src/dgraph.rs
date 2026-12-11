@@ -1313,14 +1313,6 @@ impl TrustLedger for DgraphTrustStore {
         grants: &[TrustGrant],
         fence: &hodei_catalog::trust::GrantFence,
     ) -> Result<(), CatalogError> {
-        let current = self
-            .grant_fence(&fence.account, &fence.repository, &fence.digest)
-            .await?;
-        if current.revision != fence.revision {
-            return Err(CatalogError::unavailable(
-                "the grant snapshot fence is stale",
-            ));
-        }
         let first = grants
             .first()
             .ok_or_else(|| CatalogError::unavailable("no grants to activate"))?;
@@ -1338,6 +1330,49 @@ impl TrustLedger for DgraphTrustStore {
             &aggregate_key(&fence.account, &fence.repository, &fence.digest),
             &first.decision_id,
         )?;
+        if let Some(record) = self
+            .guards
+            .find_operation(&operation)
+            .await
+            .map_err(DgraphTrustError::from)?
+        {
+            if record.scope != hodei_graph_client::guard::guard_key(&scope)
+                || record.result != first.decision_id
+            {
+                return Err(CatalogError::unavailable(
+                    "the grant receipt does not match this scope and decision",
+                ));
+            }
+            // A committed operation is replayed, never activated a second time.
+            // Confirm every requested row still exists, including revoked rows:
+            // replay must not silently enlarge a previously committed grant set.
+            for grant in grants {
+                let response = query_json(&self.client, &format!(
+                    "{{ q(func: eq(hodei.trust.grant.key, {})) {{ uid hodei.trust.grant.key }} }}",
+                    dql_string(&grant_key(grant))
+                )).await?;
+                let rows = response.get("q").and_then(Value::as_array).ok_or_else(|| {
+                    CatalogError::unavailable("the committed grant row did not answer")
+                })?;
+                if rows.len() != 1
+                    || text_of(&rows[0], "hodei.trust.grant.key").as_deref()
+                        != Some(grant_key(grant).as_str())
+                {
+                    return Err(CatalogError::unavailable(
+                        "the grant operation did not commit this requested row",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let current = self
+            .grant_fence(&fence.account, &fence.repository, &fence.digest)
+            .await?;
+        if current.revision != fence.revision {
+            return Err(CatalogError::unavailable(
+                "the grant snapshot fence is stale",
+            ));
+        }
         let mut lines = Vec::new();
         let mut blocks = Vec::new();
         for (index, grant) in grants.iter().enumerate() {
@@ -3035,6 +3070,39 @@ mod publication_tests {
                 .is_some(),
             "all publications terminal and a fresh fence permit an unexpired active grant"
         );
+        let committed_revision = store
+            .aggregate_revision(&account, "publication", &digest)
+            .await
+            .unwrap();
+        store
+            .grant_fenced(std::slice::from_ref(&grant), &stable)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .aggregate_revision(&account, "publication", &digest)
+                .await
+                .unwrap(),
+            committed_revision,
+            "replaying a committed operation does not advance the guard"
+        );
+        assert_eq!(
+            store
+                .grants_of(&account, "publication")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut extra = grant.clone();
+        extra.digest = ContentDigest::of_bytes(b"not part of the committed grant set");
+        assert!(
+            store
+                .grant_fenced(&[grant.clone(), extra], &stable)
+                .await
+                .is_err(),
+            "a replay cannot report an additional uncommitted row as applied"
+        );
         store
             .invalidate_snapshot(&account, "publication", &digest, "cancelled", now)
             .await
@@ -3078,6 +3146,43 @@ mod publication_tests {
                 .grant_fence(&account, "publication", &digest)
                 .await
                 .is_ok()
+        );
+        assert_eq!(
+            store
+                .revoke_digest(
+                    &account,
+                    "publication",
+                    &digest,
+                    "fixture",
+                    "after commit",
+                    Utc::now()
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let revoked_revision = store
+            .aggregate_revision(&account, "publication", &digest)
+            .await
+            .unwrap();
+        store
+            .grant_fenced(std::slice::from_ref(&grant), &stable)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .aggregate_revision(&account, "publication", &digest)
+                .await
+                .unwrap(),
+            revoked_revision
+        );
+        assert!(
+            store
+                .active_grant(&account, "publication", &digest, Utc::now())
+                .await
+                .unwrap()
+                .is_none(),
+            "replaying a committed operation never reactivates a revoked grant"
         );
     }
 }
