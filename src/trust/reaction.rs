@@ -1073,11 +1073,15 @@ impl VulnerabilityReactor {
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
 
-        // The metadata must not become visible if the graph write failed.
-        // A later evidence-store failure leaves a graph write to reconcile on retry.
-        if let (Some(writer), Some(document)) = (&self.inventory_writer, inventory_document) {
-            writer.persist(&tenant, &subject, document, at).await?;
-        }
+        // A metadata failure must not prevent the security reaction to the
+        // graph that was already committed. The caller still gets the error
+        // after the reaction, so a retry can persist the missing evidence.
+        let inventory_result =
+            if let (Some(writer), Some(document)) = (&self.inventory_writer, inventory_document) {
+                writer.persist(&tenant, &subject, document, at).await
+            } else {
+                Ok(())
+            };
 
         // The view is the authority of the reevaluation's context, and
         // the graph just said the relation that reaches the subject. A
@@ -1112,6 +1116,7 @@ impl VulnerabilityReactor {
             .dispatch_planned(event, at)
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        inventory_result?;
 
         Ok(AdvisoryAdmission {
             advisory: advisory_hrn.to_string(),

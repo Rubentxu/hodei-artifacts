@@ -807,6 +807,10 @@ async fn writer_failure_after_graph_write_is_recovered_by_retry() {
     };
     let mut stack = stack(connect_to(&endpoint).await, "sbomretry").await;
     let promoted = promote(&stack, "releases", false, None).await;
+    assert!(
+        active(&stack, &promoted).await.is_some(),
+        "the grant serves before the failure"
+    );
     let records = Arc::new(
         DgraphEvidenceStore::open(stack.client.clone())
             .await
@@ -846,11 +850,10 @@ async fn writer_failure_after_graph_write_is_recovered_by_retry() {
             .unwrap(),
         INVENTORY.as_bytes()
     );
-    stack
-        .view
-        .rebuild_advisory(&stack.tenant, &stack.advisory)
-        .await
-        .unwrap();
+    assert!(
+        active(&stack, &promoted).await.is_none(),
+        "the vulnerable grant is revoked before the writer retry"
+    );
     assert!(
         !stack
             .view
