@@ -181,8 +181,25 @@ async fn normalize_request_id(
     // selected value also collapses repeated headers, so all later readers
     // observe the same ID without allocating another one.
     let correlation_id = crate::handlers::correlation_id(request.headers(), &identity);
-    let value = HeaderValue::from_str(&correlation_id)
-        .expect("validated correlation and generated identity are HTTP header values");
+    let value = match HeaderValue::from_str(&correlation_id) {
+        Ok(value)
+            if !correlation_id.is_empty()
+                && correlation_id.len() <= 128
+                && correlation_id.bytes().all(|byte| byte.is_ascii_graphic()) =>
+        {
+            value
+        }
+        _ => {
+            use sha2::{Digest, Sha256};
+
+            // Identity is a general String port, not an HTTP-safe ID port.
+            // Canonicalize an unsafe generated value without allocating another
+            // identity. Valid client IDs have already passed the audit contract
+            // and never take this branch. SHA-256 hex is always 64 ASCII bytes.
+            let canonical = format!("{:x}", Sha256::digest(correlation_id.as_bytes()));
+            HeaderValue::from_str(&canonical).expect("SHA-256 hex is an HTTP header value")
+        }
+    };
     request.headers_mut().insert("x-request-id", value);
     next.run(request).await
 }
