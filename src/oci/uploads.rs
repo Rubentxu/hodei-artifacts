@@ -47,12 +47,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use kernel::application::ports::clock::{Clock, SystemClock};
 
 use hodei_hub::blob::BlobWriteSession;
 
 use crate::oci::failure::OciFailure;
-use crate::oci::session_journal::{SessionJournal, SessionRecord, journal_now};
+use crate::oci::session_journal::{SessionJournal, SessionRecord};
 
 /// An upload session in progress.
 ///
@@ -69,13 +71,15 @@ pub struct UploadSession {
     writer: Option<Box<dyn BlobWriteSession>>,
     /// The quota reservation that admitted this upload.
     ///
-    /// It lives **here** and not in the request because the upload lives here and not
-    /// in the request: the reservation of an abandoned or expired session
-    /// returns to the ledger when the session dies, and what a session
-    /// commits is settled on closing.
+    /// Non-journaled sessions own their reservation until closing or dropping.
+    /// A journaled session persists its identity and retains it across cache
+    /// eviction; explicit close and durable expiry, not a local handle's drop,
+    /// return the account's room.
     ticket: crate::quota::QuotaTicket,
     /// When it was last touched.
-    last_seen: Instant,
+    last_seen: u64,
+    /// The same time source used by the registry and durable quota fixtures.
+    clock: Arc<dyn Clock>,
     /// The journal revision this registry read: the offset CAS
     /// advances **from here** and no blind write moves the
     /// authority. Zero when the registry has no durable journal.
@@ -165,7 +169,7 @@ impl UploadSession {
     /// start: a long upload lives as long as someone writes it, and
     /// a session nobody touches is a session to forget.
     pub fn touch(&mut self) {
-        self.last_seen = Instant::now();
+        self.last_seen = clock_millis(self.clock.as_ref());
     }
 
     /// Leaves in the store what is already durable and returns that offset.
@@ -279,6 +283,7 @@ pub struct UploadRegistry {
     /// The durable offset authority: without it, sessions die
     /// with the process, as always.
     journal: Option<Arc<dyn SessionJournal>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for UploadRegistry {
@@ -305,6 +310,7 @@ impl UploadRegistry {
             ttl,
             max_sessions,
             journal: None,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -320,7 +326,20 @@ impl UploadRegistry {
             ttl,
             max_sessions,
             journal: Some(journal),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Selects the registry's time source before opening sessions.
+    /// Production constructors use the system clock; controlled clocks are
+    /// instance-local and also govern journal timestamps and cache expiry.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now_millis(&self) -> u64 {
+        clock_millis(self.clock.as_ref())
     }
 
     /// Opens a session and registers it.
@@ -336,8 +355,12 @@ impl UploadRegistry {
         account: &str,
         repository: &str,
         writer: Box<dyn BlobWriteSession>,
-        ticket: crate::quota::QuotaTicket,
+        mut ticket: crate::quota::QuotaTicket,
     ) -> Result<Arc<tokio::sync::Mutex<UploadSession>>, OciFailure> {
+        ticket.renew_session(self.ttl).await.map_err(|_| {
+            OciFailure::unavailable("the session quota lease could not be established")
+        })?;
+        let quota_ticket = ticket.durable_identity().map(str::to_owned);
         let id = uuid::Uuid::new_v4().hyphenated().to_string();
         // The handle the journal persists (HSP-412): a durable session
         // must name a REAL upload -- another replica resumes by it --, so
@@ -360,13 +383,14 @@ impl UploadRegistry {
             handle: handle.clone(),
             version: 0,
             closed: false,
-            touched_at_millis: journal_now(),
+            touched_at_millis: self.now_millis(),
         };
         let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
             id: id.clone(),
             writer: Some(writer),
             ticket,
-            last_seen: Instant::now(),
+            last_seen: self.now_millis(),
+            clock: Arc::clone(&self.clock),
             journal_version: 0,
             journaled,
             handle: handle.clone(),
@@ -380,7 +404,7 @@ impl UploadRegistry {
             let mut sessions = self.lock();
             // Expired sessions go away before counting: a registry
             // that counts the dead cannot know whether one more fits.
-            let expired = the_expired(&sessions, self.ttl);
+            let expired = the_expired(&sessions, self.ttl, self.now_millis());
             for old_id in &expired {
                 sessions.remove(old_id);
             }
@@ -406,11 +430,15 @@ impl UploadRegistry {
         // only here is exactly the state this slice takes out of the
         // process.
         if let Some(journal) = &self.journal {
-            if let Err(error) = journal.open(&record).await {
+            if let Err(error) = journal
+                .open_with_quota(&record, quota_ticket.as_deref())
+                .await
+            {
                 self.remove(&id);
                 return Err(journal_unavailable(error));
             }
             let mut session = session.lock().await;
+            session.ticket.retain_for_session();
             // The authority has the session: the staging becomes its own.
             // A local handle that dies —cache eviction, replica that
             // changes, process crash— does not delete bytes that another replica
@@ -451,7 +479,10 @@ impl UploadRegistry {
     ) -> Result<Option<Arc<tokio::sync::Mutex<UploadSession>>>, OciFailure> {
         if let Some(shared) = self.find(account, repository, id) {
             let reanimate = {
-                let session = shared.lock().await;
+                let mut session = shared.lock().await;
+                session.ticket.renew_session(self.ttl).await.map_err(|_| {
+                    OciFailure::unavailable("the session quota lease could not be renewed")
+                })?;
                 session.writer.is_none() && session.journaled && !session.handle.is_empty()
             };
             if !reanimate {
@@ -518,20 +549,29 @@ impl UploadRegistry {
                 "the upload session cannot be resumed in this process",
             ));
         };
-        // The reservation that accompanies the handle: the gate of the
-        // deployment, which carries the durable authority when there is
-        // one. A session that is resumed in another replica reserves
-        // there again, because the room it holds belongs to the account
-        // and not to the process that opened it.
-        let ticket = quota
-            .begin(account, None)
+        // A persisted identity attaches to the same reservation: neither a
+        // replica handoff nor local cache eviction admits a second upload.
+        let binding = journal
+            .quota_ticket(id)
             .await
-            .map_err(|_| OciFailure::unavailable("the quota ledger is saturated"))?;
+            .map_err(journal_unavailable)?;
+        let ticket = match binding {
+            Some(ticket) => {
+                quota
+                    .resume_session(account, &ticket, record.offset, self.ttl)
+                    .await
+            }
+            // Older records lack a recoverable identity. This is the existing
+            // compatibility path, not a reconstruction of their original ticket.
+            None => quota.begin(account, None).await,
+        }
+        .map_err(|_| OciFailure::unavailable("the quota ledger is saturated"))?;
         let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
             id: record.id.clone(),
             writer: Some(writer),
             ticket,
-            last_seen: Instant::now(),
+            last_seen: self.now_millis(),
+            clock: Arc::clone(&self.clock),
             journal_version: record.version,
             journaled: true,
             handle: record.handle.clone(),
@@ -584,7 +624,7 @@ impl UploadRegistry {
     /// that then cannot be resumed.
     fn is_live(&self, record: &SessionRecord) -> bool {
         let ttl_millis = self.ttl.as_millis() as u64;
-        !record.closed && journal_now().saturating_sub(record.touched_at_millis) < ttl_millis
+        !record.closed && self.now_millis().saturating_sub(record.touched_at_millis) < ttl_millis
     }
 
     /// The session's authority, if the registry has an authority.
@@ -628,7 +668,7 @@ impl UploadRegistry {
             return Advance::Admitted(expected_version);
         };
         match journal
-            .advance(id, expected_version, offset, journal_now())
+            .advance(id, expected_version, offset, self.now_millis())
             .await
         {
             Ok(version) => Advance::Admitted(version),
@@ -645,6 +685,12 @@ impl UploadRegistry {
         if let Some(journal) = &self.journal {
             journal.close(id).await.map_err(journal_unavailable)?;
         }
+        let session = self.lock().get(id).map(|entry| Arc::clone(&entry.session));
+        if let Some(session) = session {
+            session.lock().await.ticket.release().await.map_err(|_| {
+                OciFailure::unavailable("the session quota reservation could not be released")
+            })?;
+        }
         self.remove(id);
         Ok(())
     }
@@ -660,7 +706,7 @@ impl UploadRegistry {
         };
         let ttl_millis = self.ttl.as_millis() as u64;
         let expired = journal
-            .sweep_expired(journal_now(), ttl_millis)
+            .sweep_expired(self.now_millis(), ttl_millis)
             .await
             .map_err(|error| {
                 OciFailure::unavailable(format!("the session sweep failed: {error}"))
@@ -703,7 +749,7 @@ impl UploadRegistry {
         id: &str,
     ) -> Option<Arc<tokio::sync::Mutex<UploadSession>>> {
         let mut sessions = self.lock();
-        let expired = the_expired(&sessions, self.ttl);
+        let expired = the_expired(&sessions, self.ttl, self.now_millis());
         for expired_id in &expired {
             sessions.remove(expired_id);
         }
@@ -781,9 +827,12 @@ struct Entry {
     session: Arc<tokio::sync::Mutex<UploadSession>>,
 }
 
+fn clock_millis(clock: &dyn Clock) -> u64 {
+    clock.now().timestamp_millis().max(0) as u64
+}
+
 /// The identifiers of the sessions that already expired.
-fn the_expired(sessions: &HashMap<String, Entry>, ttl: Duration) -> Vec<String> {
-    let now = Instant::now();
+fn the_expired(sessions: &HashMap<String, Entry>, ttl: Duration, now: u64) -> Vec<String> {
     sessions
         .iter()
         .filter_map(|(id, entry)| {
@@ -793,7 +842,7 @@ fn the_expired(sessions: &HashMap<String, Entry>, ttl: Duration) -> Vec<String> 
             let expired = entry
                 .session
                 .try_lock()
-                .map(|session| now.duration_since(session.last_seen) >= ttl)
+                .map(|session| now.saturating_sub(session.last_seen) as u128 >= ttl.as_millis())
                 .unwrap_or(false);
             expired.then(|| id.clone())
         })

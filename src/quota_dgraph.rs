@@ -648,14 +648,21 @@ impl DgraphQuotaStore {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaFailure> {
-        self.pin_timed(tenant, account, ticket_id, total_so_far, limits, || {
-            (now, lease_until)
-        })
+        self.pin_timed(
+            tenant,
+            account,
+            ticket_id,
+            total_so_far,
+            limits,
+            false,
+            || Ok((now, lease_until)),
+        )
         .await
     }
 
     /// Explicit-time callers replay their supplied moment; production samples
     /// its clock after every read, including a retry after an omitted CAS.
+    #[allow(clippy::too_many_arguments)]
     async fn pin_timed(
         &self,
         tenant: &Tenant,
@@ -663,7 +670,8 @@ impl DgraphQuotaStore {
         ticket_id: &str,
         total_so_far: u64,
         limits: &QuotaLimits,
-        time: impl Fn() -> (DateTime<Utc>, DateTime<Utc>) + Send + Sync,
+        session_lease: bool,
+        time: impl Fn() -> Result<(DateTime<Utc>, DateTime<Utc>), QuotaGraphError> + Send + Sync,
     ) -> Result<(), QuotaFailure> {
         Self::validate_id("ticket", ticket_id)?;
         let scope = Self::scope_of(tenant, account)?;
@@ -684,7 +692,7 @@ impl DgraphQuotaStore {
                 // A pin re-drive that finds its own bytes already pinned is
                 // a constata; a pin that wants NEW bytes on a settled or
                 // released ticket has nothing to pin onto.
-                if ticket.state == "settled" && total_so_far <= ticket.bytes {
+                if !session_lease && ticket.state == "settled" && total_so_far <= ticket.bytes {
                     return Ok(());
                 }
                 return Err(QuotaGraphError::NotReserved {
@@ -693,7 +701,7 @@ impl DgraphQuotaStore {
                 }
                 .into());
             }
-            let (now, lease_until) = time();
+            let (now, lease_until) = time()?;
             let current_lease =
                 ticket
                     .lease_until
@@ -705,7 +713,13 @@ impl DgraphQuotaStore {
             // Accepted activity renews even a fully reserved body. A replay
             // below the declared size must not shrink its existing reservation.
             let total_so_far = total_so_far.max(ticket.bytes);
-            let lease_until = lease_until.max(current_lease);
+            // Binding a session replaces the request lease with the protocol's
+            // configured idle TTL, including deployments with a TTL below it.
+            let lease_until = if session_lease {
+                lease_until
+            } else {
+                lease_until.max(current_lease)
+            };
             if self
                 .advance_scope(
                     &ledger_key,
@@ -1541,14 +1555,47 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
                 ticket,
                 total_so_far,
                 &self.limits,
+                false,
                 || {
                     let now = self.clock.now();
-                    (now, self.lease_until(now))
+                    Ok((now, self.lease_until(now)))
                 },
             )
             .await
             .map_err(authority_failure)?;
         Ok(())
+    }
+
+    async fn renew_for(
+        &self,
+        account: &str,
+        ticket: &str,
+        total_so_far: u64,
+        ttl: Duration,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        let duration = chrono::Duration::from_std(ttl)
+            .map_err(|error| QuotaAuthorityFailure::Unavailable(error.to_string()))?;
+        self.store
+            .pin_timed(
+                &self.tenant,
+                account,
+                ticket,
+                total_so_far,
+                &self.limits,
+                true,
+                || {
+                    let now = self.clock.now();
+                    now.checked_add_signed(duration)
+                        .map(|until| (now, until))
+                        .ok_or_else(|| {
+                            QuotaGraphError::Unavailable(
+                                "the session TTL exceeds the supported clock range".into(),
+                            )
+                        })
+                },
+            )
+            .await
+            .map_err(authority_failure)
     }
 
     async fn consume(

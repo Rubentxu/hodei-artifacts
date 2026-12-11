@@ -29,6 +29,58 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
 use hodei_hub::reclaim::{BlobReclaim, Reclaimed};
 
+/// Private quota metadata does not change public record literals or staging
+/// handles, and survives offset updates and closure in the same journal entry.
+#[tokio::test]
+async fn journal_quota_bindings_preserve_legacy_records_and_handles() {
+    use hodei_artifacts_api::oci::session_journal::SessionRecord;
+
+    let journal = MemoryJournal::new();
+    let legacy = SessionRecord {
+        id: "legacy".into(),
+        account: "acme".into(),
+        repository: "releases".into(),
+        offset: 0,
+        handle: "opaque-staging-handle".into(),
+        version: 0,
+        closed: false,
+        touched_at_millis: 100,
+    };
+    journal.open(&legacy).await.unwrap();
+    assert_eq!(journal.get(&legacy.id).await.unwrap(), Some(legacy.clone()));
+    assert_eq!(journal.quota_ticket(&legacy.id).await.unwrap(), None);
+
+    let record = SessionRecord {
+        id: "bound".into(),
+        ..legacy
+    };
+    journal
+        .open_with_quota(&record, Some("original-ticket"))
+        .await
+        .unwrap();
+    assert_eq!(journal.get(&record.id).await.unwrap(), Some(record.clone()));
+    journal.advance(&record.id, 0, 10, 200).await.unwrap();
+    journal.close(&record.id).await.unwrap();
+    assert_eq!(
+        journal.quota_ticket(&record.id).await.unwrap().as_deref(),
+        Some("original-ticket")
+    );
+    let after = journal.get(&record.id).await.unwrap().unwrap();
+    assert_eq!(after.handle, record.handle);
+    assert_eq!(after.offset, 10);
+    assert!(after.closed);
+    assert!(
+        journal
+            .open_with_quota(&record, Some("replacement-ticket"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        journal.quota_ticket(&record.id).await.unwrap().as_deref(),
+        Some("original-ticket")
+    );
+}
+
 /// The content of an upload: deterministic and distinguishable.
 fn the_content(seed: u8) -> Vec<u8> {
     (0u16..64_000)

@@ -29,6 +29,190 @@ use hodei_artifacts_api::quota_dgraph::{DgraphQuotaAuthority, DgraphQuotaStore};
 use hodei_graph_client::{GraphClient, GraphClientConfig, Tenant};
 use kernel::application::ports::clock::Clock;
 
+/// The journal persists one quota identity across both warm and cold resumes.
+/// Both registries use the protocol TTL, not the request lease default.
+#[tokio::test]
+async fn journaled_resumes_share_one_reservation_until_finish_and_expiry() {
+    use hodei_artifacts_api::oci::session_journal::{DgraphJournal, SessionJournal};
+    use hodei_artifacts_api::oci::uploads::{Advance, UploadRegistry};
+    use hodei_evidence::ContentDigest;
+    use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
+    use std::time::Duration;
+
+    let _serial = SERIAL.lock().await;
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let base = chrono::DateTime::parse_from_rfc3339("2020-02-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let clock = Arc::new(ControlledClock(std::sync::Mutex::new(base)));
+    let tenant = run_tenant("session-identity");
+    let limits = the_limits();
+    let first_authority = Arc::new(
+        DgraphQuotaAuthority::new(
+            Arc::new(DgraphQuotaStore::open(client.clone()).await.unwrap()),
+            tenant.clone(),
+            limits.clone(),
+        )
+        .with_clock(clock.clone()),
+    );
+    let second_authority = Arc::new(
+        DgraphQuotaAuthority::new(
+            Arc::new(DgraphQuotaStore::open(client.clone()).await.unwrap()),
+            tenant.clone(),
+            limits.clone(),
+        )
+        .with_clock(clock.clone()),
+    );
+    let first_gate = QuotaGate::durable(limits.clone(), first_authority);
+    let second_gate = QuotaGate::durable(limits, second_authority.clone());
+    let first_journal: Arc<dyn SessionJournal> = Arc::new(
+        DgraphJournal::open(client.clone(), tenant.as_str())
+            .await
+            .unwrap(),
+    );
+    let second_journal: Arc<dyn SessionJournal> =
+        Arc::new(DgraphJournal::open(client, tenant.as_str()).await.unwrap());
+    let ttl = Duration::from_secs(600);
+    let first =
+        UploadRegistry::with_journal(ttl, 8, first_journal.clone()).with_clock(clock.clone());
+    let second =
+        UploadRegistry::with_journal(ttl, 8, second_journal.clone()).with_clock(clock.clone());
+    let root = tempfile::tempdir().unwrap();
+    let store = FileBlobStore::new(root.path()).unwrap();
+    let content = b"one durable reservation across replicas";
+    let offset = content.len() as u64;
+    let digest = ContentDigest::of_bytes(content);
+    let shared = first
+        .open(
+            "acme",
+            "releases",
+            store.begin().await.unwrap(),
+            first_gate.begin("acme", None).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = shared.lock().await.the_id().to_owned();
+    drop(shared);
+    let binding = first_journal
+        .quota_ticket(&id)
+        .await
+        .unwrap()
+        .expect("the quota identity is durable");
+    {
+        let shared = first
+            .find_or_resume("acme", "releases", &id, &store, &first_gate)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = shared.lock().await;
+        let (writer, ticket) = session.the_writer_and_ticket().unwrap();
+        ticket.admit(offset).await.unwrap();
+        writer.append(content).await.unwrap();
+        writer.flush_durable().await.unwrap();
+        let Advance::Admitted(version) = first
+            .advance(&id, session.the_journal_version(), offset)
+            .await
+        else {
+            panic!("the first offset must advance");
+        };
+        session.set_journal_version(version);
+        session.touch();
+        session.release_writer_when_possible();
+    }
+    clock.set(base + chrono::Duration::seconds(400));
+    {
+        let shared = first
+            .find_or_resume("acme", "releases", &id, &store, &first_gate)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = shared.lock().await;
+        let Advance::Admitted(version) = first
+            .advance(&id, session.the_journal_version(), offset)
+            .await
+        else {
+            panic!("accepted activity must refresh the journal");
+        };
+        session.set_journal_version(version);
+        session.touch();
+        session.release_writer_when_possible();
+    }
+    first.remove(&id);
+    let usage = second_gate.durable_usage("acme").await.unwrap().unwrap();
+    assert_eq!((usage.in_flight_bytes, usage.active_uploads), (offset, 1));
+    clock.set(base + chrono::Duration::seconds(700));
+    {
+        let shared = second
+            .find_or_resume("acme", "releases", &id, &store, &second_gate)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = shared.lock().await;
+        let usage = first_gate.durable_usage("acme").await.unwrap().unwrap();
+        assert_eq!((usage.in_flight_bytes, usage.active_uploads), (offset, 1));
+        assert_eq!(
+            second_journal.quota_ticket(&id).await.unwrap().as_deref(),
+            Some(binding.as_str())
+        );
+        session
+            .the_writer()
+            .unwrap()
+            .commit(CommitExpectation {
+                digest: digest.clone(),
+                length: offset,
+            })
+            .await
+            .unwrap();
+        session.settle(offset).await.unwrap();
+    }
+    second.close(&id).await.unwrap();
+    second.close(&id).await.unwrap();
+    store.verify(&digest).await.unwrap();
+    let usage = first_gate.durable_usage("acme").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            usage.stored_bytes,
+            usage.in_flight_bytes,
+            usage.active_uploads
+        ),
+        (offset, 0, 0)
+    );
+
+    let short = UploadRegistry::with_journal(Duration::from_secs(30), 8, second_journal)
+        .with_clock(clock.clone());
+    let shared = short
+        .open(
+            "abandoned",
+            "releases",
+            store.begin().await.unwrap(),
+            second_gate.begin("abandoned", Some(700)).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    let abandoned_id = shared.lock().await.the_id().to_owned();
+    drop(shared);
+    short.remove(&abandoned_id);
+    clock.set(base + chrono::Duration::seconds(731));
+    second_authority.reconcile().await.unwrap();
+    second_authority.reconcile().await.unwrap();
+    let usage = first_gate
+        .durable_usage("abandoned")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            usage.stored_bytes,
+            usage.in_flight_bytes,
+            usage.active_uploads
+        ),
+        (0, 0, 0)
+    );
+    short.sweep(&store).await.unwrap();
+}
+
 struct ControlledClock(std::sync::Mutex<chrono::DateTime<chrono::Utc>>);
 
 impl ControlledClock {
