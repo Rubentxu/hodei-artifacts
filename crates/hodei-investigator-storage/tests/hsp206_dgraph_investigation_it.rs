@@ -14,7 +14,7 @@
 //!   that the report read does NOT expire what the report said;
 //! - FAIL-CLOSED (AC#2): the budget cut is DECLARED (Coverage
 //!   Partial + OmittedByBudget) and the read-set of a truncated read
-//!   still seals what was read; a mute authority closes the read with
+//!   seals only delivered facts; a mute authority closes the read with
 //!   Unavailable, never an invented snapshot; and a manifest that cites
 //!   an incomprehensible relation type produces UNKNOWN, never a
 //!   fabricated Current;
@@ -640,8 +640,8 @@ async fn an_incomplete_read_is_declared_and_an_unreadable_world_is_unknown() {
     );
     assert_eq!(
         relation_stamps(&cut.read_set).len(),
-        3,
-        "the manifest seals what was read even when the delivery was cut"
+        1,
+        "the manifest seals only the relation delivered within the budget"
     );
     assert_eq!(
         cut.facts
