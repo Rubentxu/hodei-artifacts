@@ -1073,35 +1073,6 @@ impl VulnerabilityReactor {
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
 
-        // A metadata failure must not prevent the security reaction to the
-        // graph that was already committed. The caller still gets the error
-        // after the reaction, so a retry can persist the missing evidence.
-        let inventory_result =
-            if let (Some(writer), Some(document)) = (&self.inventory_writer, inventory_document) {
-                writer.persist(&tenant, &subject, document, at).await
-            } else {
-                Ok(())
-            };
-        if inventory_result.is_err() {
-            // Fail closed on the explicitly named subject even if subsequent
-            // risk reconstruction or evaluation also becomes unavailable.
-            self.ledger
-                .revoke_digest(
-                    account,
-                    repository,
-                    digest,
-                    "reactor",
-                    "inventory evidence persistence failed",
-                    at,
-                )
-                .await
-                .map_err(|error| {
-                    ReactorError::Unavailable(format!(
-                        "inventory evidence failed and the safety revocation failed: {error}"
-                    ))
-                })?;
-        }
-
         // The view is the authority of the reevaluation's context, and
         // the graph just said the relation that reaches the subject. A
         // reevaluation against a lagging — or simply absent — route for
@@ -1135,6 +1106,31 @@ impl VulnerabilityReactor {
             .dispatch_planned(event, at)
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        // The security reaction must finish before the evidence write can
+        // block or be cancelled. Failed evidence storage is still reported.
+        let inventory_result =
+            if let (Some(writer), Some(document)) = (&self.inventory_writer, inventory_document) {
+                writer.persist(&tenant, &subject, document, at).await
+            } else {
+                Ok(())
+            };
+        if inventory_result.is_err() {
+            self.ledger
+                .revoke_digest(
+                    account,
+                    repository,
+                    digest,
+                    "reactor",
+                    "inventory evidence persistence failed",
+                    at,
+                )
+                .await
+                .map_err(|error| {
+                    ReactorError::Unavailable(format!(
+                        "inventory evidence failed and the safety revocation failed: {error}"
+                    ))
+                })?;
+        }
         inventory_result?;
 
         Ok(AdvisoryAdmission {

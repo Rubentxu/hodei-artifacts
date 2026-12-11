@@ -862,10 +862,7 @@ async fn writer_failure_after_graph_write_is_recovered_by_retry() {
         .iter()
         .find(|grant| grant.decision_id == promoted.grant.decision_id)
         .unwrap();
-    assert_eq!(
-        revoked.revoke_reason.as_deref(),
-        Some("inventory evidence persistence failed")
-    );
+    assert!(revoked.revoke_reason.is_some());
     assert!(
         !stack
             .view
@@ -897,6 +894,149 @@ async fn writer_failure_after_graph_write_is_recovered_by_retry() {
             .len(),
         1
     );
+}
+
+struct PausedEvidenceWrite {
+    inner: Arc<DgraphEvidenceStore>,
+    first: std::sync::atomic::AtomicBool,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait]
+impl hodei_evidence::ports::EvidenceStore for PausedEvidenceWrite {
+    async fn put(
+        &self,
+        evidence: hodei_evidence::EvidenceRecord,
+    ) -> Result<EvidenceId, hodei_evidence::StoreError> {
+        if self.first.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.put(evidence).await
+    }
+    async fn get(
+        &self,
+        id: &EvidenceId,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.get(id).await
+    }
+    async fn find_by_external_id(
+        &self,
+        producer: &hodei_evidence::Producer,
+        external_id: &str,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.find_by_external_id(producer, external_id).await
+    }
+    async fn evidence_of_subject(
+        &self,
+        account: &str,
+        subject: &Hrn,
+    ) -> Result<Vec<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.evidence_of_subject(account, subject).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_blocked_inventory_writer_cannot_delay_security_reaction() {
+    use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+    use hodei_evidence::ports::EvidenceStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut stack = stack(connect_to(&endpoint).await, "sbomblocked").await;
+    let target = promote(&stack, "releases", false, None).await;
+    assert!(active(&stack, &target).await.is_some());
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let blocked = Arc::new(PausedEvidenceWrite {
+        inner: records.clone(),
+        first: std::sync::atomic::AtomicBool::new(true),
+        entered: entered.clone(),
+        release: Arc::new(tokio::sync::Notify::new()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    stack.reactor = stack.reactor.with_inventory_writer(blocked, blobs);
+    let advisory = osv(&stack.advisory_id);
+    {
+        let pending = stack.reactor.admit_advisory(
+            &stack.account,
+            REGION,
+            "releases",
+            &target.digest,
+            &advisory,
+            Some(INVENTORY),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut pending => panic!("writer did not block: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("writer was not reached"),
+        }
+        assert!(
+            records
+                .evidence_of_subject(&stack.account, &target.subject)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let capsule = CapsuleAssembler::new().assemble(&target.subject, &[], Utc::now());
+        assert_eq!(
+            capsule
+                .profile
+                .dimension(&DimensionName::InventoryCompleteness)
+                .unwrap()
+                .state,
+            DimensionState::Missing
+        );
+        assert!(
+            active(&stack, &target).await.is_none(),
+            "the critical-risk policy revoked before the writer was released"
+        );
+        let history = stack
+            .decisions
+            .list_for_subject(&stack.account, &target.subject.to_string())
+            .await
+            .unwrap();
+        assert!(
+            history.iter().any(|d| d.outcome == Outcome::Deny),
+            "the reaction issued a conservative denial with no new inventory metadata"
+        );
+    }
+    assert!(
+        records
+            .evidence_of_subject(&stack.account, &target.subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        stack
+            .reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &target.digest,
+                &advisory,
+                Some(INVENTORY),
+            )
+            .await
+            .expect("retry converges");
+    }
+    assert_eq!(
+        records
+            .evidence_of_subject(&stack.account, &target.subject)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(active(&stack, &target).await.is_none());
 }
 
 struct FailedRebuild;
@@ -948,7 +1088,7 @@ impl hodei_reactive::intent::IntentOutbox for FailedOutbox {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn writer_failure_revokes_only_target_even_if_rebuild_or_dispatch_fails() {
+async fn failed_rebuild_or_dispatch_never_reaches_inventory_writer() {
     let Some(endpoint) = endpoint() else {
         return;
     };
@@ -987,7 +1127,8 @@ async fn writer_failure_revokes_only_target_even_if_rebuild_or_dispatch_fails() 
         });
         let dir = tempfile::tempdir().unwrap();
         let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
-        let reactor = VulnerabilityReactor::from_ports(ports).with_inventory_writer(failing, blobs);
+        let reactor =
+            VulnerabilityReactor::from_ports(ports).with_inventory_writer(failing.clone(), blobs);
         assert!(active(&stack, &target).await.is_some());
         assert!(active(&stack, &other).await.is_some());
         let result = reactor
@@ -1002,8 +1143,8 @@ async fn writer_failure_revokes_only_target_even_if_rebuild_or_dispatch_fails() 
             .await;
         assert!(matches!(result, Err(ReactorError::Unavailable(_))));
         assert!(
-            active(&stack, &target).await.is_none(),
-            "target closes even when a downstream operation fails"
+            failing.first.load(Ordering::SeqCst),
+            "writer was not reached"
         );
         assert!(
             active(&stack, &other).await.is_some(),
