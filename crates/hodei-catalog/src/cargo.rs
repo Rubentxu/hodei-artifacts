@@ -306,9 +306,11 @@ pub fn cksum(bytes: &[u8]) -> String {
     hodei_evidence::ContentDigest::of_bytes(bytes).value
 }
 
-/// The index line of a version: the header the client sent, plus
-/// the cksum the service computes and the `yanked` that nobody can change
-/// without rewriting the version.
+/// Builds the index line of a new publication from its metadata and the
+/// service-computed archive checksum. Publication dependency fields are
+/// translated to index fields; existing stored lines are not rewritten.
+///
+/// Returns an error if the crate identity or dependency metadata is malformed.
 pub fn index_line(header: &Map<String, Value>, cksum: &str) -> Result<Value, CargoError> {
     let name = header
         .get("name")
@@ -321,10 +323,15 @@ pub fn index_line(header: &Map<String, Value>, cksum: &str) -> Result<Value, Car
     let mut line = Map::new();
     line.insert("name".into(), json!(normalize(name)?));
     line.insert("vers".into(), json!(version));
-    line.insert(
-        "deps".into(),
-        header.get("deps").cloned().unwrap_or(json!([])),
-    );
+    let dependencies = match header.get("deps") {
+        None => Vec::new(),
+        Some(Value::Array(dependencies)) => dependencies
+            .iter()
+            .map(index_dependency)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(CargoError::InvalidPayload("dependencies must be an array")),
+    };
+    line.insert("deps".into(), Value::Array(dependencies));
     line.insert("cksum".into(), json!(cksum));
     line.insert(
         "features".into(),
@@ -341,6 +348,40 @@ pub fn index_line(header: &Map<String, Value>, cksum: &str) -> Result<Value, Car
         line.insert("v".into(), v.clone());
     }
     Ok(Value::Object(line))
+}
+
+fn index_dependency(dependency: &Value) -> Result<Value, CargoError> {
+    let mut dependency = dependency
+        .as_object()
+        .ok_or(CargoError::InvalidPayload("a dependency must be an object"))?
+        .clone();
+    let name = dependency
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(CargoError::InvalidPayload("a dependency has no name"))?
+        .to_string();
+    let requirement = dependency
+        .remove("version_req")
+        .filter(Value::is_string)
+        .ok_or(CargoError::InvalidPayload(
+            "a dependency has no version requirement",
+        ))?;
+    dependency.insert("req".into(), requirement);
+    // The publish API names the original package; the index names the alias.
+    let package = match dependency.remove("explicit_name_in_toml") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(alias)) => {
+            dependency.insert("name".into(), json!(alias));
+            json!(name)
+        }
+        Some(_) => {
+            return Err(CargoError::InvalidPayload(
+                "a dependency alias must be a string",
+            ));
+        }
+    };
+    dependency.insert("package".into(), package);
+    Ok(Value::Object(dependency))
 }
 
 /// The `config.json` document of the sparse index: where the client will
@@ -695,7 +736,7 @@ mod tests {
         let header = json!({
             "name": "Serde-Pkg",
             "vers": "1.0.0",
-            "deps": [{"name": "libc", "optional": false}],
+            "deps": [{"name": "libc", "version_req": "^0.2", "optional": false}],
             "features": {"std": []},
         });
         let line = index_line(header.as_object().expect("object"), "ab12").expect("line");
@@ -712,6 +753,99 @@ mod tests {
             index_line(no_name.as_object().expect("object"), "ab"),
             Err(CargoError::InvalidPayload(_))
         ));
+    }
+
+    #[test]
+    fn publish_dependencies_are_projected_to_index_requirements() {
+        let header = json!({
+            "name": "root", "vers": "1.0.0",
+            "deps": [{
+                "name": "original", "version_req": ">=1.2, <2",
+                "features": ["std", "extra"], "optional": true,
+                "default_features": false, "target": "cfg(unix)",
+                "kind": "build", "registry": "https://registry.example/index",
+                "explicit_name_in_toml": null
+            }],
+            "features": {"default": ["original"]},
+            "features2": {"extra": ["dep:original"]}, "v": 2, "links": "native",
+            "cksum": "untrusted-client-checksum"
+        });
+        let before = header.clone();
+        let checksum = cksum(b"the published archive");
+        let line = index_line(header.as_object().unwrap(), &checksum).unwrap();
+        assert_eq!(
+            line["deps"],
+            json!([{
+                "name": "original", "req": ">=1.2, <2",
+                "features": ["std", "extra"], "optional": true,
+                "default_features": false, "target": "cfg(unix)",
+                "kind": "build", "registry": "https://registry.example/index",
+                "package": null
+            }])
+        );
+        for field in ["features", "features2", "v", "links"] {
+            assert_eq!(line[field], header[field], "{field}");
+        }
+        assert_eq!(line["cksum"], checksum);
+        assert_eq!(line["yanked"], false);
+        assert_eq!(
+            header, before,
+            "projection must not mutate publication metadata"
+        );
+    }
+
+    #[test]
+    fn publish_dependency_aliases_keep_the_original_package_identity() {
+        for alias in [None, Some(Value::Null), Some(json!("local_alias"))] {
+            let mut dependency = json!({
+                "name": "Original-Package", "version_req": "^1.0",
+                "features": [], "optional": false, "default_features": true,
+                "target": null, "kind": "normal", "registry": null
+            });
+            if let Some(alias) = &alias {
+                dependency["explicit_name_in_toml"] = alias.clone();
+            }
+            let header = json!({"name": "root", "vers": "1.0.0", "deps": [dependency]});
+            let line = index_line(header.as_object().unwrap(), "checksum").unwrap();
+            let renamed = alias.as_ref().and_then(Value::as_str).is_some();
+            let dependency = &line["deps"][0];
+            assert_eq!(
+                dependency["name"],
+                if renamed {
+                    "local_alias"
+                } else {
+                    "Original-Package"
+                }
+            );
+            assert_eq!(
+                dependency["package"],
+                if renamed {
+                    json!("Original-Package")
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(dependency["req"], "^1.0");
+            assert!(dependency.get("version_req").is_none());
+            assert!(dependency.get("explicit_name_in_toml").is_none());
+        }
+    }
+
+    #[test]
+    fn an_index_without_dependencies_keeps_the_existing_shape() {
+        for deps in [None, Some(json!([]))] {
+            let mut header = json!({"name": "root", "vers": "1.0.0"});
+            if let Some(deps) = deps {
+                header["deps"] = deps;
+            }
+            assert_eq!(
+                index_line(header.as_object().unwrap(), "checksum").unwrap(),
+                json!({
+                    "name": "root", "vers": "1.0.0", "deps": [],
+                    "cksum": "checksum", "features": {}, "yanked": false
+                })
+            );
+        }
     }
 
     #[test]

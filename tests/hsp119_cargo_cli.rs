@@ -148,6 +148,136 @@ fn a_consumer(root: &Path) -> PathBuf {
 }
 
 #[test]
+fn cargo_resolves_projected_dependencies_and_aliases_offline() {
+    use hodei_catalog::cargo::{Route, cksum, index_line};
+    use serde_json::{Value, json};
+
+    require_cargo();
+    let evidence =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/uat/hsp457-2-cargo-deps/native");
+    std::fs::create_dir_all(&evidence).unwrap();
+    let directory = tempfile::tempdir_in(&evidence).unwrap().keep();
+    let registry = directory.join("registry");
+    let cargo_home = directory.join("cargo-home");
+    std::fs::create_dir_all(registry.join("index")).unwrap();
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    std::fs::write(cargo_home.join("config.toml"), format!(
+        "[source.crates-io]\nreplace-with = \"private\"\n[source.private]\nlocal-registry = {:?}\n[net]\noffline = true\n", registry
+    )).unwrap();
+
+    let dependency = |name: &str, alias: Option<&str>, features: Value| {
+        json!({
+            "name": name, "version_req": "^1.0", "features": features,
+            "optional": false, "default_features": false, "target": null,
+            "kind": "normal", "registry": null, "explicit_name_in_toml": alias
+        })
+    };
+    for (name, dependencies, manifest_tail, features) in [
+        (
+            "offline-root",
+            json!([dependency(
+                "offline-original",
+                Some("local_alias"),
+                json!(["extra"])
+            )]),
+            "[dependencies]\nlocal_alias = { package = \"offline-original\", version = \"^1.0\", default-features = false, features = [\"extra\"] }\n",
+            json!({}),
+        ),
+        (
+            "offline-original",
+            json!([dependency("offline-leaf", None, json!([]))]),
+            "[dependencies]\noffline-leaf = { version = \"^1.0\", default-features = false }\n[features]\nextra = []\n",
+            json!({"extra": []}),
+        ),
+        ("offline-leaf", json!([]), "", json!({})),
+    ] {
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n{manifest_tail}"
+        );
+        let mut archive = tar::Builder::new(Vec::new());
+        for (path, bytes) in [
+            (format!("{name}-1.0.0/Cargo.toml"), manifest.as_bytes()),
+            (
+                format!("{name}-1.0.0/src/lib.rs"),
+                b"pub fn answer() -> u8 { 42 }\n".as_slice(),
+            ),
+        ] {
+            let mut entry = tar::Header::new_gnu();
+            entry.set_mode(0o644);
+            entry.set_size(bytes.len() as u64);
+            entry.set_cksum();
+            archive.append_data(&mut entry, path, bytes).unwrap();
+        }
+        let tar = archive.into_inner().unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gzip, &tar).unwrap();
+        let archive = gzip.finish().unwrap();
+        let header =
+            json!({"name": name, "vers": "1.0.0", "deps": dependencies, "features": features});
+        let line = index_line(header.as_object().unwrap(), &cksum(&archive)).unwrap();
+        let path = registry
+            .join("index")
+            .join(Route::index_path(name).unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("{line}\n")).unwrap();
+        std::fs::write(registry.join(format!("{name}-1.0.0.crate")), archive).unwrap();
+    }
+    let consumer = directory.join("consumer");
+    std::fs::create_dir_all(consumer.join("src")).unwrap();
+    std::fs::write(consumer.join("Cargo.toml"), "[workspace]\n[package]\nname = \"offline-consumer\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\noffline-root = \"^1.0\"\n").unwrap();
+    std::fs::write(consumer.join("src/lib.rs"), "").unwrap();
+    let output = Command::new("cargo")
+        .args(["metadata", "--offline", "--format-version", "1"])
+        .current_dir(&consumer)
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_TARGET_DIR", directory.join("target"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .output()
+        .expect("offline cargo metadata runs");
+    std::fs::write(directory.join("metadata.stdout.json"), &output.stdout).unwrap();
+    std::fs::write(directory.join("metadata.stderr.log"), &output.stderr).unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    assert_eq!(
+        packages.len(),
+        4,
+        "consumer and all three registry packages must resolve"
+    );
+    let package_id = |name: &str| {
+        packages.iter().find(|p| p["name"] == name).unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    let nodes = metadata["resolve"]["nodes"].as_array().unwrap();
+    let root = nodes
+        .iter()
+        .find(|node| node["id"] == package_id("offline-root"))
+        .unwrap();
+    assert_eq!(root["deps"][0]["name"], "local_alias");
+    assert_eq!(root["deps"][0]["pkg"], package_id("offline-original"));
+    let original = nodes
+        .iter()
+        .find(|node| node["id"] == package_id("offline-original"))
+        .unwrap();
+    assert_eq!(original["deps"][0]["pkg"], package_id("offline-leaf"));
+    assert_eq!(original["features"], json!(["extra"]));
+    let lock = std::fs::read_to_string(consumer.join("Cargo.lock")).unwrap();
+    for name in ["offline-root", "offline-original", "offline-leaf"] {
+        assert!(
+            lock.contains(&format!("name = \"{name}\"")),
+            "{name} missing from lockfile"
+        );
+    }
+}
+
+#[test]
 fn cargo_publishes_adds_and_builds_against_the_registry() {
     require_cargo();
     let deployment = Deployment::new();
