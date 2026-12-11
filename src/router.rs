@@ -165,8 +165,26 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
     with_request_correlation(router, identity)
 }
 
-fn with_request_correlation(router: Router, _identity: Identity) -> Router {
-    router
+fn with_request_correlation(router: Router, identity: Identity) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        identity,
+        normalize_request_id,
+    ))
+}
+
+async fn normalize_request_id(
+    State(identity): State<Identity>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    // Use the audit contract before tracing sees the request. Inserting the
+    // selected value also collapses repeated headers, so all later readers
+    // observe the same ID without allocating another one.
+    let correlation_id = crate::handlers::correlation_id(request.headers(), &identity);
+    let value = HeaderValue::from_str(&correlation_id)
+        .expect("validated correlation and generated identity are HTTP header values");
+    request.headers_mut().insert("x-request-id", value);
+    next.run(request).await
 }
 
 fn with_http_layers(router: Router, config: &AppConfig) -> Router {
@@ -229,9 +247,15 @@ mod http_correlation_tests {
     use super::*;
     use crate::audit::{AuditContext, AuditEvent, AuditResult, AuditSink, InMemoryAuditSink};
     use kernel::application::ports::clock::{IdGenerator, SystemClock};
-    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tower::ServiceExt;
-    use tracing::{field::{Field, Visit}, instrument::WithSubscriber};
+    use tracing::{
+        field::{Field, Visit},
+        instrument::WithSubscriber,
+    };
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
     #[derive(Default)]
@@ -263,11 +287,19 @@ mod http_correlation_tests {
     }
 
     impl<S: tracing::Subscriber> Layer<S> for SpanCorrelations {
-        fn on_new_span(&self, attributes: &tracing::span::Attributes<'_>, _: &tracing::span::Id, _: Context<'_, S>) {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: Context<'_, S>,
+        ) {
             if attributes.metadata().name() == "http_request" {
                 let mut visitor = CorrelationVisitor(None);
                 attributes.record(&mut visitor);
-                self.0.lock().unwrap().push(visitor.0.expect("real span correlation field"));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(visitor.0.expect("real span correlation field"));
             }
         }
     }
@@ -296,62 +328,102 @@ mod http_correlation_tests {
             let sink = Arc::new(InMemoryAuditSink::new());
             // This fixture checks the production HTTP stack and audit context, not
             // authentication, an authenticated handler, or durable audit delivery.
-            let router = Router::new().route("/operation", get({
-                let identity = identity.clone();
-                let ids = ids.clone();
-                let observations = observations.clone();
-                let sink = sink.clone();
-                move |headers: axum::http::HeaderMap| {
+            let router = Router::new().route(
+                "/operation",
+                get({
                     let identity = identity.clone();
                     let ids = ids.clone();
                     let observations = observations.clone();
                     let sink = sink.clone();
-                    async move {
-                        let first = crate::handlers::correlation_id(&headers, &identity);
-                        let second = crate::handlers::correlation_id(&headers, &identity);
-                        observations.lock().unwrap().push(Observation {
-                            header: headers.get("x-request-id").cloned(),
-                            header_count: headers.get_all("x-request-id").iter().count(),
-                            first: first.clone(),
-                            second,
-                            generated_before_audit: ids.0.load(Ordering::SeqCst),
-                        });
-                        sink.record(&AuditEvent::new(
-                            identity.new_id(),
-                            AuditContext::new("fixture-actor", "fixture-account", first),
-                            identity.now(), "read", "fixture-resource", None, AuditResult::Allowed,
-                        )).unwrap();
-                        StatusCode::NO_CONTENT
+                    move |headers: axum::http::HeaderMap| {
+                        let identity = identity.clone();
+                        let ids = ids.clone();
+                        let observations = observations.clone();
+                        let sink = sink.clone();
+                        async move {
+                            let first = crate::handlers::correlation_id(&headers, &identity);
+                            let second = crate::handlers::correlation_id(&headers, &identity);
+                            observations.lock().unwrap().push(Observation {
+                                header: headers.get("x-request-id").cloned(),
+                                header_count: headers.get_all("x-request-id").iter().count(),
+                                first: first.clone(),
+                                second,
+                                generated_before_audit: ids.0.load(Ordering::SeqCst),
+                            });
+                            sink.record(&AuditEvent::new(
+                                identity.new_id(),
+                                AuditContext::new("fixture-actor", "fixture-account", first),
+                                identity.now(),
+                                "read",
+                                "fixture-resource",
+                                None,
+                                AuditResult::Allowed,
+                            ))
+                            .unwrap();
+                            StatusCode::NO_CONTENT
+                        }
                     }
-                }
-            }));
-            let router = with_request_correlation(with_http_layers(router, &AppConfig::default()), identity);
-            Self { router, ids, observations, sink, spans: SpanCorrelations::default() }
+                }),
+            );
+            let router =
+                with_request_correlation(with_http_layers(router, &AppConfig::default()), identity);
+            Self {
+                router,
+                ids,
+                observations,
+                sink,
+                spans: SpanCorrelations::default(),
+            }
         }
 
         async fn request(&self, values: &[HeaderValue]) {
-            let mut request = Request::builder().uri("/operation?secret=not-in-span").body(Body::empty()).unwrap();
+            let mut request = Request::builder()
+                .uri("/operation?secret=not-in-span")
+                .body(Body::empty())
+                .unwrap();
             for value in values {
                 request.headers_mut().append("x-request-id", value.clone());
             }
             let subscriber = tracing_subscriber::registry().with(self.spans.clone());
-            let response = self.router.clone().oneshot(request).with_subscriber(subscriber).await.unwrap();
+            let response = self
+                .router
+                .clone()
+                .oneshot(request)
+                .with_subscriber(subscriber)
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
-            assert!(!response.headers().contains_key("x-request-id"), "no new response echo");
+            assert!(
+                !response.headers().contains_key("x-request-id"),
+                "no new response echo"
+            );
         }
 
         fn assert_request(&self, index: usize, expected: &str, generated_before_audit: usize) {
             let observations = self.observations.lock().unwrap();
             let observed = &observations[index];
-            assert_eq!(self.spans.0.lock().unwrap()[index], expected, "real span must see normalized header before it is constructed");
-            assert_eq!(observed.header.as_ref().unwrap().as_bytes(), expected.as_bytes());
+            assert_eq!(
+                self.spans.0.lock().unwrap()[index],
+                expected,
+                "real span must see normalized header before it is constructed"
+            );
+            assert_eq!(
+                observed.header.as_ref().unwrap().as_bytes(),
+                expected.as_bytes()
+            );
             assert_eq!(observed.header_count, 1);
             assert_eq!(observed.first, expected);
-            assert_eq!(observed.second, expected, "repeated helper reads must not generate IDs");
+            assert_eq!(
+                observed.second, expected,
+                "repeated helper reads must not generate IDs"
+            );
             assert_eq!(observed.generated_before_audit, generated_before_audit);
             let event = &self.sink.events()[index];
             assert_eq!(event.correlation_id(), expected);
-            assert_ne!(event.event_id, expected, "audit event identity stays independent");
+            assert_ne!(
+                event.event_id, expected,
+                "audit event identity stays independent"
+            );
             assert_eq!(event.actor(), "fixture-actor");
             assert_eq!(event.tenant(), "fixture-account");
         }
@@ -359,21 +431,43 @@ mod http_correlation_tests {
 
     #[tokio::test]
     async fn valid_request_ids_are_preserved_without_correlation_generation() {
-        for value in [HeaderValue::from_static("Client-ID_42:abc"), HeaderValue::from_str(&"a".repeat(128)).unwrap()] {
+        for value in [
+            HeaderValue::from_static("Client-ID_42:abc"),
+            HeaderValue::from_str(&"a".repeat(128)).unwrap(),
+        ] {
             let fixture = Fixture::new();
-            fixture.request(&[value.clone(), HeaderValue::from_static("ignored-second")]).await;
+            fixture
+                .request(&[value.clone(), HeaderValue::from_static("ignored-second")])
+                .await;
             fixture.assert_request(0, value.to_str().unwrap(), 0);
-            assert_eq!(fixture.ids.0.load(Ordering::SeqCst), 1, "only the audit event allocates an ID");
+            assert_eq!(
+                fixture.ids.0.load(Ordering::SeqCst),
+                1,
+                "only the audit event allocates an ID"
+            );
         }
     }
 
     #[tokio::test]
     async fn absent_or_invalid_request_ids_generate_once_before_span_and_audit() {
-        for value in [None, Some(HeaderValue::from_static("")), Some(HeaderValue::from_static("has space")), Some(HeaderValue::from_static("has\ttab")), Some(HeaderValue::from_str(&"a".repeat(129)).unwrap()), Some(HeaderValue::from_bytes(&[0xff]).unwrap())] {
+        for value in [
+            None,
+            Some(HeaderValue::from_static("")),
+            Some(HeaderValue::from_static("has space")),
+            Some(HeaderValue::from_static("has\ttab")),
+            Some(HeaderValue::from_str(&"a".repeat(129)).unwrap()),
+            Some(HeaderValue::from_bytes(&[0xff]).unwrap()),
+        ] {
             let fixture = Fixture::new();
-            fixture.request(&value.into_iter().collect::<Vec<_>>()).await;
+            fixture
+                .request(&value.into_iter().collect::<Vec<_>>())
+                .await;
             fixture.assert_request(0, "generated-0", 1);
-            assert_eq!(fixture.ids.0.load(Ordering::SeqCst), 2, "one correlation and one independent event ID");
+            assert_eq!(
+                fixture.ids.0.load(Ordering::SeqCst),
+                2,
+                "one correlation and one independent event ID"
+            );
         }
     }
 
@@ -390,10 +484,20 @@ mod http_correlation_tests {
     #[test]
     fn final_router_keeps_correlation_outside_existing_layers_and_console_fallback() {
         let source = include_str!("router.rs");
-        let build = source.split("pub fn build_router").nth(1).unwrap().split("fn with_request_correlation").next().unwrap();
-        let stack = build.find("router = with_http_layers(router, config)").unwrap();
+        let build = source
+            .split("pub fn build_router")
+            .nth(1)
+            .unwrap()
+            .split("fn with_request_correlation")
+            .next()
+            .unwrap();
+        let stack = build
+            .find("router = with_http_layers(router, config)")
+            .unwrap();
         let fallback = build.find("router.fallback_service(").unwrap();
-        let correlation = build.find("with_request_correlation(router, identity)").unwrap();
+        let correlation = build
+            .find("with_request_correlation(router, identity)")
+            .unwrap();
         assert!(stack < fallback && fallback < correlation);
     }
 }
