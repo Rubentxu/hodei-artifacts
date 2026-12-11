@@ -30,7 +30,7 @@
 # del doctest en el log. Toda otra omission nunca es un pase.
 #
 # Las garantias que ejecutaron y pasaron dejan RECIBO (HSP-398 F15) en
-# target/test-affected/receipts/: la identidad del recibo es SOLO sus
+# target/test-affected/receipts-v4/: la identidad del recibo es SOLO sus
 # entradas relevantes (fuentes que cubre + SHA del artefacto compilado);
 # la del corredor (agente, sesion, tarea) queda como procedencia y nunca
 # invalida nada. Una re-corrida con las mismas entradas reutiliza el
@@ -63,7 +63,7 @@
 #                 verde entero)
 #   --report RUTA   donde escribe el informe JSON
 #
-# Cada corrida vive en su propio directorio target/test-affected/run.<pid>/
+# Every invocation keeps its own target/test-affected/run.<nonce>/ evidence.
 # (plan, schedule, results, phases, output y logs): dos corridas
 # concurrentes en el mismo checkout no se pisan (HSP-397). La cancelacion
 # (presupuesto, TERM/INT) re-verifica la identidad de cada grupo registrado
@@ -148,6 +148,35 @@ if ! GIT_ROOT="$(git -C "${ROOT}" rev-parse --show-toplevel 2>/dev/null)"; then
 fi
 cd "${GIT_ROOT}"
 
+# A pipeline may isolate its history under its own run root. Refuse paths
+# outside this checkout, aliases through symlinks, and ambiguous run IDs
+# before creating or deleting any run state. The default remains unchanged.
+HISTORY_DIR="${GIT_ROOT}/target/reports"
+if [ -n "${HODEI_TEST_COST_REPORTS_DIR:-}" ]; then
+    if ! HISTORY_DIR="$(python3 -I - "${GIT_ROOT}" "${HODEI_TEST_COST_REPORTS_DIR}" <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
+
+repo = Path(sys.argv[1]).resolve()
+requested = Path(os.path.abspath(sys.argv[2]))
+resolved = requested.resolve()
+try:
+    parts = requested.relative_to(repo / 'target' / 'pipeline-runs').parts
+except ValueError:
+    parts = ()
+if (resolved != requested or len(parts) != 3 or parts[1:] != ('target', 'reports')
+        or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', parts[0])):
+    print('invalid HODEI_TEST_COST_REPORTS_DIR: expected target/pipeline-runs/<run-id>/target/reports without symlinks', file=sys.stderr)
+    sys.exit(2)
+print(requested)
+PY
+    )"; then
+        exit 2
+    fi
+fi
+
 # ───────────────────────── lo que ha cambiado ─────────────────────────
 
 # La rama base tiene que EXISTIR. Sin ella no hay diff, y sin diff no hay
@@ -183,34 +212,13 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
 
 # ───────────────────────── el plan ─────────────────────────
 
-# El estado de cada corrida vive en su PROPIO directorio (HSP-397 F12):
-# plan, schedule, results, phases, output y logs van dentro de run.$$,
-# debajo de PLAN_DIR. Dos corridas concurrentes de este script en el
-# mismo checkout ya no comparten --ni se borran-- el estado: cada una
-# escribe y limpia solo su directorio. El pid se puede reciclar: por eso
-# la ruta de ESTA corrida se limpia siempre al empezar, y los restos de
-# corridas muertas se barren al arranque (un pid vivo de otra corrida
-# nunca se toca: se comprueba la existencia en /proc, no la senal).
+# Every invocation reserves a fresh directory atomically. A dead PID does
+# not prove ownership of its old directory, so previous evidence is retained.
 PLAN_DIR="${GIT_ROOT}/target/test-affected"
-RUN_ID="run.$$"
-RUN_DIR="${PLAN_DIR}/${RUN_ID}"
-
-prune_dead_run_dirs() {
-    local dir owner_pid
-    for dir in "${PLAN_DIR}"/run.*; do
-        [ -d "${dir}" ] || continue
-        [ "${dir}" != "${RUN_DIR}" ] || continue
-        owner_pid="$(basename "${dir}")"
-        owner_pid="${owner_pid#run.}"
-        case "${owner_pid}" in ''|*[!0-9]*) continue ;; esac
-        if [ ! -d "/proc/${owner_pid}" ]; then
-            rm -rf "${dir}"
-        fi
-    done
-}
-prune_dead_run_dirs
-rm -rf "${RUN_DIR}"
-mkdir -p "${RUN_DIR}/logs"
+mkdir -p "${PLAN_DIR}"
+RUN_DIR="$(mktemp -d "${PLAN_DIR}/run.XXXXXXXXXXXX")"
+RUN_ID="${RUN_DIR##*/}"
+mkdir "${RUN_DIR}/logs"
 
 if [ -z "${REPORT_PATH}" ]; then
     REPORT_PATH="${RUN_DIR}/report.json"
@@ -387,11 +395,8 @@ sanitize_key() {
 # la evidencia quedan guardados (plan, results, phases, logs, informe) y se
 # propone la reevaluacion seleccionable con --only-gates.
 #
-# El estado es POR CORRIDA (HSP-397 F12): todo, incluido el registro de
-# cancelacion y el flag de agotamiento, vive dentro de RUN_DIR (run.$$), asi
-# que dos corridas concurrentes del script no comparten registros ni flag,
-# un vigilante huerfano no puede barrer el registro de otra corrida y un
-# flag escrito por una corrida no rotula la de al lado.
+# Cancellation state and budget flags live in the uniquely reserved run
+# directory. An orphaned watchdog cannot affect another run's registry.
 #
 # El registro es POR ROL (HSP-397 F13): en la lane paralela el paso comparte
 # el grupo del worker (bash 5.3: hereda el grupo), asi que un registro de un
@@ -543,7 +548,10 @@ write_result_file() {
 # Su identidad nunca incluye quien corre: una garantia acreditada no se
 # re-ejecuta porque cambie el agente, la sesion o la tarea; se invalida
 # SOLO cuando cambia una entrada relevante. La tienda vive fuera de los
-# run.* (target/test-affected/receipts): es lo reutilizable entre corridas.
+# run.* (target/test-affected/receipts-v4), shared across new invocations.
+# Legacy PASS is never imported. Uncertain reservations do not expire and
+# block only their guarantee until explicit quarantine or attested reopening
+# via `test-affected.py receipts-v4-recover` (never a missing PID).
 declare -A RECEIPT_DECISION=()
 declare -A RECEIPT_ID=()
 declare -A RECEIPT_LOG=()
@@ -551,7 +559,7 @@ declare -A PREFLIGHT_STATUS=()
 declare -A PREFLIGHT_NOTE=()
 declare -A PREFLIGHT_CMD=()
 PREFLIGHT_FAILED=0
-RECEIPTS_STORE="${PLAN_DIR}/receipts"
+RECEIPTS_STORE="${PLAN_DIR}/receipts-v4"
 
 write_receipt_result() {
     # Credit a gate from its execution receipt: results.tsv carries the
@@ -1128,6 +1136,14 @@ run_gate() {
             ;;
     esac
 
+    # The v4 durable reservation covers both execution and reuse. UNKNOWN
+    # blocks only this guarantee; another gate may still execute normally.
+    if [ "${RECEIPT_DECISION[${gate}]:-blocked}" = "blocked" ]; then
+        write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "v4: operacion activa o incierta"
+        append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+        return 0
+    fi
+
     # Precondition FIRST: a check the suite would skip itself over (or an
     # unsatisfied require-it demand) is evaluated BEFORE consuming the
     # receipt or executing the command — neither path may miss it.
@@ -1320,7 +1336,30 @@ run_gate() {
             fmt|openapi) phase="setup" ;;
             clippy) phase="compile" ;;
         esac
-        run_step "${command}" "${log}"
+        local execution_command="${command}"
+        if [ "${kind}" = "frontend" ] && [ -n "${HODEI_TEST_COST_REPORTS_DIR:-}" ]; then
+            # The pipeline's selective mode must not execute a frontend gate
+            # against mutable host state. Receipt identity still uses the
+            # planner's original command; only execution is sandboxed.
+            local frontend_gate
+            case "${gate}" in
+                frontend) frontend_gate="unit" ;;
+                frontend:type-check) frontend_gate="type-check" ;;
+                *)
+                    write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "unknown isolated frontend gate"
+                    append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                    return 0
+                    ;;
+            esac
+            if [ ! -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "frontend sandbox unavailable"
+                append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                return 0
+            fi
+            printf -v execution_command 'python3 %q frontend-sandbox --out-dir %q --gate %q' \
+                "${SCRIPT_DIR}/test-cost-history.py" "${HISTORY_DIR}" "${frontend_gate}"
+        fi
+        run_step "${execution_command}" "${log}"
         exit_code="${STEP_EXIT}"
         duration="${STEP_MS}"
         if [ "${exit_code}" -eq 0 ]; then
@@ -1672,7 +1711,7 @@ fi
 # Las decisiones de recibo se computan DESPUES de compilar y ANTES de las
 # lanes: un recibo solo se reutiliza cuando el manifiesto de ESTA corrida
 # prueba que el artefacto es el mismo contra el que el recibo se grabo.
-if python3 "${PLANNER}" receipts-check \
+if python3 "${PLANNER}" receipts-v4-check \
     --plan "${RUN_DIR}/plan.json" \
     --root "${GIT_ROOT}" \
     --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
@@ -1685,7 +1724,8 @@ if python3 "${PLANNER}" receipts-check \
         RECEIPT_LOG["${rc_gate}"]="${rc_log}"
     done < "${RUN_DIR}/receipts_decision.tsv"
 else
-    echo "aviso: no se pudieron computar decisiones de recibo; esta corrida re-ejecuta las garantias (el veredicto no cambia)" >&2
+    echo "aviso: reserva v4 no disponible; gates sin reserva quedan NOT_RUN" >&2
+    for blocked_gate in "${!RECEIPT_DECISION[@]}"; do RECEIPT_DECISION["${blocked_gate}"]=blocked; done
 fi
 
 run_parallel_lane
@@ -1700,13 +1740,9 @@ WALL_DURATION_MS=$(( RUN_END_MS - RUN_START_MS ))
 consolidate_tsv_dir "${RESULTS_DIR}" "${RESULTS}"
 consolidate_tsv_dir "${PHASES_DIR}" "${PHASES}"
 
-# Registrar los recibos de esta corrida (HSP-398): PASS ejecutados graban
-# recibo (con copia del log); RECEIPT anota la reutilizacion como
-# procedencia; un FAIL con el mismo receipt_id BORRA el recibo (entradas
-# identicas con resultado distinto: la garantia no es estable y un PASS
-# viejo no puede lavarlo). Es evidencia, no gate: un fallo de registro
-# nunca cambia el veredicto.
-if ! python3 "${PLANNER}" receipts-record \
+# Finalize v4 capabilities before reporting: provisional PASS/RECEIPT is
+# NOT_RUN unless its fencing generation and evidence can be committed.
+if ! python3 "${PLANNER}" receipts-v4-record \
     --plan "${RUN_DIR}/plan.json" \
     --root "${GIT_ROOT}" \
     --results "${RESULTS}" \
@@ -1716,7 +1752,16 @@ if ! python3 "${PLANNER}" receipts-record \
     --metadata-cache "${RUN_DIR}/metadata.json" \
     --run-id "${RUN_ID}" \
     --commit "${HEAD_COMMIT}"; then
-    echo "aviso: no se pudieron registrar los recibos de ejecucion (el veredicto no cambia)" >&2
+    echo "aviso: finalizacion v4 incierta; PASS provisionales no acreditados" >&2
+    python3 -I - "${RESULTS}" <<'PYV4'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+rows = [line.split('\t') for line in path.read_text().splitlines()]
+for row in rows:
+    if len(row) >= 5 and row[1] in ('PASS', 'RECEIPT'):
+        row[1:] = ['NOT_RUN', '0', '77', 'v4: finalizacion incierta']
+path.write_text('\n'.join('\t'.join(row) for row in rows) + '\n')
+PYV4
 fi
 
 report_rc=0
@@ -1738,11 +1783,10 @@ echo "  ${REPORT_PATH}"
 # the staging is namespaced per run (HSP-397): two concurrent runs never
 # overwrite each other's staged inputs.
 if [ -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
-    HISTORY_DIR="${GIT_ROOT}/target/reports"
     INPUTS_DIR="${HISTORY_DIR}/inputs/${RUN_ID}"
     if mkdir -p "${INPUTS_DIR}/logs" \
         && cp "${REPORT_PATH}" "${INPUTS_DIR}/report.json" \
-        && { find "${INPUTS_DIR}/logs" -type f -name '*.log' -delete; find "${RUN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} +; } \
+        && find "${RUN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} + \
         && python3 "${SCRIPT_DIR}/test-cost-history.py" record \
             --source-type test-affected \
             --input "${INPUTS_DIR}/report.json" \

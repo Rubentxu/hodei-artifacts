@@ -146,15 +146,16 @@ check "deployment: annotations omitted cleanly when neither podAnnotations nor G
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
 # --- The ACL guardian only accepts logins from the declared pod ranges ---
 check "dgraph: the alpha declares the pod ranges the ACL guardian accepts logins from" "$(grep -q -- '--security "whitelist=10.244.0.0/16"' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')" && echo ok || echo no)"
-if helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist="" >/dev/null 2>/tmp/dgraph-whitelist-err; then
+# Capture each render's diagnostic in this shell, never in a shared /tmp file.
+if err=$(helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist="" 2>&1 >/dev/null); then
   check "dgraph: an empty guardian whitelist fails the render" no
 else
-  check "dgraph: an empty guardian whitelist fails the render" "$(grep -q 'securityWhitelist' /tmp/dgraph-whitelist-err && echo ok || echo no)"
+  check "dgraph: an empty guardian whitelist fails the render" "$(grep -q 'securityWhitelist' <<<"$err" && echo ok || echo no)"
 fi
-if helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist=bogus >/dev/null 2>/tmp/dgraph-whitelist-err; then
+if err=$(helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist=bogus 2>&1 >/dev/null); then
   check "dgraph: a non-CIDR guardian whitelist fails the render" no
 else
-  check "dgraph: a non-CIDR guardian whitelist fails the render" "$(grep -q 'semicolon separated list of IPs or CIDRs' /tmp/dgraph-whitelist-err && echo ok || echo no)"
+  check "dgraph: a non-CIDR guardian whitelist fails the render" "$(grep -q 'semicolon separated list of IPs or CIDRs' <<<"$err" && echo ok || echo no)"
 fi
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
@@ -250,10 +251,10 @@ check "spool: a non-integer quota fails" "$([ "$(yes helm template t "$chart" -f
 check "spool: a relative path fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-external.yaml" --set verifiedSpool.path=var/hodei/spool)" = no ] && echo ok || echo no)"
 for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   n=$(basename "$f")
-  if helm template t "$chart" -f "$f" --set graph.tls.caConfigMap=hodei-dgraph-ca >/dev/null 2>/tmp/hsp404-err; then
+  if err=$(helm template t "$chart" -f "$f" --set graph.tls.caConfigMap=hodei-dgraph-ca 2>&1 >/dev/null); then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool" <<<"$err" && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 

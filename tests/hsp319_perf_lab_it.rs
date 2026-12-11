@@ -156,7 +156,7 @@ impl Options {
             inject_kill: None,
             inject_probe_fault: None,
             hot_predicate_samples: 20,
-            out: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/perf-lab/last.json"),
+            out: support::perf_report_path(std::env::var_os("HODEI_UAT_ROOT")),
             record: None,
             compare: None,
             threshold_pct: 50.0,

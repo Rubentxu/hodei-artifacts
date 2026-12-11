@@ -8,9 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import unittest
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "test-cost-history.py"
@@ -28,6 +31,976 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_openapi_concurrent_invocations_preserve_own_results(self):
+        script = SCRIPT_PATH.parent / 'check-openapi.sh'
+        for fault, expected in [('warning', 1), ('drift', 3)]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'docs/openapi').mkdir(parents=True)
+                (root / 'docs/openapi/openapi.yaml').write_text('input')
+                (root / 'docs/openapi/bundled.yaml').write_text('expected')
+                (root / 'target/openapi').mkdir(parents=True)
+                sentinel = root / 'target/openapi/lint.log'
+                sentinel.write_text('foreign evidence')
+                bindir = root / 'bin'
+                bindir.mkdir()
+                git = bindir / 'git'
+                git.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_ROOT"\n')
+                git.chmod(0o755)
+                npx = bindir / 'npx'
+                npx.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path(os.environ['FIXTURE_ROOT'])
+who = os.environ['FIXTURE_WHO']
+phase = sys.argv[3]
+(root / (who + '-' + phase)).touch()
+# Both invocations enter lint before either can finish; bundle is synchronized
+# only for drift because a warning intentionally stops before that phase.
+if phase == 'lint' or os.environ['FIXTURE_FAULT'] == 'drift':
+    other = 'bad' if who == 'good' else 'good'
+    until = time.monotonic() + 10
+    while not (root / (other + '-' + phase)).exists():
+        if time.monotonic() > until: sys.exit(99)
+        time.sleep(0.01)
+if phase == 'lint':
+    print('1 warning' if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'warning' else '0 errors and 0 warnings')
+else:
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('wrong' if who == 'bad' else 'expected')
+''')
+                npx.chmod(0o755)
+                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], FIXTURE_ROOT=str(root), FIXTURE_FAULT=fault)
+                jobs = [subprocess.Popen(['bash', str(script)], cwd=root, env=dict(env, FIXTURE_WHO=who), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('good', 'bad')]
+                outputs = [job.communicate(timeout=30) for job in jobs]
+                self.assertEqual([job.returncode for job in jobs], [0, expected], str(outputs))
+                self.assertEqual(sentinel.read_text(), 'foreign evidence')
+                runs = list((root / 'target/openapi').glob('run.*'))
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(sum('1 warning' in (run / 'lint.log').read_text() for run in runs), int(fault == 'warning'))
+                if fault == 'drift':
+                    self.assertEqual(sorted((run / 'bundled.generated.yaml').read_text() for run in runs), ['expected', 'wrong'])
+
+    def test_helm_diagnostics_are_isolated_and_wrong_errors_cannot_pass(self):
+        source = (SCRIPT_PATH.parent / 'test-helm-chart.sh').read_text()
+        whitelist = source.split('# Capture each render', 1)[1].split('\n\ncheck "removed profile', 1)[0]
+        fixtures = source.split('for f in "$chart"/fixtures/rojo-*.yaml', 1)[1].split('\n\nif command -v kubeconform', 1)[0]
+        body = '# Capture each render' + whitelist + '\nfor f in "$chart"/fixtures/rojo-*.yaml' + fixtures
+        self.assertNotIn('/tmp/dgraph-whitelist-err', source)
+        self.assertNotIn('/tmp/hsp404-err', source)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'fixtures').mkdir()
+            (root / 'fixtures/rojo-one.yaml').touch()
+            (root / 'fixtures/invalid-one.yaml').touch()
+            for name in ('dgraph-whitelist-err', 'hsp404-err'):
+                (root / name).write_text('foreign sentinel')
+            helm = root / 'helm'
+            helm.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path(os.environ['FIXTURE_ROOT'])
+participant = os.environ['PARTICIPANT']
+count_file = root / (participant + '-count')
+n = int(count_file.read_text()) + 1 if count_file.exists() else 1
+count_file.write_text(str(n))
+(root / (participant + '-' + str(n))).touch()
+other = 'bad' if participant == 'good' else 'good'
+deadline = time.monotonic() + 10
+while not (root / (other + '-' + str(n))).exists():
+    if time.monotonic() > deadline:
+        sys.exit(99)
+    time.sleep(0.01)
+args = ' '.join(sys.argv[1:])
+if 'securityWhitelist=bogus' in args:
+    expected = 'semicolon separated list of IPs or CIDRs'
+elif 'securityWhitelist=' in args:
+    expected = 'securityWhitelist'
+else:
+    expected = 'storageBinding'
+# Misleading stdout must never substitute for this invocation's stderr.
+print(expected)
+print(expected if participant == 'good' else 'unrelated render failure', file=sys.stderr)
+sys.exit(1)
+''')
+            helm.chmod(0o755)
+            shell = 'set -eu\nchart="$FIXTURE_ROOT"\nfail=0\ncheck() { printf "%s: %s\\n" "$1" "$2"; [ "$2" = ok ] || fail=1; }\n' + body + '\nexit "$fail"\n'
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'], FIXTURE_ROOT=str(root), TMPDIR=str(root))
+            processes = [subprocess.Popen(['bash', '-c', shell], env=dict(env, PARTICIPANT=name), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in ('good', 'bad')]
+            results = [p.communicate(timeout=30) for p in processes]
+            self.assertEqual(processes[0].returncode, 0, str(results))
+            self.assertEqual(processes[1].returncode, 1, str(results))
+            self.assertEqual(results[0][0].count(': ok'), 4, str(results))
+            self.assertEqual(results[1][0].count(': no'), 4, str(results))
+            for name in ('dgraph-whitelist-err', 'hsp404-err'):
+                self.assertEqual((root / name).read_text(), 'foreign sentinel')
+
+    def test_selective_frontend_does_not_run_on_host_if_overlay_is_unavailable(self):
+        spec = importlib.util.spec_from_file_location('frontend_fail_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = {'gate': 'frontend', 'kind': 'frontend', 'package': None, 'command': 'cd frontend && npm test',
+                'reason': 'fixture', 'isolation': 'isolated', 'parallelizable': True,
+                'shared_resources': [], 'test_threads': None}
+        plan = {'gates': [gate], 'compile_plan': [],
+                'lanes': {'parallel_isolated': [gate['gate']], 'serial_exclusive': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(root, plan, 'import sys\nsys.exit(0)\n',
+                {'frontend/package.json': '{}', 'frontend/node_modules/sentinel': 'keep'})
+            for name, body in {'bwrap': '#!/bin/sh\nexit 1\n',
+                               'npm': '#!/bin/sh\ntouch "$TRACE_DIR/npm-called"\n'}.items():
+                path = bin_dir / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = {'HODEI_TEST_COST_REPORTS_DIR': str(root / 'target/pipeline-runs/isolated/target/reports')}
+            result = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            report = json.loads(fixture._only_report(root).read_text())
+            frontend = next(g for g in report['gates'] if g['gate'] == 'frontend')
+            self.assertEqual(frontend['status'], 'NOT_RUN')
+            self.assertNotEqual(frontend.get('accreditation'), 'receipt')
+            self.assertFalse((trace_dir / 'npm-called').exists())
+            self.assertEqual((root / 'frontend/node_modules/sentinel').read_text(), 'keep')
+
+    def test_selective_and_full_frontend_gates_run_concurrently_in_separate_overlays(self):
+        spec = importlib.util.spec_from_file_location('frontend_affected_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gates = [
+            {'gate': 'frontend', 'kind': 'frontend', 'package': None, 'command': 'cd frontend && npm test',
+             'reason': 'fixture', 'isolation': 'isolated', 'parallelizable': True, 'shared_resources': [], 'test_threads': None},
+            {'gate': 'frontend:type-check', 'kind': 'frontend', 'package': None, 'command': 'cd frontend && npm run type-check',
+             'reason': 'fixture', 'isolation': 'isolated', 'parallelizable': True, 'shared_resources': [], 'test_threads': None},
+        ]
+        plan = {'gates': gates, 'compile_plan': [],
+                'lanes': {'parallel_isolated': [gate['gate'] for gate in gates], 'serial_exclusive': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(
+                root, plan, 'import sys\nsys.exit(0)\n',
+                {'frontend/package.json': '{}', 'frontend/node_modules/sentinel': 'keep'})
+            npm = bin_dir / 'npm'
+            npm.write_text('''#!/bin/sh
+set -e
+if [ "$1" = ci ]; then
+  rm -rf node_modules
+  mkdir node_modules
+  printf full > node_modules/full
+else
+  test -f node_modules/full || test -f node_modules/sentinel
+  printf private > node_modules/selected
+fi
+sleep 0.3
+printf 'frontend fixture passed\\n'
+''')
+            npm.chmod(0o755)
+            npx = bin_dir / 'npx'
+            npx.write_text('''#!/bin/sh
+set -e
+if [ "$2" = install ]; then printf browser > "$PLAYWRIGHT_BROWSERS_PATH/installed"; else test -f "$PLAYWRIGHT_BROWSERS_PATH/installed"; fi
+printf 'playwright fixture passed\\n'
+''')
+            npx.chmod(0o755)
+            selective = root / 'target/pipeline-runs/selective/target/reports'
+            full = root / 'target/pipeline-runs/full/target/reports'
+            env = fixture._affected_sh_env(root, bin_dir, trace_dir, {'HODEI_TEST_COST_REPORTS_DIR': str(selective)})
+            selective_proc = subprocess.Popen(fixture._affected_sh_cmd(root), cwd=root, env=env,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            full_proc = subprocess.Popen([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(full)],
+                                        cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            results = [selective_proc.communicate(timeout=45), full_proc.communicate(timeout=45)]
+            if full_proc.returncode == 77 and 'bwrap' in results[1][1]:
+                self.skipTest('real bubblewrap overlay is unavailable')
+            self.assertEqual(full_proc.returncode, 0, results)
+            self.assertEqual(selective_proc.returncode, 0, results)
+            report = json.loads(fixture._only_report(root).read_text())
+            self.assertTrue(all(gate['status'] == 'PASS' for gate in report['gates']), report)
+            self.assertEqual(len(list(selective.glob('frontend-bwrap-*.jsonl'))), 2)
+            phases = [json.loads(line) for line in (full / '.pipeline-phases.jsonl').read_text().splitlines()]
+            self.assertEqual(len(phases), 4)
+            self.assertEqual((root / 'frontend/node_modules/sentinel').read_text(), 'keep')
+            self.assertFalse((root / 'frontend/node_modules/full').exists())
+            self.assertFalse((root / 'frontend/node_modules/selected').exists())
+            self.assertFalse((root / 'frontend/.hodei-home').exists())
+
+    def test_frontend_overlay_distinguishes_setup_from_uncertain_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'frontend').mkdir()
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            fake = fake_bin / 'bwrap'
+            fake.write_text(f'''#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if '--json-status-fd' not in args: sys.exit(0)
+fd = int(args[args.index('--json-status-fd') + 1])
+if os.environ.get('CHILD_STARTED') == '1': os.write(fd, b'{{"child-pid":123}}\\n')
+sys.exit(0 if os.environ.get('CHILD_STARTED') == 'fake-success' else 1)
+''')
+            fake.chmod(0o755)
+            for name, started, expected in (('setup', '0', 77), ('uncertain', '1', 1), ('fake-success', 'fake-success', 77)):
+                reports = root / 'target/pipeline-runs' / name / 'target/reports'
+                env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', CHILD_STARTED=started)
+                result = subprocess.run([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(reports)],
+                                        cwd=root, env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if started == '1':
+                    self.assertIn('child started but has no consistent terminal outcome', result.stderr)
+                    self.assertNotIn('NOT_RUN:', result.stderr)
+                else:
+                    self.assertIn('NOT_RUN:', result.stderr)
+
+    def test_console_real_packaging_entrypoints_share_no_frontend_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            product = root / 'product'
+            scripts = product / 'scripts'
+            scripts.mkdir(parents=True)
+            for name in ('test-console-distribution.sh', 'package-release.sh', 'build-console.sh'):
+                path = scripts / name
+                path.write_text((SCRIPT_PATH.parent / name).read_text())
+                path.chmod(0o755)
+            (product / 'Cargo.toml').write_text('version = "1.0.0"\n')
+            for path in ('README.md', 'LICENSE', 'CHANGELOG.md', 'config/default.toml',
+                         'config/release.toml', 'config/community/schema.json',
+                         'config/community/policies.cedar', 'docs/community/quickstart.md',
+                         'scripts/community-quickstart.sh'):
+                file = product / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('fixture')
+            closure = scripts / 'check-production-closure.sh'
+            closure.write_text('#!/bin/sh\nexit 0\n')
+            closure.chmod(0o755)
+            frontend = product / 'frontend'
+            (frontend / 'node_modules').mkdir(parents=True)
+            (frontend / 'node_modules/sentinel').write_text('untouched')
+            (frontend / 'package.json').write_text('{}')
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            commands = {
+                'rustc': '#!/bin/sh\nprintf "host: test-target\\n"\n',
+                'cargo': '''#!/bin/sh
+if [ "$1" = metadata ]; then
+  printf '{"target_directory":"%s"}\\n' "$CARGO_TARGET_DIR"
+else
+  mkdir -p "$CARGO_TARGET_DIR/debug"
+  printf '#!/bin/sh\\nexit 0\\n' > "$CARGO_TARGET_DIR/debug/hodei-artifacts-api"
+  chmod +x "$CARGO_TARGET_DIR/debug/hodei-artifacts-api"
+fi
+''',
+                'npm': '''#!/bin/sh
+set -e
+if [ "$1" = ci ]; then
+  rm -rf node_modules
+  mkdir node_modules
+  sleep 0.3
+else
+  mkdir -p dist/assets
+  printf index > dist/index.html
+  printf asset > dist/assets/app.js
+fi
+''',
+                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
+                'podman': '#!/bin/sh\ntouch "$PODMAN_CALLED"\nexit 1\n',
+            }
+            for name, body in commands.items():
+                path = fake_bin / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}',
+                       PODMAN_CALLED=str(root / 'podman-called'), HODEI_LAB_DOCTOR=str(root / 'missing-doctor'),
+                       SOURCE_DATE_EPOCH='1')
+            command = ['bash', str(scripts / 'test-console-distribution.sh'), str(root / 'work')]
+            processes = [subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [p.communicate(timeout=40) for p in processes]
+            if any('bwrap tmp-overlay or bind-fd is unavailable' in out for out, _ in results):
+                self.skipTest('real bubblewrap overlay is unavailable')
+            logs = [(p / 'package.log').read_text() for p in (root / 'work').glob('hodei-console-smoke-*') if (p / 'package.log').exists()]
+            self.assertTrue(all(p.returncode == 77 for p in processes), (results, logs))
+            for out, err in results:
+                self.assertIn('the release carries the console next to the binary', out, err)
+                self.assertIn('lab-doctor is unavailable', out, err)
+            workdirs = list((root / 'work').glob('hodei-console-smoke-*'))
+            self.assertEqual(len(workdirs), 2)
+            for work in workdirs:
+                archives = list((work / 'dist').glob('*.tar.gz'))
+                self.assertEqual(len(archives), 1)
+                with tarfile.open(archives[0], 'r:gz') as package:
+                    self.assertTrue(any(member.name.endswith('/web/index.html') for member in package))
+            self.assertEqual((frontend / 'node_modules/sentinel').read_text(), 'untouched')
+            self.assertFalse((frontend / 'dist').exists())
+            self.assertFalse((root / 'podman-called').exists())
+
+    def test_frontend_overlay_stops_child_when_own_controller_dies(self):
+        if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+            self.skipTest('pidfd is unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'frontend').mkdir()
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            npm = fake_bin / 'npm'
+            npm.write_text('#!/bin/sh\ntouch "$OBSERVED/start"\nsleep 4\ntouch "$OBSERVED/late"\n')
+            npm.chmod(0o755)
+            reports = root / 'target/reports'
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', OBSERVED=str(reports))
+            process = subprocess.Popen([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(reports)],
+                                       cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.monotonic() + 15
+            try:
+                while not (reports / 'start').exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if not (reports / 'start').exists():
+                    if process.poll() is None:
+                        self.fail('frontend controller did not reach the child in time')
+                    output, error = process.communicate(timeout=5)
+                    if process.returncode == 77 and 'bwrap' in error:
+                        self.skipTest('real bubblewrap overlay is unavailable')
+                    self.fail(f'frontend child did not start: {process.returncode} {output} {error}')
+                fd = os.pidfd_open(process.pid)
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+                process.communicate(timeout=10)
+                time.sleep(5)
+                self.assertFalse((reports / 'late').exists(), 'sandbox child survived the controller')
+            finally:
+                if process.poll() is None:
+                    fd = os.pidfd_open(process.pid)
+                    try:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    finally:
+                        os.close(fd)
+                    process.communicate(timeout=10)
+
+    def test_frontend_pipeline_gate_uses_real_ephemeral_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frontend = root / 'frontend'
+            (frontend / 'node_modules').mkdir(parents=True)
+            (frontend / 'node_modules/sentinel').write_text('preserve')
+            (frontend / 'dist').mkdir()
+            (frontend / 'dist/sentinel').write_text('preserve')
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            npm = fake_bin / 'npm'
+            npm.write_text('''#!/bin/sh
+set -e
+if [ "$1" = ci ]; then
+  rm -rf node_modules
+  mkdir node_modules
+  printf private > node_modules/private
+  sleep 0.3
+else
+  test -f node_modules/private
+fi
+printf 'fixture passed\\n'
+''')
+            npm.chmod(0o755)
+            npx = fake_bin / 'npx'
+            npx.write_text('''#!/bin/sh
+set -e
+if [ "$2" = install ]; then
+  printf browser > "$PLAYWRIGHT_BROWSERS_PATH/installed"
+else
+  test -f "$PLAYWRIGHT_BROWSERS_PATH/installed"
+fi
+printf 'fixture passed\\n'
+''')
+            npx.chmod(0o755)
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}')
+            reports = [root / 'target/pipeline-runs' / name / 'target/reports' for name in ('first', 'second')]
+            processes = [subprocess.Popen([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(report)],
+                         cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for report in reports]
+            results = [p.communicate(timeout=40) for p in processes]
+            if any(p.returncode == 77 and 'bwrap' in err for p, (_, err) in zip(processes, results)):
+                self.skipTest('real bubblewrap overlay is unavailable')
+            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+            for report in reports:
+                phases = [json.loads(line) for line in (report / '.pipeline-phases.jsonl').read_text().splitlines()]
+                self.assertEqual({phase['stage'] for phase in phases}, {'frontend:npm-ci', 'frontend:unit', 'frontend:type-check', 'frontend:playwright'})
+                self.assertTrue(all(phase['status'] == 'PASSED' for phase in phases), phases)
+            self.assertEqual((frontend / 'node_modules/sentinel').read_text(), 'preserve')
+            self.assertFalse((frontend / 'node_modules/private').exists())
+            self.assertEqual((frontend / 'dist/sentinel').read_text(), 'preserve')
+            self.assertFalse((frontend / '.hodei-home').exists())
+            self.assertFalse((frontend / '.hodei-browsers').exists())
+
+    def test_frontend_pipeline_gate_records_not_run_if_overlay_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'frontend').mkdir()
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            for name in ('bwrap', 'npm'):
+                path = fake_bin / name
+                path.write_text('#!/bin/sh\nexit 1\n' if name == 'bwrap' else '#!/bin/sh\ntouch "$NPM_CALLED"\n')
+                path.chmod(0o755)
+            reports = root / 'target/reports'
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', NPM_CALLED=str(root / 'npm-called'))
+            proc = subprocess.run([sys.executable, str(SCRIPT_PATH), 'frontend-sandbox', '--out-dir', str(reports)],
+                                  cwd=root, env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 77, proc.stderr)
+            self.assertIn('NOT_RUN: frontend overlay', proc.stderr)
+            phases = [json.loads(line) for line in (reports / '.pipeline-phases.jsonl').read_text().splitlines()]
+            self.assertEqual(phases[0]['status'], 'NOT_RUN')
+            self.assertFalse((root / 'npm-called').exists())
+
+    def test_console_real_overlay_keeps_concurrent_builds_and_exports_separate(self):
+        smoke = SCRIPT_PATH.parent / 'test-console-distribution.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / 'product/scripts'
+            scripts.mkdir(parents=True)
+            frontend = root / 'product/frontend'
+            (frontend / 'node_modules').mkdir(parents=True)
+            (frontend / 'node_modules/sentinel').write_text('preserve')
+            entry = scripts / smoke.name
+            entry.write_text(smoke.read_text())
+            fixture = root / 'fixture/pkg'
+            (fixture / 'web/assets').mkdir(parents=True)
+            (fixture / 'web/index.html').write_text('index')
+            (fixture / 'web/assets/a.js').write_text('asset')
+            (fixture / 'bin').mkdir()
+            binary = fixture / 'bin/hodei-artifacts-api'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o755)
+            archive = root / 'release.tar.gz'
+            subprocess.run(['tar', '-czf', str(archive), '-C', str(fixture.parent), 'pkg'], check=True)
+            package = scripts / 'package-release.sh'
+            package.write_text('#!/bin/sh\nset -e\nmkdir dist\nprintf isolated > dist/marker\nmkdir -p "$1"\ncp "$FIXTURE_ARCHIVE" "$1/release.tar.gz"\n')
+            package.chmod(0o755)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            commands = {
+                'npm': '#!/bin/sh\nset -e\nrm -rf node_modules\nmkdir node_modules\nprintf own > node_modules/marker\nsleep 0.3\n',
+                'podman': '#!/bin/sh\ntouch "$PODMAN_CALLED"\nexit 1\n',
+                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
+            }
+            for name, body in commands.items():
+                path = fake_bin / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}',
+                       FIXTURE_ARCHIVE=str(archive), PODMAN_CALLED=str(root / 'podman-called'))
+            env.pop('HODEI_LAB_DOCTOR', None)
+            processes = [subprocess.Popen(['bash', str(entry), str(root / 'work')], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [p.communicate(timeout=30) for p in processes]
+            if any('bwrap tmp-overlay or bind-fd is unavailable' in out for out, _ in results):
+                self.skipTest('real bubblewrap overlay is unavailable')
+            logs = [(p / 'package.log').read_text() for p in (root / 'work').glob('hodei-console-smoke-*') if (p / 'package.log').exists()]
+            self.assertTrue(all(p.returncode == 77 for p in processes), (results, logs))
+            for out, err in results:
+                self.assertIn('the release carries the console next to the binary', out, err)
+                self.assertIn('lab-doctor is unavailable', out, err)
+            workdirs = list((root / 'work').glob('hodei-console-smoke-*'))
+            self.assertEqual(len(workdirs), 2)
+            for work in workdirs:
+                self.assertTrue((work / 'dist/release.tar.gz').exists())
+            self.assertEqual((frontend / 'node_modules/sentinel').read_text(), 'preserve')
+            self.assertFalse((frontend / 'node_modules/marker').exists())
+            self.assertFalse((frontend / 'dist').exists())
+            self.assertFalse((root / 'podman-called').exists())
+
+    def test_console_sandbox_setup_failure_is_not_run_without_host_mutation(self):
+        smoke = SCRIPT_PATH.parent / 'test-console-distribution.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / 'product/scripts'
+            scripts.mkdir(parents=True)
+            frontend = root / 'product/frontend'
+            frontend.mkdir()
+            (frontend / 'sentinel').write_text('unchanged')
+            entry = scripts / smoke.name
+            entry.write_text(smoke.read_text())
+            package = scripts / 'package-release.sh'
+            package.write_text('#!/bin/sh\ntouch "$CALLED_PACKAGE"\n')
+            package.chmod(0o755)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            for name, body in {
+                'bwrap': '#!/bin/sh\nexit 1\n',
+                'podman': '#!/bin/sh\ntouch "$CALLED_PODMAN"\nexit 1\n',
+                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
+            }.items():
+                path = fake_bin / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}',
+                       CALLED_PACKAGE=str(root / 'package-called'), CALLED_PODMAN=str(root / 'podman-called'))
+            result = subprocess.run(['bash', str(entry), str(root / 'work')], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 77, result.stderr)
+            self.assertIn('bwrap tmp-overlay or bind-fd is unavailable', result.stdout)
+            self.assertFalse((root / 'package-called').exists())
+            self.assertFalse((root / 'podman-called').exists())
+            self.assertEqual((frontend / 'sentinel').read_text(), 'unchanged')
+
+    def test_oci_conformance_builds_are_owned_and_isolated(self):
+        source = SCRIPT_PATH.parent / 'oci-conformance.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            product = root / 'product'
+            scripts = product / 'scripts'
+            scripts.mkdir(parents=True)
+            entry = scripts / source.name
+            entry.write_text(source.read_text())
+            subprocess.run(['git', 'init', '-q', str(product)], check=True)
+            tree = root / 'distribution/conformance'
+            tree.mkdir(parents=True)
+            (tree / 'main.go').write_text('fixture')
+            archive = root / 'fixture.tar.gz'
+            subprocess.run(['tar', '-czf', str(archive), '-C', str(root), 'distribution'], check=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            commands = {
+                'curl': '#!/bin/sh\ncat "$FIXTURE_ARCHIVE"\n',
+                'sha256sum': '#!/bin/sh\nif [ "$#" = 0 ]; then cat >/dev/null; fi\nprintf "%s  fixture\\n" "${FAKE_DIGEST:-898a7fc644c5eae0accd6fc96fc019196ddd4c56eac72d1e14b0450c70a52ff5}"\n',
+                'go': '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$3"\nchmod +x "$3"\n',
+            }
+            for name, body in commands.items():
+                path = fake_bin / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FIXTURE_ARCHIVE=str(archive))
+            processes = [subprocess.Popen(['bash', str(entry)], cwd=product,
+                         env=dict(env, HODEI_UAT_ROOT=f'target/uat/runs/{name}'),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in ('first', 'second')]
+            results = [p.communicate(timeout=20) for p in processes]
+            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+            roots = [product / 'target/uat/runs' / name / 'oci-conformance-build' for name in ('first', 'second')]
+            for directory in roots:
+                self.assertTrue((directory / 'oci-conformance').is_file())
+            (roots[0] / 'foreign').write_text('preserve')
+            repeat = subprocess.run(['bash', str(entry)], cwd=product,
+                                    env=dict(env, HODEI_UAT_ROOT='target/uat/runs/first'),
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertEqual((roots[0] / 'foreign').read_text(), 'preserve')
+            bad = subprocess.run(['bash', str(entry)], cwd=product,
+                                 env=dict(env, HODEI_UAT_ROOT='target/uat/runs/bad', FAKE_DIGEST='0' * 64),
+                                 capture_output=True, text=True, timeout=20)
+            self.assertEqual(bad.returncode, 2, bad.stderr)
+            self.assertTrue((product / 'target/uat/runs/bad/oci-conformance-build/conformance/main.go').is_file())
+            self.assertTrue((roots[1] / 'oci-conformance').is_file())
+
+    def test_dgraph_gate_writes_status_only_in_its_run_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('dgraph-it-gate.sh', 'packslip-lab.sh'):
+                path = scripts / name
+                path.write_text((SCRIPT_PATH.parent / name).read_text())
+                path.chmod(0o755)
+            processes = []
+            for name in ('first', 'second'):
+                env = dict(os.environ, HODEI_UAT_ROOT=str(root / 'target/uat/runs' / name),
+                           HODEI_UAT_RUN_ID=name, HODEI_LAB_RUN_ID=f'fixture-{name}', TMPDIR=str(root))
+                env.pop('HODEI_GRAPH_IT_ENDPOINT', None)
+                processes.append(subprocess.Popen(['bash', str(scripts / 'dgraph-it-gate.sh')], cwd=root, env=env,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            results = [p.communicate(timeout=10) for p in processes]
+            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+            for name in ('first', 'second'):
+                directory = root / 'target/uat/runs' / name
+                self.assertIn(f'HODEI_UAT_RUN_ID={name}', (directory / 'dgraph-it-status.txt').read_text())
+                self.assertTrue((directory / 'packslip-it-status.txt').exists())
+            self.assertFalse((root / 'target/uat/dgraph-it-status.txt').exists())
+
+    def test_selective_runner_histories_are_disjoint_under_concurrency(self):
+        spec = importlib.util.spec_from_file_location('affected_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = {'gate': 'scripts:fixture', 'kind': 'scripts', 'package': None,
+                'command': 'bash scripts/fixture.sh', 'reason': 'fixture',
+                'isolation': 'isolated', 'parallelizable': True,
+                'shared_resources': [], 'test_threads': None}
+        plan = {'gates': [gate], 'compile_plan': [],
+                'lanes': {'parallel_isolated': [gate['gate']], 'serial_exclusive': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(
+                root, plan, 'import sys\nsys.exit(0)\n',
+                {'scripts/fixture.sh': '#!/bin/sh\ntouch "$TRACE_DIR/fixture-entered"\nwhile [ ! -f "$TRACE_DIR/fixture-release" ]; do sleep 0.01; done\nprintf "fixture-%s\\n" "$FIXTURE_MARK"\n'})
+            reports = [root / 'target/pipeline-runs' / name / 'target/reports' for name in ('first', 'second')]
+            processes = [fixture._start_affected_sh(root, bin_dir, trace_dir, extra_env={
+                'HODEI_TEST_COST_REPORTS_DIR': str(reports[0]), 'FIXTURE_MARK': 'first'})]
+            try:
+                deadline = time.monotonic() + 10
+                while not (trace_dir/'fixture-entered').exists():
+                    self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                processes.append(fixture._start_affected_sh(root, bin_dir, trace_dir, extra_env={
+                    'HODEI_TEST_COST_REPORTS_DIR': str(reports[1]), 'FIXTURE_MARK': 'second'}))
+                blocked = processes[1].communicate(timeout=30)
+                self.assertEqual(processes[1].returncode, 1, blocked)
+            finally:
+                (trace_dir/'fixture-release').touch()
+            owner = processes[0].communicate(timeout=30)
+            self.assertEqual(processes[0].returncode, 0, owner)
+            for report, mark, other in zip(reports, ('first', 'second'), ('second', 'first')):
+                self.assertEqual(len(list((report / 'runs').glob('*.json'))), 1)
+                logs = '\n'.join(path.read_text() for path in (report / 'inputs').rglob('*.log'))
+                if mark == 'first': self.assertIn(f'fixture-{mark}', logs)
+                else: self.assertNotIn('fixture-second', logs)
+                self.assertNotIn(f'fixture-{other}', logs)
+            self.assertFalse((root / 'target/reports').exists())
+            outside = root / 'outside/target/reports'
+            refused = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env={
+                'HODEI_TEST_COST_REPORTS_DIR': str(outside)})
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn('invalid HODEI_TEST_COST_REPORTS_DIR', refused.stderr)
+            self.assertFalse(outside.exists())
+            link = root / 'target/pipeline-runs/alias'
+            link.symlink_to(root / 'target/pipeline-runs/first', target_is_directory=True)
+            refused_link = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env={
+                'HODEI_TEST_COST_REPORTS_DIR': str(link / 'target/reports')})
+            self.assertEqual(refused_link.returncode, 2, refused_link.stdout + refused_link.stderr)
+            self.assertIn('invalid HODEI_TEST_COST_REPORTS_DIR', refused_link.stderr)
+
+    def test_selective_history_override_preserves_gpg_receipt_preflight(self):
+        spec = importlib.util.spec_from_file_location('affected_gpg_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        gate = {'gate': 'scripts:installer', 'kind': 'installer', 'package': None,
+                'command': 'bash scripts/test-install.sh', 'reason': 'fixture',
+                'isolation': 'exclusive', 'parallelizable': False,
+                'shared_resources': [], 'test_threads': 1}
+        plan = {'gates': [gate], 'compile_plan': [],
+                'lanes': {'parallel_isolated': [], 'serial_exclusive': [gate['gate']]}}
+        installer = '#!/bin/sh\ncommand -v gpg >/dev/null 2>&1 || exit 77\nprintf "executed\\n" >> "$TRACE_DIR/installer-runs"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = fixture._make_executor_repo(
+                root, plan, 'import sys\nsys.exit(0)\n', {'scripts/test-install.sh': installer})
+            system_bin = root / 'system-bin'
+            system_bin.mkdir()
+            for executable in Path('/usr/bin').iterdir():
+                if executable.name not in {'gpg', 'gpg2'} and not executable.is_dir():
+                    (system_bin / executable.name).symlink_to(executable)
+            (root / '.git/info/exclude').write_text('system-bin/\n')
+            gpg = bin_dir / 'gpg'
+            gpg.write_text('#!/bin/sh\nexit 0\n')
+            gpg.chmod(0o755)
+            env = {'PATH': f'{bin_dir}:{system_bin}', 'HODEI_TEST_COST_REPORTS_DIR': str(root / 'target/pipeline-runs/first/target/reports')}
+            first = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            gpg.unlink()
+            env['HODEI_TEST_COST_REPORTS_DIR'] = str(root / 'target/pipeline-runs/second/target/reports')
+            second = fixture._run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+            report = json.loads(fixture._only_report(root).read_text())
+            installer_result = next(item for item in report['gates'] if item['gate'] == 'scripts:installer')
+            self.assertEqual(installer_result['status'], 'NOT_RUN')
+            self.assertNotEqual(installer_result.get('accreditation'), 'receipt')
+            self.assertEqual((trace_dir / 'installer-runs').read_text().splitlines(), ['executed'])
+            for name in ('first', 'second'):
+                self.assertEqual(len(list((root / 'target/pipeline-runs' / name / 'target/reports/runs').glob('*.json'))), 1)
+
+    def test_package_release_refuses_existing_or_concurrent_output(self):
+        source = SCRIPT_PATH.parent / 'package-release.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            product = root / 'product'
+            scripts = product / 'scripts'
+            scripts.mkdir(parents=True)
+            package = scripts / source.name
+            package.write_text(source.read_text())
+            (product / 'Cargo.toml').write_text('version = "1.0.0"\n')
+            for path in ('README.md', 'LICENSE', 'CHANGELOG.md', 'config/default.toml',
+                         'config/release.toml', 'config/community/schema.json',
+                         'config/community/policies.cedar', 'docs/community/quickstart.md',
+                         'scripts/community-quickstart.sh'):
+                file = product / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('fixture')
+            for name, body in {
+                'check-production-closure.sh': '#!/bin/sh\nexit 0\n',
+                'build-console.sh': '#!/bin/sh\nmkdir -p "$1/assets"\nprintf index > "$1/index.html"\nprintf asset > "$1/assets/test.js"\n',
+            }.items():
+                file = scripts / name
+                file.write_text(body)
+                file.chmod(0o755)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            rustc = bin_dir / 'rustc'
+            rustc.write_text('#!/bin/sh\nprintf "host: test-target\\n"\n')
+            rustc.chmod(0o755)
+            cargo = bin_dir / 'cargo'
+            cargo.write_text('''#!/bin/sh
+if [ "$1" = metadata ]; then
+  printf '{"target_directory":"%s"}\\n' "$FAKE_TARGET"
+else
+  mkdir -p "$FAKE_TARGET/debug"
+  printf '#!/bin/sh\\nexit 0\\n' > "$FAKE_TARGET/debug/hodei-artifacts-api"
+  chmod +x "$FAKE_TARGET/debug/hodei-artifacts-api"
+fi
+''')
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}', FAKE_TARGET=str(root / 'target'), HODEI_PACKAGE_PROFILE='debug', SOURCE_DATE_EPOCH='1')
+            out = root / 'out'
+            command = ['bash', str(package), str(out)]
+            processes = [subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [p.communicate(timeout=20) for p in processes]
+            self.assertEqual(sorted(p.returncode for p in processes), [0, 1], results)
+            archive = out / 'hodei-artifacts-api-1.0.0-test-target.tar.gz'
+            original = archive.read_bytes()
+            self.assertTrue(original)
+            with tarfile.open(archive, 'r:gz') as packaged:
+                self.assertEqual(packaged.getmember('hodei-artifacts-api-1.0.0-test-target').mode, 0o755)
+            rerun = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rerun.returncode, 0)
+            self.assertIn('fresh output directory', rerun.stderr)
+            self.assertEqual(archive.read_bytes(), original)
+            stage = out / 'stage/hodei-artifacts-api-1.0.0-test-target'
+            self.assertTrue((stage / 'web/index.html').is_file())
+            other = root / 'other'
+            (other / 'stage/hodei-artifacts-api-1.0.0-test-target').mkdir(parents=True)
+            marker = other / 'stage/hodei-artifacts-api-1.0.0-test-target/foreign'
+            marker.write_text('preserve')
+            refused = subprocess.run(['bash', str(package), str(other)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(marker.read_text(), 'preserve')
+            linked = root / 'linked'
+            linked.mkdir()
+            foreign = root / 'foreign-archive'
+            foreign.write_text('foreign data')
+            (linked / archive.name).symlink_to(foreign)
+            rejected_link = subprocess.run(['bash', str(package), str(linked)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rejected_link.returncode, 0)
+            self.assertEqual(foreign.read_text(), 'foreign data')
+            self.assertTrue((linked / archive.name).is_symlink())
+
+    def test_console_standalone_without_doctor_skips_before_podman(self):
+        smoke = SCRIPT_PATH.parent / 'test-console-distribution.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / 'product/scripts'
+            scripts.mkdir(parents=True)
+            (root / 'product/frontend').mkdir()
+            standalone = scripts / smoke.name
+            standalone.write_text(smoke.read_text())
+            package = scripts / 'package-release.sh'
+            package.write_text('#!/bin/sh\nmkdir -p "$1"\ncp "$FIXTURE_ARCHIVE" "$1/release.tar.gz"\n')
+            package.chmod(0o755)
+            fixture = root / 'fixture/pkg'
+            (fixture / 'web/assets').mkdir(parents=True)
+            (fixture / 'web/index.html').write_text('index')
+            (fixture / 'web/assets/a.js').write_text('asset')
+            (fixture / 'bin').mkdir()
+            binary = fixture / 'bin/hodei-artifacts-api'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o755)
+            archive = root / 'release.tar.gz'
+            subprocess.run(['tar', '-czf', str(archive), '-C', str(fixture.parent), 'pkg'], check=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            helm = fake_bin / 'helm'
+            helm.write_text('''#!/bin/sh
+case "$*" in *console.enabled=false*) exit 0;; esac
+printf 'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n'
+''')
+            helm.chmod(0o755)
+            npm = fake_bin / 'npm'
+            npm.write_text('#!/bin/sh\nexit 0\n')
+            npm.chmod(0o755)
+            podman = fake_bin / 'podman'
+            podman.write_text('#!/bin/sh\ntouch "$PODMAN_CALLED"\nexit 1\n')
+            podman.chmod(0o755)
+            marker = root / 'podman-called'
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FIXTURE_ARCHIVE=str(archive), PODMAN_CALLED=str(marker))
+            env.pop('HODEI_LAB_DOCTOR', None)
+            result = subprocess.run(['bash', str(standalone), str(root / 'work')], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 77, result.stderr)
+            if 'bwrap tmp-overlay or bind-fd is unavailable' in result.stdout:
+                self.skipTest('real bubblewrap overlay is unavailable')
+            self.assertIn('lab-doctor is unavailable', result.stdout)
+            self.assertIn('NOT_RUN:', result.stdout)
+            self.assertNotIn('PASSED:', result.stdout)
+            self.assertFalse(marker.exists())
+
+    def test_console_work_directory_is_unique_under_concurrency(self):
+        smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
+        setup = smoke[smoke.index('WORK_BASE='):smoke.index('CHART=')]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = 'set -euo pipefail\n' + setup + '\nprintf "%s" "$WORK" > "$WORK/marker"\n'
+            processes = [subprocess.Popen(['bash', '-c', script, 'smoke', tmp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            outputs = [process.communicate(timeout=10) for process in processes]
+            self.assertTrue(all(process.returncode == 0 for process in processes), outputs)
+            dirs = list(Path(tmp).glob('hodei-console-smoke-*'))
+            self.assertEqual(len(dirs), 2)
+            self.assertEqual({p.joinpath('marker').read_text() for p in dirs}, {str(p) for p in dirs})
+
+    def test_console_service_failure_calls_fenced_doctor_with_manifest(self):
+        smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
+        helpers = smoke[smoke.index('console_cleanup() {'):smoke.index('# --- 1. The render')]
+        launch = smoke[smoke.index('    mkdir -p "$WORK/cas"'):smoke.index('    ready=0')]
+        doctor = '''#!/usr/bin/env python3
+import os, signal, sys
+from pathlib import Path
+args = sys.argv[1:]
+manifest = Path(args[args.index('--manifest') + 1]).read_text().splitlines()
+run = manifest[0].split('=', 1)[1]
+fields = dict(item.split('=', 1) for item in manifest[1].split())
+pid = int(fields['pid']); fd = os.pidfd_open(pid)
+stat = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
+assert stat[19] == fields['start_ticks']
+assert ('HODEI_LAB_RUN_ID=' + run).encode() in Path(f'/proc/{pid}/environ').read_bytes().split(b'\\0')
+signal.pidfd_send_signal(fd, signal.SIGTERM)
+os.close(fd)
+Path(os.environ['DOCTOR_CALLED']).write_text(manifest[1])
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'package/bin/hodei-artifacts-api'
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\nexec sleep 20\n')
+            binary.chmod(0o755)
+            doctor_path = root / 'doctor'
+            doctor_path.write_text(doctor)
+            doctor_path.chmod(0o755)
+            script = ('set -euo pipefail\n' + helpers +
+                      '\nWORK="$PWD"; ROOT="$PWD"; package="$PWD/package"; LAB_DOCTOR="$PWD/doctor"; run_token=fixture123; api_port=1; grpc_port=2; service_started=0\n' +
+                      "trap 'rc=$?; console_cleanup || rc=1; exit \"$rc\"' EXIT\n" + launch + '\nfalse\n')
+            marker = root / 'doctor.called'
+            env = dict(os.environ, DOCTOR_CALLED=str(marker))
+            result = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(marker.exists(), result.stderr)
+            self.assertIn('start_ticks=', marker.read_text())
+
+    def test_console_cleanup_uses_owned_immutable_ids_with_a_simulated_runner(self):
+        smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
+        helpers = smoke[smoke.index('console_cleanup() {'):smoke.index('# --- 1. The render')]
+        start = smoke[smoke.index('  run_token="$(od'):smoke.index('  healthy=0')]
+        runner = '''#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+p = Path(os.environ['FAKE_STATE'])
+s = json.loads(p.read_text())
+a = sys.argv[1:]
+def save(): p.write_text(json.dumps(s))
+def identity(name): return hashlib.sha256(name.encode()).hexdigest()
+if a[:2] == ['network', 'create']:
+    name = a[-1]; token = next(x.split('=', 1)[1] for x in a if x.startswith('io.hodei.console.run='))
+    i = identity(name); s['networks'][i] = {'name': name, 'token': token}; save(); print(name)
+elif a[:2] == ['network', 'inspect']:
+    key = a[-1]; found = next(((i, x) for i, x in s['networks'].items() if key in (i, x['name'])), None)
+    if not found: sys.exit(1)
+    i, x = found
+    if os.environ.get('FAKE_NETWORK_INSPECT_FAIL') == '1' and key == x['name']: sys.exit(1)
+    print(i, x['token'])
+elif a[:2] == ['network', 'rm']:
+    s['removed'].append(a[-1]); s['networks'].pop(a[-1]); save()
+elif a[0] == 'run':
+    name = a[a.index('--name') + 1]; token = a[a.index('--label') + 1].split('=', 1)[1]
+    if os.environ.get('FAKE_FAIL_ALPHA') == '1' and '-alpha-' in name: sys.exit(1)
+    i = identity(name); s['containers'][i] = {'name': name, 'token': token}; save()
+    if os.environ.get('FAKE_LOST_ALPHA') == '1' and '-alpha-' in name: sys.exit(1)
+    print(i)
+elif a[:2] == ['container', 'inspect']:
+    i = a[-1]; x = s['containers'].get(i)
+    if not x: sys.exit(1)
+    token = 'foreign' if os.environ.get('FAKE_TAMPER') == '1' and '-alpha-' in x['name'] else x['token']
+    print(i, token)
+elif a[0] == 'rm':
+    s['removed'].append(a[-1]); s['containers'].pop(a[-1]); save()
+else: sys.exit('unexpected podman command: ' + repr(a))
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            podman = fake_bin / 'podman'
+            podman.write_text(runner, encoding='utf-8')
+            podman.chmod(0o755)
+            state = root / 'state.json'
+            foreign_id = 'f' * 64
+            state.write_text(json.dumps({'containers': {foreign_id: {'name': 'hodei-console-zero', 'token': 'foreign'}}, 'networks': {}, 'removed': []}), encoding='utf-8')
+            script = ("set -euo pipefail\n" + helpers +
+                      '\nWORK="$PWD"; lab="$PWD/lab"; mkdir -p "$lab"; DGRAPH_IMAGE=fake; alpha_port=1; grpc_port=2\n' +
+                      start + '\n')
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FAKE_STATE=str(state))
+            subprocess.run(['bash', '-c', script], cwd=root, env=env, check=True, capture_output=True, text=True)
+            first = json.loads(state.read_text())
+            self.assertEqual(list(first['containers']), [foreign_id])
+            self.assertEqual(len(first['removed']), 3)
+            self.assertNotIn(foreign_id, first['removed'])
+            env['FAKE_FAIL_ALPHA'] = '1'
+            failed = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            after_failure = json.loads(state.read_text())
+            self.assertEqual(list(after_failure['containers']), [foreign_id])
+            self.assertEqual(len(after_failure['removed']), 4)
+            self.assertIn('POSSIBLE_ORPHAN kind=alpha', failed.stderr)
+            del env['FAKE_FAIL_ALPHA']
+            env['FAKE_TAMPER'] = '1'
+            result = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            second = json.loads(state.read_text())
+            self.assertIn('cleanup refused', result.stderr)
+            self.assertIn(foreign_id, second['containers'])
+            self.assertEqual(len(second['containers']), 2)
+            self.assertNotIn(foreign_id, second['removed'])
+            self.assertEqual(len(set(second['removed'])), len(second['removed']))
+            del env['FAKE_TAMPER']
+            for variable, kind, collection in (
+                ('FAKE_NETWORK_INSPECT_FAIL', 'network', 'networks'),
+                ('FAKE_LOST_ALPHA', 'alpha', 'containers'),
+            ):
+                before = json.loads(state.read_text())
+                env[variable] = '1'
+                failure = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
+                del env[variable]
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn(f'POSSIBLE_ORPHAN kind={kind}', failure.stderr)
+                after = json.loads(state.read_text())
+                self.assertGreater(len(after[collection]), len(before[collection]))
+                self.assertNotIn(foreign_id, after['removed'])
+                self.assertIn(f'kind={kind}', (root / 'uncertain-resources.log').read_text())
+
+    def test_pipeline_archives_published_raw_report_without_losing_failed_copies(self):
+        pipeline = (SCRIPT_PATH.parent.parent / "pipeline.kts").read_text(encoding="utf-8")
+        commands = []
+        for match in re.finditer(r'sh\(\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+)\)', pipeline):
+            parts = re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1))
+            command = "".join(part.replace(r'\$', '$').replace(r'\"', '"') for part in parts)
+            if 'cp -f "$HODEI_UAT_ROOT/raw-conformity.md"' in command:
+                commands.append(command)
+        self.assertEqual(len(commands), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for run in ('first', 'second'):
+                run_root = root / 'target/uat/runs' / run
+                run_root.mkdir(parents=True)
+                report = run_root / 'raw-conformity.md'
+                report.write_text(run, encoding='utf-8')
+                (root / 'target/uat-archive' / run).mkdir(parents=True)
+                env = dict(os.environ, HODEI_UAT_RUN_ID=run, HODEI_UAT_ROOT=str(run_root))
+                subprocess.run(['bash', '-c', commands[0]], cwd=root, env=env, check=True)
+                archived = root / 'target/uat-archive' / run / 'published/raw-conformity.md'
+                self.assertEqual(archived.read_text(encoding='utf-8'), run)
+                self.assertEqual(report.read_text(encoding='utf-8'), run)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            cp = fake_bin / 'cp'
+            cp.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+            cp.chmod(0o755)
+            run_root = root / 'target/uat/runs/failure'
+            run_root.mkdir(parents=True)
+            (root / 'target/uat-archive/failure').mkdir(parents=True)
+            report = run_root / 'raw-conformity.md'
+            report.write_text('preserved', encoding='utf-8')
+            env = dict(os.environ, HODEI_UAT_RUN_ID='failure', HODEI_UAT_ROOT=str(run_root), PATH=f'{fake_bin}:{os.environ["PATH"]}')
+            result = subprocess.run(['bash', '-c', commands[0]], cwd=root, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(report.read_text(encoding='utf-8'), 'preserved')
+            self.assertFalse(any('$HODEI_UAT_RUN_ID' in str(path) for path in root.rglob('*')))
+
     def test_two_commit_fixture_and_html_reproducibility(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -663,8 +1636,11 @@ class RealScriptTests(unittest.TestCase):
 
     def test_the_script_has_no_silent_swallow_of_the_registration(self):
         text = (Path(__file__).resolve().parent / "test-affected.sh").read_text(encoding="utf-8")
-        tail = text[text.index("test-cost-history.py"):]
-        self.assertNotIn("|| true", tail)
+        start = text.index('# Register the run in the local cost history.')
+        end = text.index('# Presupuesto agotado', start)
+        registration = text[start:end]
+        self.assertNotIn('|| true', registration)
+        self.assertIn('aviso: no se pudo registrar el historico', registration)
 
 
 class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
@@ -1050,7 +2026,7 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
         self.assertNotIn("parallel {", dgraph_stage)
         self.assertIn('resource = "dgraph-alpha"', dgraph_stage)
         self.assertIn("--test-threads=1", dgraph_stage)
-        self.assertIn('skipStatusFile = "target/uat/dgraph-it-status.txt"', dgraph_stage)
+        self.assertIn('skipStatusFile = "$uatRunRoot/dgraph-it-status.txt"', dgraph_stage)
 
         infra_stage = text[text.index('stage("infrastructure (boot and processes)")'):text.index('stage("e2e (real clients and conformance)")')]
         self.assertNotIn("parallel {", infra_stage)
@@ -1403,7 +2379,7 @@ class UnifiedDeliveryVerdictTests(unittest.TestCase):
     def test_pipeline_kts_enforces_unified_delivery_verdict_in_report_stage(self):
         text = (Path(__file__).resolve().parent.parent / "pipeline.kts").read_text(encoding="utf-8")
         report_stage = text[text.index('stage("report (test cost history)")'):]
-        self.assertIn("--verdict-out target/reports/delivery-verdict.json", report_stage)
+        self.assertIn("--verdict-out $pipelineReportsDir/delivery-verdict.json", report_stage)
         self.assertIn("enforce-verdict", report_stage)
 
 

@@ -20,16 +20,24 @@
 #
 # # The tools it needs
 #
-# helm, curl, tar and podman (for the Dgraph of the smoke). A tool that is
-# missing is NOT_RUN with the reason, never a PASS.
+# helm, curl, tar, Bubblewrap with tmp-overlay/bind-fd/json-status support,
+# and podman (for Dgraph). Missing or unsupported isolation is NOT_RUN;
+# it is never replaced with an unisolated build.
 #
 # Usage: scripts/test-console-distribution.sh [work-directory]
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORK="${1:-$(mktemp -d -t hodei-console-smoke-XXXXXX)}"
+WORK_BASE="${1:-${TMPDIR:-/tmp}}"
+mkdir -p "$WORK_BASE"
+WORK="$(mktemp -d "$WORK_BASE/hodei-console-smoke-XXXXXXXX")"
+WORK="$(cd "$WORK" && pwd -P)"
+printf 'console smoke evidence: %s\n' "$WORK"
 CHART="$ROOT/charts/hodei-artifacts"
+# A workspace may provide lab-doctor; standalone checkouts can point to an
+# installed copy. Its absence skips the process smoke before provisioning.
+LAB_DOCTOR="${HODEI_LAB_DOCTOR:-$ROOT/../hodei-home/scripts/lab-doctor.sh}"
 
 fail=0
 skip=0
@@ -47,6 +55,83 @@ CREDS=(
 )
 
 mkdir -p "$WORK"
+
+# A successful create returns the immutable container ID. A name is never
+# enough to authorize removal: another run may have acquired it since then.
+console_cleanup() {
+  local id observed expected result=0 kind pending name
+  # A failed create or lost acknowledgement is not proof of no effect.
+  for kind in network zero alpha; do
+    pending="${kind}_pending"
+    name="${kind}_name"
+    if [ "${!pending:-0}" = 1 ]; then
+      printf 'POSSIBLE_ORPHAN kind=%s name=%s run=%s; no immutable identity established\n' \
+        "$kind" "${!name}" "$run_token" | tee -a "$WORK/uncertain-resources.log" >&2
+      result=1
+    fi
+  done
+  if [ "${service_started:-0}" = 1 ]; then
+    local -a doctor_args=(--clean --run-id "$run_token" --artifacts-dir "$ROOT")
+    if [ -f "$WORK/service.manifest" ]; then
+      doctor_args+=(--manifest "$WORK/service.manifest")
+    else
+      printf 'POSSIBLE_ORPHAN kind=service run=%s; launch identity not recorded\n' "$run_token" | tee -a "$WORK/uncertain-resources.log" >&2
+      result=1
+    fi
+    if [ ! -x "$LAB_DOCTOR" ]; then
+      printf 'service cleanup unavailable: lab-doctor missing; run=%s\n' "$run_token" >&2
+      result=1
+    elif ! "$LAB_DOCTOR" "${doctor_args[@]}"; then
+      printf 'service cleanup failed or ownership unverifiable; run=%s\n' "$run_token" >&2
+      result=1
+    fi
+    service_started=0
+  fi
+  for id in "${alpha_id:-}" "${zero_id:-}"; do
+    [ -n "$id" ] || continue
+    expected="$id $run_token"
+    observed="$(podman container inspect --format '{{.Id}} {{index .Config.Labels "io.hodei.console.run"}}' "$id" 2>/dev/null)" || { printf 'cannot verify container %s\n' "$id" >&2; result=1; continue; }
+    if [ "$observed" = "$expected" ]; then
+      podman rm -f "$id" >/dev/null || { printf 'cleanup failed for container %s\n' "$id" >&2; result=1; }
+    else
+      printf 'cleanup refused for container %s: identity or ownership changed\n' "$id" >&2
+      result=1
+    fi
+  done
+  if [ -n "${network_id:-}" ] && { [ "${zero_pending:-0}" = 1 ] || [ "${alpha_pending:-0}" = 1 ]; }; then
+    printf 'network %s preserved: a container may still exist\n' "$network_id" >&2
+    result=1
+  elif [ -n "${network_id:-}" ]; then
+    expected="$network_id $run_token"
+    observed="$(podman network inspect --format '{{.ID}} {{index .Labels "io.hodei.console.run"}}' "$network_id" 2>/dev/null)" || { printf 'cannot verify network %s\n' "$network_id" >&2; return 1; }
+    if [ "$observed" = "$expected" ]; then
+      podman network rm "$network_id" >/dev/null || { printf 'cleanup failed for network %s\n' "$network_id" >&2; result=1; }
+    else
+      printf 'cleanup refused for network %s: identity or ownership changed\n' "$network_id" >&2
+      result=1
+    fi
+  fi
+  return "$result"
+}
+
+# This gate requires an ephemeral overlay, not a shared frontend checkout.
+# Test setup itself before invoking npm or touching the host build tree.
+console_sandbox_preflight() {
+  command -v bwrap >/dev/null 2>&1 || return 1
+  [ -d "$ROOT/frontend" ] || return 1
+  if ! bwrap --ro-bind / / --overlay-src "$ROOT/frontend" --tmp-overlay "$ROOT/frontend" \
+    --bind-fd "$work_fd" "$WORK" --unshare-pid --die-with-parent --dev /dev --proc /proc \
+    --json-status-fd 8 -- /bin/true 8>"$WORK/bwrap-preflight-status.jsonl" \
+    >"$WORK/bwrap-preflight.log" 2>&1; then
+    return 1
+  fi
+  grep -q '"child-pid"' "$WORK/bwrap-preflight-status.jsonl" &&
+    grep -qE '"exit-code"[[:space:]]*:[[:space:]]*0([[:space:]]|[,}])' "$WORK/bwrap-preflight-status.jsonl"
+}
+
+console_identity_valid() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
 
 # --- 1. The render of the chart ---------------------------------------------
 
@@ -79,17 +164,55 @@ fi
 # --- 2. The release carries the console -------------------------------------
 
 echo "==> the release carries the console"
+package_completed=0
 if ! command -v tar >/dev/null 2>&1; then
   not_run "the release: tar is not installed"
 else
-  HODEI_PACKAGE_PROFILE="${HODEI_PACKAGE_PROFILE:-debug}" \
-    "$ROOT/scripts/package-release.sh" "$WORK/dist" >"$WORK/package.log" 2>&1 || {
-    ko "the packaging of the release fails (see $WORK/package.log)"
-    tail -20 "$WORK/package.log" >&2
-  }
-  archive="$(find "$WORK/dist" -maxdepth 1 -name '*.tar.gz' | head -n 1)"
-  if [ -z "$archive" ]; then
-    ko "the release produced no archive"
+  exec {work_fd}<"$WORK"
+  if ! console_sandbox_preflight; then
+    not_run "the release: bwrap tmp-overlay or bind-fd is unavailable (see $WORK/bwrap-preflight.log)"
+  else
+    # The writable bind is the already-open work directory, not a path whose
+    # ownership could change while the sandbox is being created.
+    if ! bwrap --ro-bind / / --overlay-src "$ROOT/frontend" --tmp-overlay "$ROOT/frontend" \
+      --bind-fd "$work_fd" "$WORK" --unshare-pid --die-with-parent --dev /dev --proc /proc \
+      --setenv HODEI_PACKAGE_PROFILE "${HODEI_PACKAGE_PROFILE:-debug}" \
+      --setenv CARGO_TARGET_DIR "$WORK/cargo-target" --setenv CARGO_HOME "$WORK/cargo-home" \
+      --setenv RUSTUP_HOME "${RUSTUP_HOME:-$HOME/.rustup}" \
+      --setenv HOME "$ROOT/frontend/.hodei-home" --setenv TMPDIR "$ROOT/frontend/.hodei-tmp" \
+      --setenv npm_config_cache "$ROOT/frontend/.hodei-npm-cache" \
+      --json-status-fd 8 -- /bin/bash -c '
+        set -euo pipefail
+        mkdir -p "$HOME" "$TMPDIR"
+        cd "$1"
+        npm ci --no-audit --no-fund
+        exec "$2" "$3"
+      ' console-sandbox "$ROOT/frontend" "$ROOT/scripts/package-release.sh" "$WORK/dist" \
+      8>"$WORK/bwrap-package-status.jsonl" >"$WORK/package.log" 2>&1; then
+      if grep -qE '"(exit-code|child-pid)"' "$WORK/bwrap-package-status.jsonl"; then
+        ko "the packaging of the release fails (see $WORK/package.log)"
+      else
+        not_run "the release: bwrap setup failed (see $WORK/package.log)"
+      fi
+    else
+      if grep -q '"child-pid"' "$WORK/bwrap-package-status.jsonl" &&
+        grep -qE '"exit-code"[[:space:]]*:[[:space:]]*0([[:space:]]|[,}])' "$WORK/bwrap-package-status.jsonl"; then
+        package_completed=1
+      elif grep -q '"child-pid"' "$WORK/bwrap-package-status.jsonl"; then
+        ko "the packaging child has no consistent terminal outcome (see $WORK/package.log)"
+      else
+        not_run "the release: bwrap did not start the packaging child (see $WORK/package.log)"
+      fi
+    fi
+    if [ -d "$WORK/dist" ]; then
+      archive="$(find "$WORK/dist" -maxdepth 1 -name '*.tar.gz' | head -n 1)"
+    fi
+  fi
+  exec {work_fd}<&-
+  if [ -z "${archive:-}" ]; then
+    if [ "$package_completed" = 1 ]; then
+      ko "the release produced no archive"
+    fi
   else
     mkdir -p "$WORK/extracted"
     tar -xzf "$archive" -C "$WORK/extracted"
@@ -114,6 +237,8 @@ if ! command -v podman >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; the
   not_run "the HTTP smoke: podman or curl is not installed"
 elif [ -z "${package:-}" ]; then
   not_run "the HTTP smoke: there is no release to run"
+elif [ ! -x "$LAB_DOCTOR" ]; then
+  not_run "the HTTP smoke: fenced lab-doctor is unavailable; set HODEI_LAB_DOCTOR to an installed copy"
 else
   DGRAPH_IMAGE="docker.io/dgraph/dgraph:v25.5.1"
   # The ports are taken free, not fixed: a port that something else
@@ -140,45 +265,58 @@ else
   api_port="$(free_port)"
   lab="$WORK/lab"
   mkdir -p "$lab/zero-data" "$lab/alpha-data"
-  # The names of the containers and of the network cannot carry the path
-  # of the laboratory: podman admits letters, digits and a few marks, and
-  # the path of a temporary directory carries separators.
-  zero_name="hodei-console-zero"
-  alpha_name="hodei-console-alpha"
-  network_name="hodei-console-network"
+  # The nonce identifies this invocation, even when WORK is reused. No
+  # pre-existing resource is removed to make room for a new run.
+  run_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$run_token" =~ ^[0-9a-f]{32}$ ]] || { printf 'cannot create run identity\n' >&2; exit 1; }
+  zero_name="hodei-console-zero-$run_token"
+  alpha_name="hodei-console-alpha-$run_token"
+  network_name="hodei-console-network-$run_token"
+  zero_id=""
+  alpha_id=""
+  network_id=""
+  network_pending=0
+  zero_pending=0
+  alpha_pending=0
+  service_started=0
+  trap 'rc=$?; console_cleanup || rc=1; exit "$rc"' EXIT
 
   echo "==> starting the Dgraph of the smoke"
-  # The data of the alpha lives in named volumes: the container writes as
-  # its own user, and a directory of the host carries the ownership of the
-  # one that made it, so the write is refused.
-  zero_volume="hodei-console-zero-data"
-  alpha_volume="hodei-console-alpha-data"
-  # A run that was interrupted leaves its containers and its volumes
-  # behind, and the run that follows cannot use the names they hold. The
-  # leftovers of this laboratory are removed first: they carry the name of
-  # the laboratory, and nothing else is touched.
-  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
-  podman volume rm -f "$zero_volume" "$alpha_volume" >/dev/null 2>&1 || true
-  podman network rm "$network_name" >/dev/null 2>&1 || true
-  podman network create --internal "$network_name" >/dev/null 2>&1 || true
-  podman volume create "$zero_volume" >/dev/null
-  podman volume create "$alpha_volume" >/dev/null
+  network_pending=1
+  podman network create --internal --label "io.hodei.console.run=$run_token" "$network_name" >/dev/null
+  network_identity="$(podman network inspect --format '{{.ID}} {{index .Labels "io.hodei.console.run"}}' "$network_name")"
+  read -r candidate_network_id candidate_network_owner <<<"$network_identity"
+  if ! console_identity_valid "$candidate_network_id" || [ "$candidate_network_owner" != "$run_token" ]; then
+    printf 'network identity or ownership could not be established\n' >&2
+    exit 1
+  fi
+  network_id="$candidate_network_id"
+  network_pending=0
   # The key of the ACL has to carry 256 bits for HS256: a shorter one is
   # refused by the alpha before it answers anything. This key belongs to
   # the laboratory and to nothing else.
   printf '%s' "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
     >"$lab/hmac-secret"
-  podman run -d --name "$zero_name" --hostname dgraph-zero --network "$network_name" \
-    -v "$zero_volume:/dgraph-data" \
+  # The data is private to each container and disappears with that exact
+  # container; named volumes have no immutable identity for safe cleanup.
+  zero_pending=1
+  zero_id="$(podman run -d --name "$zero_name" --label "io.hodei.console.run=$run_token" \
+    --hostname dgraph-zero --network "$network_id" --tmpfs /dgraph-data:rw,mode=1777 \
     "$DGRAPH_IMAGE" dgraph zero --my=dgraph-zero:5080 --wal=/dgraph-data/zero \
-    --telemetry reports=false >/dev/null
-  podman run -d --name "$alpha_name" --hostname dgraph-alpha --network "$network_name" \
+    --telemetry reports=false)"
+  console_identity_valid "$zero_id" || { printf 'invalid zero container identity\n' >&2; zero_id=""; exit 1; }
+  zero_pending=0
+  alpha_pending=1
+  alpha_id="$(podman run -d --name "$alpha_name" --label "io.hodei.console.run=$run_token" \
+    --hostname dgraph-alpha --network "$network_id" \
     -p "127.0.0.1:${alpha_port}:8080" -p "127.0.0.1:${grpc_port}:9080" \
-    -v "$alpha_volume:/dgraph-data" -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
+    --tmpfs /dgraph-data:rw,mode=1777 -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
     "$DGRAPH_IMAGE" dgraph alpha --my=dgraph-alpha:7080 --zero=dgraph-zero:5080 \
     --postings=/dgraph-data/p --wal=/dgraph-data/w \
     --acl "secret-file=/dgraph/secrets/hmac-secret; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256" \
-    --security "whitelist=0.0.0.0/0" --telemetry reports=false >/dev/null
+    --security "whitelist=0.0.0.0/0" --telemetry reports=false)"
+  console_identity_valid "$alpha_id" || { printf 'invalid alpha container identity\n' >&2; alpha_id=""; exit 1; }
+  alpha_pending=0
 
   healthy=0
   for _ in $(seq 1 60); do
@@ -212,20 +350,26 @@ else
     curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
       -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
     echo "-- the log of the alpha:"
-    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    podman logs "$alpha_id" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
     not_run "the HTTP smoke: the Dgraph of the smoke did not become healthy"
   elif [ "$logged" != 1 ]; then
     echo "-- the login the alpha answers:"
     curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
       -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
     echo "-- the log of the alpha:"
-    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    podman logs "$alpha_id" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
     not_run "the HTTP smoke: the Dgraph of the smoke did not admit the login"
   else
     mkdir -p "$WORK/cas" "$WORK/spool"
+    if [ ! -x "$LAB_DOCTOR" ]; then
+      printf 'cannot start service without fenced lab-doctor cleanup: %s\n' "$LAB_DOCTOR" >&2
+      exit 1
+    fi
+    service_started=1
     (
+      export HODEI_LAB_RUN_ID="$run_token"
       cd "$package"
-      RUN_MODE=dgraph \
+      exec env RUN_MODE=dgraph \
       HODEI_SERVER__HOST=127.0.0.1 \
       HODEI_SERVER__PORT="$api_port" \
       HODEI_GRAPH__ENDPOINT="127.0.0.1:${grpc_port}" \
@@ -241,6 +385,28 @@ else
       ./bin/hodei-artifacts-api >"$WORK/service.log" 2>&1
     ) &
     service_pid=$!
+    # Record both the run token and start ticks before allowing normal work.
+    # If the identity cannot be established, the trap reports uncertainty.
+    service_ticks=""
+    for _ in $(seq 1 100); do
+      if grep -Fzxq "HODEI_LAB_RUN_ID=$run_token" "/proc/$service_pid/environ" 2>/dev/null &&
+        IFS= read -r service_stat <"/proc/$service_pid/stat"; then
+        service_fields="${service_stat##*) }"
+        read -r -a service_parts <<<"$service_fields"
+        service_ticks="${service_parts[19]:-}"
+        if [[ "$service_ticks" =~ ^[0-9]+$ ]] &&
+          grep -Fzxq "HODEI_LAB_RUN_ID=$run_token" "/proc/$service_pid/environ" 2>/dev/null; then
+          break
+        fi
+        service_ticks=""
+      fi
+      sleep 0.01
+    done
+    if [ -z "$service_ticks" ]; then
+      printf 'cannot establish service process identity\n' >&2
+      exit 1
+    fi
+    printf 'run_id=%s\npid=%s start_ticks=%s\n' "$run_token" "$service_pid" "$service_ticks" >"$WORK/service.manifest"
 
     ready=0
     for _ in $(seq 1 60); do
@@ -299,12 +465,10 @@ else
       done
     fi
 
-    kill "$service_pid" 2>/dev/null || true
-    wait "$service_pid" 2>/dev/null || true
   fi
 
-  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
-  podman network rm "$network_name" >/dev/null 2>&1 || true
+  trap - EXIT
+  console_cleanup
 fi
 
 echo
@@ -312,4 +476,8 @@ if [ "$fail" != 0 ]; then
   echo "FAILED: the smoke of the distribution of the console found ${fail} failure(s)."
   exit 1
 fi
-echo "PASSED: the smoke of the distribution of the console. NOT_RUN: ${skip}."
+if [ "$skip" != 0 ]; then
+  echo "NOT_RUN: ${skip} part(s) of the distribution smoke could not run."
+  exit 77
+fi
+echo "PASSED: the smoke of the distribution of the console."

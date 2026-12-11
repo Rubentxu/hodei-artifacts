@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -577,10 +578,10 @@ def _read_log_files(root: Path, name: str) -> list[Path]:
 
 
 def _only_report(root: Path) -> Path:
-    """The single run report a non-concurrent invocation leaves behind."""
+    """The latest completed report; earlier runs remain available."""
     reports = _read_run_reports(root)
-    assert len(reports) == 1, f"expected exactly one run report, found {reports}"
-    return reports[0]
+    assert reports, "expected at least one run report"
+    return max(reports, key=lambda report: report.stat().st_mtime_ns)
 
 
 def _read_trace_events(trace_dir: Path) -> list[dict]:
@@ -1466,12 +1467,8 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertFalse((root / "target/test-affected/budget.expired").exists())
 
     def test_a_stale_expired_flag_does_not_poison_a_budgetless_run(self):
-        # Found by the real-repo demonstration (HSP-392): a budget.expired
-        # left behind by a previous run cancelled the next budget-less run,
-        # because the flag was only cleaned inside the budget activation.
-        # HSP-397 moves every flag into the run's own directory and sweeps
-        # the leftovers of dead runs at startup: neither the old shared
-        # flag location nor a stale run directory may poison this run.
+        # A previous flag must not affect this run, and its evidence stays
+        # untouched even when its old PID no longer exists.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = self._budget_plan()
@@ -1494,9 +1491,7 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertEqual(report["result"], "PASS", statuses)
             self.assertEqual(proc.returncode, 0)
             self.assertNotIn("presupuesto", proc.stdout)
-            # The dead run's leftovers were swept; the live run's own
-            # directory remains.
-            self.assertFalse(stale_run.exists(), "stale run dir of a dead run survived")
+            self.assertTrue((stale_run / 'budget.expired').is_file(), 'foreign run evidence was removed')
             self.assertTrue(_only_report(root).parent.exists())
 
     @staticmethod
@@ -1776,9 +1771,10 @@ class ConcurrentRunIsolationTests(unittest.TestCase):
             out_b = run_b.stdout.read()
             err_b = run_b.stderr.read()
 
-            # Each run exits green on its own.
+            # v4 reserves a guarantee across execution and publication. Run B
+            # cannot execute or credit A's still-active guarantees.
             self.assertEqual(rc_a, 0, f"run A failed: {out_a}\n{err_a}")
-            self.assertEqual(rc_b, 0, f"run B failed: {out_b}\n{err_b}")
+            self.assertEqual(rc_b, 1, f"run B was not fenced: {out_b}\n{err_b}")
 
             # Each run keeps its own report: two reports, not one shared
             # file that whoever writes last gets to keep.
@@ -1788,28 +1784,26 @@ class ConcurrentRunIsolationTests(unittest.TestCase):
                 2,
                 f"expected one intact report per run, found {len(reports)}: {reports}",
             )
+            outcomes = []
             for report_path in reports:
                 report = json.loads(report_path.read_text(encoding="utf-8"))
                 statuses = {g["gate"]: g["status"] for g in report["gates"]}
-                self.assertEqual(report["result"], "PASS", f"{report_path}: {statuses}")
-                self.assertEqual(statuses, {"test:slow": "PASS", "test:fast": "PASS"})
+                outcomes.append(report['result'])
+                if report['result'] == 'PASS':
+                    self.assertEqual(statuses, {"test:slow": "PASS", "test:fast": "PASS"})
+                else:
+                    self.assertEqual(statuses, {"test:slow": "NOT_RUN", "test:fast": "NOT_RUN"})
+                    self.assertTrue(all('v4:' in gate['note'] for gate in report['gates']))
+            self.assertEqual(sorted(outcomes), ['NOT_RUN', 'PASS'])
 
-            # Each run keeps its own logs, with its own marker and nothing
-            # from the other run mixed in.
+            # Only the owning run executes. Its logs stay intact; the blocked
+            # run cannot publish either its own output or the owner's output.
             for log_name in ("test_slow.log", "test_fast.log"):
                 logs = _read_log_files(root, log_name)
-                self.assertEqual(len(logs), 2, f"expected one {log_name} per run, found {logs}")
-                contents = [path.read_text(encoding="utf-8") for path in logs]
-                has_a = [c for c in contents if "RUN_MARKER_A" in c]
-                has_b = [c for c in contents if "RUN_MARKER_B" in c]
-                self.assertEqual(len(has_a), 1, f"{log_name}: run A's log lost: {contents}")
-                self.assertEqual(len(has_b), 1, f"{log_name}: run B's log lost: {contents}")
-                self.assertNotIn(
-                    "RUN_MARKER_B", has_a[0], f"{log_name}: B's output leaked into A's log"
-                )
-                self.assertNotIn(
-                    "RUN_MARKER_A", has_b[0], f"{log_name}: A's output leaked into B's log"
-                )
+                self.assertEqual(len(logs), 1)
+                contents = logs[0].read_text(encoding='utf-8')
+                self.assertIn('RUN_MARKER_A', contents)
+                self.assertNotIn('RUN_MARKER_B', contents)
 
 
 class WorkerSurvivesItsStepTests(unittest.TestCase):
@@ -2443,6 +2437,465 @@ class DeclaredOmissionsTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class ReceiptV4Tests(unittest.TestCase):
+    """Real-process transactions and crashes; no Cargo or external services."""
+
+    harness = r'''
+import argparse, hashlib, importlib.util, json, os, pathlib, sys, time
+spec = importlib.util.spec_from_file_location('receipt_fixture', sys.argv[1])
+p = importlib.util.module_from_spec(spec); spec.loader.exec_module(p)
+root = pathlib.Path(sys.argv[2]); action, run, fault = sys.argv[3:6]
+p._load_metadata_cached = lambda *a: {'packages': []}
+p.compute_receipt_id = lambda *a: hashlib.sha256((root / 'input').read_bytes()).hexdigest()
+a = argparse.Namespace(plan=str(root/'plan.json'), root=str(root), manifest='',
+    metadata_cache='', store_dir=str(root/'receipts-v4'), out=str(root/(run+'.decisions')),
+    results=str(root/(run+'.results')), decisions=str(root/(run+'.decisions')),
+    run_id=run, commit='fixture')
+if fault == 'no-gpg':
+    p.shutil.which = lambda executable: None if executable == 'gpg' else '/fixture/tool'
+if fault == 'race':
+    (root/(run+'.ready')).touch()
+    deadline = time.monotonic() + 10
+    while not (root/'start').exists():
+        if time.monotonic() > deadline: os._exit(98)
+        time.sleep(.01)
+if fault == 'metadata-missing':
+    def unavailable(*a): raise ValueError('fixture metadata unavailable')
+    p._load_metadata_cached = unavailable
+if fault == 'mutant-binding':
+    original = p._v4_transition
+    def mutant(status, expected, current, previous_valid, reusable, new_log):
+        if status == 'FAIL' and expected is None and previous_valid:
+            return 'RECEIPT', 'reuse'
+        return original(status, expected, current, previous_valid, reusable, new_log)
+    p._v4_transition = mutant
+if fault == 'acquired': p._v4_binding = lambda *a: os._exit(92)
+if fault == 'object':
+    original = p._v4_object
+    def crash(*args): original(*args); os._exit(93)
+    p._v4_object = crash
+if fault == 'rollback':
+    original = p._v4_event
+    def crash(*args): original(*args); os._exit(94)
+    p._v4_event = crash
+if fault == 'committed':
+    original = p._write_bytes_atomically
+    def crash(path, payload):
+        if path == a.results: os._exit(95)
+        return original(path, payload)
+    p._write_bytes_atomically = crash
+if fault == 'late-child':
+    pid = os.fork()
+    if pid:
+        (root/'child-pid').write_text(str(pid)); os._exit(96)
+    # The descendant holds the old capability while its controller is gone.
+    (root/'child-ready').touch()
+    deadline = time.monotonic() + 15
+    while not (root/'release-child').exists():
+        if time.monotonic() > deadline: os._exit(97)
+        time.sleep(.01)
+    p.cmd_receipts_v4_record(a)
+    (root/'child-done').touch(); os._exit(0)
+getattr(p, 'cmd_receipts_v4_' + action)(a)
+'''
+
+    def setup_store(self, root, names=('alpha',)):
+        (root / 'input').write_text('input-a')
+        gates = [{'gate': name, 'kind': 'scripts', 'command': 'bash test.sh',
+                  'package': None} for name in names]
+        (root / 'plan.json').write_text(json.dumps({'gates': gates}))
+        (root / 'log').write_text('executed fixture successfully\n')
+
+    def call(self, root, action, run, fault='', expected=0):
+        result = subprocess.run([sys.executable, '-I', '-c', self.harness,
+            str(SCRIPT_PATH), str(root), action, run, fault], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result
+
+    def results(self, root, run, status='PASS', names=('alpha',)):
+        (root / (run + '.results')).write_text(''.join(
+            f'{name}\t{status}\t1\t0\tlog: {root / "log"}\n' for name in names))
+
+    def state(self, root, name='alpha'):
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(root / 'receipts-v4/receipts.sqlite3')) as db:
+            return db.execute('SELECT generation,owner,receipt FROM guarantees WHERE gate=?', (name,)).fetchone()
+
+    def test_reuse_legacy_separation_mutation_and_composition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root, ('alpha', 'beta'))
+            legacy = root / 'receipts'; legacy.mkdir()
+            (legacy / 'alpha.receipt.json').write_text('unvalidated legacy PASS')
+            self.call(root, 'check', 'first'); self.results(root, 'first', names=('alpha', 'beta'))
+            self.call(root, 'record', 'first')
+            old = json.loads(self.state(root)[2]); old_bytes = Path(old['log']).read_bytes()
+            (legacy / 'alpha.receipt.json').write_text('legacy FAIL overwritten concurrently')
+            self.call(root, 'check', 'second')
+            self.assertTrue(all('\treuse\t' in row for row in (root/'second.decisions').read_text().splitlines()))
+            # A partial reevaluation composes beta's reused receipt with alpha.
+            self.results(root, 'second', 'RECEIPT', ('alpha', 'beta')); self.call(root, 'record', 'second')
+            self.assertNotIn('NOT_RUN', (root/'second.results').read_text())
+            self.assertEqual(Path(old['log']).read_bytes(), old_bytes)
+            (root/'input').write_text('mutated input')
+            self.call(root, 'check', 'third')
+            self.assertIn('\tmiss\t', (root/'third.decisions').read_text())
+            self.results(root, 'third', 'NOT_RUN', ('alpha', 'beta')); self.call(root, 'record', 'third')
+            self.assertIsNone(self.state(root)[2])
+
+    def test_complete_binding_outcome_previous_receipt_matrix(self):
+        # 4 binding states x 4 canonical outcomes x previous receipt yes/no.
+        # The real v4 protocol runs in fresh child processes for both phases.
+        for binding in ('valid', 'absent', 'error-recovered', 'changed'):
+            for outcome in ('PASS', 'FAIL', 'NOT_RUN', 'RECEIPT'):
+                for previous in (False, True):
+                    with self.subTest(binding=binding, outcome=outcome, previous=previous), tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp); self.setup_store(root)
+                        if previous:
+                            self.call(root, 'check', 'baseline'); self.results(root, 'baseline')
+                            self.call(root, 'record', 'baseline')
+                        check_fault = 'metadata-missing' if binding in ('absent', 'error-recovered') else ''
+                        self.call(root, 'check', 'new', check_fault)
+                        if binding == 'changed': (root/'input').write_text('input-b')
+                        (root/'new.log').write_text('NEW execution log')
+                        (root/'new.results').write_text(f'alpha\t{outcome}\t1\t0\tlog: {root / "new.log"}\n')
+                        self.call(root, 'record', 'new', 'metadata-missing' if binding == 'absent' else '')
+                        expected = outcome if outcome in ('FAIL', 'NOT_RUN') else (
+                            outcome if binding == 'valid' and (outcome == 'PASS' or previous) else 'NOT_RUN')
+                        self.assertEqual((root/'new.results').read_text().split('\t')[1], expected)
+                        snapshot = self.state(root)[2]
+                        if expected in ('PASS', 'RECEIPT'):
+                            self.assertIsNotNone(snapshot)
+                            receipt = json.loads(snapshot)
+                            self.assertEqual(receipt['recorded_at'], 'new' if expected == 'PASS' else 'baseline')
+                            self.assertEqual(Path(receipt['log']).read_text(), 'NEW execution log' if expected == 'PASS' else 'executed fixture successfully\n')
+                        else:
+                            self.assertIsNone(snapshot, 'incompatible or uncertain binding may never reactivate prior PASS')
+                        self.assertIsNone(self.state(root)[1], 'a terminal validated protocol outcome ends only its own operation')
+
+    def test_matrix_oracle_detects_binding_guard_mutation(self):
+        for mutant in (False, True):
+            with self.subTest(mutant=mutant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); self.setup_store(root)
+                self.call(root, 'check', 'baseline'); self.results(root, 'baseline')
+                self.call(root, 'record', 'baseline')
+                self.call(root, 'check', 'new', 'metadata-missing')
+                self.results(root, 'new', 'FAIL')
+                self.call(root, 'record', 'new', 'mutant-binding' if mutant else '')
+                snapshot = self.state(root)[2]
+                if mutant:
+                    # Intentionally restore the unsafe transition in the child;
+                    # the same no-stale-PASS oracle must reject that mutant.
+                    with self.assertRaises(AssertionError): self.assertIsNone(snapshot)
+                else:
+                    self.assertIsNone(snapshot)
+
+    def test_metadata_failure_then_recovery_cannot_keep_pass_after_fail_cli_and_runner(self):
+        for entry in ('cli', 'runner'):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); fixture = ExecutionReceiptTests()
+                bindir, trace = fixture._make_receipt_repo(root)
+                cargo = bindir/'cargo'
+                # Mutate only this fixture's runtime outcome, not the package
+                # inputs. The previous receipt therefore has the SAME binding.
+                cargo.write_text(cargo.read_text().replace(
+                    "args = sys.argv[1:]", "args = sys.argv[1:]\nif os.environ.get('V4_FAIL_ALPHA') and '-p' in args and args[args.index('-p')+1] == 'alpha' and '--no-run' not in args: sys.exit(1)"))
+                env_extra = {'RECEIPT_STUB': str(root/'bin/receipt_stub')}
+                first = _run_affected_sh(root, bindir, trace, extra_env=env_extra)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                run = _only_report(root).parent
+                metadata = (run/'metadata.json').read_text()
+                if entry == 'cli':
+                    cache = root/'recoverable-metadata.json'; cache.write_text('{')
+                    args = ['--plan', str(run/'plan.json'), '--root', str(root),
+                            '--store-dir', str(fixture._receipt_store(root)),
+                            '--manifest', str(run/'schedule/artifacts.tsv'), '--metadata-cache', str(cache)]
+                    env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                    decisions = root/'recovered.decisions'
+                    checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                        *args, '--out', str(decisions)], env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+                    self.assertIn('test:alpha\tunavailable\t', decisions.read_text())
+                    cache.write_text(metadata)
+                    results = root/'recovered.results'; results.write_text('test:alpha\tFAIL\t1\t1\tfailed\n')
+                    recorded = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-record',
+                        *args, '--decisions', str(decisions), '--results', str(results), '--run-id', 'recovered'],
+                        env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                else:
+                    (root/'healthy-metadata.json').write_text(metadata)
+                    wrapper = root/'scripts/test-affected.py'
+                    wrapper.write_text(
+                        "import pathlib, sys\n"
+                        "if sys.argv[1] in ('receipts-v4-check','receipts-v4-record'):\n"
+                        "    p = pathlib.Path(sys.argv[sys.argv.index('--metadata-cache')+1])\n"
+                        "    p.write_text('{' if sys.argv[1] == 'receipts-v4-check' else pathlib.Path("
+                        + repr(str(root/'healthy-metadata.json')) + ").read_text())\n" + wrapper.read_text())
+                    result = _run_affected_sh(root, bindir, trace, extra_env=dict(env_extra, V4_FAIL_ALPHA='1'))
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    report = json.loads(_only_report(root).read_text())
+                    self.assertEqual(next(g for g in report['gates'] if g['gate'] == 'test:alpha')['status'], 'FAIL')
+                self.assertFalse(any(receipt['gate'] == 'test:alpha' for receipt in fixture._active_receipts(root)),
+                                 'metadata recovery must not reactivate the PASS predating this FAIL')
+                env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                next_decisions = root/'healthy-next.decisions'
+                checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                    '--plan', str(run/'plan.json'), '--root', str(root),
+                    '--store-dir', str(fixture._receipt_store(root)),
+                    '--manifest', str(run/'schedule/artifacts.tsv'), '--metadata-cache', str(run/'metadata.json'),
+                    '--out', str(next_decisions)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertIn('test:alpha\tmiss\t', next_decisions.read_text())
+
+    def test_duplicate_or_malformed_outcome_keeps_the_guarantee_uncertain(self):
+        for malformed in ('alpha\tPASS\n', 'alpha\t\t0\t0\tunknown\n',
+                          'alpha\tPASS\t0\t0\tlog: missing\nalpha\tERROR\t0\t1\tfailed\n'):
+            with self.subTest(row=malformed), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); self.setup_store(root)
+                self.call(root, 'check', 'first'); self.results(root, 'first')
+                self.call(root, 'record', 'first')
+                self.call(root, 'check', 'bad')
+                (root/'bad.results').write_text(malformed)
+                self.call(root, 'record', 'bad')
+                self.assertTrue(all(row.split('\t')[1] == 'NOT_RUN'
+                                    for row in (root/'bad.results').read_text().splitlines()))
+                self.assertIsNotNone(self.state(root)[1])
+                self.call(root, 'check', 'next')
+                self.assertIn('\tblocked\t', (root/'next.decisions').read_text())
+
+    def test_public_cli_normalizes_all_status_aliases_and_rejects_unknown(self):
+        statuses = [('PASS', 'NOT_RUN'), ('PASSED', 'NOT_RUN'), ('OK', 'NOT_RUN'),
+                    ('SUCCESS', 'NOT_RUN'), ('FAIL', 'FAIL'), ('FAILED', 'FAIL'),
+                    ('ERROR', 'FAIL'), ('NOT_RUN', 'NOT_RUN'), ('garbage', 'NOT_RUN'),
+                    ('  passed  ', 'NOT_RUN'), (' receipt ', 'RECEIPT')]
+        for status, expected in statuses:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); fixture = ExecutionReceiptTests()
+                bindir, trace = fixture._make_receipt_repo(root)
+                env_extra = {'RECEIPT_STUB': str(root/'bin/receipt_stub')}
+                first = _run_affected_sh(root, bindir, trace, extra_env=env_extra)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                run = _only_report(root).parent
+                args = ['--plan', str(run/'plan.json'), '--root', str(root),
+                        '--store-dir', str(fixture._receipt_store(root)),
+                        '--manifest', str(run/'schedule/artifacts.tsv'),
+                        '--metadata-cache', str(run/'metadata.json')]
+                env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                decisions = root/'alias.decisions'
+                checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                    *args, '--out', str(decisions)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertIn('test:alpha\treuse\t', decisions.read_text())
+                results = root/'alias.results'
+                results.write_text(f'test:alpha\t{status}\t1\t0\tlog: {root / "missing-new.log"}\n')
+                recorded = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-record',
+                    *args, '--decisions', str(decisions), '--results', str(results),
+                    '--run-id', 'alias-new'], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                self.assertEqual(results.read_text().split('\t')[1], expected)
+                receipt = next((r for r in fixture._active_receipts(root) if r['gate'] == 'test:alpha'), None)
+                import sqlite3
+                with contextlib.closing(sqlite3.connect(fixture._receipt_store(root)/'receipts.sqlite3')) as db:
+                    owner = db.execute("SELECT owner FROM guarantees WHERE gate='test:alpha'").fetchone()[0]
+                if status == 'garbage':
+                    self.assertIsNotNone(owner, 'unknown status must retain uncertainty, not reopen the guarantee')
+                elif expected != 'RECEIPT':
+                    self.assertIsNone(receipt, 'an alias must not retain an old reusable PASS')
+                else:
+                    self.assertIsNotNone(receipt)
+
+    def test_executed_pass_without_artifact_manifest_is_not_a_reusable_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = ExecutionReceiptTests._receipt_plan()
+            bindir, trace = _make_executor_repo(root, plan,
+                "print('running 1 test')\nprint('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n")
+            for _ in range(2):
+                result = _run_affected_sh(root, bindir, trace)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                report = json.loads(_only_report(root).read_text())
+                self.assertTrue(all(gate['status'] == 'PASS' and gate['accreditation'] == 'executed'
+                                    for gate in report['gates']))
+                self.assertEqual(ExecutionReceiptTests._active_receipts(root), [])
+                import sqlite3
+                with contextlib.closing(sqlite3.connect(ExecutionReceiptTests._receipt_store(root)/'receipts.sqlite3')) as db:
+                    evidence = [json.loads(row[0]) for row in db.execute(
+                        "SELECT evidence FROM events WHERE outcome='PASS'")]
+                self.assertTrue(evidence)
+                self.assertTrue(all(event.get('reusable') is False and Path(event['log']).is_file()
+                                    for event in evidence))
+
+    def test_public_cli_and_runner_never_launder_old_receipt_as_new_pass(self):
+        for entry in ('cli', 'runner'):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fixture = ExecutionReceiptTests()
+                bindir, trace = fixture._make_receipt_repo(root)
+                env_extra = {'RECEIPT_STUB': str(root/'bin/receipt_stub')}
+                first = _run_affected_sh(root, bindir, trace, extra_env=env_extra)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                receipt = fixture._active_receipts(root)[0]
+                old_log = Path(receipt['log']); old_bytes = old_log.read_bytes()
+                if entry == 'cli':
+                    run = _only_report(root).parent
+                    args = ['--plan', str(run/'plan.json'), '--root', str(root),
+                            '--store-dir', str(fixture._receipt_store(root)),
+                            '--manifest', str(run/'schedule/artifacts.tsv'),
+                            '--metadata-cache', str(run/'metadata.json')]
+                    env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                    decisions = root/'public.decisions'
+                    checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                        *args, '--out', str(decisions)], env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+                    self.assertIn('test:alpha\treuse\t', decisions.read_text())
+                    results = root/'public.results'
+                    results.write_text(f'test:alpha\tPASS\t1\t0\tlog: {root / "missing-new.log"}\n')
+                    recorded = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-record',
+                        *args, '--decisions', str(decisions), '--results', str(results),
+                        '--run-id', 'public-cli-new'], env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                    self.assertIn('test:alpha\tNOT_RUN', results.read_text())
+                else:
+                    wrapper = root/'scripts/test-affected.py'
+                    original = wrapper.read_text()
+                    wrapper.write_text('''import pathlib, sys
+if sys.argv[1] == 'receipts-v4-record':
+    p = pathlib.Path(sys.argv[sys.argv.index('--results')+1])
+    rows = [line.split('\\t') for line in p.read_text().splitlines()]
+    for row in rows:
+        if row[0] == 'test:alpha': row[1:] = ['PASS','1','0','log: /nonexistent/new-v4-fixture-log']
+    p.write_text('\\n'.join('\\t'.join(row) for row in rows)+'\\n')
+''' + original)
+                    result = _run_affected_sh(root, bindir, trace, extra_env=env_extra)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    report = json.loads(_only_report(root).read_text())
+                    outcomes = {gate['gate']: gate for gate in report['gates']}
+                    self.assertEqual(outcomes['test:alpha']['status'], 'NOT_RUN')
+                    self.assertEqual(outcomes['test:beta']['status'], 'PASS')
+                self.assertEqual(old_log.read_bytes(), old_bytes)
+                self.assertFalse(any(receipt['gate'] == 'test:alpha' for receipt in fixture._active_receipts(root)))
+
+    def test_simultaneous_reservations_cannot_both_execute_or_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root)
+            jobs = [subprocess.Popen([sys.executable, '-I', '-c', self.harness,
+                str(SCRIPT_PATH), str(root), 'check', run, 'race'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for run in ('a', 'b')]
+            deadline = time.monotonic() + 10
+            try:
+                while not all((root/(run+'.ready')).exists() for run in ('a', 'b')):
+                    self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                (root/'start').touch()
+                for job in jobs:
+                    stdout, stderr = job.communicate(timeout=20)
+                    self.assertEqual(job.returncode, 0, stdout + stderr)
+                fields = [(root/(run+'.decisions')).read_text().split('\t') for run in ('a', 'b')]
+                self.assertEqual(sorted(row[1] for row in fields), ['blocked', 'miss'])
+                winner = 'a' if fields[0][1] == 'miss' else 'b'
+                loser = 'b' if winner == 'a' else 'a'
+                self.results(root, loser, 'FAIL'); self.call(root, 'record', loser)
+                self.assertIsNotNone(self.state(root)[1])
+                self.results(root, winner); self.call(root, 'record', winner)
+                published = self.state(root)[2]
+                self.assertIsNotNone(published)
+                # A stale conflicting FAIL may not invalidate the winner.
+                self.results(root, loser, 'FAIL'); self.call(root, 'record', loser)
+                self.assertEqual(self.state(root)[2], published)
+            finally:
+                (root/'start').touch()
+                for job in jobs:
+                    if job.poll() is None: job.communicate(timeout=20)
+
+    def test_finalization_rejects_input_or_log_mutation_and_missing_gpg(self):
+        for fault in ('input', 'log', 'no-gpg'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                names = ('scripts:installer',) if fault == 'no-gpg' else ('alpha',)
+                self.setup_store(root, names)
+                self.call(root, 'check', 'first'); self.results(root, 'first', names=names)
+                self.call(root, 'record', 'first')
+                self.call(root, 'check', 'second')
+                self.results(root, 'second', 'RECEIPT', names)
+                if fault == 'input': (root/'input').write_text('mutated while active')
+                if fault == 'log':
+                    log = Path(json.loads(self.state(root)[2])['log'])
+                    log.chmod(0o600); log.write_text('mutated immutable object')
+                self.call(root, 'record', 'second', 'no-gpg' if fault == 'no-gpg' else '')
+                self.assertIn('NOT_RUN', (root/'second.results').read_text())
+                self.assertIsNone(self.state(root, names[0])[2])
+
+    def test_uncertainty_blocks_only_its_guarantee_and_never_expires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root)
+            self.call(root, 'check', 'dead', 'acquired', 92)
+            self.assertIsNotNone(self.state(root)[1])
+            status = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-status',
+                '--store-dir', str(root/'receipts-v4')], capture_output=True, text=True, timeout=10)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout), [{'gate': 'alpha', 'generation': 1,
+                'state': 'UNCERTAIN_OR_ACTIVE', 'has_receipt': False}])
+            self.setup_store(root, ('alpha', 'beta'))
+            self.call(root, 'check', 'next')
+            rows = (root/'next.decisions').read_text().splitlines()
+            self.assertIn('\tblocked\t', rows[0]); self.assertIn('\tmiss\t', rows[1])
+            self.results(root, 'next', names=('alpha', 'beta')); self.call(root, 'record', 'next')
+            self.assertIn('alpha\tNOT_RUN', (root/'next.results').read_text())
+            self.assertIn('beta\tPASS', (root/'next.results').read_text())
+            self.assertIsNotNone(self.state(root)[1])
+
+    def test_crash_boundaries_and_no_unreferenced_object_credit(self):
+        for fault, code in [('rollback', 94), ('object', 93), ('committed', 95)]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); self.setup_store(root)
+                if fault == 'rollback':
+                    self.call(root, 'check', 'dead', fault, code)
+                    self.call(root, 'check', 'next')
+                    self.assertIn('\tmiss\t', (root/'next.decisions').read_text())
+                else:
+                    self.call(root, 'check', 'dead'); self.results(root, 'dead')
+                    self.call(root, 'record', 'dead', fault, code)
+                    self.call(root, 'check', 'next')
+                    decision = (root/'next.decisions').read_text()
+                    self.assertIn('\tblocked\t' if fault == 'object' else '\treuse\t', decision)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process descendants')
+    def test_controller_death_quarantine_and_late_descendant_cannot_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root)
+            self.call(root, 'check', 'old'); self.results(root, 'old')
+            # Do not capture inherited pipes: the child deliberately outlives
+            # its controller. Only fixture-owned synchronization paths are used.
+            with open(root/'child-output', 'w') as output:
+                parent = subprocess.run([sys.executable, '-I', '-c', self.harness,
+                    str(SCRIPT_PATH), str(root), 'record', 'old', 'late-child'],
+                    stdout=output, stderr=output, timeout=10)
+                self.assertEqual(parent.returncode, 96)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (root/'child-ready').exists():
+                        self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                    self.call(root, 'check', 'blocked')
+                    self.assertIn('\tblocked\t', (root/'blocked.decisions').read_text())
+                    generation = self.state(root)[0]
+                    planner.cmd_receipts_v4_recover(argparse.Namespace(store_dir=str(root/'receipts-v4'),
+                        gate='alpha', generation=generation, evidence_ref='fixture:child-is-still-live', writers_ceased=False))
+                    self.call(root, 'check', 'quarantined')
+                    self.assertIn('\tblocked\t', (root/'quarantined.decisions').read_text())
+                    (root/'release-child').touch()
+                    while not (root/'child-done').exists():
+                        self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                    self.assertIsNone(self.state(root)[2])
+                    self.assertIn('NOT_RUN', (root/'old.results').read_text())
+                    # No automatic reopening after child exit; explicit evidence
+                    # and the current generation are required, not a PID test.
+                    generation = self.state(root)[0]
+                    planner.cmd_receipts_v4_recover(argparse.Namespace(store_dir=str(root/'receipts-v4'),
+                        gate='alpha', generation=generation, evidence_ref='fixture:child-completed-fenced-record', writers_ceased=True))
+                    self.call(root, 'check', 'reopened')
+                    self.assertIn('\tmiss\t', (root/'reopened.decisions').read_text())
+                finally:
+                    (root/'release-child').touch()
+
+
 class ExecutionReceiptTests(unittest.TestCase):
     """HSP-398 F15: reusable execution receipts bound to inputs, never to a runner."""
 
@@ -2595,7 +3048,14 @@ class ExecutionReceiptTests(unittest.TestCase):
 
     @staticmethod
     def _receipt_store(root: Path) -> Path:
-        return root / "target" / "test-affected" / "receipts"
+        return root / "target" / "test-affected" / "receipts-v4"
+
+    @staticmethod
+    def _active_receipts(root: Path) -> list[dict]:
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(ExecutionReceiptTests._receipt_store(root) / 'receipts.sqlite3')) as db:
+            return [json.loads(row[0]) for row in db.execute(
+                'SELECT receipt FROM guarantees WHERE receipt IS NOT NULL ORDER BY gate')]
 
     def test_second_run_reuses_receipts_without_reexecuting(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2610,11 +3070,9 @@ class ExecutionReceiptTests(unittest.TestCase):
             executed_first = [g for g in first_report["gates"] if g["accreditation"] == "executed"]
             self.assertEqual(len(executed_first), 2)
             store = self._receipt_store(root)
-            receipts = sorted(store.glob("*.receipt.json"))
+            receipts = self._active_receipts(root)
             self.assertEqual(len(receipts), 2, "both executed guarantees left a receipt")
-            first_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            first_ids = {receipt["receipt_id"] for receipt in receipts}
 
             events_after_first = [
                 e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
@@ -2650,12 +3108,10 @@ class ExecutionReceiptTests(unittest.TestCase):
             )
             # Identity is stable across runs while the provenance grows:
             # the receipt never changes identity with the runner.
-            second_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            receipts = self._active_receipts(root)
+            second_ids = {receipt["receipt_id"] for receipt in receipts}
             self.assertEqual(first_ids, second_ids)
-            for path in receipts:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
+            for receipt in receipts:
                 self.assertEqual(receipt["reuses"], 1, receipt)
                 self.assertTrue(receipt.get("reuse_provenance"))
                 self.assertTrue(receipt.get("log_sha256"))
@@ -2703,18 +3159,17 @@ class ExecutionReceiptTests(unittest.TestCase):
             bin_dir, trace_dir = self._make_receipt_repo(root)
             env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
             _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
-            receipts = sorted(self._receipt_store(root).glob("*.receipt.json"))
+            receipts = self._active_receipts(root)
             ids = []
             hosts = []
-            for path in receipts:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
+            for receipt in receipts:
                 ids.append(receipt["receipt_id"])
                 hosts.append(receipt["runner"]["host"])
             self.assertTrue(ids and all(ids))
             self.assertTrue(hosts and all(hosts))
             # Determinism: recomputing the identity over the same inputs
             # yields the same id (same store state, same tree).
-            receipt_a = json.loads(receipts[0].read_text(encoding="utf-8"))
+            receipt_a = receipts[0]
             self.assertNotIn("run.", receipt_a["receipt_id"])
             self.assertNotIn(str(root), receipt_a["receipt_id"])
 
@@ -2803,11 +3258,9 @@ class SelectionCauseReceiptTests(unittest.TestCase):
 
             first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            receipts = sorted((root / "target" / "test-affected" / "receipts").glob("*.receipt.json"))
+            receipts = receipt_tests._active_receipts(root)
             self.assertEqual(len(receipts), 2, "run 1 leaves one receipt per guarantee")
-            first_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            first_ids = {receipt["receipt_id"] for receipt in receipts}
 
             # A relevant SELECTION-cause input changes (the policy text the
             # guarantee reads at runtime; the artifact bytes need not move).
@@ -2823,9 +3276,7 @@ class SelectionCauseReceiptTests(unittest.TestCase):
             # from a receipt that never saw the new policy.
             self.assertEqual(by_gate["test:alpha"]["accreditation"], "executed", by_gate["test:alpha"].get("note", ""))
             self.assertEqual(by_gate["test:beta"]["accreditation"], "executed", by_gate["test:beta"].get("note", ""))
-            second_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            second_ids = {receipt["receipt_id"] for receipt in receipt_tests._active_receipts(root)}
             self.assertNotEqual(first_ids, second_ids, "the receipt identity must change with the policy input")
 
 
@@ -2968,7 +3419,7 @@ class ReceiptLogIntegrityTests(unittest.TestCase):
             first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             store = receipt_tests._receipt_store(root)
-            logs = sorted(store.glob("*.receipt.log"))
+            logs = [Path(receipt['log']) for receipt in receipt_tests._active_receipts(root)]
             self.assertTrue(logs, "run 1 leaves a log copy per receipt")
             for log_copy in logs:
                 os.unlink(log_copy)
@@ -2990,7 +3441,9 @@ class ReceiptLogIntegrityTests(unittest.TestCase):
             first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             store = receipt_tests._receipt_store(root)
-            for log_copy in sorted(store.glob("*.receipt.log")):
+            for receipt in receipt_tests._active_receipts(root):
+                log_copy = Path(receipt['log'])
+                log_copy.chmod(0o600)  # adversarial mutation of a published object
                 log_copy.write_text("tampered evidence\n", encoding="utf-8")
 
             second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
@@ -3790,8 +4243,7 @@ class TargetScopedPreflightAndVerdictTests(unittest.TestCase):
             (trace_dir / "events.jsonl").unlink()
             proc2 = subprocess.run(_affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env)
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
-            reports_all = sorted((root / "target" / "test-affected").glob("run.*/report.json"))
-            report2 = json.loads(reports_all[-1].read_text(encoding="utf-8"))
+            report2 = json.loads(_only_report(root).read_text(encoding="utf-8"))
             by_gate2 = {g["gate"]: g for g in report2["gates"]}
             self.assertEqual(by_gate2["test:kernel:lib"]["status"], "PASS")
             self.assertEqual(by_gate2["test:kernel:lib"]["accreditation"], "receipt")
