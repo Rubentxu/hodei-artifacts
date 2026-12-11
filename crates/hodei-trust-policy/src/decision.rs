@@ -31,6 +31,10 @@ pub enum Outcome {
     /// warned and advanced anyway says so in its trace.
     Warn,
     /// The promotion needs somebody's approval.
+    ///
+    /// Accept the separated input spelling without changing the existing
+    /// `REQUIREAPPROVAL` serialization of decisions and stored payloads.
+    #[serde(alias = "REQUIRE_APPROVAL")]
     RequireApproval,
     /// The promotion could not be decided.
     ///
