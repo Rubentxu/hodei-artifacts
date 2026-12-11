@@ -2455,8 +2455,12 @@ class ExecutionReceiptTests(unittest.TestCase):
                 "isolation": "exclusive", "parallelizable": False,
                 "shared_resources": [], "test_threads": 1,
             }
-            plan = {"gates": [gate], "compile_plan": [],
-                    "lanes": {"parallel_isolated": [], "serial_exclusive": [gate["gate"]]}}
+            other = {"gate": "other", "kind": "scripts", "package": None,
+                     "command": "bash scripts/other.sh", "reason": "other changed",
+                     "isolation": "isolated", "parallelizable": True,
+                     "shared_resources": [], "test_threads": None}
+            plan = {"gates": [gate, other], "compile_plan": [],
+                    "lanes": {"parallel_isolated": [other["gate"]], "serial_exclusive": [gate["gate"]]}}
             installer = (
                 "#!/usr/bin/env bash\n"
                 "if ! command -v gpg >/dev/null 2>&1; then\n"
@@ -2465,7 +2469,8 @@ class ExecutionReceiptTests(unittest.TestCase):
                 "echo executed >> \"$TRACE_DIR/installer-runs\"\n"
             )
             bin_dir, trace_dir = _make_executor_repo(
-                root, plan, "import sys\nsys.exit(0)\n", {"scripts/test-install.sh": installer}
+                root, plan, "import sys\nsys.exit(0)\n",
+                {"scripts/test-install.sh": installer, "scripts/other.sh": "#!/bin/sh\nexit 0\n"}
             )
             system_bin = root / "system-bin"
             system_bin.mkdir()
@@ -2485,9 +2490,27 @@ class ExecutionReceiptTests(unittest.TestCase):
             report = json.loads(_only_report(root).read_text())
             self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
             self.assertEqual(report["result"], "NOT_RUN")
-            self.assertEqual(report["gates"][0]["status"], "NOT_RUN")
-            self.assertNotEqual(report["gates"][0].get("accreditation"), "receipt")
+            installer_result = next(g for g in report["gates"] if g["gate"] == "scripts:installer")
+            self.assertEqual(installer_result["status"], "NOT_RUN")
+            self.assertNotEqual(installer_result.get("accreditation"), "receipt")
             self.assertEqual((trace_dir / "installer-runs").read_text().splitlines(), ["executed"])
+
+            # Reaccredit with the prerequisite restored, then exclude the
+            # installer: partial-run composition must still check the tool.
+            fake_gpg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_gpg.chmod(0o755)
+            restored = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+            self.assertEqual(len((trace_dir / "installer-runs").read_text().splitlines()), 2)
+            fake_gpg.unlink()
+            partial = _run_affected_sh(root, bin_dir, trace_dir, extra_args=["--only-gates", "other"], extra_env=env)
+            report = json.loads(_only_report(root).read_text())
+            installer_result = next(g for g in report["gates"] if g["gate"] == "scripts:installer")
+            self.assertEqual(partial.returncode, 1, partial.stdout + partial.stderr)
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertEqual(installer_result["status"], "NOT_RUN")
+            self.assertNotEqual(installer_result.get("accreditation"), "receipt")
+            self.assertEqual(len((trace_dir / "installer-runs").read_text().splitlines()), 2)
 
 
     @staticmethod
