@@ -1106,6 +1106,20 @@ impl VulnerabilityReactor {
             .dispatch_planned(event, at)
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        if report.cut.is_some()
+            || report.executions.iter().any(|execution| {
+                matches!(
+                    execution.outcome,
+                    hodei_reactive::execution::ExecutionOutcome::Failed { .. }
+                        | hodei_reactive::execution::ExecutionOutcome::Unknown { .. }
+                        | hodei_reactive::execution::ExecutionOutcome::Cut { .. }
+                )
+            })
+        {
+            return Err(ReactorError::Unavailable(
+                "the security reaction did not complete".into(),
+            ));
+        }
         // The security reaction must finish before the evidence write can
         // block or be cancelled. Failed evidence storage is still reported.
         let inventory_result =
