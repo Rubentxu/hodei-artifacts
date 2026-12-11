@@ -52,6 +52,351 @@ use graph_profile::Workdir;
 /// The test's account.
 const ACCOUNT: &str = "acme";
 
+mod retained_graph_http {
+    use super::*;
+    use hodei_artifacts_api::AppState;
+    use hodei_artifacts_api::composition_root::CompositionRoot;
+    use hodei_evidence::domain::graph::GraphChangeSet;
+    use hodei_evidence::ports::graph::GraphWriter;
+    use hodei_graph_client::{GraphClient, GraphClientConfig};
+    use hodei_iam::infrastructure::DgraphSchemaStore;
+    use hodei_iam::infrastructure::dgraph::DgraphIamAdapter;
+    use std::path::PathBuf;
+
+    struct RetainedWorld {
+        client: Arc<GraphClient>,
+        evidence: Arc<hodei_evidence_storage::DgraphEvidenceStore>,
+        graph: Arc<hodei_evidence_storage::DgraphGraphStore>,
+        blobs: Arc<FileBlobStore>,
+        tenant: Hrn,
+        subject: Hrn,
+        visible: Hrn,
+        identity: String,
+        directory: PathBuf,
+    }
+
+    impl RetainedWorld {
+        async fn connect() -> Self {
+            let endpoint = std::env::var("HODEI_GRAPH_IT_ENDPOINT")
+                .expect("an explicitly authorized existing graph endpoint is required");
+            let password = std::env::var("HODEI_GRAPH_IT_PASSWORD")
+                .expect("the existing graph login must be supplied privately");
+            let user = std::env::var("HODEI_GRAPH_IT_USER")
+                .expect("the existing graph login user must be supplied");
+            let config = GraphClientConfig::from_toml_str(&format!(
+                "endpoint = {}\nnamespace = 0\n[tls]\nenabled = false\n[credentials]\nuserid = {}\npassword = {}\n",
+                serde_json::to_string(&endpoint).unwrap(),
+                serde_json::to_string(&user).unwrap(),
+                serde_json::to_string(&password).unwrap(),
+            ))
+            .expect("the private graph configuration validates");
+            let mut client = GraphClient::connect(config)
+                .await
+                .expect("the graph connects");
+            client
+                .login()
+                .await
+                .expect("the existing ACL login succeeds");
+            use hodei_graph_client::schema::{hodei_schema, read_stored_schema, verify_predicates};
+            let schema = hodei_schema();
+            assert_eq!(
+                read_stored_schema(&client)
+                    .await
+                    .expect("schema metadata is readable"),
+                Some((schema.version(), schema.hash())),
+                "the retained lab must already have the current schema; never migrate it"
+            );
+            verify_predicates(&client, &schema)
+                .await
+                .expect("the live schema validates");
+            let client = Arc::new(client);
+            let identity = uuid::Uuid::new_v4().simple().to_string();
+            let hrn = |path: &str| {
+                Hrn::from_string(&format!(
+                    "hrn:hodei:artifacts:eu-west-1:acme:artifact/{identity}/{path}"
+                ))
+                .expect("a canonical fixture identity")
+            };
+            let directory =
+                PathBuf::from("target/uat").join(format!("investigation-http-{identity}"));
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&directory)
+                .expect("the private retained directory is created");
+            let blobs =
+                Arc::new(FileBlobStore::new(directory.join("cas")).expect("the private CAS opens"));
+            let evidence = Arc::new(
+                hodei_evidence_storage::DgraphEvidenceStore::open(client.clone())
+                    .await
+                    .expect("the evidence store validates the current schema"),
+            );
+            Self {
+                client: client.clone(),
+                evidence,
+                graph: Arc::new(hodei_evidence_storage::DgraphGraphStore::new(client)),
+                blobs,
+                tenant: hrn("tenant"),
+                subject: hrn("subject"),
+                visible: hrn("visible"),
+                identity,
+                directory,
+            }
+        }
+
+        async fn app(&self) -> axum::Router {
+            let policy = format!(
+                r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+                    action == Artifacts::Action::"Investigate", resource)
+                    when {{ resource == Artifacts::Artifact::"{}" || resource == Artifacts::Artifact::"{}" }};"#,
+                self.subject, self.visible,
+            );
+            let authorizer = Arc::new(SharedAuthorizer::new(Arc::new(
+                CedarAuthorizer::from_policies_unchecked(
+                    &policy,
+                    Entities::empty(),
+                    Arc::new(HrnCedarMapper),
+                )
+                .expect("the scoped Cedar policy parses"),
+            )));
+            let iam = Arc::new(
+                DgraphIamAdapter::open(self.client.clone())
+                    .await
+                    .expect("the IAM store validates the current schema"),
+            );
+            let schemas = Arc::new(DgraphSchemaStore::new(self.client.clone(), &self.identity));
+            let root = CompositionRoot::production(schemas, iam);
+            let state = AppState::from_composition_root("retained-test".into(), root)
+                .with_authorization(authorizer)
+                .with_repository_auth(
+                    Arc::new(TestAuthenticator),
+                    Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
+                );
+            let mut config = AppConfig::default();
+            config.security.admin_api_enabled = false;
+            config.security.investigation_api_enabled = true;
+            config.investigation.graph_tenant_template = self.tenant.to_string();
+            let frontier = Arc::new(
+                hodei_evidence_storage::DgraphProjectionFrontier::open(
+                    self.client.clone(),
+                    &self.identity,
+                )
+                .await
+                .expect("the frontier validates the current schema"),
+            );
+            let investigation = DgraphInvestigation::new(
+                self.evidence.clone(),
+                Arc::new(CasContentStore::new(self.blobs.clone())),
+                self.graph.clone(),
+                Arc::new(hodei_evidence_storage::DgraphDeltaLedger::new(frontier)),
+                state.authorize_resource.clone(),
+                config.investigation.clone(),
+            );
+            build_router(state.with_investigation(Arc::new(investigation)), &config)
+        }
+
+        async fn seed(
+            &self,
+            label: &str,
+            destination: &Hrn,
+            content: Option<&[u8]>,
+            attach_to_subject: bool,
+        ) -> (String, String) {
+            let id = EvidenceId::new(format!("{}-{label}", self.identity));
+            let bytes = content.unwrap_or(b"content intentionally absent from private CAS");
+            let digest = hodei_evidence::ContentDigest::of_bytes(bytes);
+            if content.is_some() {
+                assert_eq!(
+                    self.blobs
+                        .put(bytes)
+                        .await
+                        .expect("fixture content is stored"),
+                    digest
+                );
+            }
+            let now = chrono::Utc::now();
+            let record = EvidenceRecord::builder(id.clone(), self.tenant.clone())
+                .evidence_type(EvidenceType::Sbom)
+                .subjects(vec![if attach_to_subject {
+                    self.subject.clone()
+                } else {
+                    destination.clone()
+                }])
+                .source(SourceRef::by_external_id(format!(
+                    "{}-{label}",
+                    self.identity
+                )))
+                .content(ContentRef::by_digest(digest.clone()))
+                .observed_at(now)
+                .recorded_at(now)
+                .verification(EvidenceVerification::verified("dsse"))
+                .normalization(Normalization::new("cyclonedx", "1.0.0"))
+                .producer(Producer::new("connector", &self.identity).with_version("1.0.0"))
+                .build();
+            self.evidence
+                .put(record)
+                .await
+                .expect("the unique fixture evidence is stored");
+            let evidence_hrn =
+                hodei_evidence::application::projector::evidence_hrn(&self.tenant, &id);
+            let changes = GraphChangeSet::empty()
+                .with_node(GraphNode::new(
+                    self.subject.clone(),
+                    self.tenant.clone(),
+                    NodeKind::Artifact,
+                    now,
+                ))
+                .with_node(GraphNode::new(
+                    destination.clone(),
+                    self.tenant.clone(),
+                    NodeKind::Artifact,
+                    now,
+                ))
+                .with_node(GraphNode::new(
+                    evidence_hrn,
+                    self.tenant.clone(),
+                    NodeKind::Evidence,
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::Contains,
+                    self.subject.clone(),
+                    destination.clone(),
+                    self.tenant.clone(),
+                    id.clone(),
+                    now,
+                ));
+            self.graph
+                .apply(changes)
+                .await
+                .expect("the unique fixture graph is stored");
+            (id.to_string(), digest.to_string())
+        }
+
+        async fn report(&self, app: &axum::Router, limits: &str) -> serde_json::Value {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    Some("alice"),
+                    &body(&self.subject.to_string(), limits),
+                ))
+                .await
+                .expect("the inprocess HTTP query completes");
+            assert_eq!(response.status(), StatusCode::OK);
+            the_json(response).await
+        }
+
+        async fn freshness(
+            &self,
+            app: &axum::Router,
+            report: &serde_json::Value,
+        ) -> serde_json::Value {
+            let request = Request::builder().method("POST").uri("/api/v1/investigations/freshness")
+                .header("content-type", "application/json").header("authorization", "Bearer alice")
+                .body(Body::from(serde_json::json!({"subject": self.subject.to_string(), "read_set": report["read_set"]}).to_string()))
+                .expect("the freshness request is valid");
+            let response = app
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("the freshness HTTP query completes");
+            assert_eq!(response.status(), StatusCode::OK);
+            the_json(response).await
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_graph_http_preserves_denied_neighbors_and_truncation_uncertainty() {
+        let world = RetainedWorld::connect().await;
+        let visible_text = "the visible SBOM declares a public component";
+        let (visible_id, _) = world
+            .seed(
+                "visible",
+                &world.visible,
+                Some(visible_text.as_bytes()),
+                true,
+            )
+            .await;
+        let app = world.app().await;
+        let baseline = world.report(&app, "").await;
+        assert_eq!(baseline["coverage"], "complete");
+        assert!(baseline.to_string().contains(&visible_id));
+        assert_eq!(world.freshness(&app, &baseline).await["status"], "current");
+
+        let mut hidden_values = Vec::new();
+        let mut first_coverage = None;
+        for index in 0..2 {
+            let hidden = Hrn::from_string(&format!(
+                "hrn:hodei:artifacts:eu-west-1:acme:artifact/{}/denied-{index}",
+                world.identity
+            ))
+            .unwrap();
+            let hidden_text = format!("private neighbor content {} {index}", world.identity);
+            let (id, digest) = world
+                .seed(
+                    &format!("hidden-{index}"),
+                    &hidden,
+                    Some(hidden_text.as_bytes()),
+                    false,
+                )
+                .await;
+            hidden_values.extend([hidden.to_string(), hidden_text, id, digest]);
+            let report = world.report(&app, "").await;
+            assert_eq!(report["coverage"]["partial"]["omitted"], 0);
+            if let Some(coverage) = &first_coverage {
+                assert_eq!(
+                    &report["coverage"], coverage,
+                    "foreign cardinality must not affect coverage counts"
+                );
+            } else {
+                first_coverage = Some(report["coverage"].clone());
+            }
+            assert_eq!(
+                report["findings"], baseline["findings"],
+                "denied relations add no findings"
+            );
+            assert_eq!(
+                report["read_set"]["stamps"], baseline["read_set"]["stamps"],
+                "denied identifiers never enter the read set"
+            );
+            for limits in ["", r#", "max_relations":0, "max_evidence":0"#] {
+                let report = world.report(&app, limits).await;
+                for forbidden in &hidden_values {
+                    assert!(
+                        !report.to_string().contains(forbidden),
+                        "the HTTP report must not disclose a denied fixture value"
+                    );
+                }
+                if !limits.is_empty() {
+                    assert_eq!(
+                        report["coverage"]["partial"]["omitted"], 2,
+                        "only the authorized evidence and relation count as truncated"
+                    );
+                    assert!(report["read_set"]["stamps"].as_array().unwrap().is_empty());
+                    assert!(
+                        !report.to_string().contains(&visible_id),
+                        "truncated evidence identifiers must not leak"
+                    );
+                }
+            }
+        }
+        world.seed("missing", &world.visible, None, true).await;
+        let incomplete = world.report(&app, "").await;
+        assert!(incomplete["coverage"]["partial"].is_object());
+        let freshness = world.freshness(&app, &incomplete).await;
+        assert_eq!(
+            freshness["status"], "unknown",
+            "inaccessible content must not yield Current"
+        );
+        for forbidden in &hidden_values {
+            assert!(!freshness.to_string().contains(forbidden));
+        }
+        std::fs::write(world.directory.join("http-reports.json"), serde_json::to_vec_pretty(&serde_json::json!({"baseline": baseline, "incomplete": incomplete, "freshness": freshness})).unwrap())
+            .expect("the non-secret HTTP evidence is retained");
+    }
+}
+
 /// The subject of the investigation: an artifact's canonical HRN.
 fn subject() -> Hrn {
     Hrn::with_region(
