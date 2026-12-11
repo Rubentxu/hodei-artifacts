@@ -1071,8 +1071,10 @@ impl DgraphTrustStore {
                     },
                 )
                 .await?;
+            // An event without grant edges still exists. Selecting its UID keeps
+            // Dgraph from pruning an otherwise empty projection of that event.
             let response = query_json(&self.client, &format!(
-                "{{ q(func: eq(hodei.trust.event.key, {event_key})) {{ hodei.trust.event.grant {{ uid }} }} }}"
+                "{{ q(func: eq(hodei.trust.event.key, {event_key})) {{ uid hodei.trust.event.grant {{ uid }} }} }}"
             )).await?;
             let events = response.get("q").and_then(Value::as_array).ok_or_else(|| {
                 DgraphTrustError::Corrupt("the revocation event did not answer".into())
