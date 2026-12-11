@@ -256,6 +256,122 @@ fn the_catalog_can_be_seeded() {
     support::seed_if_asked();
 }
 
+/// Unsupported methods never publish a revision or consume an upload capability.
+#[test]
+fn write_methods_and_upload_capabilities_are_enforced_without_side_effects() {
+    let deployment = Deployment::new();
+    deployment.seed_hf(&[("hf-hosted", vec![])]);
+    let mut service = the_service(&deployment, &[]);
+    let port = service.port;
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let model = "hodei/method-check";
+    let base = "/hf/hf-hosted";
+    let digest = format!("{:x}", sha2::Sha256::digest(b"method-bound-object"));
+    let size = "method-bound-object".len();
+    let batch_path = format!("{base}/{model}.git/info/lfs/objects/batch");
+    let batch_body = serde_json::json!({
+        "operation": "upload",
+        "objects": [{ "oid": digest, "size": size }],
+    })
+    .to_string();
+
+    let paths = [
+        format!("{base}/api/repos/create"),
+        format!("{base}/api/models/{model}/preupload/main"),
+        batch_path.clone(),
+        format!("{base}/api/models/{model}/commit/main"),
+        format!("{base}/api/models/{model}/branch/main"),
+        format!("{base}/lfs/verify/{model}/{digest}"),
+    ];
+    for path in paths {
+        for method in ["GET", "HEAD", "PUT", "PATCH", "DELETE"] {
+            for credential in [None, Some(token.as_str())] {
+                let (status, headers, _) =
+                    the_method_with_body(method, port, &path, credential, "{}");
+                assert_eq!(status, 405, "{method} must not dispatch a write route");
+                assert_eq!(headers.get("allow").map(String::as_str), Some("POST"));
+            }
+        }
+    }
+    let revision_path = format!("{base}/api/models/{model}/revision/main");
+    assert_eq!(
+        the_request("GET", port, &revision_path, Some(&token)).0,
+        404
+    );
+
+    let batch = || {
+        let (status, _, body) = the_post(port, &batch_path, &token, &batch_body);
+        assert_eq!(status, 200, "the legitimate POST batch remains available");
+        serde_json::from_slice::<serde_json::Value>(&body).expect("the batch response")
+    };
+    let document = batch();
+    let upload = url::Url::parse(
+        document["objects"][0]["actions"]["upload"]["href"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let upload_path = format!("{}?{}", upload.path(), upload.query().unwrap());
+    for method in ["GET", "HEAD", "POST", "PATCH", "DELETE"] {
+        let (status, headers, _) =
+            the_method_with_body(method, port, &upload_path, None, "method-bound-object");
+        assert_eq!(
+            status, 405,
+            "another method cannot use the signed PUT capability"
+        );
+        assert_eq!(headers.get("allow").map(String::as_str), Some("PUT"));
+    }
+    let changed_path = upload_path.replace(&format!("/{size}?"), &format!("/{}?", size + 1));
+    assert_eq!(
+        the_method_with_body("PUT", port, &changed_path, None, "method-bound-object").0,
+        403
+    );
+    let changed_repository = upload_path.replacen("/hf/hf-hosted/", "/hf/other-hosted/", 1);
+    assert_eq!(
+        the_method_with_body(
+            "PUT",
+            port,
+            &changed_repository,
+            None,
+            "method-bound-object"
+        )
+        .0,
+        403
+    );
+    assert!(
+        batch()["objects"][0]["actions"]["upload"].is_object(),
+        "no refused request stored the object"
+    );
+    assert_eq!(
+        the_request("GET", port, &revision_path, Some(&token)).0,
+        404
+    );
+
+    assert_eq!(
+        the_method_with_body("PUT", port, &upload_path, None, "method-bound-object").0,
+        200
+    );
+    assert!(
+        batch()["objects"][0]["actions"].is_null(),
+        "the legitimate PUT stored the object"
+    );
+    let verify = url::Url::parse(
+        document["objects"][0]["actions"]["verify"]["href"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let verify_path = format!("{}?{}", verify.path(), verify.query().unwrap());
+    let verify_body = serde_json::json!({ "oid": digest, "size": size }).to_string();
+    assert_eq!(the_post(port, &verify_path, &token, &verify_body).0, 200);
+    assert_eq!(
+        the_request("GET", port, &revision_path, Some(&token)).0,
+        404,
+        "an upload without a commit publishes no revision"
+    );
+    support::stop(&mut service);
+}
+
 /// AC1: the real client publishes a model and downloads it by the commit.
 #[test]
 fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
@@ -629,8 +745,21 @@ fn the_post(
     token: &str,
     body: &str,
 ) -> (u16, HashMap<String, String>, Vec<u8>) {
+    the_method_with_body("POST", port, path, Some(token), body)
+}
+
+fn the_method_with_body(
+    method: &str,
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{authorization}Content-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the socket");
