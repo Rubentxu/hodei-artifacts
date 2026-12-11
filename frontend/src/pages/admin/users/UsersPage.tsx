@@ -10,7 +10,9 @@ const UsersPage = () => {
       />
       <Card className="p-6">
         <h3 className="text-lg font-semibold mb-4">Users</h3>
-        <p className="text-gray-600">User management coming soon...</p>
+        <p className="text-gray-600">
+          User management is not available in this deployment.
+        </p>
       </Card>
     </div>
   );

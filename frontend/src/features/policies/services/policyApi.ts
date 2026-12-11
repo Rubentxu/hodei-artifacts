@@ -1,65 +1,81 @@
+import { apiService } from '@/shared/api/client';
 import type { Policy, NewPolicy, UpdatePolicy } from '../types/policy.types';
 
-class PolicyService {
-  async getPolicies(): Promise<Policy[]> {
-    // const response = await apiClient.get<Policy[]>(this.basePath);
-    // return response.data;
-    console.log('[Mock] Fetching policies');
-    return Promise.resolve([
-      {
-        id: 'policy-1',
-        name: 'Admin Full Access',
-        description: 'Allows full access to all resources',
-        effect: 'Permit',
-        body: 'permit(principal, action, resource);',
-      },
-      {
-        id: 'policy-2',
-        name: 'Repository Read Access',
-        description: 'Read access to specific repositories',
-        effect: 'Permit',
-        body: 'permit(principal, action == "repo:read", resource in Group::"public-repos");',
-      },
-      {
-        id: 'policy-3',
-        name: 'Block Malicious IPs',
-        description: 'Forbids access from known malicious IPs',
-        effect: 'Forbid',
-        body: 'forbid(principal, action, resource) when { context.ip in Group::"malicious-ips" };',
-      },
-    ]);
-  }
-
-  async createPolicy(data: NewPolicy): Promise<Policy> {
-    // const response = await apiClient.post<Policy>(this.basePath, data);
-    // return response.data;
-    console.log('[Mock] Creating policy with:', data);
-    const newPolicy: Policy = {
-      id: `policy-${Date.now()}`,
-      ...data,
-    };
-    return Promise.resolve(newPolicy);
-  }
-
-  async updatePolicy(id: string, data: UpdatePolicy): Promise<Policy> {
-    // const response = await apiClient.put<Policy>(`${this.basePath}/${id}`, data);
-    // return response.data;
-    console.log(`[Mock] Updating policy ${id} with:`, data);
-    const updatedPolicy: Policy = {
-      id,
-      name: data.name || '',
-      description: data.description || '',
-      effect: data.effect || 'Permit',
-      body: data.body || '',
-    };
-    return Promise.resolve(updatedPolicy);
-  }
-
-  async deletePolicy(id: string): Promise<void> {
-    // await apiClient.delete(`${this.basePath}/${id}`);
-    console.log(`[Mock] Deleting policy ${id}`);
-    return Promise.resolve();
-  }
+// IAM policies are addressed by canonical HRN; the trust-policy studio is a separate surface.
+export interface IamPolicySummary {
+  hrn: string;
+  name: string;
+  description: string | null;
 }
+export interface IamPolicy extends IamPolicySummary {
+  content: string;
+  attached_principals: string[];
+}
+interface IamPolicyResult {
+  hrn: string;
+  content: string;
+  description: string | null;
+}
+interface IamPolicyPage {
+  policies: IamPolicySummary[];
+  page_info: { has_next_page: boolean };
+}
+const path = '/iam/policies';
+export const iamPolicyService = {
+  list: async (): Promise<IamPolicySummary[]> => {
+    const policies: IamPolicySummary[] = [];
+    const limit = 50;
+    for (;;) {
+      const page = await apiService.get<IamPolicyPage>(path, {
+        params: { limit, offset: policies.length },
+      });
+      policies.push(...page.policies);
+      if (!page.page_info.has_next_page) return policies;
+      if (page.policies.length === 0)
+        throw new Error('Invalid IAM policy pagination response.');
+    }
+  },
+  get: (hrn: string) =>
+    apiService.post<IamPolicy>(`${path}/get`, { policy_hrn: hrn }),
+  create: (
+    policy_id: string,
+    policy_content: string,
+    description: string,
+    attached_principals: string[]
+  ) =>
+    apiService.post<IamPolicyResult>(path, {
+      policy_id,
+      policy_content,
+      description,
+      attached_principals,
+    }),
+  update: (policy_hrn: string, policy_content: string, description: string) =>
+    apiService.put<IamPolicyResult>(`${path}/update`, {
+      policy_hrn,
+      policy_content,
+      description,
+    }),
+  delete: (policy_hrn: string) =>
+    apiService.delete<{ deleted_hrn: string }>(`${path}/delete`, {
+      data: { policy_hrn },
+    }),
+};
 
-export const policyService = new PolicyService();
+// The legacy model does not represent the IAM contract and must not report success.
+const unavailable = (): never => {
+  throw new Error('Use IAM policy management instead.');
+};
+export const policyService = {
+  async getPolicies(): Promise<Policy[]> {
+    return unavailable();
+  },
+  async createPolicy(_data: NewPolicy): Promise<Policy> {
+    return unavailable();
+  },
+  async updatePolicy(_id: string, _data: UpdatePolicy): Promise<Policy> {
+    return unavailable();
+  },
+  async deletePolicy(_id: string): Promise<void> {
+    return unavailable();
+  },
+};
