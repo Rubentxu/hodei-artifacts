@@ -40,6 +40,7 @@ use hodei_evidence::application::capsule::CapsuleAssembler;
 use hodei_evidence::application::projection::{ProjectionDelivery, ProjectionFrontier};
 use hodei_evidence::domain::delta::RelationDelta;
 use hodei_evidence::domain::graph::{NodeKind, RelationType};
+use hodei_evidence::ports::EvidenceStore;
 use hodei_evidence::ports::graph::{GraphReadLimits, GraphWriter};
 use hodei_evidence::{ContentDigest, EvidenceId, GraphChangeSet, GraphNode, GraphRelation};
 use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier};
@@ -755,6 +756,132 @@ async fn graph_failure_does_not_publish_inventory_evidence() {
         blobs.get(&inventory_digest).await,
         Err(hodei_hub::blob::BlobError::NotFound)
     ));
+}
+
+struct FailFirstEvidenceWrite {
+    inner: Arc<DgraphEvidenceStore>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl hodei_evidence::ports::EvidenceStore for FailFirstEvidenceWrite {
+    async fn put(
+        &self,
+        evidence: hodei_evidence::EvidenceRecord,
+    ) -> Result<EvidenceId, hodei_evidence::StoreError> {
+        if self.first.swap(false, Ordering::SeqCst) {
+            return Err(hodei_evidence::StoreError::Unavailable(
+                "injected write failure".into(),
+            ));
+        }
+        self.inner.put(evidence).await
+    }
+    async fn get(
+        &self,
+        id: &EvidenceId,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.get(id).await
+    }
+    async fn find_by_external_id(
+        &self,
+        producer: &hodei_evidence::Producer,
+        external_id: &str,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.find_by_external_id(producer, external_id).await
+    }
+    async fn evidence_of_subject(
+        &self,
+        account: &str,
+        subject: &Hrn,
+    ) -> Result<Vec<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.evidence_of_subject(account, subject).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writer_failure_after_graph_write_is_recovered_by_retry() {
+    use hodei_evidence::ports::EvidenceStore;
+    use hodei_hub::BlobStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut stack = stack(connect_to(&endpoint).await, "sbomretry").await;
+    let promoted = promote(&stack, "releases", false, None).await;
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let failing = Arc::new(FailFirstEvidenceWrite {
+        inner: records.clone(),
+        first: std::sync::atomic::AtomicBool::new(true),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    stack.reactor = stack.reactor.with_inventory_writer(failing, blobs.clone());
+    let advisory = osv(&stack.advisory_id);
+    let first = stack
+        .reactor
+        .admit_advisory(
+            &stack.account,
+            REGION,
+            "releases",
+            &promoted.digest,
+            &advisory,
+            Some(INVENTORY),
+        )
+        .await;
+    assert!(matches!(first, Err(ReactorError::Unavailable(_))));
+    assert!(
+        records
+            .evidence_of_subject(&stack.account, &promoted.subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        blobs
+            .get(&ContentDigest::of_bytes(INVENTORY.as_bytes()))
+            .await
+            .unwrap(),
+        INVENTORY.as_bytes()
+    );
+    stack
+        .view
+        .rebuild_advisory(&stack.tenant, &stack.advisory)
+        .await
+        .unwrap();
+    assert!(
+        !stack
+            .view
+            .rows_reaching(&stack.tenant, &promoted.subject)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the graph was written before the writer failed"
+    );
+    for _ in 0..2 {
+        stack
+            .reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &promoted.digest,
+                &advisory,
+                Some(INVENTORY),
+            )
+            .await
+            .expect("retry converges");
+    }
+    assert_eq!(
+        records
+            .evidence_of_subject(&stack.account, &promoted.subject)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 /// HSP-318 (M6-UAT-01): a new CVE does not rewrite the past. The prior ALLOW
