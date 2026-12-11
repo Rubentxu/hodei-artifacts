@@ -2437,6 +2437,218 @@ class DeclaredOmissionsTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class ReceiptV4Tests(unittest.TestCase):
+    """Real-process transactions and crashes; no Cargo or external services."""
+
+    harness = r'''
+import argparse, hashlib, importlib.util, json, os, pathlib, sys, time
+spec = importlib.util.spec_from_file_location('receipt_fixture', sys.argv[1])
+p = importlib.util.module_from_spec(spec); spec.loader.exec_module(p)
+root = pathlib.Path(sys.argv[2]); action, run, fault = sys.argv[3:6]
+p._load_metadata_cached = lambda *a: {'packages': []}
+p.compute_receipt_id = lambda *a: hashlib.sha256((root / 'input').read_bytes()).hexdigest()
+a = argparse.Namespace(plan=str(root/'plan.json'), root=str(root), manifest='',
+    metadata_cache='', store_dir=str(root/'receipts-v4'), out=str(root/(run+'.decisions')),
+    results=str(root/(run+'.results')), decisions=str(root/(run+'.decisions')),
+    run_id=run, commit='fixture')
+if fault == 'no-gpg':
+    p.shutil.which = lambda executable: None if executable == 'gpg' else '/fixture/tool'
+if fault == 'race':
+    (root/(run+'.ready')).touch()
+    deadline = time.monotonic() + 10
+    while not (root/'start').exists():
+        if time.monotonic() > deadline: os._exit(98)
+        time.sleep(.01)
+if fault == 'acquired': p.cmd_receipts_check = lambda *a: os._exit(92)
+if fault == 'object':
+    original = p._v4_object
+    def crash(*args): original(*args); os._exit(93)
+    p._v4_object = crash
+if fault == 'rollback':
+    original = p._v4_event
+    def crash(*args): original(*args); os._exit(94)
+    p._v4_event = crash
+if fault == 'committed':
+    original = p._write_bytes_atomically
+    def crash(path, payload):
+        if path == a.results: os._exit(95)
+        return original(path, payload)
+    p._write_bytes_atomically = crash
+if fault == 'late-child':
+    pid = os.fork()
+    if pid:
+        (root/'child-pid').write_text(str(pid)); os._exit(96)
+    # The descendant holds the old capability while its controller is gone.
+    (root/'child-ready').touch()
+    deadline = time.monotonic() + 15
+    while not (root/'release-child').exists():
+        if time.monotonic() > deadline: os._exit(97)
+        time.sleep(.01)
+    p.cmd_receipts_v4_record(a)
+    (root/'child-done').touch(); os._exit(0)
+getattr(p, 'cmd_receipts_v4_' + action)(a)
+'''
+
+    def setup_store(self, root, names=('alpha',)):
+        (root / 'input').write_text('input-a')
+        gates = [{'gate': name, 'kind': 'scripts', 'command': 'bash test.sh',
+                  'package': None} for name in names]
+        (root / 'plan.json').write_text(json.dumps({'gates': gates}))
+        (root / 'log').write_text('executed fixture successfully\n')
+
+    def call(self, root, action, run, fault='', expected=0):
+        result = subprocess.run([sys.executable, '-I', '-c', self.harness,
+            str(SCRIPT_PATH), str(root), action, run, fault], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result
+
+    def results(self, root, run, status='PASS', names=('alpha',)):
+        (root / (run + '.results')).write_text(''.join(
+            f'{name}\t{status}\t1\t0\tlog: {root / "log"}\n' for name in names))
+
+    def state(self, root, name='alpha'):
+        import sqlite3
+        with sqlite3.connect(root / 'receipts-v4/receipts.sqlite3') as db:
+            return db.execute('SELECT generation,owner,receipt FROM guarantees WHERE gate=?', (name,)).fetchone()
+
+    def test_reuse_legacy_separation_mutation_and_composition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root, ('alpha', 'beta'))
+            legacy = root / 'receipts'; legacy.mkdir()
+            (legacy / 'alpha.receipt.json').write_text('unvalidated legacy PASS')
+            self.call(root, 'check', 'first'); self.results(root, 'first', names=('alpha', 'beta'))
+            self.call(root, 'record', 'first')
+            old = json.loads(self.state(root)[2]); old_bytes = Path(old['log']).read_bytes()
+            (legacy / 'alpha.receipt.json').write_text('legacy FAIL overwritten concurrently')
+            self.call(root, 'check', 'second')
+            self.assertTrue(all('\treuse\t' in row for row in (root/'second.decisions').read_text().splitlines()))
+            # A partial reevaluation composes beta's reused receipt with alpha.
+            self.results(root, 'second', 'RECEIPT', ('alpha', 'beta')); self.call(root, 'record', 'second')
+            self.assertNotIn('NOT_RUN', (root/'second.results').read_text())
+            self.assertEqual(Path(old['log']).read_bytes(), old_bytes)
+            (root/'input').write_text('mutated input')
+            self.call(root, 'check', 'third')
+            self.assertIn('\tmiss\t', (root/'third.decisions').read_text())
+            self.results(root, 'third', 'NOT_RUN', ('alpha', 'beta')); self.call(root, 'record', 'third')
+            self.assertIsNone(self.state(root)[2])
+
+    def test_simultaneous_reservations_cannot_both_execute_or_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root)
+            jobs = [subprocess.Popen([sys.executable, '-I', '-c', self.harness,
+                str(SCRIPT_PATH), str(root), 'check', run, 'race'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for run in ('a', 'b')]
+            deadline = time.monotonic() + 10
+            try:
+                while not all((root/(run+'.ready')).exists() for run in ('a', 'b')):
+                    self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                (root/'start').touch()
+                for job in jobs:
+                    stdout, stderr = job.communicate(timeout=20)
+                    self.assertEqual(job.returncode, 0, stdout + stderr)
+                fields = [(root/(run+'.decisions')).read_text().split('\t') for run in ('a', 'b')]
+                self.assertEqual(sorted(row[1] for row in fields), ['blocked', 'miss'])
+                winner = 'a' if fields[0][1] == 'miss' else 'b'
+                loser = 'b' if winner == 'a' else 'a'
+                self.results(root, loser, 'FAIL'); self.call(root, 'record', loser)
+                self.assertIsNotNone(self.state(root)[1])
+                self.results(root, winner); self.call(root, 'record', winner)
+                published = self.state(root)[2]
+                self.assertIsNotNone(published)
+                # A stale conflicting FAIL may not invalidate the winner.
+                self.results(root, loser, 'FAIL'); self.call(root, 'record', loser)
+                self.assertEqual(self.state(root)[2], published)
+            finally:
+                (root/'start').touch()
+                for job in jobs:
+                    if job.poll() is None: job.communicate(timeout=20)
+
+    def test_finalization_rejects_input_or_log_mutation_and_missing_gpg(self):
+        for fault in ('input', 'log', 'no-gpg'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                names = ('scripts:installer',) if fault == 'no-gpg' else ('alpha',)
+                self.setup_store(root, names)
+                self.call(root, 'check', 'first'); self.results(root, 'first', names=names)
+                self.call(root, 'record', 'first')
+                self.call(root, 'check', 'second')
+                self.results(root, 'second', 'RECEIPT', names)
+                if fault == 'input': (root/'input').write_text('mutated while active')
+                if fault == 'log':
+                    log = Path(json.loads(self.state(root)[2])['log'])
+                    log.chmod(0o600); log.write_text('mutated immutable object')
+                self.call(root, 'record', 'second', 'no-gpg' if fault == 'no-gpg' else '')
+                self.assertIn('NOT_RUN', (root/'second.results').read_text())
+                self.assertIsNone(self.state(root, names[0])[2])
+
+    def test_uncertainty_blocks_only_its_guarantee_and_never_expires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root)
+            self.call(root, 'check', 'dead', 'acquired', 92)
+            self.assertIsNotNone(self.state(root)[1])
+            self.setup_store(root, ('alpha', 'beta'))
+            self.call(root, 'check', 'next')
+            rows = (root/'next.decisions').read_text().splitlines()
+            self.assertIn('\tblocked\t', rows[0]); self.assertIn('\tmiss\t', rows[1])
+            self.results(root, 'next', names=('alpha', 'beta')); self.call(root, 'record', 'next')
+            self.assertIn('alpha\tNOT_RUN', (root/'next.results').read_text())
+            self.assertIn('beta\tPASS', (root/'next.results').read_text())
+            self.assertIsNotNone(self.state(root)[1])
+
+    def test_crash_boundaries_and_no_unreferenced_object_credit(self):
+        for fault, code in [('rollback', 94), ('object', 93), ('committed', 95)]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); self.setup_store(root)
+                if fault == 'rollback':
+                    self.call(root, 'check', 'dead', fault, code)
+                    self.call(root, 'check', 'next')
+                    self.assertIn('\tmiss\t', (root/'next.decisions').read_text())
+                else:
+                    self.call(root, 'check', 'dead'); self.results(root, 'dead')
+                    self.call(root, 'record', 'dead', fault, code)
+                    self.call(root, 'check', 'next')
+                    decision = (root/'next.decisions').read_text()
+                    self.assertIn('\tblocked\t' if fault == 'object' else '\treuse\t', decision)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process descendants')
+    def test_controller_death_quarantine_and_late_descendant_cannot_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); self.setup_store(root)
+            self.call(root, 'check', 'old'); self.results(root, 'old')
+            # Do not capture inherited pipes: the child deliberately outlives
+            # its controller. Only fixture-owned synchronization paths are used.
+            with open(root/'child-output', 'w') as output:
+                parent = subprocess.run([sys.executable, '-I', '-c', self.harness,
+                    str(SCRIPT_PATH), str(root), 'record', 'old', 'late-child'],
+                    stdout=output, stderr=output, timeout=10)
+                self.assertEqual(parent.returncode, 96)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (root/'child-ready').exists():
+                        self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                    self.call(root, 'check', 'blocked')
+                    self.assertIn('\tblocked\t', (root/'blocked.decisions').read_text())
+                    generation = self.state(root)[0]
+                    planner.cmd_receipts_v4_recover(argparse.Namespace(store_dir=str(root/'receipts-v4'),
+                        gate='alpha', generation=generation, evidence_ref='fixture:child-is-still-live', writers_ceased=False))
+                    self.call(root, 'check', 'quarantined')
+                    self.assertIn('\tblocked\t', (root/'quarantined.decisions').read_text())
+                    (root/'release-child').touch()
+                    while not (root/'child-done').exists():
+                        self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                    self.assertIsNone(self.state(root)[2])
+                    self.assertIn('NOT_RUN', (root/'old.results').read_text())
+                    # No automatic reopening after child exit; explicit evidence
+                    # and the current generation are required, not a PID test.
+                    generation = self.state(root)[0]
+                    planner.cmd_receipts_v4_recover(argparse.Namespace(store_dir=str(root/'receipts-v4'),
+                        gate='alpha', generation=generation, evidence_ref='fixture:child-completed-fenced-record', writers_ceased=True))
+                    self.call(root, 'check', 'reopened')
+                    self.assertIn('\tmiss\t', (root/'reopened.decisions').read_text())
+                finally:
+                    (root/'release-child').touch()
+
+
 class ExecutionReceiptTests(unittest.TestCase):
     """HSP-398 F15: reusable execution receipts bound to inputs, never to a runner."""
 
@@ -2589,7 +2801,14 @@ class ExecutionReceiptTests(unittest.TestCase):
 
     @staticmethod
     def _receipt_store(root: Path) -> Path:
-        return root / "target" / "test-affected" / "receipts"
+        return root / "target" / "test-affected" / "receipts-v4"
+
+    @staticmethod
+    def _active_receipts(root: Path) -> list[dict]:
+        import sqlite3
+        with sqlite3.connect(ExecutionReceiptTests._receipt_store(root) / 'receipts.sqlite3') as db:
+            return [json.loads(row[0]) for row in db.execute(
+                'SELECT receipt FROM guarantees WHERE receipt IS NOT NULL ORDER BY gate')]
 
     def test_second_run_reuses_receipts_without_reexecuting(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2604,11 +2823,9 @@ class ExecutionReceiptTests(unittest.TestCase):
             executed_first = [g for g in first_report["gates"] if g["accreditation"] == "executed"]
             self.assertEqual(len(executed_first), 2)
             store = self._receipt_store(root)
-            receipts = sorted(store.glob("*.receipt.json"))
+            receipts = self._active_receipts(root)
             self.assertEqual(len(receipts), 2, "both executed guarantees left a receipt")
-            first_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            first_ids = {receipt["receipt_id"] for receipt in receipts}
 
             events_after_first = [
                 e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
@@ -2644,12 +2861,10 @@ class ExecutionReceiptTests(unittest.TestCase):
             )
             # Identity is stable across runs while the provenance grows:
             # the receipt never changes identity with the runner.
-            second_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            receipts = self._active_receipts(root)
+            second_ids = {receipt["receipt_id"] for receipt in receipts}
             self.assertEqual(first_ids, second_ids)
-            for path in receipts:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
+            for receipt in receipts:
                 self.assertEqual(receipt["reuses"], 1, receipt)
                 self.assertTrue(receipt.get("reuse_provenance"))
                 self.assertTrue(receipt.get("log_sha256"))
@@ -2697,18 +2912,17 @@ class ExecutionReceiptTests(unittest.TestCase):
             bin_dir, trace_dir = self._make_receipt_repo(root)
             env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
             _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
-            receipts = sorted(self._receipt_store(root).glob("*.receipt.json"))
+            receipts = self._active_receipts(root)
             ids = []
             hosts = []
-            for path in receipts:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
+            for receipt in receipts:
                 ids.append(receipt["receipt_id"])
                 hosts.append(receipt["runner"]["host"])
             self.assertTrue(ids and all(ids))
             self.assertTrue(hosts and all(hosts))
             # Determinism: recomputing the identity over the same inputs
             # yields the same id (same store state, same tree).
-            receipt_a = json.loads(receipts[0].read_text(encoding="utf-8"))
+            receipt_a = receipts[0]
             self.assertNotIn("run.", receipt_a["receipt_id"])
             self.assertNotIn(str(root), receipt_a["receipt_id"])
 
@@ -2797,11 +3011,9 @@ class SelectionCauseReceiptTests(unittest.TestCase):
 
             first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            receipts = sorted((root / "target" / "test-affected" / "receipts").glob("*.receipt.json"))
+            receipts = receipt_tests._active_receipts(root)
             self.assertEqual(len(receipts), 2, "run 1 leaves one receipt per guarantee")
-            first_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            first_ids = {receipt["receipt_id"] for receipt in receipts}
 
             # A relevant SELECTION-cause input changes (the policy text the
             # guarantee reads at runtime; the artifact bytes need not move).
@@ -2817,9 +3029,7 @@ class SelectionCauseReceiptTests(unittest.TestCase):
             # from a receipt that never saw the new policy.
             self.assertEqual(by_gate["test:alpha"]["accreditation"], "executed", by_gate["test:alpha"].get("note", ""))
             self.assertEqual(by_gate["test:beta"]["accreditation"], "executed", by_gate["test:beta"].get("note", ""))
-            second_ids = {
-                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
-            }
+            second_ids = {receipt["receipt_id"] for receipt in receipt_tests._active_receipts(root)}
             self.assertNotEqual(first_ids, second_ids, "the receipt identity must change with the policy input")
 
 
@@ -2962,7 +3172,7 @@ class ReceiptLogIntegrityTests(unittest.TestCase):
             first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             store = receipt_tests._receipt_store(root)
-            logs = sorted(store.glob("*.receipt.log"))
+            logs = [Path(receipt['log']) for receipt in receipt_tests._active_receipts(root)]
             self.assertTrue(logs, "run 1 leaves a log copy per receipt")
             for log_copy in logs:
                 os.unlink(log_copy)
@@ -2984,7 +3194,9 @@ class ReceiptLogIntegrityTests(unittest.TestCase):
             first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             store = receipt_tests._receipt_store(root)
-            for log_copy in sorted(store.glob("*.receipt.log")):
+            for receipt in receipt_tests._active_receipts(root):
+                log_copy = Path(receipt['log'])
+                log_copy.chmod(0o600)  # adversarial mutation of a published object
                 log_copy.write_text("tampered evidence\n", encoding="utf-8")
 
             second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)

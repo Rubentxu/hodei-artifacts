@@ -47,6 +47,11 @@ Propiedad de los ficheros (HSP-293):
     solo si el fichero es `.rs`.
 """
 import argparse
+import contextlib
+import copy
+import io
+import sqlite3
+import uuid
 import hashlib
 import json
 import os
@@ -2748,6 +2753,215 @@ def cmd_receipts_record(args):
     print(f"recibos: {recorded} registrados, {reused} reutilizados (tienda: {store_dir})")
 
 
+# Receipt protocol v4. The v3 helpers above are used only on private views;
+# their mutable legacy files are NEVER read from the shared v4 store. SQLite
+# owns the active reference and fencing generation; published objects are
+# exclusive, immutable-by-protocol files. No database lock spans gate execution.
+# An unfinished operation remains active indefinitely, even across a reboot.
+# This fences cooperative v4 writers, not legacy binaries or arbitrary host I/O.
+def _v4_connect(store):
+    os.makedirs(store, exist_ok=True)
+    db = sqlite3.connect(os.path.join(store, "receipts.sqlite3"), timeout=10)
+    db.execute("PRAGMA synchronous=FULL")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS guarantees (
+            gate TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0,
+            owner TEXT, receipt TEXT);
+        CREATE TABLE IF NOT EXISTS events (
+            sequence INTEGER PRIMARY KEY, gate TEXT NOT NULL,
+            generation INTEGER NOT NULL, operation TEXT NOT NULL,
+            outcome TEXT NOT NULL, evidence TEXT NOT NULL);
+    """)
+    return db
+
+
+def _v4_event(db, gate, generation, owner, outcome, evidence):
+    db.execute("INSERT INTO events(gate,generation,operation,outcome,evidence) VALUES(?,?,?,?,?)",
+               (gate, generation, owner, outcome, evidence))
+
+
+def _v4_view(directory, gate, receipt):
+    if receipt is not None:
+        path = os.path.join(directory, safe_receipt_name(gate) + ".receipt.json")
+        with open(path, "x", encoding="utf-8") as handle:
+            json.dump(receipt, handle)
+
+
+def cmd_receipts_v4_check(args):
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    rows = []
+    store = os.path.abspath(args.store_dir)
+    with contextlib.closing(_v4_connect(store)) as db:
+        for gate in plan["gates"]:
+            name = gate["gate"]
+            token = uuid.uuid4().hex
+            # Reserve BEFORE inspecting evidence. A crash at any subsequent
+            # instruction leaves uncertainty, never a reusable stale PASS.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT OR IGNORE INTO guarantees(gate) VALUES(?)", (name,))
+                generation, owner, receipt = db.execute(
+                    "SELECT generation,owner,receipt FROM guarantees WHERE gate=?", (name,)).fetchone()
+                if owner is not None:
+                    rows.append([name, "blocked", "-", "-", "v4: operacion activa o incierta", "-", str(generation)])
+                    continue
+                generation += 1
+                db.execute("UPDATE guarantees SET generation=?,owner=? WHERE gate=?",
+                           (generation, token, name))
+                _v4_event(db, name, generation, token, "BEGIN", args.out)
+            with tempfile.TemporaryDirectory(prefix="receipt-v4-view-") as view:
+                _v4_view(view, name, json.loads(receipt) if receipt else None)
+                local = copy.copy(args)
+                local.store_dir = view
+                local.plan = os.path.join(view, "plan.json")
+                local.out = os.path.join(view, "decision.tsv")
+                with open(local.plan, "w", encoding="utf-8") as handle:
+                    json.dump(dict(plan, gates=[gate]), handle)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cmd_receipts_check(local)
+                with open(local.out, encoding="utf-8") as handle:
+                    decision = handle.readline().rstrip("\n").split("\t")
+                # Preserve the five-column decision contract; trailing fields
+                # are the private capability and fencing generation.
+                rows.append(decision + [token, str(generation)])
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "x", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write("\t".join(row) + "\n")
+    for row in rows:
+        print("\t".join(row[:5]))
+
+
+def _v4_object(store, payload):
+    # Never overwrite, rename over, or unlink a publication. An interrupted
+    # creation is an unreferenced object, not evidence a reader may discover.
+    objects = os.path.join(store, "objects")
+    os.makedirs(objects, exist_ok=True)
+    path = os.path.join(objects, uuid.uuid4().hex + ".log")
+    with open(path, "xb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(path, 0o400)
+    # Persist the directory entry before SQLite can commit a reference to it.
+    fd = os.open(objects, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
+
+
+def cmd_receipts_v4_record(args):
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    with open(args.results, encoding="utf-8") as handle:
+        results = [line.rstrip("\n").split("\t") for line in handle if line.strip()]
+    decisions = {}
+    if args.decisions and os.path.exists(args.decisions):
+        with open(args.decisions, encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) == 7:
+                    decisions[fields[0]] = fields
+    gates = {gate["gate"]: gate for gate in plan["gates"]}
+    store = os.path.abspath(args.store_dir)
+    with contextlib.closing(_v4_connect(store)) as db:
+        for row in results:
+            if len(row) < 5 or row[0] not in gates:
+                continue
+            name, status = row[:2]
+            decision = decisions.get(name)
+            candidate = None
+            valid = False
+            owned = False
+            if decision and decision[5] != "-":
+                with db:
+                    state = db.execute("SELECT generation,owner,receipt FROM guarantees WHERE gate=?", (name,)).fetchone()
+                owned = state is not None and (str(state[0]), state[1]) == (decision[6], decision[5])
+                if owned:
+                    # Prepare outside the database transaction. Any crash or
+                    # error leaves the durable owner; no timeout releases it.
+                    with tempfile.TemporaryDirectory(prefix="receipt-v4-publish-") as view:
+                        _v4_view(view, name, json.loads(state[2]) if state[2] else None)
+                        local = copy.copy(args)
+                        local.store_dir = view
+                        local.plan = os.path.join(view, "plan.json")
+                        local.results = os.path.join(view, "results.tsv")
+                        with open(local.plan, "w", encoding="utf-8") as handle:
+                            json.dump(dict(plan, gates=[gates[name]]), handle)
+                        with open(local.results, "w", encoding="utf-8") as handle:
+                            handle.write("\t".join(row) + "\n")
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            cmd_receipts_record(local)
+                        path = os.path.join(view, safe_receipt_name(name) + ".receipt.json")
+                        if os.path.exists(path):
+                            with open(path, encoding="utf-8") as handle:
+                                candidate = json.load(handle)
+                        if status in ("PASS", "RECEIPT"):
+                            valid = (candidate is not None and candidate.get("receipt_id") == decision[2]
+                                     and _receipt_log_matches(candidate))
+                            # Re-evaluate the exact binding at finalization,
+                            # not merely the identifier read before the gate.
+                            check = copy.copy(local)
+                            check.out = os.path.join(view, "check.tsv")
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                cmd_receipts_check(check)
+                            with open(check.out, encoding="utf-8") as handle:
+                                valid = valid and handle.readline().split("\t")[1] == "reuse"
+                            # HSP-466: GPG remains mandatory even if it vanished
+                            # after preflight or a reused receipt decision.
+                            if name == "scripts:installer" and shutil.which("gpg") is None:
+                                valid = False
+                            if valid and status == "PASS":
+                                with open(candidate["log"], "rb") as handle:
+                                    payload = handle.read()
+                                valid = hashlib.sha256(payload).hexdigest() == candidate["log_sha256"]
+                                if valid:
+                                    candidate["log"] = _v4_object(store, payload)
+                            if not valid:
+                                candidate = None
+                        # CAS prevents a recovered/fenced descendant from
+                        # publishing after another operation has taken over.
+                        with db:
+                            db.execute("BEGIN IMMEDIATE")
+                            changed = db.execute(
+                                "UPDATE guarantees SET owner=NULL,receipt=? WHERE gate=? AND generation=? AND owner=?",
+                                (json.dumps(candidate) if candidate else None, name, int(decision[6]), decision[5])).rowcount
+                            if changed:
+                                _v4_event(db, name, int(decision[6]), decision[5],
+                                          status if valid or status not in ("PASS", "RECEIPT") else "UNVALIDATED",
+                                          json.dumps(candidate) if candidate else row[4])
+                            else:
+                                valid = False
+            if status in ("PASS", "RECEIPT") and not valid:
+                row[1:] = ["NOT_RUN", "0", "77", "v4: acreditacion bloqueada; operacion incierta, fencing o evidencia no verificable"]
+    # This file belongs to this invocation. The final report consumes the
+    # fenced outcomes, not the provisional PASS produced by a worker.
+    _write_bytes_atomically(args.results, ("\n".join("\t".join(row) for row in results) + "\n").encode())
+
+
+def cmd_receipts_v4_recover(args):
+    # This is an explicit operator attestation, NOT a liveness detector. No
+    # PID, lease, age, or missing controller establishes cessation of writers.
+    # Revocation only is always safe; reopening additionally requires evidence
+    # that all writers have ceased. Never automatically assert resources clear.
+    if not args.evidence_ref.strip():
+        raise ValueError("recovery requires a nonempty evidence reference")
+    with contextlib.closing(_v4_connect(os.path.abspath(args.store_dir))) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT generation,owner FROM guarantees WHERE gate=?", (args.gate,)).fetchone()
+            if state is None or state[0] != args.generation:
+                raise ValueError("stale or absent recovery generation")
+            owner = None if args.writers_ceased else "QUARANTINED:" + uuid.uuid4().hex
+            db.execute("UPDATE guarantees SET generation=generation+1,owner=?,receipt=NULL WHERE gate=?",
+                       (owner, args.gate))
+            _v4_event(db, args.gate, state[0] + 1, state[1] or "-",
+                      "REOPEN_ATTESTED" if args.writers_ceased else "QUARANTINE", args.evidence_ref)
+
+
 # ───────────── las omisiones declaradas (HSP-398 F14) ─────────────
 #
 # Los skips legitimos son solo los opcionales DECLARADOS. La declaracion no
@@ -3496,6 +3710,31 @@ def main():
     receipts_record.add_argument("--run-id", default="")
     receipts_record.add_argument("--commit", default="")
     receipts_record.set_defaults(handler=cmd_receipts_record)
+
+    for verb, handler in (("receipts-v4-check", cmd_receipts_v4_check),
+                          ("receipts-v4-record", cmd_receipts_v4_record)):
+        command = subparsers.add_parser(verb, help="receipts v4: durable per-guarantee fencing")
+        command.add_argument("--plan", required=True)
+        command.add_argument("--root", required=True)
+        command.add_argument("--manifest", default="")
+        command.add_argument("--store-dir", required=True)
+        command.add_argument("--metadata-cache", default="")
+        if verb.endswith("check"):
+            command.add_argument("--out", required=True)
+        else:
+            command.add_argument("--results", required=True)
+            command.add_argument("--decisions", required=True)
+            command.add_argument("--run-id", default="")
+            command.add_argument("--commit", default="")
+        command.set_defaults(handler=handler)
+    recover = subparsers.add_parser("receipts-v4-recover", help="explicit quarantine or attested reopening; never automatic")
+    recover.add_argument("--store-dir", required=True)
+    recover.add_argument("--gate", required=True)
+    recover.add_argument("--generation", required=True, type=int)
+    recover.add_argument("--evidence-ref", required=True)
+    recover.add_argument("--writers-ceased", action="store_true",
+                         help="operator attests ALL writers ceased; a missing PID is NOT evidence")
+    recover.set_defaults(handler=cmd_receipts_v4_recover)
 
     check_omissions = subparsers.add_parser(
         "check-omissions",
