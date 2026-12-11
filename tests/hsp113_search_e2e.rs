@@ -177,11 +177,24 @@ async fn app_with(
     Arc<hodei_trust_policy_storage::DgraphTrustStore>,
     Workdir,
 ) {
+    app_with_content_routes(authorizer, true).await
+}
+
+async fn app_with_content_routes(
+    authorizer: Arc<dyn AuthorizerPort>,
+    enabled: bool,
+) -> (
+    axum::Router,
+    Arc<DgraphCatalogStore>,
+    Arc<hodei_trust_policy_storage::DgraphTrustStore>,
+    Workdir,
+) {
     let tmp = Workdir::new();
     let store = Arc::new(tmp.tenant().catalog_store().await);
 
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
+    config.security.raw_api_enabled = enabled;
     tmp.apply(&mut config);
 
     let state = bootstrap(
@@ -506,8 +519,65 @@ async fn a_request_without_filters_is_the_walk_of_what_there_is() {
 }
 
 #[tokio::test]
+async fn detail_disables_downloads_when_content_routes_are_not_mounted() {
+    let (app, store, _trust, _tmp) = app_with_content_routes(cedar(), false).await;
+    for (repo, format, path, surface) in [
+        (
+            READABLE,
+            RepositoryFormat::Raw,
+            "demo/file.bin",
+            "repository",
+        ),
+        (
+            TOOLS,
+            RepositoryFormat::Maven2,
+            "com/acme/demo/1/demo-1.jar",
+            "repository",
+        ),
+        (
+            "apps",
+            RepositoryFormat::Npm,
+            "widget/-/widget-1.0.0.tgz",
+            "npm",
+        ),
+    ] {
+        store
+            .create_repository(ACCOUNT, descriptor(ACCOUNT, repo, format))
+            .await
+            .unwrap();
+        publish(&store, ACCOUNT, repo, "demo", "1", path, None).await;
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", repo, path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(body["download"]["kind"], "unavailable");
+        assert!(
+            body["download"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+        assert!(body["download"].get("surface").is_none());
+        let request = Request::builder()
+            .uri(format!("/{surface}/{repo}/{path}"))
+            .header("authorization", "Bearer alice")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[tokio::test]
 async fn detail_reports_format_specific_download_operations() {
-    let (app, store, _trust, _tmp) = app().await;
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+    let (app, store, _trust, tmp) = app().await;
+    let content = FileBlobStore::new(tmp.path().join("cas")).unwrap();
     store
         .create_repository(
             ACCOUNT,
@@ -543,7 +613,30 @@ async fn detail_reports_format_specific_download_operations() {
         &store, ACCOUNT, "apps", "widget", "metadata", "widget", None,
     )
     .await;
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor(ACCOUNT, TOOLS, RepositoryFormat::Maven2),
+        )
+        .await
+        .unwrap();
+    let maven_path = "com/acme/demo/1/demo-1.jar";
+    publish(
+        &store,
+        ACCOUNT,
+        TOOLS,
+        "com.acme:demo",
+        "1",
+        maven_path,
+        None,
+    )
+    .await;
     for (repo, path, expected) in [
+        (
+            TOOLS,
+            maven_path,
+            json!({"kind":"direct", "surface":"repository", "repository":TOOLS, "path":maven_path}),
+        ),
         (
             READABLE,
             "demo/file.bin",
@@ -564,6 +657,36 @@ async fn detail_reports_format_specific_download_operations() {
         let body = the_body(response).await;
         assert_eq!(body["download"], expected);
         assert!(body["capsule"].is_object());
+        content.put(path.as_bytes()).await.unwrap();
+        let operation = &body["download"];
+        let uri = format!(
+            "/{}/{}/{}",
+            operation["surface"].as_str().unwrap(),
+            operation["repository"].as_str().unwrap(),
+            operation["path"].as_str().unwrap()
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], path.as_bytes());
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     let response = app
         .oneshot(package_request("alice", "apps", "widget"))
@@ -575,7 +698,8 @@ async fn detail_reports_format_specific_download_operations() {
 
 #[tokio::test]
 async fn npm_destination_enforces_authorization_trust_and_format() {
-    let (app, store, trust, _tmp) = app().await;
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+    let (app, store, trust, tmp) = app().await;
     store
         .create_repository(
             ACCOUNT,
@@ -597,9 +721,14 @@ async fn npm_destination_enforces_authorization_trust_and_format() {
         .unwrap();
     let path = "widget/-/widget-1.0.0.tgz";
     let digest = publish(&store, ACCOUNT, TOOLS, "widget", "1.0.0", path, None).await;
+    FileBlobStore::new(tmp.path().join("cas"))
+        .unwrap()
+        .put(path.as_bytes())
+        .await
+        .unwrap();
     let request = |repo: &str, surface: &str| {
         Request::builder()
-            .method("HEAD")
+            .method("GET")
             .uri(format!("/{surface}/{repo}/{path}"))
             .header("authorization", "Bearer alice")
             .body(Body::empty())

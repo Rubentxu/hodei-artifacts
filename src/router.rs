@@ -44,7 +44,8 @@ use utoipa_swagger_ui::SwaggerUi;
 const MULTIPART_ENVELOPE_SLACK: usize = 256 * 1024;
 
 /// Build the Axum router with all routes and middleware.
-pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
+pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
+    app_state.content_routes_enabled = config.security.raw_api_enabled;
     // The administrative surface is closed unless it is explicitly enabled.
     // This service does not authenticate requests yet, so the default must
     // deny before any handler runs.
@@ -59,7 +60,7 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
     // under `/api/v1`: the administrative API and the endpoint that serves
     // packages are different things, and a client that talks to one has
     // no reason to believe it is talking to the other.
-    let raw = if config.security.raw_api_enabled {
+    let raw = if app_state.content_routes_enabled {
         raw_routes(app_state.clone())
     } else {
         Router::new()

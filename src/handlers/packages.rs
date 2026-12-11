@@ -358,7 +358,13 @@ pub async fn get_package(
         digest: asset.digest.clone(),
         size_bytes: asset.size_bytes,
         updated_at: asset.updated_at,
-        download: download_for(descriptor.format, &repository, &asset.asset_path),
+        download: if state.content_routes_enabled {
+            download_for(descriptor.format, &repository, &asset.asset_path)
+        } else {
+            DownloadView::Unavailable {
+                reason: "The content download surface is disabled in this deployment.",
+            }
+        },
         blob: BlobView {
             digest: reference.digest,
             scope: reference.scope,
