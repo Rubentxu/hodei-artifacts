@@ -1124,6 +1124,66 @@ impl DgraphTrustStore {
     }
 }
 
+fn exact_key_set(expected: &[String], actual: &[String]) -> bool {
+    let left: std::collections::BTreeSet<_> = expected.iter().collect();
+    let right: std::collections::BTreeSet<_> = actual.iter().collect();
+    left.len() == expected.len() && right.len() == actual.len() && left == right
+}
+
+async fn verify_grant_inputs(
+    client: &GraphClient,
+    grants: &[TrustGrant],
+    fence: &hodei_catalog::trust::GrantFence,
+) -> Result<(), CatalogError> {
+    let first = grants
+        .first()
+        .ok_or_else(|| CatalogError::unavailable("no grants to verify"))?;
+    // Replay confirms the exact immutable activation inputs. Revocation
+    // is later history: ignore it for attribution, never clear it on disk.
+    let response = query_json(client, &format!(
+        "{{ q(func: eq(hodei.trust.grant.decision_id, {}), first: {}) @filter(eq(hodei.trust.grant.account, {}) AND eq(hodei.trust.grant.repository, {})) {{ {GRANT_FIELDS} }} }}",
+        dql_string(&first.decision_id), grants.len().saturating_add(1),
+        dql_string(&fence.account), dql_string(&fence.repository)
+    )).await?;
+    let rows = response
+        .get("q")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CatalogError::unavailable("the committed grant rows did not answer"))?;
+    let expected: Vec<_> = grants.iter().map(grant_key).collect();
+    let actual = rows
+        .iter()
+        .map(|row| required_text(row, "hodei.trust.grant.key"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !exact_key_set(&expected, &actual) {
+        return Err(CatalogError::unavailable(
+            "the replay does not name the exact committed grant set",
+        ));
+    }
+    for grant in grants {
+        let key = grant_key(grant);
+        let row = rows
+            .iter()
+            .find(|row| text_of(row, "hodei.trust.grant.key").as_deref() == Some(key.as_str()))
+            .ok_or_else(|| {
+                CatalogError::unavailable("the replay names an uncommitted grant row")
+            })?;
+        let mut recorded = grant_of(row)?;
+        let mut requested = grant.clone();
+        recorded.revoked_at = None;
+        recorded.revoked_by = None;
+        recorded.revoke_reason = None;
+        requested.revoked_at = None;
+        requested.revoked_by = None;
+        requested.revoke_reason = None;
+        if grant_nquads(&recorded, "_:row") != grant_nquads(&requested, "_:row") {
+            return Err(CatalogError::unavailable(
+                "the replay activation inputs differ from the committed grant",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_complete_publication_page(rows: &[Value], limit: usize) -> Result<(), CatalogError> {
     if rows.len() > limit {
         return Err(CatalogError::unavailable(
@@ -1325,6 +1385,12 @@ impl TrustLedger for DgraphTrustStore {
                 "the grants do not share the fenced decision scope",
             ));
         }
+        let keys: Vec<_> = grants.iter().map(grant_key).collect();
+        if !exact_key_set(&keys, &keys) {
+            return Err(CatalogError::unavailable(
+                "duplicate grants are not an activation set",
+            ));
+        }
         let scope = self.aggregate_scope(&fence.account, &fence.repository, &fence.digest)?;
         let operation = grant_operation_id(
             &aggregate_key(&fence.account, &fence.repository, &fence.digest),
@@ -1343,46 +1409,7 @@ impl TrustLedger for DgraphTrustStore {
                     "the grant receipt does not match this scope and decision",
                 ));
             }
-            // Replay confirms the exact immutable activation inputs. Revocation
-            // is later history: ignore it for attribution, never clear it on disk.
-            let response = query_json(&self.client, &format!(
-                "{{ q(func: eq(hodei.trust.grant.decision_id, {}), first: {}) @filter(eq(hodei.trust.grant.account, {}) AND eq(hodei.trust.grant.repository, {})) {{ {GRANT_FIELDS} }} }}",
-                dql_string(&first.decision_id), grants.len().saturating_add(1),
-                dql_string(&fence.account), dql_string(&fence.repository)
-            )).await?;
-            let rows = response.get("q").and_then(Value::as_array).ok_or_else(|| {
-                CatalogError::unavailable("the committed grant rows did not answer")
-            })?;
-            if rows.len() != grants.len() {
-                return Err(CatalogError::unavailable(
-                    "the replay does not name the exact committed grant set",
-                ));
-            }
-            for grant in grants {
-                let key = grant_key(grant);
-                let row = rows
-                    .iter()
-                    .find(|row| {
-                        text_of(row, "hodei.trust.grant.key").as_deref() == Some(key.as_str())
-                    })
-                    .ok_or_else(|| {
-                        CatalogError::unavailable("the replay names an uncommitted grant row")
-                    })?;
-                let mut recorded = grant_of(row)?;
-                let mut requested = grant.clone();
-                recorded.revoked_at = None;
-                recorded.revoked_by = None;
-                recorded.revoke_reason = None;
-                requested.revoked_at = None;
-                requested.revoked_by = None;
-                requested.revoke_reason = None;
-                if grant_nquads(&recorded, "_:row") != grant_nquads(&requested, "_:row") {
-                    return Err(CatalogError::unavailable(
-                        "the replay activation inputs differ from the committed grant",
-                    ));
-                }
-            }
-            return Ok(());
+            return verify_grant_inputs(&self.client, grants, fence).await;
         }
         let current = self
             .grant_fence(&fence.account, &fence.repository, &fence.digest)
@@ -1419,7 +1446,8 @@ impl TrustLedger for DgraphTrustStore {
                 ),
             ));
         }
-        self.guards
+        let outcome = self
+            .guards
             .execute_guarded_composite(
                 &scope,
                 &operation,
@@ -1433,7 +1461,14 @@ impl TrustLedger for DgraphTrustStore {
             )
             .await
             .map_err(DgraphTrustError::from)?;
-        Ok(())
+        if outcome.scope != hodei_graph_client::guard::guard_key(&scope)
+            || outcome.recorded_result != first.decision_id
+        {
+            return Err(CatalogError::unavailable(
+                "the grant outcome does not match this scope and decision",
+            ));
+        }
+        verify_grant_inputs(&self.client, grants, fence).await
     }
     async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
         self.write_grants(grants).await.map_err(Into::into)
@@ -2795,6 +2830,15 @@ mod publication_tests {
             !compact.as_str().contains('/'),
             "compact keys cannot equal a legacy aggregate composition"
         );
+    }
+
+    #[test]
+    fn grant_replay_requires_a_bijection_of_unique_keys() {
+        let expected = vec!["g1".to_string(), "g2".to_string()];
+        assert!(exact_key_set(&expected, &vec!["g2".into(), "g1".into()]));
+        assert!(!exact_key_set(&expected, &vec!["g1".into(), "g1".into()]));
+        assert!(!exact_key_set(&vec!["g1".into(), "g1".into()], &expected));
+        assert!(!exact_key_set(&expected, &vec!["g1".into()]));
     }
 
     fn marker(phase: &str, cause: &str) -> Value {
