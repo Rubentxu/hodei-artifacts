@@ -1,16 +1,14 @@
 //! The model of VEX, the statements that say what a vulnerability does not
 //! affect.
 //!
-//! A VEX statement is a claim: "this vulnerability does not affect this
-//! product, and here is why". Hodei takes the statement seriously, and it
-//! also says how seriously: a statement that was **verified** is a fact
-//! about the product, and a statement that nobody verified is a claim
-//! that somebody wrote.
+//! A VEX statement is a claim about a vulnerability and a product. The
+//! `verified` flag is supplied with the statement; this model does not itself
+//! authenticate the issuer or verify a signature.
 //!
-//! The difference is the whole point. A VEX that was not verified does
-//! not silence a finding: the finding stays, and the statement is
-//! recorded next to it, so that a reader can see that somebody said so
-//! and that nobody checked.
+//! An unverified `not_affected` or `fixed` statement does not change a
+//! finding. Applying it does not retain the statement in the finding: a
+//! caller that needs to show the claim must retain it separately. The flag
+//! alone does not establish version applicability, validity or withdrawal.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -88,10 +86,10 @@ pub struct VexStatement {
     /// The moment the statement was made.
     #[serde(default)]
     pub timestamp: Option<DateTime<Utc>>,
-    /// Whether the statement was verified.
+    /// A caller-supplied verification flag; this model does not verify it.
     ///
-    /// A statement that nobody verified is a claim, and it does not
-    /// silence a finding on its own.
+    /// An unverified `not_affected` or `fixed` statement does not change a
+    /// finding. The caller must retain the claim separately if needed.
     #[serde(default)]
     pub verified: bool,
     /// Who made the statement, as the document wrote it.
