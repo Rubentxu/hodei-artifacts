@@ -404,6 +404,30 @@ pub fn aggregate_key(account: &str, repository: &str, digest: &ContentDigest) ->
     )
 }
 
+fn grant_operation_id(aggregate: &str, decision: &str) -> Result<OperationId, DgraphTrustError> {
+    use hodei_graph_client::{idempotency::OperationError, identity::KEY_SEPARATOR};
+    let legacy = format!("grant-{aggregate}-{decision}");
+    match OperationId::new(&legacy) {
+        Ok(operation) => Ok(operation),
+        Err(OperationError::InvalidId {
+            reason: "it exceeds the maximum id length",
+            ..
+        }) if legacy
+            .chars()
+            .all(|character| character.is_ascii_graphic() && character != KEY_SEPARATOR) =>
+        {
+            // Short keys keep their exact persisted identity. An oversized key
+            // could never have been stored; compact that same composite fact.
+            OperationId::new(&format!(
+                "grant-v2-{}",
+                ContentDigest::of_bytes(legacy.as_bytes()).value
+            ))
+            .map_err(|error| DgraphTrustError::Corrupt(error.to_string()))
+        }
+        Err(error) => Err(DgraphTrustError::Corrupt(error.to_string())),
+    }
+}
+
 /// The N-Quads that write one grant row as a blank node.
 fn grant_nquads(grant: &TrustGrant, node: &str) -> String {
     let mut quads = format!(
@@ -709,12 +733,10 @@ impl DgraphTrustStore {
         expected_revision: u64,
     ) -> Result<GrantActivation, DgraphTrustError> {
         let scope = self.aggregate_scope(&grant.account, &grant.repository, &grant.digest)?;
-        let operation = OperationId::new(&format!(
-            "grant-{aggregate}-{decision}",
-            aggregate = aggregate_key(&grant.account, &grant.repository, &grant.digest),
-            decision = grant.decision_id,
-        ))
-        .map_err(|error| DgraphTrustError::Corrupt(error.to_string()))?;
+        let operation = grant_operation_id(
+            &aggregate_key(&grant.account, &grant.repository, &grant.digest),
+            &grant.decision_id,
+        )?;
         let parent = parent_gate(expected_revision);
         let now = Utc::now();
         let effect = GuardedEffect {
@@ -1312,12 +1334,10 @@ impl TrustLedger for DgraphTrustStore {
             ));
         }
         let scope = self.aggregate_scope(&fence.account, &fence.repository, &fence.digest)?;
-        let operation = OperationId::new(&format!(
-            "grant-{}-{}",
-            aggregate_key(&fence.account, &fence.repository, &fence.digest),
-            first.decision_id
-        ))
-        .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let operation = grant_operation_id(
+            &aggregate_key(&fence.account, &fence.repository, &fence.digest),
+            &first.decision_id,
+        )?;
         let mut lines = Vec::new();
         let mut blocks = Vec::new();
         for (index, grant) in grants.iter().enumerate() {
@@ -2687,6 +2707,23 @@ impl ExecutionStore for DgraphIntentStore {
 mod publication_tests {
     use super::*;
 
+    #[test]
+    fn grant_operation_keys_preserve_legacy_ids_and_compact_only_oversized_valid_composites() {
+        let short = grant_operation_id("account/repository/sha256/digest", "decision").unwrap();
+        assert_eq!(
+            short.as_str(),
+            "grant-account/repository/sha256/digest-decision"
+        );
+        let long = format!("account/repository/sha256/{}", "a".repeat(64));
+        let decision = "d".repeat(64);
+        let compact = grant_operation_id(&long, &decision).unwrap();
+        assert!(compact.as_str().starts_with("grant-v2-"));
+        assert_eq!(compact, grant_operation_id(&long, &decision).unwrap());
+        assert_ne!(compact, grant_operation_id(&long, &"e".repeat(64)).unwrap());
+        assert!(grant_operation_id(&long, &format!("{}|unsafe", decision)).is_err());
+        assert!(grant_operation_id(&long, &format!("{} unsafe", decision)).is_err());
+    }
+
     fn marker(phase: &str, cause: &str) -> Value {
         serde_json::json!({"hodei.operation.result": format!("snapshot-publication:{phase}:{cause}")})
     }
@@ -2971,6 +3008,14 @@ mod publication_tests {
             .grant_fenced(std::slice::from_ref(&grant), &stable)
             .await
             .unwrap();
+        assert!(
+            store
+                .active_grant(&account, "publication", &digest, Utc::now())
+                .await
+                .unwrap()
+                .is_some(),
+            "all publications terminal and a fresh fence permit an unexpired active grant"
+        );
         store
             .invalidate_snapshot(&account, "publication", &digest, "cancelled", now)
             .await
