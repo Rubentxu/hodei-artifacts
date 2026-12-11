@@ -695,7 +695,7 @@ mod tests {
         let header = json!({
             "name": "Serde-Pkg",
             "vers": "1.0.0",
-            "deps": [{"name": "libc", "optional": false}],
+            "deps": [{"name": "libc", "version_req": "^0.2", "optional": false}],
             "features": {"std": []},
         });
         let line = index_line(header.as_object().expect("object"), "ab12").expect("line");
@@ -712,6 +712,99 @@ mod tests {
             index_line(no_name.as_object().expect("object"), "ab"),
             Err(CargoError::InvalidPayload(_))
         ));
+    }
+
+    #[test]
+    fn publish_dependencies_are_projected_to_index_requirements() {
+        let header = json!({
+            "name": "root", "vers": "1.0.0",
+            "deps": [{
+                "name": "original", "version_req": ">=1.2, <2",
+                "features": ["std", "extra"], "optional": true,
+                "default_features": false, "target": "cfg(unix)",
+                "kind": "build", "registry": "https://registry.example/index",
+                "explicit_name_in_toml": null
+            }],
+            "features": {"default": ["original"]},
+            "features2": {"extra": ["dep:original"]}, "v": 2, "links": "native",
+            "cksum": "untrusted-client-checksum"
+        });
+        let before = header.clone();
+        let checksum = cksum(b"the published archive");
+        let line = index_line(header.as_object().unwrap(), &checksum).unwrap();
+        assert_eq!(
+            line["deps"],
+            json!([{
+                "name": "original", "req": ">=1.2, <2",
+                "features": ["std", "extra"], "optional": true,
+                "default_features": false, "target": "cfg(unix)",
+                "kind": "build", "registry": "https://registry.example/index",
+                "package": null
+            }])
+        );
+        for field in ["features", "features2", "v", "links"] {
+            assert_eq!(line[field], header[field], "{field}");
+        }
+        assert_eq!(line["cksum"], checksum);
+        assert_eq!(line["yanked"], false);
+        assert_eq!(
+            header, before,
+            "projection must not mutate publication metadata"
+        );
+    }
+
+    #[test]
+    fn publish_dependency_aliases_keep_the_original_package_identity() {
+        for alias in [None, Some(Value::Null), Some(json!("local_alias"))] {
+            let mut dependency = json!({
+                "name": "Original-Package", "version_req": "^1.0",
+                "features": [], "optional": false, "default_features": true,
+                "target": null, "kind": "normal", "registry": null
+            });
+            if let Some(alias) = &alias {
+                dependency["explicit_name_in_toml"] = alias.clone();
+            }
+            let header = json!({"name": "root", "vers": "1.0.0", "deps": [dependency]});
+            let line = index_line(header.as_object().unwrap(), "checksum").unwrap();
+            let renamed = alias.as_ref().and_then(Value::as_str).is_some();
+            let dependency = &line["deps"][0];
+            assert_eq!(
+                dependency["name"],
+                if renamed {
+                    "local_alias"
+                } else {
+                    "Original-Package"
+                }
+            );
+            assert_eq!(
+                dependency["package"],
+                if renamed {
+                    json!("Original-Package")
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(dependency["req"], "^1.0");
+            assert!(dependency.get("version_req").is_none());
+            assert!(dependency.get("explicit_name_in_toml").is_none());
+        }
+    }
+
+    #[test]
+    fn an_index_without_dependencies_keeps_the_existing_shape() {
+        for deps in [None, Some(json!([]))] {
+            let mut header = json!({"name": "root", "vers": "1.0.0"});
+            if let Some(deps) = deps {
+                header["deps"] = deps;
+            }
+            assert_eq!(
+                index_line(header.as_object().unwrap(), "checksum").unwrap(),
+                json!({
+                    "name": "root", "vers": "1.0.0", "deps": [],
+                    "cksum": "checksum", "features": {}, "yanked": false
+                })
+            );
+        }
     }
 
     #[test]
