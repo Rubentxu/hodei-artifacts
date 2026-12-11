@@ -31,6 +31,59 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_helm_diagnostics_are_isolated_and_wrong_errors_cannot_pass(self):
+        source = (SCRIPT_PATH.parent / 'test-helm-chart.sh').read_text()
+        whitelist = source.split('# Capture each render', 1)[1].split('\n\ncheck "removed profile', 1)[0]
+        fixtures = source.split('for f in "$chart"/fixtures/rojo-*.yaml', 1)[1].split('\n\nif command -v kubeconform', 1)[0]
+        body = '# Capture each render' + whitelist + '\nfor f in "$chart"/fixtures/rojo-*.yaml' + fixtures
+        self.assertNotIn('/tmp/dgraph-whitelist-err', source)
+        self.assertNotIn('/tmp/hsp404-err', source)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'fixtures').mkdir()
+            (root / 'fixtures/rojo-one.yaml').touch()
+            (root / 'fixtures/invalid-one.yaml').touch()
+            for name in ('dgraph-whitelist-err', 'hsp404-err'):
+                (root / name).write_text('foreign sentinel')
+            helm = root / 'helm'
+            helm.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path(os.environ['FIXTURE_ROOT'])
+participant = os.environ['PARTICIPANT']
+count_file = root / (participant + '-count')
+n = int(count_file.read_text()) + 1 if count_file.exists() else 1
+count_file.write_text(str(n))
+(root / (participant + '-' + str(n))).touch()
+other = 'bad' if participant == 'good' else 'good'
+deadline = time.monotonic() + 10
+while not (root / (other + '-' + str(n))).exists():
+    if time.monotonic() > deadline:
+        sys.exit(99)
+    time.sleep(0.01)
+args = ' '.join(sys.argv[1:])
+if 'securityWhitelist=bogus' in args:
+    expected = 'semicolon separated list of IPs or CIDRs'
+elif 'securityWhitelist=' in args:
+    expected = 'securityWhitelist'
+else:
+    expected = 'storageBinding'
+# Misleading stdout must never substitute for this invocation's stderr.
+print(expected)
+print(expected if participant == 'good' else 'unrelated render failure', file=sys.stderr)
+sys.exit(1)
+''')
+            helm.chmod(0o755)
+            shell = 'set -eu\nchart="$FIXTURE_ROOT"\nfail=0\ncheck() { printf "%s: %s\\n" "$1" "$2"; [ "$2" = ok ] || fail=1; }\n' + body + '\nexit "$fail"\n'
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'], FIXTURE_ROOT=str(root), TMPDIR=str(root))
+            processes = [subprocess.Popen(['bash', '-c', shell], env=dict(env, PARTICIPANT=name), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in ('good', 'bad')]
+            results = [p.communicate(timeout=30) for p in processes]
+            self.assertEqual(processes[0].returncode, 0, str(results))
+            self.assertEqual(processes[1].returncode, 1, str(results))
+            self.assertEqual(results[0][0].count(': ok'), 4, str(results))
+            self.assertEqual(results[1][0].count(': no'), 4, str(results))
+            for name in ('dgraph-whitelist-err', 'hsp404-err'):
+                self.assertEqual((root / name).read_text(), 'foreign sentinel')
+
     def test_selective_frontend_does_not_run_on_host_if_overlay_is_unavailable(self):
         spec = importlib.util.spec_from_file_location('frontend_fail_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
         assert spec is not None and spec.loader is not None
