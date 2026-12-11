@@ -259,11 +259,15 @@ mod http_correlation_tests {
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
     #[derive(Default)]
-    struct CountingIds(AtomicUsize);
+    struct CountingIds(AtomicUsize, String);
 
     impl IdGenerator for CountingIds {
         fn new_id(&self) -> String {
-            format!("generated-{}", self.0.fetch_add(1, Ordering::SeqCst))
+            format!(
+                "{}generated-{}",
+                self.1,
+                self.0.fetch_add(1, Ordering::SeqCst)
+            )
         }
     }
 
@@ -322,7 +326,11 @@ mod http_correlation_tests {
 
     impl Fixture {
         fn new() -> Self {
-            let ids = Arc::new(CountingIds::default());
+            Self::with_generated_prefix("")
+        }
+
+        fn with_generated_prefix(prefix: &str) -> Self {
+            let ids = Arc::new(CountingIds(AtomicUsize::new(0), prefix.to_owned()));
             let identity = Identity::new(Arc::new(SystemClock), ids.clone());
             let observations = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::new(InMemoryAuditSink::new());
@@ -479,6 +487,24 @@ mod http_correlation_tests {
         fixture.assert_request(0, "generated-0", 1);
         fixture.assert_request(1, "generated-2", 3);
         assert_eq!(fixture.ids.0.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn unsafe_generated_ids_are_canonicalized_without_another_allocation() {
+        use sha2::{Digest, Sha256};
+
+        for prefix in [
+            "has space".to_owned(),
+            "line\nbreak".to_owned(),
+            "á".to_owned(),
+            "x".repeat(129),
+        ] {
+            let fixture = Fixture::with_generated_prefix(&prefix);
+            fixture.request(&[]).await;
+            let expected = format!("{:x}", Sha256::digest(format!("{prefix}generated-0")));
+            fixture.assert_request(0, &expected, 1);
+            assert_eq!(fixture.ids.0.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[test]
