@@ -648,6 +648,23 @@ impl DgraphQuotaStore {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaFailure> {
+        self.pin_timed(tenant, account, ticket_id, total_so_far, limits, || {
+            (now, lease_until)
+        })
+        .await
+    }
+
+    /// Explicit-time callers replay their supplied moment; production samples
+    /// its clock after every read, including a retry after an omitted CAS.
+    async fn pin_timed(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        total_so_far: u64,
+        limits: &QuotaLimits,
+        time: impl Fn() -> (DateTime<Utc>, DateTime<Utc>) + Send + Sync,
+    ) -> Result<(), QuotaFailure> {
         Self::validate_id("ticket", ticket_id)?;
         let scope = Self::scope_of(tenant, account)?;
         let ledger_key = Self::ledger_key(&scope);
@@ -676,6 +693,7 @@ impl DgraphQuotaStore {
                 }
                 .into());
             }
+            let (now, lease_until) = time();
             let current_lease =
                 ticket
                     .lease_until
@@ -1516,16 +1534,17 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
         ticket: &str,
         total_so_far: u64,
     ) -> Result<(), QuotaAuthorityFailure> {
-        let now = self.clock.now();
         self.store
-            .pin(
+            .pin_timed(
                 &self.tenant,
                 account,
                 ticket,
                 total_so_far,
                 &self.limits,
-                self.lease_until(now),
-                now,
+                || {
+                    let now = self.clock.now();
+                    (now, self.lease_until(now))
+                },
             )
             .await
             .map_err(authority_failure)?;
