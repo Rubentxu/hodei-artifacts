@@ -59,8 +59,11 @@ if [ -n "${HODEI_LAB_MANIFEST_PATH:-}" ]; then
     export HODEI_LAB_MANIFEST_PATH
 fi
 
-mkdir -p target/uat
-status=target/uat/dgraph-it-status.txt
+# A pipeline run writes both statuses under its own evidence root; direct
+# invocation keeps the historical target/uat location.
+status_root="${HODEI_UAT_ROOT:-target/uat}"
+mkdir -p "$status_root"
+status="$status_root/dgraph-it-status.txt"
 
 emit_lab_ownership_metadata() {
     echo "HODEI_LAB_RUN_ID=${HODEI_LAB_RUN_ID}"
@@ -110,7 +113,7 @@ fi
 # consecuencias son distintas: sin alpha no hay IT que correr y el target
 # se salta a si mismo (NOT_RUN), y sin toolchain el target no puede
 # saltarse (HODEI_REQUIRE_IT=1) y la etapa falla.
-packslip_status=target/uat/packslip-it-status.txt
+packslip_status="$status_root/packslip-it-status.txt"
 packslip_toolchain="${HODEI_PACKSLIP_TOOLCHAIN:-/var/mnt/DiscoAgentic/tools/packslip-toolchain}"
 packslip_detector="$(dirname "$0")/packslip-lab.sh"
 packslip_code=0

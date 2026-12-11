@@ -12,8 +12,7 @@
 //!    is running, so two runs do not write over each other.
 //! 2. The report that the pipeline checks is the one of this run: it is
 //!    newer than the start of the run.
-//! 3. The step of the pipeline that used to delete the evidence archives
-//!    it: the evidence of the previous runs is still on disk.
+//! 3. Other runs remain untouched, including runs that are still writing.
 //!
 //! The commands of the pipeline are not re-written here: they are read
 //! from `pipeline.kts` and executed as they are, so the check is about
@@ -110,6 +109,56 @@ fn the_root(sandbox: &Path, run_id: &str) -> PathBuf {
 fn the_evidence(root: &Path, name: &str, content: &str) {
     fs::create_dir_all(root).expect("the root of the run is created");
     fs::write(root.join(name), content).expect("the evidence is written");
+}
+
+/// Both producers keep evidence under their own root and reject the old
+/// shared-path mutation; no graph service or performance workload is run.
+#[test]
+fn approved_stack_and_perf_paths_are_isolated_under_concurrency() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let roots = [
+        the_root(sandbox.path(), "run-a"),
+        the_root(sandbox.path(), "run-b"),
+    ];
+    let foreign = sandbox.path().join("foreign.txt");
+    fs::write(&foreign, "keep").unwrap();
+    let threads: Vec<_> = roots
+        .iter()
+        .enumerate()
+        .map(|(index, root)| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let report =
+                    super::support::write_approved_stack_evidence(&root, &format!("stack-{index}"))
+                        .unwrap();
+                let perf = super::support::perf_report_path(Some(root.into_os_string()));
+                fs::create_dir_all(perf.parent().unwrap()).unwrap();
+                fs::write(&perf, format!("perf-{index}")).unwrap();
+                (report, perf)
+            })
+        })
+        .collect();
+    let outputs: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    assert_ne!(outputs[0].0, outputs[1].0);
+    assert_ne!(outputs[0].1, outputs[1].1);
+    for (index, (report, perf)) in outputs.iter().enumerate() {
+        assert!(report.starts_with(&roots[index]));
+        assert!(perf.starts_with(&roots[index]));
+        assert_eq!(
+            fs::read_to_string(report).unwrap(),
+            format!("stack-{index}")
+        );
+        assert_eq!(fs::read_to_string(perf).unwrap(), format!("perf-{index}"));
+    }
+    assert_eq!(fs::read_to_string(foreign).unwrap(), "keep");
+    // Mutation: the former fixed path is outside both distinct run roots.
+    let mutant = super::support::perf_report_path(None);
+    assert!(!mutant.starts_with(&roots[0]) && !mutant.starts_with(&roots[1]));
+    let shared_mutant = sandbox.path().join("target/hsp381-approved-stack.txt");
+    assert!(!shared_mutant.starts_with(&roots[0]) && !shared_mutant.starts_with(&roots[1]));
 }
 
 /// The producer of the evidence writes inside the root of the run that is
@@ -237,12 +286,7 @@ fn the_evidence_of_the_previous_runs_is_archived_and_not_destroyed() {
         String::from_utf8_lossy(&outcome.stderr)
     );
 
-    let archived = sandbox
-        .path()
-        .join("target")
-        .join("uat-archive")
-        .join("the-previous-run")
-        .join("raw-conformity.md");
+    let archived = previous.join("raw-conformity.md");
     assert!(
         archived.is_file(),
         "the evidence of the previous run is still on disk: {archived:?}"

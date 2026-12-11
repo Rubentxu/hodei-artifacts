@@ -39,7 +39,6 @@
 mod support;
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use support::Deployment;
@@ -91,8 +90,7 @@ async fn the_external_profile_readiness_walk() {
         );
         return;
     }
-    let evidence_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/uat/hsp237-profile-e2e");
+    let evidence_dir = support::the_uat_root().join("hsp237-profile-e2e");
     std::fs::create_dir_all(&evidence_dir).expect("the evidence directory");
     let mut evidence = String::from("# HSP-237/HSP-292 graph profile walk\n\n");
     let mut step = |line: &str| {

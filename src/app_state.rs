@@ -150,6 +150,9 @@ pub struct AppState {
     /// Optional for the same reason the catalog is: without it there are no
     /// bytes to serve.
     pub(crate) content_store: Option<Arc<dyn BlobStore>>,
+    /// Whether the router mounts the shared repository and npm content surfaces.
+    /// Set only by router construction, before its handler state is cloned.
+    pub(crate) content_routes_enabled: bool,
     /// Where the verified reads (HSP-405) keep their private spool: local
     /// disk, under the deployment's own content root, wired with the
     /// store itself. `None` -- the unwired default -- means the
@@ -201,6 +204,8 @@ pub struct AppState {
     /// The read-only tiering advisor: the validated ladder and its bounds
     /// (HSP-326). Without it `GET /api/v1/storage/tiering/advice` answers 501.
     pub(crate) tiering: Option<Arc<crate::tiering::TieringAdvisor>>,
+    /// Process-local, bounded observations shared by serving and advice.
+    pub(crate) usage: Arc<crate::tiering::UsageObservations>,
     /// The verifier of trust passports, with the roots the operator pinned
     /// (HSP-321). Without it `POST /api/v1/passports/verify` answers 501.
     pub(crate) passport_verifier: Option<Arc<crate::passport_verify::PassportVerifier>>,
@@ -439,6 +444,7 @@ impl AppState {
             apt_snapshot_store: None,
             rpm_snapshot_store: None,
             content_store: None,
+            content_routes_enabled: false,
             verified_spool_dir: None,
             manifest_authority: None,
             manifest_route: crate::manifest_route::ManifestRoute::off(),
@@ -449,6 +455,7 @@ impl AppState {
             migrator: None,
             relocator: None,
             tiering: None,
+            usage: Arc::new(crate::tiering::UsageObservations::default()),
             passport_verifier: None,
             mirror_metadata: None,
             trust_ledger: None,
@@ -541,6 +548,7 @@ impl AppState {
             apt_snapshot_store: None,
             rpm_snapshot_store: None,
             content_store: None,
+            content_routes_enabled: false,
             verified_spool_dir: None,
             manifest_authority: None,
             manifest_route: crate::manifest_route::ManifestRoute::off(),
@@ -551,6 +559,7 @@ impl AppState {
             migrator: None,
             relocator: None,
             tiering: None,
+            usage: Arc::new(crate::tiering::UsageObservations::default()),
             passport_verifier: None,
             mirror_metadata: None,
             trust_ledger: None,

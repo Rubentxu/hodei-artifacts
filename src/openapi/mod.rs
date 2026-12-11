@@ -1,14 +1,12 @@
 //! OpenAPI Documentation for Hodei Artifacts API
 //!
-//! This module provides OpenAPI 3.0 specification and Swagger UI integration
-//! for the Hodei Artifacts API.
+//! This module derives the partial, unstable catalog currently exposed by Swagger.
+//! It does not describe the complete API. The modular YAML remains a separate
+//! reference pending reconciliation; this derived artifact does not replace it.
 
 use utoipa::OpenApi;
 
-/// Main OpenAPI documentation structure
-///
-/// This struct aggregates all API endpoints, schemas, and metadata
-/// to generate a complete OpenAPI 3.0 specification.
+/// Derives only the currently documented operations, not the complete API.
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -110,9 +108,42 @@ use utoipa::OpenApi;
 )]
 pub struct ApiDoc;
 
-/// Helper function to create OpenAPI documentation
+/// Version of the partial served contract, independent of the binary and dialect.
+pub const CONTRACT_VERSION: &str = "0.1.0-preview.1";
+
+/// Stable URL retained for existing documentation consumers.
+pub const DOCUMENT_URL: &str = "/api-docs/openapi.json";
+
+/// Validated derived bytes embedded at compilation; responses never rebuild them.
+pub const SERVED_DOCUMENT: &[u8] = include_bytes!("../../docs/openapi/served.json");
+
+/// Returns the SHA-256 of the exact embedded bytes, outside the document itself.
+pub fn served_document_sha256() -> &'static str {
+    use sha2::{Digest, Sha256};
+    use std::sync::OnceLock;
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| format!("{:x}", Sha256::digest(SERVED_DOCUMENT)))
+}
+
+/// Derives the existing partial catalog for export, not for HTTP responses.
 pub fn create_api_doc() -> utoipa::openapi::OpenApi {
-    ApiDoc::openapi()
+    let mut document = ApiDoc::openapi();
+    document.info.version = CONTRACT_VERSION.to_owned();
+    let description = document.info.description.get_or_insert_default();
+    description.insert_str(0, "Partial, unstable catalog: only the 15 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\n");
+    document
+}
+
+/// Exports deterministic JSON bytes from the same existing derive catalog.
+///
+/// Object keys are sorted by serde_json's value map and a final newline is part
+/// of the artifact. Serialization errors are returned without writing files.
+pub fn export_api_doc() -> Result<Vec<u8>, serde_json::Error> {
+    let mut document = serde_json::to_value(create_api_doc())?;
+    document.sort_all_objects();
+    let mut bytes = serde_json::to_vec_pretty(&document)?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -125,7 +156,7 @@ mod tests {
 
         // Verify basic structure
         assert_eq!(openapi.info.title, "Hodei Artifacts API");
-        assert_eq!(openapi.info.version, "2.1.0");
+        assert_eq!(openapi.info.version, CONTRACT_VERSION);
 
         // Verify servers are configured
         assert!(openapi.servers.is_some());
@@ -140,6 +171,104 @@ mod tests {
         assert!(tags.iter().any(|t| t.name == "playground"));
         assert!(tags.iter().any(|t| t.name == "schemas"));
         assert!(tags.iter().any(|t| t.name == "policies"));
+    }
+
+    #[test]
+    fn served_derivative_preserves_existing_operation_contracts() {
+        let original = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let derived = serde_json::to_value(create_api_doc()).unwrap();
+        for field in [
+            "openapi",
+            "paths",
+            "components",
+            "servers",
+            "security",
+            "tags",
+        ] {
+            assert_eq!(derived[field], original[field], "changed {field}");
+        }
+        let expected = [
+            ("/health", "get"),
+            ("/health/live", "get"),
+            ("/health/ready", "get"),
+            ("/api/v1/schemas/build", "post"),
+            ("/api/v1/schemas/load", "get"),
+            ("/api/v1/schemas/register-iam", "post"),
+            ("/api/v1/policies/validate", "post"),
+            ("/api/v1/policies/evaluate", "post"),
+            ("/api/v1/iam/policies", "post"),
+            ("/api/v1/iam/policies", "get"),
+            ("/api/v1/iam/policies/get", "post"),
+            ("/api/v1/iam/policies/update", "put"),
+            ("/api/v1/iam/policies/delete", "delete"),
+            ("/api/v1/iam/evaluate", "post"),
+            ("/api/v1/playground/evaluate", "post"),
+        ];
+        for (path, method) in expected {
+            assert!(
+                derived["paths"][path][method].is_object(),
+                "missing {method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_contract_matches_export() {
+        assert_eq!(export_api_doc().unwrap(), SERVED_DOCUMENT);
+        assert_eq!(export_api_doc().unwrap(), export_api_doc().unwrap());
+        let document: serde_json::Value = serde_json::from_slice(SERVED_DOCUMENT).unwrap();
+        assert_eq!(document["info"]["version"], CONTRACT_VERSION);
+        assert_ne!(CONTRACT_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(
+            document["info"]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Partial, unstable")
+        );
+        assert!(document.get("sha256").is_none());
+        let methods = [
+            "get", "post", "put", "delete", "patch", "head", "options", "trace",
+        ];
+        let mut ids = std::collections::BTreeSet::new();
+        let operations: Vec<_> = document["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|path| path.as_object().unwrap().iter())
+            .filter(|(method, _)| methods.contains(&method.as_str()))
+            .collect();
+        assert_eq!(operations.len(), 15);
+        for (_, operation) in operations {
+            let id = operation["operationId"].as_str().expect("operation ID");
+            assert!(ids.insert(id), "duplicate operation ID: {id}");
+        }
+        fn check_refs(value: &serde_json::Value, document: &serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if let Some(reference) = object.get("$ref") {
+                        let reference = reference.as_str().unwrap();
+                        assert!(
+                            reference.starts_with("#/"),
+                            "nonlocal reference: {reference}"
+                        );
+                        assert!(
+                            document.pointer(&reference[1..]).is_some(),
+                            "unresolved: {reference}"
+                        );
+                    }
+                    for value in object.values() {
+                        check_refs(value, document);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        check_refs(value, document);
+                    }
+                }
+                _ => {}
+            }
+        }
+        check_refs(&document, &document);
     }
 
     #[test]

@@ -47,6 +47,8 @@
 # archive after that triple. Without it the host is packaged, as before.
 #
 # Usage: scripts/package-release.sh [output-directory]
+# An existing stage or archive is never overwritten. Use a fresh output
+# directory for another run; an interrupted run keeps its evidence.
 
 set -euo pipefail
 
@@ -130,6 +132,18 @@ for required in \
   fi
 done
 
+# Reserve the stage atomically. An existing path may belong to another run;
+# neither its name nor its age is proof that this process may delete it.
+mkdir -p "$OUT_DIR/stage"
+if [ -e "$ARCHIVE" ] || [ -L "$ARCHIVE" ] || [ -e "$ARCHIVE.sha256" ] || [ -L "$ARCHIVE.sha256" ]; then
+  echo "error: archive already exists; choose a fresh output directory: $OUT_DIR" >&2
+  exit 1
+fi
+if ! mkdir -m 755 "$STAGE"; then
+  echo "error: stage already exists or cannot be reserved; choose a fresh output directory: $STAGE" >&2
+  exit 1
+fi
+
 # --- Build ------------------------------------------------------------------
 
 echo "==> building the $PROFILE binary (production closure: --no-default-features)"
@@ -157,7 +171,6 @@ fi
 # --- Assemble ---------------------------------------------------------------
 
 echo "==> assembling $PKG_NAME"
-rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/config" "$STAGE/config/community"
 
 install -m 0755 "$BIN_PATH" "$STAGE/bin/$BIN_NAME"
@@ -193,8 +206,9 @@ install -m 0644 CHANGELOG.md "$STAGE/CHANGELOG.md"
 # --- Archive ----------------------------------------------------------------
 
 echo "==> archiving"
-mkdir -p "$OUT_DIR"
-rm -f "$ARCHIVE" "$ARCHIVE.sha256"
+# noclobber makes creation fail if another writer publishes either name.
+# On failure leave this run's partial files for explicit reconciliation.
+set -C
 
 # Deterministic metadata: sorted entries, a fixed timestamp and no owner
 # information, so two runs of this script at the same commit differ only in
@@ -206,7 +220,7 @@ tar \
   --mtime="@${SOURCE_DATE_EPOCH}" \
   --owner=0 --group=0 --numeric-owner \
   --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
-  -C "$OUT_DIR/stage" -czf "$ARCHIVE" "$PKG_NAME"
+  -C "$OUT_DIR/stage" -czf - "$PKG_NAME" > "$ARCHIVE"
 
 ( cd "$OUT_DIR" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256" )
 

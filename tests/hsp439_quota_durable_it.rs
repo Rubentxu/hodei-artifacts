@@ -402,3 +402,84 @@ async fn wait_for_the_room_to_come_back(gate: &QuotaGate, account: &str) {
     }
     panic!("the room of the cancelled upload never came back");
 }
+
+#[tokio::test]
+async fn stale_revision_is_redecided_without_cross_account_effects() {
+    let _serial = SERIAL.lock().await;
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let store = DgraphQuotaStore::open(client).await.unwrap();
+    let tenant = run_tenant("stale-isolation");
+    let limits = the_limits();
+    let stale = store.observe(&tenant, "one").await.unwrap();
+    let until = chrono::Utc::now() + chrono::Duration::minutes(2);
+    store
+        .reserve(
+            &tenant,
+            "one",
+            "first",
+            &stale,
+            Some(600),
+            &limits,
+            "first",
+            until,
+        )
+        .await
+        .unwrap();
+    let refused = store
+        .reserve(
+            &tenant,
+            "one",
+            "second",
+            &stale,
+            Some(600),
+            &limits,
+            "second",
+            until,
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(hodei_artifacts_api::quota_dgraph::QuotaFailure::Refusal(
+            QuotaRefusal::StorageOver { .. }
+        ))
+    ));
+    let untouched = store.observe(&tenant, "two").await.unwrap();
+    assert_eq!(
+        (
+            untouched.stored,
+            untouched.in_flight,
+            untouched.active,
+            untouched.revision
+        ),
+        (0, 0, 0, 0)
+    );
+    store
+        .reserve(
+            &tenant,
+            "two",
+            "first",
+            &untouched,
+            Some(600),
+            &limits,
+            "first",
+            until,
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let first = store
+        .consume(&tenant, "one", "first", 600, "receipt", now)
+        .await
+        .unwrap();
+    let replay = store
+        .consume(&tenant, "one", "first", 600, "receipt", now)
+        .await
+        .unwrap();
+    assert!(!first.replayed && replay.replayed);
+    let one = store.observe(&tenant, "one").await.unwrap();
+    let two = store.observe(&tenant, "two").await.unwrap();
+    assert_eq!((one.stored, one.in_flight, one.active), (600, 0, 0));
+    assert_eq!((two.stored, two.in_flight, two.active), (0, 600, 1));
+}

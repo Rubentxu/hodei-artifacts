@@ -245,6 +245,16 @@ export interface CapsuleView {
   profile: TrustProfile;
 }
 
+/** A server-selected content operation, never an arbitrary URL. */
+export type DownloadAction =
+  | {
+      kind: 'direct';
+      surface: 'repository' | 'npm';
+      repository: string;
+      path: string;
+    }
+  | { kind: 'unavailable'; reason: string };
+
 /** The detail of a package. */
 export interface PackageView {
   repository: string;
@@ -254,6 +264,7 @@ export interface PackageView {
   digest: ContentDigest;
   size_bytes: number;
   updated_at: string;
+  download: DownloadAction;
   blob: BlobView;
   published: PublishedView;
   lineage: LineageView;

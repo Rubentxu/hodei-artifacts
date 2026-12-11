@@ -3549,6 +3549,7 @@ components:
         - digest
         - size_bytes
         - updated_at
+        - download
         - blob
         - published
         - lineage
@@ -3571,6 +3572,40 @@ components:
         updated_at:
           type: string
           format: date-time
+        download:
+          description: Operación seleccionada por el servidor; la ruta efectiva aplica autorización y confianza.
+          oneOf:
+            - type: object
+              required:
+                - kind
+                - surface
+                - repository
+                - path
+              properties:
+                kind:
+                  type: string
+                  enum:
+                    - direct
+                surface:
+                  type: string
+                  enum:
+                    - repository
+                    - npm
+                repository:
+                  type: string
+                path:
+                  type: string
+            - type: object
+              required:
+                - kind
+                - reason
+              properties:
+                kind:
+                  type: string
+                  enum:
+                    - unavailable
+                reason:
+                  type: string
         blob:
           $ref: '#/components/schemas/CatalogBlob'
         published:

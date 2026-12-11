@@ -26,6 +26,7 @@ import type {
   AccountUsage,
   Capabilities,
   CreateRepositoryBody,
+  DownloadAction,
   FreshnessRequest,
   FreshnessResponse,
   InvestigationReport,
@@ -264,12 +265,19 @@ export const investigateFreshness = async (
  * browser, instead of building a link with the token inside it.
  */
 export const downloadAsset = async (
-  repository: string,
-  path: string,
+  action: Extract<DownloadAction, { kind: 'direct' }>,
   signal?: AbortSignal
 ): Promise<Blob> => {
+  if (action.surface !== 'repository' && action.surface !== 'npm') {
+    throw new Error('Unsupported content surface');
+  }
+  const encodedPath = encodeAssetPath(action.path);
+  // The npm route parses the original URI and requires literal build-metadata
+  // separators. Other content surfaces still decode the usual escaped path.
+  const protocolPath =
+    action.surface === 'npm' ? encodedPath.replace(/%2B/g, '+') : encodedPath;
   const response = await content.get(
-    `/repository/${encodeURIComponent(repository)}/${encodeAssetPath(path)}`,
+    `/${action.surface}/${encodeURIComponent(action.repository)}/${protocolPath}`,
     { responseType: 'blob', signal }
   );
   return response.data as Blob;

@@ -215,6 +215,46 @@ pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// the memory.
 pub const READ_CHUNK_CEILING_BYTES: usize = 8 * 1024 * 1024;
 
+/// The observed origin of a native read, never inferred from configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOrigin {
+    /// A verified local hot-cache entry supplied the session.
+    HotCache,
+    /// This cache layer fetched from its underlying source.
+    Underlying,
+    /// A multi-session read observed both sources.
+    Mixed,
+    /// The implementation does not expose the origin.
+    Unknown,
+}
+
+/// Accumulates the observed origins of a read comprising multiple sessions.
+#[derive(Debug, Clone, Default)]
+pub struct ReadOriginTracker(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl ReadOriginTracker {
+    /// Adds one session's origin. Unknown remains unknown even alongside known origins.
+    pub fn observe(&self, origin: ReadOrigin) {
+        let bits = match origin {
+            ReadOrigin::HotCache => 1,
+            ReadOrigin::Underlying => 2,
+            ReadOrigin::Mixed => 3,
+            ReadOrigin::Unknown => 4,
+        };
+        self.0.fetch_or(bits, Ordering::Relaxed);
+    }
+
+    /// Returns mixed only if both known origins were observed and none was unknown.
+    pub fn origin(&self) -> ReadOrigin {
+        match self.0.load(Ordering::Relaxed) {
+            1 => ReadOrigin::HotCache,
+            2 => ReadOrigin::Underlying,
+            3 => ReadOrigin::Mixed,
+            _ => ReadOrigin::Unknown,
+        }
+    }
+}
+
 /// A native read in progress (HSP-401).
 ///
 /// The session is the reading counterpart of [`BlobWriteSession`]: it is
@@ -242,6 +282,11 @@ pub trait BlobReadSession: Send {
     /// The facts fixed at open: the object, its total length, the
     /// interval served.
     fn the_info(&self) -> &ReadSessionInfo;
+
+    /// The observed source, or unknown when the adapter cannot say.
+    fn read_origin(&self) -> ReadOrigin {
+        ReadOrigin::Unknown
+    }
 
     /// The next part of the interval, or `None` when it is exhausted.
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError>;

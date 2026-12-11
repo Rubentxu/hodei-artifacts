@@ -527,7 +527,7 @@ fn the_pipeline_archives_the_conformity_report() {
     let dgraph = stages.get(DGRAPH).expect("the dgraph suite");
 
     assert!(
-        dgraph.contains("target/uat/raw-conformity.md"),
+        dgraph.contains("$uatRunRoot/raw-conformity.md"),
         "the dgraph stage must mention the conformity report"
     );
     assert!(
@@ -536,19 +536,15 @@ fn the_pipeline_archives_the_conformity_report() {
     );
 }
 
-/// The report of a previous run is not the evidence of this one.
-///
-/// The stage removes the report before it runs the suite, so a suite that
-/// passes without writing the report leaves the stage without the file,
-/// and the stage fails.
+/// A report of a previous run must never be removed to validate this run.
 #[test]
-fn the_pipeline_removes_the_previous_conformity_report() {
+fn the_pipeline_preserves_other_conformity_reports() {
     let stages = stages_in_pipeline();
     let dgraph = stages.get(DGRAPH).expect("the dgraph suite");
 
     assert!(
-        dgraph.contains("rm -f target/uat/raw-conformity.md"),
-        "the dgraph stage must remove the report of the previous run before running the suite"
+        !dgraph.contains("rm -f target/uat/raw-conformity.md"),
+        "the dgraph stage must not delete another run's report"
     );
     assert!(
         !stages.keys().any(|name| name.contains("legacy")),

@@ -1,0 +1,1709 @@
+{
+  "components": {
+    "schemas": {
+      "AttributeValueDto": {
+        "description": "Attribute value DTO for context",
+        "oneOf": [
+          {
+            "description": "String value",
+            "properties": {
+              "type": {
+                "enum": [
+                  "String"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "String value",
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Integer value",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Long"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Integer value",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Boolean value",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Bool"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Boolean value",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Entity reference (HRN)",
+            "properties": {
+              "type": {
+                "enum": [
+                  "EntityRef"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Entity reference (HRN)",
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Set of string values (simplified to avoid recursion)",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Set"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Set of string values (simplified to avoid recursion)",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Record of string values (simplified to avoid recursion)",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Record"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Record of string values (simplified to avoid recursion)",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BuildSchemaRequest": {
+        "description": "Request to build a schema",
+        "properties": {
+          "validate": {
+            "description": "Whether to validate the schema after building",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Optional schema version",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BuildSchemaResponse": {
+        "description": "Response from building a schema",
+        "properties": {
+          "action_count": {
+            "description": "Number of action types in the schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_count": {
+            "description": "Number of entity types in the schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_id": {
+            "description": "Schema ID in storage",
+            "type": "string"
+          },
+          "validated": {
+            "description": "Whether the schema was validated",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Schema version",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entity_count",
+          "action_count",
+          "validated",
+          "schema_id"
+        ],
+        "type": "object"
+      },
+      "CreatePolicyRequest": {
+        "description": "Request to create a new IAM policy",
+        "properties": {
+          "attached_principals": {
+            "description": "The principals the policy is attached to\n\nThe attachment is what makes the policy effective for a principal: the\nIAM evaluation only consults the policies attached to the principal it\nis deciding about. A policy created without attachment is never\nconsulted, and therefore never grants anything.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_content": {
+            "type": "string"
+          },
+          "policy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_content"
+        ],
+        "type": "object"
+      },
+      "CreatePolicyResponse": {
+        "description": "Response from policy creation",
+        "properties": {
+          "attached_principals": {
+            "description": "The canonical HRNs the policy is attached to",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "content",
+          "attached_principals"
+        ],
+        "type": "object"
+      },
+      "DeletePolicyRequest": {
+        "description": "Request to delete a policy",
+        "properties": {
+          "policy_hrn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_hrn"
+        ],
+        "type": "object"
+      },
+      "DeletePolicyResponse": {
+        "description": "Response from policy deletion",
+        "properties": {
+          "deleted_hrn": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted_hrn",
+          "message"
+        ],
+        "type": "object"
+      },
+      "DependencyStatus": {
+        "description": "The state of one dependency the active profile requires",
+        "example": {
+          "name": "content_store",
+          "status": "unreachable"
+        },
+        "properties": {
+          "name": {
+            "description": "The name of the dependency: `catalog`, `content_store` or `trust_policy`",
+            "type": "string"
+          },
+          "status": {
+            "description": "The coarse state: `ok`, `unreachable`, `timeout` or `misconfigured`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "DeterminingPolicyDto": {
+        "description": "Determining policy DTO",
+        "properties": {
+          "effect": {
+            "description": "The effect of the policy (permit or forbid)",
+            "type": "string"
+          },
+          "policy_id": {
+            "description": "The policy ID or inline index",
+            "type": "string"
+          },
+          "policy_text": {
+            "description": "The policy text (for inline policies)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "policy_id",
+          "effect"
+        ],
+        "type": "object"
+      },
+      "DiagnosticInfo": {
+        "description": "Diagnostic information from policy evaluation",
+        "properties": {
+          "level": {
+            "description": "Diagnostic level: \"info\", \"warning\", \"error\"",
+            "type": "string"
+          },
+          "message": {
+            "description": "Diagnostic message",
+            "type": "string"
+          },
+          "policy_id": {
+            "description": "Optional policy ID related to this diagnostic",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "level",
+          "message"
+        ],
+        "type": "object"
+      },
+      "EvaluateIamPoliciesRequest": {
+        "description": "Request to evaluate the IAM policies of a principal",
+        "properties": {
+          "action": {
+            "description": "The verb being requested",
+            "type": "string"
+          },
+          "principal_hrn": {
+            "description": "The principal the decision is about",
+            "type": "string"
+          },
+          "resource_hrn": {
+            "description": "The resource the verb is requested on",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_hrn",
+          "action",
+          "resource_hrn"
+        ],
+        "type": "object"
+      },
+      "EvaluateIamPoliciesResponse": {
+        "description": "Response of an IAM policy evaluation",
+        "properties": {
+          "decision": {
+            "description": "Whether the request is allowed",
+            "type": "boolean"
+          },
+          "determining_policies": {
+            "description": "The ids of the policies that determined the decision",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "policy_ids_evaluated": {
+            "description": "The ids of the policies that were consulted",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why the decision was reached",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "The version of the schema that governed the evaluation, when there was\none",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision",
+          "reason",
+          "determining_policies",
+          "policy_ids_evaluated"
+        ],
+        "type": "object"
+      },
+      "EvaluatePoliciesRequest": {
+        "description": "Request to evaluate policies",
+        "properties": {
+          "action": {
+            "description": "Action being performed (e.g., \"CreateUser\")",
+            "type": "string"
+          },
+          "context": {
+            "description": "Optional context for the evaluation"
+          },
+          "evaluation_mode": {
+            "description": "Evaluation mode",
+            "type": "string"
+          },
+          "policies": {
+            "description": "Cedar policy content (inline policies)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "principal_hrn": {
+            "description": "Principal HRN (e.g., \"hrn:aws:iam::123:user/alice\")",
+            "type": "string"
+          },
+          "resource_hrn": {
+            "description": "Resource HRN (e.g., \"hrn:aws:iam::123:user/bob\")",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "Optional schema version to use",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "principal_hrn",
+          "action",
+          "resource_hrn",
+          "policies"
+        ],
+        "type": "object"
+      },
+      "EvaluatePoliciesResponse": {
+        "description": "Response from policy evaluation",
+        "properties": {
+          "decision": {
+            "description": "Decision: \"Allow\" or \"Deny\"",
+            "type": "string"
+          },
+          "determining_policies": {
+            "description": "Policies that determined the decision",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "diagnostics": {
+            "description": "Diagnostic information",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticInfo"
+            },
+            "type": "array"
+          },
+          "policy_ids_evaluated": {
+            "description": "Policy IDs that were evaluated",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reasons": {
+            "description": "Reasons for the decision",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "used_schema_version": {
+            "description": "Schema version used (if any)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision",
+          "determining_policies",
+          "reasons",
+          "policy_ids_evaluated",
+          "diagnostics"
+        ],
+        "type": "object"
+      },
+      "EvaluationDiagnosticsDto": {
+        "description": "Evaluation diagnostics DTO",
+        "properties": {
+          "matched_policies": {
+            "description": "Number of policies that matched",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_validated": {
+            "description": "Whether schema validation was performed",
+            "type": "boolean"
+          },
+          "total_policies": {
+            "description": "Total number of policies evaluated",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "validation_errors": {
+            "description": "Validation errors (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "description": "Warnings (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "total_policies",
+          "matched_policies",
+          "schema_validated",
+          "validation_errors",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "GetPolicyRequest": {
+        "description": "Request to get a policy by HRN",
+        "properties": {
+          "policy_hrn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_hrn"
+        ],
+        "type": "object"
+      },
+      "GetPolicyResponse": {
+        "description": "Response from getting a policy",
+        "properties": {
+          "attached_principals": {
+            "description": "The canonical HRNs the policy is attached to",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "name",
+          "content",
+          "attached_principals"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "description": "Health check response\nAlias for HealthStatus to maintain backward compatibility",
+        "example": {
+          "service": "hodei-artifacts-api",
+          "status": "healthy",
+          "timestamp": "2024-01-15T10:30:00Z",
+          "version": "0.1.0"
+        },
+        "properties": {
+          "service": {
+            "description": "Service name",
+            "type": "string"
+          },
+          "status": {
+            "description": "Service status",
+            "type": "string"
+          },
+          "timestamp": {
+            "description": "Timestamp of the health check",
+            "type": "string"
+          },
+          "version": {
+            "description": "Service version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "service",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "ListPoliciesQueryParams": {
+        "description": "Query parameters for listing policies",
+        "properties": {
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ListPoliciesResponse": {
+        "description": "Response from listing policies",
+        "properties": {
+          "page_info": {
+            "$ref": "#/components/schemas/PageInfo"
+          },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/PolicySummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policies",
+          "page_info"
+        ],
+        "type": "object"
+      },
+      "LivenessResponse": {
+        "description": "Liveness response",
+        "example": {
+          "service": "hodei-artifacts-api",
+          "status": "alive",
+          "timestamp": "2024-01-15T10:30:00Z",
+          "version": "0.1.0"
+        },
+        "properties": {
+          "service": {
+            "description": "Service name",
+            "type": "string"
+          },
+          "status": {
+            "description": "Service status: `alive`",
+            "type": "string"
+          },
+          "timestamp": {
+            "description": "Timestamp of the check",
+            "type": "string"
+          },
+          "version": {
+            "description": "Service version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "service",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "LoadSchemaResponse": {
+        "description": "Response from loading the active schema",
+        "properties": {
+          "action_type_count": {
+            "description": "Number of action types declared by the active schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "The persisted content of the active schema\n\nIt is the `cedar-schema-fragments-v1` envelope exactly as it is\nstored: Cedar cannot serialize a composed schema back, so the envelope\nis the faithful rendering of the stored schema.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entity_type_count": {
+            "description": "Number of entity types declared by the active schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_id": {
+            "description": "The identifier of the active schema in storage",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoadSchemaStatus",
+            "description": "Whether an active schema was found"
+          },
+          "version": {
+            "description": "The version the active schema is stored under",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "entity_type_count",
+          "action_type_count"
+        ],
+        "type": "object"
+      },
+      "LoadSchemaStatus": {
+        "description": "Status of the schema load response\n\nThe endpoint answers with an explicit status instead of a placeholder, so\na consumer can tell \"there is no schema\" from \"there is a schema and this\nis it\" without inspecting the payload.",
+        "enum": [
+          "active",
+          "no_active_schema"
+        ],
+        "type": "string"
+      },
+      "PageInfo": {
+        "description": "Pagination information",
+        "properties": {
+          "has_next_page": {
+            "type": "boolean"
+          },
+          "has_previous_page": {
+            "type": "boolean"
+          },
+          "total_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_count",
+          "has_next_page",
+          "has_previous_page"
+        ],
+        "type": "object"
+      },
+      "PlaygroundAuthorizationRequestDto": {
+        "description": "Authorization request DTO for playground evaluation",
+        "properties": {
+          "action": {
+            "description": "The action being requested",
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AttributeValueDto"
+            },
+            "description": "Optional context attributes for the request",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "principal": {
+            "description": "The principal (user/service) making the request",
+            "type": "string"
+          },
+          "resource": {
+            "description": "The resource being accessed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "action",
+          "resource"
+        ],
+        "type": "object"
+      },
+      "PlaygroundEvaluateRequest": {
+        "description": "Request for playground policy evaluation",
+        "properties": {
+          "inline_policies": {
+            "description": "Inline Cedar policies to evaluate (policy text)\nEach string is a complete Cedar policy",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "inline_schema": {
+            "description": "Optional inline Cedar schema\n\nIt is the `cedar-schema-fragments-v1` envelope, exactly the content\nthat the persistence path stores. An empty JSON object (`{}`) is read\nas an explicitly empty schema; any other content that is not an\nenvelope is rejected instead of being read as an empty schema.\n\nIf None, must provide schema_version",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "$ref": "#/components/schemas/PlaygroundAuthorizationRequestDto",
+            "description": "The authorization request to evaluate"
+          },
+          "schema_version": {
+            "description": "Optional reference to a stored schema version\nIf None, must provide inline_schema",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "inline_policies",
+          "request"
+        ],
+        "type": "object"
+      },
+      "PlaygroundEvaluateResponse": {
+        "description": "Response from playground policy evaluation",
+        "properties": {
+          "decision": {
+            "description": "The authorization decision (Allow/Deny)",
+            "type": "string"
+          },
+          "determining_policies": {
+            "description": "Policies that contributed to the decision",
+            "items": {
+              "$ref": "#/components/schemas/DeterminingPolicyDto"
+            },
+            "type": "array"
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/EvaluationDiagnosticsDto",
+            "description": "Diagnostic information about the evaluation"
+          },
+          "errors": {
+            "description": "Errors encountered during evaluation (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "decision",
+          "determining_policies",
+          "diagnostics",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "PolicySummary": {
+        "description": "Policy summary for listing",
+        "properties": {
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ReadinessResponse": {
+        "description": "Readiness response",
+        "example": {
+          "dependencies": [
+            {
+              "name": "catalog",
+              "status": "ok"
+            },
+            {
+              "name": "content_store",
+              "status": "unreachable"
+            }
+          ],
+          "status": "not_ready"
+        },
+        "properties": {
+          "dependencies": {
+            "description": "The state of every dependency the active profile requires",
+            "items": {
+              "$ref": "#/components/schemas/DependencyStatus"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "The verdict: `ready` or `not_ready`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "dependencies"
+        ],
+        "type": "object"
+      },
+      "RegisterIamSchemaRequest": {
+        "description": "Request to register IAM schema",
+        "properties": {
+          "validate": {
+            "description": "Whether to validate the schema after building",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Optional schema version",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RegisterIamSchemaResponse": {
+        "description": "Response from registering IAM schema",
+        "properties": {
+          "action_types_registered": {
+            "description": "Number of action types registered",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_types_registered": {
+            "description": "Number of entity types registered",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_id": {
+            "description": "Schema ID in storage",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "Schema version",
+            "type": "string"
+          },
+          "validated": {
+            "description": "Whether the schema was validated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entity_types_registered",
+          "action_types_registered",
+          "schema_version",
+          "schema_id",
+          "validated"
+        ],
+        "type": "object"
+      },
+      "UpdatePolicyRequest": {
+        "description": "Request to update an existing policy",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_content": {
+            "type": "string"
+          },
+          "policy_hrn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_hrn",
+          "policy_content"
+        ],
+        "type": "object"
+      },
+      "UpdatePolicyResponse": {
+        "description": "Response from policy update",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "content"
+        ],
+        "type": "object"
+      },
+      "ValidatePolicyRequest": {
+        "description": "Request to validate a policy",
+        "properties": {
+          "content": {
+            "description": "Cedar policy content to validate",
+            "type": "string"
+          },
+          "use_schema": {
+            "description": "Use the configured schema policy (default: true). False checks Cedar\nsyntax only, without reading schema storage or asserting compatibility.\nWith true, no ordinary schema preserves syntax-only validation; an\nexplicitly authoritative schema that cannot be loaded remains an error.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      },
+      "ValidatePolicyResponse": {
+        "description": "Response from policy validation",
+        "properties": {
+          "errors": {
+            "description": "Validation errors (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "is_valid": {
+            "description": "Whether the policy is valid",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "is_valid",
+          "errors"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "contact": {
+      "email": "support@hodei.io",
+      "name": "Hodei Team"
+    },
+    "description": "Partial, unstable catalog: only the 15 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    },
+    "title": "Hodei Artifacts API",
+    "version": "0.1.0-preview.1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/iam/evaluate": {
+      "post": {
+        "description": "The decision is made from the policies **persisted** in the store: the\nevaluation consults the policies attached to the principal it is deciding\nabout, and no other.",
+        "operationId": "evaluate_iam_policies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluateIamPoliciesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateIamPoliciesResponse"
+                }
+              }
+            },
+            "description": "Evaluation completed"
+          },
+          "400": {
+            "description": "Invalid HRN format"
+          },
+          "500": {
+            "description": "Evaluation failed"
+          }
+        },
+        "summary": "Handler to evaluate the IAM policies of a principal",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies": {
+      "get": {
+        "operationId": "list_policies",
+        "parameters": [
+          {
+            "description": "Maximum number of policies to return",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of policies to skip",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPoliciesResponse"
+                }
+              }
+            },
+            "description": "Policies listed successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to list policies with pagination",
+        "tags": [
+          "iam"
+        ]
+      },
+      "post": {
+        "operationId": "create_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy created successfully"
+          },
+          "400": {
+            "description": "Invalid policy content"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to create a new IAM policy",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies/delete": {
+      "delete": {
+        "operationId": "delete_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeletePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy deleted successfully"
+          },
+          "404": {
+            "description": "Policy not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to delete a policy by HRN",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies/get": {
+      "post": {
+        "operationId": "get_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GetPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetPolicyResponse"
+                }
+              }
+            },
+            "description": "Policy retrieved successfully"
+          },
+          "400": {
+            "description": "Invalid HRN format"
+          },
+          "404": {
+            "description": "Policy not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to get a policy by HRN",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies/update": {
+      "put": {
+        "operationId": "update_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy updated successfully"
+          },
+          "400": {
+            "description": "Invalid policy content"
+          },
+          "404": {
+            "description": "Policy not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to update an existing policy",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/playground/evaluate": {
+      "post": {
+        "description": "This endpoint allows ad-hoc evaluation of Cedar policies against\nauthorization requests in a playground environment, without requiring\npersistence of policies or schemas.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Playground evaluation request\n\n# Returns\n\nA JSON response with the evaluation result or an error\n\n# Example Request\n\nThe inline schema is the `cedar-schema-fragments-v1` envelope, the very\ncontent the persistence path stores. The example below declares the\nentity type `Iam::User`.\n\n```json\n{\n  \"inline_schema\": \"{\\\"format\\\":\\\"cedar-schema-fragments-v1\\\",\\\"fragments\\\":[{\\\"\\\":{\\\"entityTypes\\\":{},\\\"actions\\\":{}},\\\"Iam\\\":{\\\"entityTypes\\\":{\\\"User\\\":{\\\"shape\\\":{\\\"type\\\":\\\"Record\\\",\\\"attributes\\\":{}}}},\\\"actions\\\":{}}}]}\",\n  \"inline_policies\": [\n    \"permit(principal, action, resource);\"\n  ],\n  \"request\": {\n    \"principal\": \"hodei::iam::default::User::alice\",\n    \"action\": \"Api::Action::\\\"read\\\"\",\n    \"resource\": \"hodei::storage::default::Document::doc1\",\n    \"context\": {\n      \"ip\": {\n        \"type\": \"String\",\n        \"value\": \"192.168.1.1\"\n      }\n    }\n  }\n}\n```\n\n# Example Response\n\n```json\n{\n  \"decision\": \"ALLOW\",\n  \"determining_policies\": [\n    {\n      \"policy_id\": \"policy_0\",\n      \"effect\": \"permit\",\n      \"policy_text\": \"permit(principal, action, resource);\"\n    }\n  ],\n  \"diagnostics\": {\n    \"total_policies\": 1,\n    \"matched_policies\": 1,\n    \"schema_validated\": true,\n    \"validation_errors\": [],\n    \"warnings\": []\n  },\n  \"errors\": []\n}\n```",
+        "operationId": "playground_evaluate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaygroundEvaluateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaygroundEvaluateResponse"
+                }
+              }
+            },
+            "description": "Policy evaluation completed successfully"
+          },
+          "400": {
+            "description": "Invalid request parameters"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler for playground policy evaluation",
+        "tags": [
+          "playground"
+        ]
+      }
+    },
+    "/api/v1/policies/evaluate": {
+      "post": {
+        "description": "This endpoint evaluates an authorization request against a set of policies.\n\nThe evaluation is real: the request is translated to the internal\nauthorization model and evaluated against the supplied policies. The\ndecision follows Cedar's rules, so an explicit `forbid` prevails over a\n`permit` and the default is deny.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Policy evaluation request\n\n# Returns\n\nA JSON response with the evaluation decision or an error\n\n# Example Request\n\n```json\n{\n  \"principal_hrn\": \"hrn:aws:iam::123:user/alice\",\n  \"action\": \"CreateUser\",\n  \"resource_hrn\": \"hrn:aws:iam::123:user/bob\",\n  \"policies\": [\n    \"permit(principal, action, resource);\"\n  ],\n  \"context\": {},\n  \"evaluation_mode\": \"BestEffortNoSchema\"\n}\n```\n\n# Example Response\n\n```json\n{\n  \"decision\": \"Allow\",\n  \"determining_policies\": [\"policy_0\"],\n  \"reasons\": [\"Access granted\"],\n  \"used_schema_version\": null,\n  \"policy_ids_evaluated\": [\"policy_0\"],\n  \"diagnostics\": []\n}\n```",
+        "operationId": "evaluate_policies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluatePoliciesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluatePoliciesResponse"
+                }
+              }
+            },
+            "description": "Policies evaluated successfully"
+          },
+          "400": {
+            "description": "Invalid evaluation request"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to evaluate policies",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/v1/policies/validate": {
+      "post": {
+        "description": "This endpoint validates a Cedar policy for syntax correctness\nand optionally checks it against the active schema.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Policy validation request\n\n# Returns\n\nA JSON response with validation results or an error\n\n# Example Request\n\n```json\n{\n  \"content\": \"permit(principal, action, resource);\",\n  \"use_schema\": true\n}\n```\n\n# Example Response\n\n```json\n{\n  \"is_valid\": true,\n  \"errors\": [],\n  \"warnings\": []\n}\n```",
+        "operationId": "validate_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidatePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy validated successfully"
+          },
+          "400": {
+            "description": "Invalid policy content"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to validate a policy",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/v1/schemas/build": {
+      "post": {
+        "description": "This endpoint builds a Cedar schema from all currently registered\nentity and action types.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Build schema request parameters\n\n# Returns\n\nA JSON response with the build result or an error",
+        "operationId": "build_schema",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildSchemaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildSchemaResponse"
+                }
+              }
+            },
+            "description": "Schema built successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to build a schema",
+        "tags": [
+          "schemas"
+        ]
+      }
+    },
+    "/api/v1/schemas/load": {
+      "get": {
+        "description": "This endpoint reads the schema that is currently stored and reports it:\nthe version it is stored under and its content.\n\n# Arguments\n\n* `state` - Application state containing use cases\n\n# Returns\n\nA JSON response with the active schema, or an explicit\n`no_active_schema` status when nothing is stored\n\n# Errors\n\nReturns an error if the storage is unavailable or the stored content\ncannot be read as a schema.",
+        "operationId": "load_schema",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoadSchemaResponse"
+                }
+              }
+            },
+            "description": "Schema loaded successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to load the active schema",
+        "tags": [
+          "schemas"
+        ]
+      }
+    },
+    "/api/v1/schemas/register-iam": {
+      "post": {
+        "description": "This endpoint registers all IAM entity types (User, Group) and\naction types (CreateUser, DeleteUser, etc.) and builds the schema.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Register IAM schema request parameters\n\n# Returns\n\nA JSON response with the registration result or an error",
+        "operationId": "register_iam_schema",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterIamSchemaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterIamSchemaResponse"
+                }
+              }
+            },
+            "description": "IAM schema registered successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to register IAM schema",
+        "tags": [
+          "schemas"
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "description": "This endpoint returns a simple health status indicating that the service\nis running and responsive. It's used for basic liveness probes.\n\n# Returns\n\nA JSON response with health status\n\n# Example Response\n\n```json\n{\n  \"status\": \"healthy\",\n  \"version\": \"0.1.0\",\n  \"service\": \"hodei-artifacts-api\",\n  \"timestamp\": \"2024-01-15T10:30:00Z\"\n}\n```",
+        "operationId": "health_check",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service is healthy"
+          }
+        },
+        "summary": "Health check handler",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/health/live": {
+      "get": {
+        "description": "This endpoint says that the **process** lives. It never looks at the\ncatalog, never looks at the store of content and does no I/O: a\ndependency that is down must not take the process out of the load\nbalancer, because the process is fine and the traffic it is offered\nwould fail anyway.\n\n# Returns\n\nA JSON response with the liveness status",
+        "operationId": "liveness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivenessResponse"
+                }
+              }
+            },
+            "description": "The process is alive"
+          }
+        },
+        "summary": "Liveness probe handler",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "description": "This endpoint says that the deployment can **serve**: that every\ndependency the active profile requires is available. A dependency that\nis not available makes the answer `503`, and the process keeps living.\n\nThe body is coarse on purpose. It names the dependency and the coarse\nstate of it, and nothing else: no URL, no bucket, no path and no\ncredential ever travel in it. The raw error of a driver can carry all\nfour --an S3 error carries the endpoint and sometimes the session\nkey--, so it never travels.\n\n# Returns\n\nA JSON response with the verdict and the state of every required\ndependency",
+        "operationId": "readiness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            },
+            "description": "Every required dependency is available"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            },
+            "description": "A required dependency is not available"
+          }
+        },
+        "summary": "Readiness probe handler",
+        "tags": [
+          "health"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Local development server",
+      "url": "http://localhost:3000"
+    },
+    {
+      "description": "Alternative local server",
+      "url": "http://localhost:8080"
+    },
+    {
+      "description": "Production server",
+      "url": "https://api.hodei.io"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Health check endpoints",
+      "name": "health"
+    },
+    {
+      "description": "Cedar schema management",
+      "name": "schemas"
+    },
+    {
+      "description": "Policy validation and evaluation",
+      "name": "policies"
+    },
+    {
+      "description": "IAM policy management (CRUD)",
+      "name": "iam"
+    },
+    {
+      "description": "Policy playground for ad-hoc testing",
+      "name": "playground"
+    }
+  ]
+}

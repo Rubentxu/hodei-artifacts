@@ -3128,7 +3128,7 @@ fn the_gate_and_the_target_decide_the_laboratory_with_the_same_script() {
         "the target decides about the laboratory with the same script"
     );
     assert!(
-        pipeline.contains("skipStatusFile = \"target/uat/packslip-it-status.txt\""),
+        pipeline.contains("skipStatusFile = \"$uatRunRoot/packslip-it-status.txt\""),
         "the status file of the target is the one of packslip"
     );
 }

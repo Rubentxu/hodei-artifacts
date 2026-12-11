@@ -112,6 +112,8 @@ pub enum Failure {
     Raw(RawApiError),
     /// A status and a reason.
     Plain(StatusCode, String),
+    /// A recognized write route requested with another method.
+    MethodNotAllowed(&'static str),
 }
 
 impl From<RawApiError> for Failure {
@@ -122,15 +124,28 @@ impl From<RawApiError> for Failure {
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        let allowed = match &self {
+            Self::MethodNotAllowed(method) => Some(*method),
+            _ => None,
+        };
         let (status, message) = match self {
             Self::Raw(error) => error.the_verdict(),
             Self::Plain(status, message) => (status, message),
+            Self::MethodNotAllowed(_) => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "this route does not accept this method".to_string(),
+            ),
         };
         // The hub dialect carries its errors as plain JSON: the CLI
         // prints the status and the reason, and there is no protocol shape
         // that the client would turn into anything else.
         let body = json!({ "error": message });
         let mut response = (status, axum::Json(body)).into_response();
+        if let Some(method) = allowed {
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static(method));
+        }
         if status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()
@@ -168,6 +183,24 @@ fn the_split(uri: &OriginalUri) -> Result<(String, String), Failure> {
     Ok((repository.to_string(), rest.to_string()))
 }
 
+// Check the protocol method before authentication, capability use or body consumption.
+// A signed PUT URL is not permission to invoke the same path with another method.
+fn require_write_method(method: &Method, route: &WriteRoute) -> Result<(), Failure> {
+    let allowed = match route {
+        WriteRoute::LfsPut(..) => "PUT",
+        WriteRoute::CreateRepo
+        | WriteRoute::Preupload(..)
+        | WriteRoute::LfsBatch(..)
+        | WriteRoute::LfsVerify(..)
+        | WriteRoute::Commit(..)
+        | WriteRoute::CreateBranch(..) => "POST",
+    };
+    if method.as_str() != allowed {
+        return Err(Failure::MethodNotAllowed(allowed));
+    }
+    Ok(())
+}
+
 /// Any request to `/hf/{repository}/...`.
 pub async fn handle(
     State(state): State<AppState>,
@@ -179,6 +212,9 @@ pub async fn handle(
 ) -> Result<Response, Failure> {
     let correlation = correlation_id(&headers, &state.identity);
     let (repository_key, rest) = the_split(&uri)?;
+    if let Some(route) = hf::parse_write(&rest) {
+        require_write_method(request.method(), &route)?;
+    }
     let reading = method == Method::GET || method == Method::HEAD;
 
     // The bytes of an object travel **without a credential**: the URL of
@@ -928,6 +964,33 @@ fn the_claims(uri: &OriginalUri) -> Result<Claims, Failure> {
     })
 }
 
+// Borrowing the request keeps verification before body consumption and binds the
+// signature to the actual HTTP method, not the method the caller expected.
+fn verified_upload_claims(
+    signer: &crate::signed_url::SignedUrls,
+    request: &Request<Body>,
+    uri: &OriginalUri,
+    repository_key: &str,
+    now: i64,
+) -> Result<Claims, Failure> {
+    let claims = the_claims(uri)?;
+    signer
+        .verify(
+            request.method().as_str(),
+            uri.path(),
+            repository_key,
+            &claims,
+            now,
+        )
+        .map_err(|_| {
+            Failure::the_failure(
+                StatusCode::FORBIDDEN,
+                "the upload URL is not one this hub issued",
+            )
+        })?;
+    Ok(claims)
+}
+
 /// The absolute URL of a capability, signed for the method and the path it
 /// names.
 ///
@@ -988,25 +1051,17 @@ async fn the_upload(
     object: WriteRoute,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    require_write_method(request.method(), &object)?;
     let WriteRoute::LfsPut(model, oid, size) = object else {
         return Err(Failure::the_absence());
     };
-    let claims = the_claims(uri)?;
-    state
-        .signed_urls
-        .verify(
-            "PUT",
-            uri.path(),
-            repository_key,
-            &claims,
-            Utc::now().timestamp(),
-        )
-        .map_err(|_| {
-            Failure::the_failure(
-                StatusCode::FORBIDDEN,
-                "the upload URL is not one this hub issued",
-            )
-        })?;
+    let claims = verified_upload_claims(
+        &state.signed_urls,
+        &request,
+        uri,
+        repository_key,
+        Utc::now().timestamp(),
+    )?;
     // The account is the one the signature covers: it is not read from the
     // request, because the request carries no credential at all.
     let account = claims.account.clone();
@@ -1067,6 +1122,7 @@ async fn write(
     request: Request<Body>,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    require_write_method(request.method(), &route)?;
     let authorized = authorize_write(state, context, repository)
         .map_err(|error| Failure::from(RawApiError::from(error)))?;
     match route {
@@ -1263,7 +1319,7 @@ async fn write(
             state
                 .signed_urls
                 .verify(
-                    "POST",
+                    request.method().as_str(),
                     uri.path(),
                     repository_key,
                     &claims,
@@ -2174,4 +2230,348 @@ fn the_moment(revision: &UpstreamRevision) -> DateTime<Utc> {
         .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
         .map(|at| at.with_timezone(&Utc))
         .unwrap_or_else(Utc::now)
+}
+
+#[cfg(test)]
+mod method_tests {
+    use super::*;
+
+    const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[tokio::test]
+    async fn router_rejects_wrong_write_methods_before_effects_and_accepts_signed_bytes() {
+        use crate::public_url::PublicUrl;
+        use crate::quota::QuotaLimits;
+        use crate::signed_url::{SignedUrls, SigningKey};
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+        use hodei_hub::blob::BlobStore;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::ServiceExt;
+
+        let signer = SignedUrls::new(vec![SigningKey::new("test", &[7; 32]).unwrap()], 60).unwrap();
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Hf,
+            "hf-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+            |state| {
+                state
+                    .with_signed_urls(signer)
+                    .with_public_url(PublicUrl::of(Some("https://hf.invalid"), &[]).unwrap())
+            },
+        );
+        let payload = b"method-bound-object";
+        let digest = ContentDigest::of_bytes(payload);
+        let model = "hodei/method-check";
+        let base = "/hf/hf-hosted";
+        let batch_path = format!("{base}/{model}.git/info/lfs/objects/batch");
+        let request = |method: &str, path: &str, body: Body, authenticated: bool| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json");
+            if authenticated {
+                builder = builder.header(header::AUTHORIZATION, "Bearer test-token");
+            }
+            builder.body(body).unwrap()
+        };
+        let body_polls = Arc::new(AtomicUsize::new(0));
+        let unread_body = || {
+            let polls = body_polls.clone();
+            Body::from_stream(futures_util::stream::once(async move {
+                polls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from_static(b"must-not-be-read"))
+            }))
+        };
+        let routes = [
+            (format!("{base}/api/repos/create"), "POST"),
+            (format!("{base}/api/models/{model}/preupload/main"), "POST"),
+            (batch_path.clone(), "POST"),
+            (format!("{base}/api/models/{model}/commit/main"), "POST"),
+            (format!("{base}/api/models/{model}/branch/main"), "POST"),
+            (
+                format!("{base}/lfs/verify/{model}/{}", digest.value),
+                "POST",
+            ),
+            (
+                format!("{base}/lfs/put/{model}/{}/{}", digest.value, payload.len()),
+                "PUT",
+            ),
+        ];
+        for (path, allowed) in routes {
+            for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+                if method == allowed {
+                    continue;
+                }
+                for authenticated in [false, true] {
+                    let response = harness
+                        .router
+                        .clone()
+                        .oneshot(request(method, &path, unread_body(), authenticated))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "{method} {path}"
+                    );
+                    assert_eq!(response.headers()[header::ALLOW], allowed);
+                    if method == "HEAD" {
+                        assert!(
+                            axum::body::to_bytes(response.into_body(), 1024)
+                                .await
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                    assert_eq!(body_polls.load(Ordering::SeqCst), 0);
+                    assert_eq!(harness.catalog.asset_count(), 0);
+                    assert!(!harness.store.exists(&digest).await.unwrap());
+                    assert!(harness.store.staging_entries().unwrap().is_empty());
+                }
+            }
+        }
+        let batch_body = json!({
+            "operation": "upload",
+            "objects": [{ "oid": digest.value, "size": payload.len() }],
+        })
+        .to_string();
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request("POST", &batch_path, Body::from(batch_body), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let document: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let upload = Url::parse(
+            document["objects"][0]["actions"]["upload"]["href"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let upload_path = format!("{}?{}", upload.path(), upload.query().unwrap());
+        for method in ["GET", "HEAD", "POST", "PATCH", "DELETE"] {
+            let response = harness
+                .router
+                .clone()
+                .oneshot(request(method, &upload_path, unread_body(), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], "PUT");
+            if method == "HEAD" {
+                assert!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        for path in [
+            upload_path.replace(
+                &format!("/{}?", payload.len()),
+                &format!("/{}?", payload.len() + 1),
+            ),
+            upload_path.replacen("/hf/hf-hosted/", "/hf/other-hosted/", 1),
+            upload.path().to_string(),
+        ] {
+            let response = harness
+                .router
+                .clone()
+                .oneshot(request("PUT", &path, unread_body(), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(body_polls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.catalog.asset_count(), 0);
+        assert!(!harness.store.exists(&digest).await.unwrap());
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &upload_path,
+                Body::from(payload.as_slice()),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(harness.store.get(&digest).await.unwrap(), payload);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+        let verify = Url::parse(
+            document["objects"][0]["actions"]["verify"]["href"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let verify_path = format!("{}?{}", verify.path(), verify.query().unwrap());
+        let verify_body = json!({ "oid": digest.value, "size": payload.len() }).to_string();
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request("POST", &verify_path, Body::from(verify_body), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            harness.catalog.asset_count(),
+            0,
+            "uploading bytes alone publishes no revision"
+        );
+        assert_eq!(harness.store.get(&digest).await.unwrap(), payload);
+    }
+
+    #[test]
+    fn write_routes_accept_only_the_method_used_by_the_hub_client() {
+        let paths = [
+            ("api/repos/create".to_string(), "POST"),
+            ("api/models/hodei/model/preupload/main".to_string(), "POST"),
+            ("hodei/model.git/info/lfs/objects/batch".to_string(), "POST"),
+            (format!("lfs/put/hodei/model/{DIGEST}/3"), "PUT"),
+            (format!("lfs/verify/hodei/model/{DIGEST}"), "POST"),
+            ("api/models/hodei/model/commit/main".to_string(), "POST"),
+            ("api/models/hodei/model/branch/main".to_string(), "POST"),
+        ];
+        for (path, allowed) in paths {
+            let route = hf::parse_write(&path).expect("a supported write route");
+            for method in [
+                "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE",
+            ] {
+                let result =
+                    require_write_method(&Method::from_bytes(method.as_bytes()).unwrap(), &route);
+                if method == allowed {
+                    assert!(result.is_ok(), "{method} {path}");
+                } else {
+                    let response = result.unwrap_err().into_response();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "{method} {path}"
+                    );
+                    assert_eq!(response.headers()[header::ALLOW], allowed);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_handler_checks_the_request_method_without_consuming_the_body() {
+        use crate::signed_url::{SignedUrls, SigningKey};
+        let signer = SignedUrls::new(vec![SigningKey::new("test", &[7; 32]).unwrap()], 60).unwrap();
+        let path = format!("/hf/hosted/lfs/put/hodei/model/{DIGEST}/3");
+        let scope = Scope {
+            method: "PUT",
+            path: &path,
+            repository: "hosted",
+            account: "acme",
+            subject: "alice",
+        };
+        let claims = signer.issue(&scope, 1_000).unwrap();
+        for method in ["PUT", "POST", "PATCH", "DELETE", "GET", "HEAD"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{path}?{}", claims.to_query()))
+                .body(Body::from("unconsumed"))
+                .unwrap();
+            let uri = OriginalUri(request.uri().clone());
+            let result = verified_upload_claims(&signer, &request, &uri, "hosted", 1_001);
+            if method == "PUT" {
+                let accepted = result.expect("the legitimate PUT capability");
+                assert_eq!(accepted.account, "acme");
+                assert_eq!(accepted.subject, "alice");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().into_response().status(),
+                    StatusCode::FORBIDDEN,
+                    "{method} must not use a PUT signature"
+                );
+            }
+            assert_eq!(
+                axum::body::to_bytes(request.into_body(), 32).await.unwrap(),
+                "unconsumed"
+            );
+        }
+        for (request_path, repository, now) in [
+            (format!("{path}0?{}", claims.to_query()), "hosted", 1_001),
+            (format!("{path}?{}", claims.to_query()), "other", 1_001),
+            (
+                format!("{path}?{}", claims.to_query()),
+                "hosted",
+                claims.expires_at + crate::signed_url::CLOCK_SKEW_SECS + 1,
+            ),
+            (path.clone(), "hosted", 1_001),
+        ] {
+            let request = Request::builder()
+                .method("PUT")
+                .uri(request_path)
+                .body(Body::empty())
+                .unwrap();
+            let uri = OriginalUri(request.uri().clone());
+            assert_eq!(
+                verified_upload_claims(&signer, &request, &uri, repository, now)
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    #[test]
+    fn upload_capabilities_are_bound_to_the_actual_method_path_and_repository() {
+        use crate::signed_url::{SignedUrls, SigningKey};
+        let signer = SignedUrls::new(vec![SigningKey::new("test", &[7; 32]).unwrap()], 60).unwrap();
+        let path = format!("/hf/hosted/lfs/put/hodei/model/{DIGEST}/3");
+        let scope = Scope {
+            method: "PUT",
+            path: &path,
+            repository: "hosted",
+            account: "acme",
+            subject: "alice",
+        };
+        let claims = signer.issue(&scope, 1_000).unwrap();
+        assert!(
+            signer
+                .verify("PUT", &path, "hosted", &claims, 1_001)
+                .is_ok()
+        );
+        for method in ["POST", "PATCH", "DELETE", "GET", "HEAD"] {
+            assert!(
+                signer
+                    .verify(method, &path, "hosted", &claims, 1_001)
+                    .is_err()
+            );
+        }
+        assert!(
+            signer
+                .verify("PUT", &format!("{path}0"), "hosted", &claims, 1_001)
+                .is_err()
+        );
+        assert!(
+            signer
+                .verify("PUT", &path, "other", &claims, 1_001)
+                .is_err()
+        );
+        let expired_at = claims.expires_at + crate::signed_url::CLOCK_SKEW_SECS + 1;
+        assert!(
+            signer
+                .verify("PUT", &path, "hosted", &claims, expired_at)
+                .is_err()
+        );
+    }
 }

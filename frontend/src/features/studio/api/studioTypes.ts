@@ -118,7 +118,7 @@ export interface SaveResponse {
 /** The kind of one subject's answer: three things never to confuse. */
 export type EffectKind = 'POLICY_DECISION' | 'EVIDENCE_GAP' | 'ENGINE_ERROR';
 
-/** How a decision of the engine came out. */
+/** The normalized outcome consumed by the studio, not an IAM decision. */
 export type Outcome =
   | 'ALLOW'
   | 'DENY'
@@ -168,6 +168,25 @@ export interface SimulateResponse {
   changes: EffectChange[];
   applied: boolean;
 }
+
+/** The canonical serde spelling and the compatible UI spelling accepted over HTTP. */
+export type WireOutcome = Outcome | 'REQUIREAPPROVAL';
+
+/** The simulation before the HTTP boundary normalizes its Outcome fields. */
+export type SimulateWireResponse = Omit<
+  SimulateResponse,
+  'effects' | 'changes'
+> & {
+  effects: (Omit<SimulatedEffect, 'decision'> & {
+    decision:
+      | (Omit<TrustDecisionView, 'outcome'> & { outcome: WireOutcome })
+      | null;
+  })[];
+  changes: (Omit<EffectChange, 'before' | 'after'> & {
+    before: WireOutcome;
+    after: WireOutcome;
+  })[];
+};
 
 /** `POST /policy-studio/activate` and `/rollback`. */
 export interface ActivationResponse {

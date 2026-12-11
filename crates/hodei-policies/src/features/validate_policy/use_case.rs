@@ -137,30 +137,9 @@ impl<S: SchemaStoragePort> ValidatePolicyPort for ValidatePolicyUseCase<S> {
     ) -> Result<ValidationResult, ValidatePolicyError> {
         info!("Validating policy syntax");
 
-        // Validate input: check if content is empty or whitespace
-        let content = command.content.trim();
-        if content.is_empty() {
-            warn!("Policy content is empty");
-            return Ok(ValidationResult {
-                is_valid: false,
-                errors: vec!["Policy content cannot be empty".to_string()],
-            });
-        }
-
-        // Parse the policy using Cedar
-        let policy = match cedar_policy::Policy::parse(None, content) {
-            Ok(p) => {
-                info!("Policy syntax is valid");
-                p
-            }
-            Err(e) => {
-                warn!("Policy syntax validation failed: {:?}", e);
-                let errors = format_cedar_errors(e);
-                return Ok(ValidationResult {
-                    is_valid: false,
-                    errors,
-                });
-            }
+        let policy = match parse_policy(&command.content) {
+            Ok(policy) => policy,
+            Err(result) => return Ok(result),
         };
 
         // If schema storage is available, validate against schema
@@ -208,10 +187,29 @@ impl<S: SchemaStoragePort> ValidatePolicyPort for ValidatePolicyUseCase<S> {
     }
 }
 
-fn format_cedar_errors(error: cedar_policy::ParseErrors) -> Vec<String> {
-    // Cedar errors can be complex; for now, convert to string representation
-    // In a real implementation, you might want to parse the error structure more carefully
-    vec![error.to_string()]
+/// Validate syntax with the parser shared by both validation modes.
+pub(crate) fn validate_policy_syntax(content: &str) -> ValidationResult {
+    match parse_policy(content) {
+        Ok(_) => ValidationResult {
+            is_valid: true,
+            errors: vec![],
+        },
+        Err(result) => result,
+    }
+}
+
+fn parse_policy(content: &str) -> Result<cedar_policy::Policy, ValidationResult> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Err(ValidationResult {
+            is_valid: false,
+            errors: vec!["Policy content cannot be empty".to_string()],
+        });
+    }
+    cedar_policy::Policy::parse(None, content).map_err(|error| ValidationResult {
+        is_valid: false,
+        errors: vec![error.to_string()],
+    })
 }
 
 #[cfg(test)]

@@ -100,6 +100,26 @@ pub fn the_uat_root_of(configured: Option<std::ffi::OsString>) -> PathBuf {
     }
 }
 
+/// Default performance report, scoped to a pipeline run when one is set.
+pub fn perf_report_path(configured: Option<std::ffi::OsString>) -> PathBuf {
+    match configured {
+        Some(value) => the_uat_root_of(Some(value)).join("perf-lab/last.json"),
+        None => the_workspace_root().join("target/perf-lab/last.json"),
+    }
+}
+
+/// Persist an approved-stack report in an exclusively allocated directory.
+pub fn write_approved_stack_evidence(root: &Path, evidence: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let directory = tempfile::Builder::new()
+        .prefix("hsp381-")
+        .tempdir_in(root)?
+        .keep();
+    let path = directory.join("hsp381-approved-stack.txt");
+    std::fs::write(&path, evidence)?;
+    Ok(path)
+}
+
 /// The root of the workspace: the directory of the `Cargo.toml` that
 /// declares the workspace.
 ///

@@ -23,7 +23,15 @@
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
-DEST="$ROOT/target/oci-conformance"
+if [ -n "${HODEI_UAT_ROOT:-}" ]; then
+    case "$HODEI_UAT_ROOT" in
+        /*) run_root="$HODEI_UAT_ROOT" ;;
+        *) run_root="$ROOT/$HODEI_UAT_ROOT" ;;
+    esac
+    DEST="$run_root/oci-conformance-build"
+else
+    DEST="$ROOT/target/oci-conformance"
+fi
 BIN="$DEST/oci-conformance"
 
 # El commit de la suite que se ejecuta.
@@ -46,39 +54,25 @@ the_sources_digest() {
     (cd "$DEST" && find conformance -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
 }
 
-if [ ! -d "$DEST/conformance" ]; then
-    rm -rf "$DEST"
-    mkdir -p "$DEST"
+# Reserve an empty destination atomically. An existing tree may be another
+# run's evidence; an error must leave it untouched, including after a crash.
+mkdir -p "$(dirname "$DEST")"
+if ! mkdir "$DEST"; then
+    echo "the conformance build destination already exists; choose a fresh run root: $DEST" >&2
+    exit 1
+fi
 
-    if ! curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 --retry 3 \
-        "https://codeload.github.com/opencontainers/distribution-spec/tar.gz/$COMMIT" \
-        | tar xz -C "$DEST" --strip-components=1; then
-        echo "the conformance suite could not be downloaded" >&2
-        exit 1
-    fi
+if ! curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 --retry 3 \
+    "https://codeload.github.com/opencontainers/distribution-spec/tar.gz/$COMMIT" \
+    | tar xz -C "$DEST" --strip-components=1; then
+    echo "the conformance suite could not be downloaded; partial files remain at $DEST" >&2
+    exit 1
 fi
 
 ACTUAL="$(the_sources_digest)"
 if [ "$ACTUAL" != "$DIGEST" ]; then
-    # Lo que hay no es lo fijado: se vuelve a descargar. Un cache viejo
-    # no es un motivo para que la etapa falle, es un motivo para dejar de
-    # usarlo.
-    echo "the conformance sources are not the pinned ones: $ACTUAL != $DIGEST; downloading again" >&2
-    rm -rf "$DEST"
-    mkdir -p "$DEST"
-
-    if ! curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 --retry 3 \
-        "https://codeload.github.com/opencontainers/distribution-spec/tar.gz/$COMMIT" \
-        | tar xz -C "$DEST" --strip-components=1; then
-        echo "the conformance suite could not be downloaded" >&2
-        exit 1
-    fi
-
-    ACTUAL="$(the_sources_digest)"
-    if [ "$ACTUAL" != "$DIGEST" ]; then
-        echo "the conformance sources are not the pinned ones: $ACTUAL != $DIGEST" >&2
-        exit 2
-    fi
+    echo "the conformance sources are not the pinned ones: $ACTUAL != $DIGEST; preserved at $DEST" >&2
+    exit 2
 fi
 
 # El binario se compila **siempre**. Comprobar el digest de las fuentes y

@@ -831,7 +831,7 @@ async fn the_backup_survives_a_disaster_and_the_restored_registry_serves() {
         );
         return;
     }
-    let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/uat/hsp144-backup-e2e");
+    let evidence = support::the_uat_root().join("hsp144-backup-e2e");
     std::fs::create_dir_all(&evidence).expect("the evidence directory");
 
     let mut lab = Lab::new("hsp144");

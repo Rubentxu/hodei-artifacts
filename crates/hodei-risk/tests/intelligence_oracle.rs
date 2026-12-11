@@ -361,6 +361,23 @@ fn an_invalid_vex_statement_never_hides_the_cve() {
     );
 }
 
+#[test]
+fn a_formally_valid_unverified_not_affected_statement_does_not_change_the_finding() {
+    let statement = read_vex(
+        include_str!("fixtures/vex-not-affected.json"),
+        "CVE-2024-99999",
+    )
+    .expect("the fixture is read");
+    let trusted = ["https://example.test/security"];
+    assert!(!statement.verified);
+    assert!(statement.is_valid_for("CVE-2024-99999", "org.example:lib-b", Some(&trusted)));
+    let mut finding = a_finding("org.example:lib-b");
+    let original = finding.clone();
+    apply_valid_vex(&mut finding, &statement, "CVE-2024-99999", Some(&trusted))
+        .expect("formal validity is independent of verification");
+    assert_eq!(finding, original);
+}
+
 /// An unknown license stays unknown: it is not invented.
 #[test]
 fn an_unknown_license_stays_unknown() {

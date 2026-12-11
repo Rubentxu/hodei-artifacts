@@ -33,6 +33,55 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// These fixtures record synthetic resource IDs, never real containers.
+/// Clear them before Lab::drop even during assertion unwinding: a unit
+/// contract must never ask Podman to remove a resource it did not create.
+struct ManifestOnlyLab(Lab);
+
+impl std::ops::Deref for ManifestOnlyLab {
+    type Target = Lab;
+    fn deref(&self) -> &Lab {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ManifestOnlyLab {
+    fn deref_mut(&mut self) -> &mut Lab {
+        &mut self.0
+    }
+}
+
+impl Drop for ManifestOnlyLab {
+    fn drop(&mut self) {
+        self.0.containers.clear();
+        self.0.volumes.clear();
+    }
+}
+
+/// Override inherited pipeline context ONLY for the fixture's child process.
+/// Real gates retain their HODEI_UAT_ROOT contract. No global env mutation.
+fn isolate_gate_fixture(command: &mut Command, sandbox: &Path) {
+    let tmp = sandbox.join("tmp");
+    fs::create_dir_all(&tmp).expect("fixture temporary root");
+    command
+        .current_dir(sandbox)
+        .env("TMPDIR", &tmp)
+        .env("HODEI_UAT_ROOT", sandbox.join("target/uat"))
+        .env("HODEI_UAT_RUN_ID", "fixture-uat")
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env_remove("HODEI_LAB_RUN_ID")
+        .env_remove("HODEI_LAB_MANIFEST_DIR")
+        .env_remove("HODEI_LAB_MANIFEST_PATH")
+        .env("HODEI_PACKSLIP_TOOLCHAIN", sandbox.join("absent-toolchain"));
+}
+
+fn gate_in_fixture(script: &Path, sandbox: &Path) -> Command {
+    let mut command = Command::new("bash");
+    command.arg(script);
+    isolate_gate_fixture(&mut command, sandbox);
+    command
+}
+
 /// Runs the scanner on `files`; returns (exit code, stdout).
 fn scan(files: &[&Path]) -> (Option<i32>, String) {
     let output = Command::new("python3")
@@ -269,17 +318,26 @@ fn graph_lab_emits_lab_doctor_manifest_and_cleans_temp_manifest_on_drop() {
     let cid_zero = "000000000000000000000000000000000000000000000000000000000000a001";
     let cid_alpha = "000000000000000000000000000000000000000000000000000000000000a002";
 
+    let managed_run = generate_unique_run_id("hsp347-test");
+    let external_run = generate_unique_run_id("hsp347-ext");
     // Managed temporary manifest is written and removed on Drop.
     let managed_path = {
-        let mut lab = Lab::with_ownership("hsp347-test", "run-a".to_string(), None);
-        assert_eq!(lab.run_id_label_arg(), "hodei.run_id=run-a");
+        let mut lab = ManifestOnlyLab(Lab::with_ownership(
+            "hsp347-test",
+            managed_run.clone(),
+            None,
+        ));
+        assert_eq!(
+            lab.run_id_label_arg(),
+            format!("hodei.run_id={managed_run}")
+        );
         assert!(lab.parent_run_id.is_none());
         assert_eq!(lab.parent_run_id_label_arg(), None);
         lab.record_container_id(cid_zero.to_string());
         lab.record_container_id(cid_alpha.to_string());
         let manifest_text =
             fs::read_to_string(&lab.manifest_path).expect("managed manifest is readable");
-        assert!(manifest_text.contains("run_id=run-a\n"));
+        assert!(manifest_text.contains(&format!("run_id={managed_run}\n")));
         assert!(
             !manifest_text.contains("parent_run_id="),
             "a root lab must not declare a parent_run_id line:\n{manifest_text}"
@@ -304,15 +362,17 @@ fn graph_lab_emits_lab_doctor_manifest_and_cleans_temp_manifest_on_drop() {
     let external_dir = tempfile::tempdir().expect("temp dir");
     let external_base = external_dir.path().join("external-manifest.txt");
     let derived = {
-        let mut lab = Lab::with_ownership(
+        let mut lab = ManifestOnlyLab(Lab::with_ownership(
             "hsp347-ext",
-            "run-ab".to_string(),
+            external_run.clone(),
             Some(external_base.clone()),
-        );
+        ));
         lab.record_container_id(cid_zero.to_string());
         assert_eq!(
             lab.manifest_path,
-            external_dir.path().join("external-manifest.run-ab.txt"),
+            external_dir
+                .path()
+                .join(format!("external-manifest.{external_run}.txt")),
             "explicit manifest base must be derived per instance"
         );
         lab.manifest_path.clone()
@@ -323,7 +383,7 @@ fn graph_lab_emits_lab_doctor_manifest_and_cleans_temp_manifest_on_drop() {
     );
     let ext_text =
         fs::read_to_string(&derived).expect("derived external manifest remains after Drop");
-    assert!(ext_text.contains("run_id=run-ab\n"));
+    assert!(ext_text.contains(&format!("run_id={external_run}\n")));
     assert!(ext_text.contains(&format!("container_id={cid_zero}\n")));
 }
 
@@ -337,18 +397,20 @@ fn concurrent_labs_under_one_root_get_exclusive_manifests_and_parent_identity() 
     // paths MUST differ and each file must carry only its own ownership.
     let shared_dir = tempfile::tempdir().expect("temp dir");
     let shared_base = shared_dir.path().join("shared.manifest");
-    let mut lab_a = Lab::with_identity(
+    let run_a = generate_unique_run_id("hsp354-a");
+    let run_b = generate_unique_run_id("hsp354-b");
+    let mut lab_a = ManifestOnlyLab(Lab::with_identity(
         "hsp354-a",
-        "hodei-lab-a-1".to_string(),
+        run_a.clone(),
         Some(root.to_string()),
         Some(shared_base.clone()),
-    );
-    let mut lab_b = Lab::with_identity(
+    ));
+    let mut lab_b = ManifestOnlyLab(Lab::with_identity(
         "hsp354-b",
-        "hodei-lab-b-1".to_string(),
+        run_b.clone(),
         Some(root.to_string()),
         Some(shared_base.clone()),
-    );
+    ));
     assert_eq!(lab_a.parent_run_id.as_deref(), Some(root));
     assert_eq!(lab_b.parent_run_id.as_deref(), Some(root));
     assert_eq!(
@@ -360,26 +422,26 @@ fn concurrent_labs_under_one_root_get_exclusive_manifests_and_parent_identity() 
     assert_ne!(lab_b.manifest_path, shared_base);
     assert_eq!(
         lab_a.manifest_path,
-        shared_dir.path().join("shared.hodei-lab-a-1.manifest")
+        shared_dir.path().join(format!("shared.{run_a}.manifest"))
     );
     assert_eq!(
         lab_b.manifest_path,
-        shared_dir.path().join("shared.hodei-lab-b-1.manifest")
+        shared_dir.path().join(format!("shared.{run_b}.manifest"))
     );
 
     lab_a.record_container_id(cid_a.to_string());
     lab_b.record_container_id(cid_b.to_string());
     let text_a = fs::read_to_string(&lab_a.manifest_path).expect("manifest a readable");
     let text_b = fs::read_to_string(&lab_b.manifest_path).expect("manifest b readable");
-    assert!(text_a.contains("run_id=hodei-lab-a-1\n"));
+    assert!(text_a.contains(&format!("run_id={run_a}\n")));
     assert!(text_a.contains("parent_run_id=root-execution-1\n"));
     assert!(text_a.contains(&format!("container_id={cid_a}\n")));
     assert!(
-        !text_a.contains("hodei-lab-b-1"),
+        !text_a.contains(&run_b),
         "no cross-lab identity leak: {text_a}"
     );
     assert!(!text_a.contains(&format!("container_id={cid_b}\n")));
-    assert!(text_b.contains("run_id=hodei-lab-b-1\n"));
+    assert!(text_b.contains(&format!("run_id={run_b}\n")));
     assert!(text_b.contains("parent_run_id=root-execution-1\n"));
     assert!(text_b.contains(&format!("container_id={cid_b}\n")));
     assert!(!text_b.contains(&format!("container_id={cid_a}\n")));
@@ -467,17 +529,94 @@ fn a_lab_cannot_be_its_own_parent() {
 }
 
 #[test]
+fn dgraph_gate_fixture_isolates_inherited_roots_and_preserves_foreign_evidence() {
+    let script = root().join("scripts/dgraph-it-gate.sh");
+    for mode in ["absolute", "relative", "standalone"] {
+        let owner = tempfile::tempdir().expect("fixture owner");
+        let sandbox = owner.path().join("child");
+        fs::create_dir(&sandbox).unwrap();
+        let foreign = if mode == "relative" {
+            sandbox.join("parent-uat")
+        } else {
+            owner.path().join("parent-uat")
+        };
+        fs::create_dir_all(foreign.join("manifests")).unwrap();
+        let status_sentinel = foreign.join("dgraph-it-status.txt");
+        let manifest_sentinel = foreign.join("manifests/foreign.manifest");
+        fs::write(&status_sentinel, "foreign pipeline evidence").unwrap();
+        fs::write(&manifest_sentinel, "foreign ownership identity").unwrap();
+        let inherited_root = if mode == "relative" {
+            PathBuf::from("parent-uat")
+        } else {
+            foreign.clone()
+        };
+        let mut command = Command::new("bash");
+        command
+            .arg(&script)
+            .env("HODEI_UAT_ROOT", inherited_root)
+            .env("HODEI_UAT_RUN_ID", "parent-uat-run")
+            .env("HODEI_LAB_RUN_ID", "parent-lab-run")
+            .env("HODEI_LAB_MANIFEST_DIR", foreign.join("manifests"))
+            .env("HODEI_LAB_MANIFEST_PATH", &manifest_sentinel)
+            .env("HODEI_GRAPH_IT_ENDPOINT", "parent.invalid:9080")
+            .env("TMPDIR", &foreign);
+        isolate_gate_fixture(&mut command, &sandbox);
+        if mode == "standalone" {
+            // Exercise the historical fallback in this private child only;
+            // never change the pipeline process's exported environment.
+            command.env_remove("HODEI_UAT_ROOT");
+        }
+        let output = command.output().expect("fixture gate");
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = fs::read_to_string(sandbox.join("target/uat/dgraph-it-status.txt")).unwrap();
+        assert!(
+            status.starts_with("NOT_RUN:"),
+            "parent endpoint leaked: {status}"
+        );
+        assert!(status.contains("HODEI_UAT_RUN_ID=fixture-uat\n"));
+        assert!(!status.contains("parent-lab-run") && !status.contains("parent-uat-run"));
+        assert!(
+            !status.contains(&foreign.display().to_string()),
+            "parent ownership leaked: {status}"
+        );
+        assert!(
+            status.contains(
+                &sandbox
+                    .join("tmp/hodei-lab-manifests")
+                    .display()
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(&status_sentinel).unwrap(),
+            "foreign pipeline evidence"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_sentinel).unwrap(),
+            "foreign ownership identity"
+        );
+        assert_eq!(fs::read_dir(&foreign).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(foreign.join("manifests")).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract() {
     let script = root().join("scripts/dgraph-it-gate.sh");
 
     // NOT_RUN case: HODEI_GRAPH_IT_ENDPOINT unset
     let dir_not_run = tempfile::tempdir().expect("temp dir");
-    let out_not_run = Command::new("bash")
-        .arg(&script)
-        .current_dir(dir_not_run.path())
+    let out_not_run = gate_in_fixture(&script, dir_not_run.path())
         .env_remove("HODEI_GRAPH_IT_ENDPOINT")
         .env("HODEI_LAB_RUN_ID", "run-a")
-        .env("HODEI_LAB_MANIFEST_PATH", "/tmp/hodei-run-a.manifest")
+        .env(
+            "HODEI_LAB_MANIFEST_PATH",
+            dir_not_run.path().join("run-a.manifest"),
+        )
         .output()
         .expect("dgraph-it-gate runs");
     assert!(out_not_run.status.success());
@@ -486,16 +625,20 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
             .expect("status file written");
     assert!(status_not_run.starts_with("NOT_RUN: HODEI_GRAPH_IT_ENDPOINT is not set."));
     assert!(status_not_run.contains("HODEI_LAB_RUN_ID=run-a\n"));
-    assert!(status_not_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-a.manifest\n"));
+    assert!(status_not_run.contains(&format!(
+        "HODEI_LAB_MANIFEST_PATH={}\n",
+        dir_not_run.path().join("run-a.manifest").display()
+    )));
 
     // RUN case: HODEI_GRAPH_IT_ENDPOINT set
     let dir_run = tempfile::tempdir().expect("temp dir");
-    let out_run = Command::new("bash")
-        .arg(&script)
-        .current_dir(dir_run.path())
+    let out_run = gate_in_fixture(&script, dir_run.path())
         .env("HODEI_GRAPH_IT_ENDPOINT", "127.0.0.1:9080")
         .env("HODEI_LAB_RUN_ID", "run-ab")
-        .env("HODEI_LAB_MANIFEST_PATH", "/tmp/hodei-run-ab.manifest")
+        .env(
+            "HODEI_LAB_MANIFEST_PATH",
+            dir_run.path().join("run-ab.manifest"),
+        )
         .output()
         .expect("dgraph-it-gate runs");
     assert!(out_run.status.success());
@@ -504,14 +647,15 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
     assert!(status_run.starts_with("RUN: the *_it targets run against 127.0.0.1:9080"));
     assert!(!status_run.contains("NOT_RUN:"));
     assert!(status_run.contains("HODEI_LAB_RUN_ID=run-ab\n"));
-    assert!(status_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-ab.manifest\n"));
+    assert!(status_run.contains(&format!(
+        "HODEI_LAB_MANIFEST_PATH={}\n",
+        dir_run.path().join("run-ab.manifest").display()
+    )));
 
     // With a provided root identity but no manifest dir, the gate creates and
     // exports an exclusive per-root manifest directory outside target/uat.
     let dir_dir = tempfile::tempdir().expect("temp dir");
-    let out_dir = Command::new("bash")
-        .arg(&script)
-        .current_dir(dir_dir.path())
+    let out_dir = gate_in_fixture(&script, dir_dir.path())
         .env_remove("HODEI_GRAPH_IT_ENDPOINT")
         .env("HODEI_LAB_RUN_ID", "run-dir")
         .env_remove("HODEI_LAB_MANIFEST_DIR")
@@ -521,10 +665,8 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
     assert!(out_dir.status.success());
     let status_dir = fs::read_to_string(dir_dir.path().join("target/uat/dgraph-it-status.txt"))
         .expect("status file written");
-    let tmp_root = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
-    let expected_dir = Path::new(&tmp_root)
-        .join("hodei-lab-manifests")
-        .join("run-dir");
+    let tmp_root = dir_dir.path().join("tmp");
+    let expected_dir = tmp_root.join("hodei-lab-manifests").join("run-dir");
     assert!(
         status_dir.contains(&format!(
             "HODEI_LAB_MANIFEST_DIR={}",
@@ -542,9 +684,7 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
     let generated: Vec<String> = (0..2)
         .map(|_| {
             let dir_gen = tempfile::tempdir().expect("temp dir");
-            let out_gen = Command::new("bash")
-                .arg(&script)
-                .current_dir(dir_gen.path())
+            let out_gen = gate_in_fixture(&script, dir_gen.path())
                 .env_remove("HODEI_GRAPH_IT_ENDPOINT")
                 .env_remove("HODEI_LAB_RUN_ID")
                 .env_remove("HODEI_LAB_MANIFEST_DIR")
@@ -578,11 +718,7 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
             );
             assert_eq!(
                 manifest_dir.parent().map(Path::to_path_buf),
-                Some(
-                    Path::new(&tmp_root)
-                        .join("hodei-lab-manifests")
-                        .to_path_buf()
-                ),
+                Some(dir_gen.path().join("tmp").join("hodei-lab-manifests")),
                 "manifest dir must live under the ephemeral manifests root"
             );
             assert!(
@@ -598,7 +734,6 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
                     .exists(),
                 "manifests must never pollute target/uat"
             );
-            let _ = fs::remove_dir_all(&manifest_dir);
             format!("{run_line}\n{dir_line}")
         })
         .collect();
@@ -609,9 +744,7 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
 
     // Invalid HODEI_LAB_RUN_ID fails closed (exit 2)
     let dir_bad = tempfile::tempdir().expect("temp dir");
-    let out_bad = Command::new("bash")
-        .arg(&script)
-        .current_dir(dir_bad.path())
+    let out_bad = gate_in_fixture(&script, dir_bad.path())
         .env("HODEI_GRAPH_IT_ENDPOINT", "127.0.0.1:9080")
         .env("HODEI_LAB_RUN_ID", "bad run id")
         .output()

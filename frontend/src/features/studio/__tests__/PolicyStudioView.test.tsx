@@ -17,6 +17,15 @@ import { render } from '@/shared/test/test-utils';
 import { useAuthStore } from '@/shared/stores/auth.store';
 
 import { PolicyStudioView } from '../components/PolicyStudioView';
+import decisionSource from '../../../../../crates/hodei-trust-policy/src/decision.rs?raw';
+
+// Reuse the payload whose exact bytes the Rust serializer round-trip test checks.
+const approvalPayload = decisionSource.match(
+  /let payload = r#"(\{"outcome":"REQUIREAPPROVAL"[^\n]+)"#;/
+)?.[1];
+if (!approvalPayload)
+  throw new Error('The serialized approval golden is missing');
+const approvalDecision = JSON.parse(approvalPayload);
 
 const BASE = '/api/v1/policy-studio';
 
@@ -298,6 +307,72 @@ describe('PolicyStudioView', () => {
     // The body carries the draft and the snapshots, and nothing else.
     expect(Object.keys(sent).sort()).toEqual(['policy', 'subjects']);
   });
+
+  it.each(['REQUIREAPPROVAL', 'REQUIRE_APPROVAL'])(
+    'shows %s as approval required without activating anything',
+    async outcome => {
+      serveHead(1);
+      let activations = 0;
+      server.use(
+        http.post(`${BASE}/activate`, () => {
+          activations += 1;
+          return HttpResponse.json({ head: head(2), applied: true });
+        }),
+        http.post(`${BASE}/simulate`, () =>
+          HttpResponse.json({
+            candidate: { policy: policy(['COMPLETE']), revision: null },
+            active_version: '1',
+            applied: false,
+            effects: [
+              {
+                subject: 'approval',
+                kind: 'POLICY_DECISION',
+                decision: { ...approvalDecision, outcome },
+                gap: null,
+                error: null,
+              },
+            ],
+            changes: [
+              {
+                subject: 'approval',
+                before: 'ALLOW',
+                after: outcome,
+                loosens: false,
+              },
+              {
+                subject: 'previous',
+                before: outcome,
+                after: 'DENY',
+                loosens: false,
+              },
+            ],
+          })
+        )
+      );
+      render(<PolicyStudioView />);
+      await screen.findByTestId('studio-head');
+      await userEvent.click(screen.getByTestId('studio-simulate'));
+
+      expect(await screen.findByTestId('kind-approval')).toHaveTextContent(
+        'Policy decision · REQUIRE_APPROVAL'
+      );
+      expect(screen.getByTestId('change-approval')).toHaveTextContent(
+        'ALLOW → REQUIRE_APPROVAL'
+      );
+      expect(screen.getByTestId('change-previous')).toHaveTextContent(
+        'REQUIRE_APPROVAL → DENY'
+      );
+      expect(screen.getByTestId('studio-simulated')).toHaveTextContent(
+        'applied: no'
+      );
+      expect(screen.getByTestId('studio-head')).toHaveTextContent('Revision 1');
+      expect(
+        within(screen.getByTestId('studio-effects')).queryAllByRole('button')
+      ).toHaveLength(0);
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(activations).toBe(0);
+    }
+  );
 
   it('offers no field for a capability the backend does not have', async () => {
     serveHead(1);

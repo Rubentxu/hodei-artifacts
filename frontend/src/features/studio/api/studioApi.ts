@@ -20,12 +20,15 @@ import type {
   ActivationResponse,
   HeadResponse,
   HistoryResponse,
+  Outcome,
   RevisionResponse,
   SaveResponse,
   SimulatedSubject,
   SimulateResponse,
+  SimulateWireResponse,
   StudioPolicy,
   ValidateResponse,
+  WireOutcome,
 } from './studioTypes';
 
 const client: AxiosInstance = axios.create({
@@ -88,16 +91,38 @@ export const saveRevision = async (
   return data;
 };
 
-/** Measures a draft against evidence snapshots. It changes nothing. */
+const normalizeOutcome = (outcome: WireOutcome): Outcome =>
+  outcome === 'REQUIREAPPROVAL' ? 'REQUIRE_APPROVAL' : outcome;
+
+/**
+ * Measures a draft without effects and normalizes only the response's Outcome fields.
+ * HTTP errors propagate unchanged; policy text and evidence are never rewritten.
+ */
 export const simulateDraft = async (
   policy: StudioPolicy,
   subjects: SimulatedSubject[]
 ): Promise<SimulateResponse> => {
-  const { data } = await client.post<SimulateResponse>('/simulate', {
+  const { data } = await client.post<SimulateWireResponse>('/simulate', {
     policy,
     subjects,
   });
-  return data;
+  return {
+    ...data,
+    effects: data.effects.map(effect => ({
+      ...effect,
+      decision: effect.decision
+        ? {
+            ...effect.decision,
+            outcome: normalizeOutcome(effect.decision.outcome),
+          }
+        : null,
+    })),
+    changes: data.changes.map(change => ({
+      ...change,
+      before: normalizeOutcome(change.before),
+      after: normalizeOutcome(change.after),
+    })),
+  };
 };
 
 /**
