@@ -444,6 +444,27 @@ fn c5_the_contradicting_claims_stay_visible() {
         .dimension(&DimensionName::Integrity)
         .expect("the dimension is there");
     assert_eq!(dimension.state, DimensionState::Invalid);
+    let contradiction = capsule
+        .profile
+        .dimension(&DimensionName::ContentContradiction)
+        .unwrap();
+    assert_eq!(contradiction.state, DimensionState::Unknown);
+    assert_eq!(contradiction.evidence.len(), 2);
+    assert!(
+        contradiction
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("not been evaluated")
+    );
+    let encoded = serde_json::to_value(&capsule).unwrap();
+    assert!(
+        encoded["profile"]["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "content_contradiction" && d["state"] == "UNKNOWN")
+    );
     assert!(
         dimension
             .reason
@@ -552,6 +573,43 @@ fn legacy_evidence_json_keeps_unknown_coverage() {
     assert_eq!(restored, original);
     assert_eq!(restored.inventory_scope(), None);
     let capsule = assembler().assemble(&subject(), &[restored], moment(0));
+    assert_eq!(
+        capsule
+            .profile
+            .dimension(&DimensionName::InventoryCompleteness)
+            .unwrap()
+            .state,
+        DimensionState::Unknown
+    );
+}
+
+#[test]
+fn a_different_unscoped_inventory_is_not_reinterpreted_as_the_partial_reading() {
+    use hodei_evidence::domain::evidence::InventoryScope;
+    use hodei_evidence::domain::standards::sbom::InventoryComposition;
+    let scoped = EvidenceRecord::builder(EvidenceId::new("scoped"), subject())
+        .subjects(vec![subject()])
+        .evidence_type(EvidenceType::Sbom)
+        .content(ContentRef::by_digest(ContentDigest::of_bytes(b"first")))
+        .inventory_scope(InventoryScope {
+            subject_reference: "root".into(),
+            compositions: vec![InventoryComposition {
+                aggregate: "incomplete".into(),
+                assemblies: vec!["root".into()],
+                dependencies: vec![],
+            }],
+        })
+        .observed_at(moment(0))
+        .recorded_at(moment(0))
+        .build();
+    let unknown = EvidenceRecord::builder(EvidenceId::new("unrelated"), subject())
+        .subjects(vec![subject()])
+        .evidence_type(EvidenceType::Sbom)
+        .content(ContentRef::by_digest(ContentDigest::of_bytes(b"other")))
+        .observed_at(moment(0))
+        .recorded_at(moment(0))
+        .build();
+    let capsule = assembler().assemble(&subject(), &[scoped, unknown], moment(0));
     assert_eq!(
         capsule
             .profile

@@ -1035,9 +1035,6 @@ impl VulnerabilityReactor {
             Some(document) => {
                 let inventory = read_cyclonedx_17(document)
                     .map_err(|error| ReactorError::BadRequest(error.to_string()))?;
-                if let Some(writer) = &self.inventory_writer {
-                    writer.persist(&tenant, &subject, document, at).await?;
-                }
                 project(
                     &tenant,
                     &subject,
@@ -1075,6 +1072,12 @@ impl VulnerabilityReactor {
             .apply(changes.with_cause(event_id.clone()))
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+
+        // The metadata must not become visible if the graph write failed.
+        // A later evidence-store failure leaves a graph write to reconcile on retry.
+        if let (Some(writer), Some(document)) = (&self.inventory_writer, inventory_document) {
+            writer.persist(&tenant, &subject, document, at).await?;
+        }
 
         // The view is the authority of the reevaluation's context, and
         // the graph just said the relation that reaches the subject. A

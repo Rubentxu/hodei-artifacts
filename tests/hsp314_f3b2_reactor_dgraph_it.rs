@@ -694,8 +694,7 @@ async fn reactor_admission_preserves_inventory_and_scoped_coverage() {
         .find(|r| r.normalization().version == "2.0.0")
         .unwrap();
     assert_eq!(new.verification(), &EvidenceVerification::unverified());
-    let capsule =
-        CapsuleAssembler::new().assemble(&promoted.subject, std::slice::from_ref(new), Utc::now());
+    let capsule = CapsuleAssembler::new().assemble(&promoted.subject, &found, Utc::now());
     assert_eq!(
         capsule
             .profile
@@ -711,6 +710,51 @@ async fn reactor_admission_preserves_inventory_and_scoped_coverage() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graph_failure_does_not_publish_inventory_evidence() {
+    use hodei_evidence::ports::EvidenceStore;
+    use hodei_hub::BlobStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut relay = Relay::to(endpoint.clone()).await;
+    let mut stack = stack(connect_to(&relay.endpoint).await, "sbomfail").await;
+    let direct = connect_to(&endpoint).await;
+    let records = Arc::new(DgraphEvidenceStore::open(direct).await.unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    stack.reactor = stack
+        .reactor
+        .with_inventory_writer(records.clone(), blobs.clone());
+    let digest = ContentDigest::of_bytes(b"graph-failure-artifact");
+    let subject = artifact_hrn(REGION, &stack.account, "releases", &digest);
+    let inventory_digest = ContentDigest::of_bytes(INVENTORY.as_bytes());
+    relay.cut();
+    let failure = stack
+        .reactor
+        .admit_advisory(
+            &stack.account,
+            REGION,
+            "releases",
+            &digest,
+            &osv(&stack.advisory_id),
+            Some(INVENTORY),
+        )
+        .await;
+    assert!(matches!(failure, Err(ReactorError::Unavailable(_))));
+    assert!(
+        records
+            .evidence_of_subject(&stack.account, &subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        blobs.get(&inventory_digest).await,
+        Err(hodei_hub::blob::BlobError::NotFound)
+    ));
 }
 
 /// HSP-318 (M6-UAT-01): a new CVE does not rewrite the past. The prior ALLOW

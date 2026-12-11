@@ -100,7 +100,7 @@ impl CapsuleAssembler {
 
         let mut dimensions = Vec::with_capacity(by_dimension.len());
         for (name, links) in &by_dimension {
-            dimensions.push(self.dimension_of(name.clone(), links.clone(), now));
+            dimensions.push(self.dimension_of(name.clone(), links.clone(), evidence, now));
         }
 
         // The freshness of the evidence is its own dimension, and it says
@@ -133,6 +133,14 @@ impl CapsuleAssembler {
             ),
         };
         dimensions.push(freshness);
+        let mut contradiction_evidence: Vec<_> = evidence.iter().map(EvidenceLink::of).collect();
+        contradiction_evidence.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
+        dimensions.push(Dimension {
+            name: DimensionName::ContentContradiction,
+            state: DimensionState::Unknown,
+            evidence: contradiction_evidence,
+            reason: Some("content contradiction has not been evaluated".to_string()),
+        });
 
         let profile = TrustProfile {
             subject: subject.clone(),
@@ -160,6 +168,7 @@ impl CapsuleAssembler {
         &self,
         name: DimensionName,
         mut links: Vec<EvidenceLink>,
+        evidence: &[EvidenceRecord],
         now: DateTime<Utc>,
     ) -> Dimension {
         if links.is_empty() {
@@ -189,7 +198,7 @@ impl CapsuleAssembler {
         let old = age > self.freshness.maximum_age;
 
         let state = if name == DimensionName::InventoryCompleteness {
-            inventory_coverage(&links)
+            inventory_coverage(&links, evidence)
         } else if does_not_hold {
             DimensionState::Invalid
         } else if old {
@@ -233,10 +242,25 @@ impl CapsuleAssembler {
     }
 }
 
-fn inventory_coverage(links: &[EvidenceLink]) -> DimensionState {
+fn inventory_coverage(links: &[EvidenceLink], records: &[EvidenceRecord]) -> DimensionState {
     let mut result = None;
     for link in links {
         let Some(scope) = &link.inventory_scope else {
+            let legacy = records
+                .iter()
+                .find(|record| record.id() == &link.evidence_id);
+            let has_recovered_reading = legacy.is_some_and(|legacy| {
+                records.iter().any(|candidate| {
+                    candidate.evidence_type() == legacy.evidence_type()
+                        && candidate.tenant_hrn() == legacy.tenant_hrn()
+                        && candidate.subject_refs() == legacy.subject_refs()
+                        && candidate.content().digest == legacy.content().digest
+                        && candidate.inventory_scope().is_some()
+                })
+            });
+            if has_recovered_reading {
+                continue;
+            }
             return DimensionState::Unknown;
         };
         if scope.subject_reference.is_empty() {

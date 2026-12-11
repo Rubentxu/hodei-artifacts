@@ -62,6 +62,8 @@ pub enum DimensionName {
     BuilderTrust,
     /// How complete the inventory is.
     InventoryCompleteness,
+    /// Whether content claims have been checked for contradiction.
+    ContentContradiction,
     /// What is known about the signatures.
     SignatureState,
     /// How old the evidence is.
@@ -96,6 +98,7 @@ impl DimensionName {
             Self::BuildProvenance => "build_provenance",
             Self::BuilderTrust => "builder_trust",
             Self::InventoryCompleteness => "inventory_completeness",
+            Self::ContentContradiction => "content_contradiction",
             Self::SignatureState => "signature_state",
             Self::EvidenceFreshness => "evidence_freshness",
             Self::TestEvidence => "test_evidence",
