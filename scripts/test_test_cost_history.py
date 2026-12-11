@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -77,6 +78,8 @@ fi
             archive = out / 'hodei-artifacts-api-1.0.0-test-target.tar.gz'
             original = archive.read_bytes()
             self.assertTrue(original)
+            with tarfile.open(archive, 'r:gz') as packaged:
+                self.assertEqual(packaged.getmember('hodei-artifacts-api-1.0.0-test-target').mode, 0o755)
             rerun = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
             self.assertNotEqual(rerun.returncode, 0)
             self.assertIn('fresh output directory', rerun.stderr)

@@ -139,7 +139,7 @@ if [ -e "$ARCHIVE" ] || [ -L "$ARCHIVE" ] || [ -e "$ARCHIVE.sha256" ] || [ -L "$
   echo "error: archive already exists; choose a fresh output directory: $OUT_DIR" >&2
   exit 1
 fi
-if ! mkdir -m 700 "$STAGE"; then
+if ! mkdir -m 755 "$STAGE"; then
   echo "error: stage already exists or cannot be reserved; choose a fresh output directory: $STAGE" >&2
   exit 1
 fi
