@@ -271,8 +271,13 @@ export const downloadAsset = async (
   if (action.surface !== 'repository' && action.surface !== 'npm') {
     throw new Error('Unsupported content surface');
   }
+  const encodedPath = encodeAssetPath(action.path);
+  // The npm route parses the original URI and requires literal build-metadata
+  // separators. Other content surfaces still decode the usual escaped path.
+  const protocolPath =
+    action.surface === 'npm' ? encodedPath.replace(/%2B/g, '+') : encodedPath;
   const response = await content.get(
-    `/${action.surface}/${encodeURIComponent(action.repository)}/${encodeAssetPath(action.path)}`,
+    `/${action.surface}/${encodeURIComponent(action.repository)}/${protocolPath}`,
     { responseType: 'blob', signal }
   );
   return response.data as Blob;

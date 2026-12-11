@@ -19,6 +19,7 @@ import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 
+import { downloadAsset } from '../../api/consoleApi';
 import { PackageDetailView } from '../../components/PackageDetailView';
 
 /** The digest of the asset. */
@@ -133,6 +134,51 @@ describe('PackageDetailView', () => {
     expect(authorization).toBe('Bearer npm-token');
     vi.unstubAllGlobals();
   });
+
+  it.each([
+    {
+      surface: 'npm' as const,
+      repository: 'apps',
+      path: 'widget/-/widget-1.0.0+build.tgz',
+      expected: '/npm/apps/widget/-/widget-1.0.0+build.tgz',
+    },
+    {
+      surface: 'npm' as const,
+      repository: 'apps',
+      path: '@acme/widget/-/widget-1.0.0+build.tgz',
+      expected: '/npm/apps/%40acme/widget/-/widget-1.0.0+build.tgz',
+    },
+    {
+      surface: 'repository' as const,
+      repository: 'libs',
+      path: 'raw/file+name.bin',
+      expected: '/repository/libs/raw/file%2Bname.bin',
+    },
+    {
+      surface: 'repository' as const,
+      repository: 'libs',
+      path: 'com/acme/widget/1.0.0+build/widget-1.0.0+build.jar',
+      expected:
+        '/repository/libs/com/acme/widget/1.0.0%2Bbuild/widget-1.0.0%2Bbuild.jar',
+    },
+  ])(
+    'preserves protocol-specific download encoding for $path',
+    async ({ surface, repository, path, expected }) => {
+      let requestedPath = '';
+      let authorization: string | null = null;
+      useAuthStore.getState().setToken('encoding-token');
+      server.use(
+        http.get('*', ({ request }) => {
+          requestedPath = new URL(request.url).pathname;
+          authorization = request.headers.get('authorization');
+          return new HttpResponse('bytes');
+        })
+      );
+      await downloadAsset({ kind: 'direct', surface, repository, path });
+      expect(requestedPath).toBe(expected);
+      expect(authorization).toBe('Bearer encoding-token');
+    }
+  );
 
   it('does not offer a download when the service reports it unavailable', async () => {
     server.use(

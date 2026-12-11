@@ -697,6 +697,62 @@ async fn detail_reports_format_specific_download_operations() {
 }
 
 #[tokio::test]
+async fn npm_build_metadata_downloads_keep_literal_plus() {
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+    let (app, store, _trust, tmp) = app().await;
+    store
+        .create_repository(ACCOUNT, descriptor(ACCOUNT, "apps", RepositoryFormat::Npm))
+        .await
+        .unwrap();
+    let content = FileBlobStore::new(tmp.path().join("cas")).unwrap();
+    for (name, path) in [
+        ("widget", "widget/-/widget-1.0.0+build.tgz"),
+        ("@acme/widget", "@acme/widget/-/widget-1.0.0+build.tgz"),
+    ] {
+        publish(&store, ACCOUNT, "apps", name, "1.0.0+build", path, None).await;
+        content.put(path.as_bytes()).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", "apps", path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(
+            body["download"],
+            json!({
+                "kind": "direct", "surface": "npm", "repository": "apps", "path": path,
+            })
+        );
+        // This is the protocol URI expected independently by the consumer's URL test.
+        let uri = format!("/npm/apps/{}", path.replace('@', "%40"));
+        let request = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("authorization", "Bearer alice")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], path.as_bytes());
+        let encoded_plus = uri.replace('+', "%2B");
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&encoded_plus))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "the npm grammar does not decode an escaped plus"
+        );
+    }
+}
+
+#[tokio::test]
 async fn npm_destination_enforces_authorization_trust_and_format() {
     use hodei_hub::blob::{BlobStore, FileBlobStore};
     let (app, store, trust, tmp) = app().await;
