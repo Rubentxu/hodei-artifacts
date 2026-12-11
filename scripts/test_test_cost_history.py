@@ -28,6 +28,76 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_console_cleanup_uses_owned_immutable_ids_with_a_simulated_runner(self):
+        smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
+        helpers = smoke[smoke.index('console_cleanup() {'):smoke.index('# --- 1. The render')]
+        start = smoke[smoke.index('  run_token="$(od'):smoke.index('  healthy=0')]
+        runner = '''#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+p = Path(os.environ['FAKE_STATE'])
+s = json.loads(p.read_text())
+a = sys.argv[1:]
+def save(): p.write_text(json.dumps(s))
+def identity(name): return hashlib.sha256(name.encode()).hexdigest()
+if a[:2] == ['network', 'create']:
+    name = a[-1]; token = next(x.split('=', 1)[1] for x in a if x.startswith('io.hodei.console.run='))
+    i = identity(name); s['networks'][i] = {'name': name, 'token': token}; save(); print(name)
+elif a[:2] == ['network', 'inspect']:
+    key = a[-1]; found = next(((i, x) for i, x in s['networks'].items() if key in (i, x['name'])), None)
+    if not found: sys.exit(1)
+    i, x = found; print(i, x['token'])
+elif a[:2] == ['network', 'rm']:
+    s['removed'].append(a[-1]); s['networks'].pop(a[-1]); save()
+elif a[0] == 'run':
+    name = a[a.index('--name') + 1]; token = a[a.index('--label') + 1].split('=', 1)[1]
+    if os.environ.get('FAKE_FAIL_ALPHA') == '1' and '-alpha-' in name: sys.exit(1)
+    i = identity(name); s['containers'][i] = {'name': name, 'token': token}; save(); print(i)
+elif a[:2] == ['container', 'inspect']:
+    i = a[-1]; x = s['containers'].get(i)
+    if not x: sys.exit(1)
+    token = 'foreign' if os.environ.get('FAKE_TAMPER') == '1' and '-alpha-' in x['name'] else x['token']
+    print(i, token)
+elif a[0] == 'rm':
+    s['removed'].append(a[-1]); s['containers'].pop(a[-1]); save()
+else: sys.exit('unexpected podman command: ' + repr(a))
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            podman = fake_bin / 'podman'
+            podman.write_text(runner, encoding='utf-8')
+            podman.chmod(0o755)
+            state = root / 'state.json'
+            foreign_id = 'f' * 64
+            state.write_text(json.dumps({'containers': {foreign_id: {'name': 'hodei-console-zero', 'token': 'foreign'}}, 'networks': {}, 'removed': []}), encoding='utf-8')
+            script = ("set -euo pipefail\n" + helpers +
+                      '\nlab="$PWD/lab"; mkdir -p "$lab"; DGRAPH_IMAGE=fake; alpha_port=1; grpc_port=2\n' +
+                      start + '\n')
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FAKE_STATE=str(state))
+            subprocess.run(['bash', '-c', script], cwd=root, env=env, check=True, capture_output=True, text=True)
+            first = json.loads(state.read_text())
+            self.assertEqual(list(first['containers']), [foreign_id])
+            self.assertEqual(len(first['removed']), 3)
+            self.assertNotIn(foreign_id, first['removed'])
+            env['FAKE_FAIL_ALPHA'] = '1'
+            failed = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            after_failure = json.loads(state.read_text())
+            self.assertEqual(list(after_failure['containers']), [foreign_id])
+            self.assertEqual(len(after_failure['removed']), 5)
+            del env['FAKE_FAIL_ALPHA']
+            env['FAKE_TAMPER'] = '1'
+            result = subprocess.run(['bash', '-c', script], cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            second = json.loads(state.read_text())
+            self.assertIn('cleanup refused', result.stderr)
+            self.assertIn(foreign_id, second['containers'])
+            self.assertEqual(len(second['containers']), 2)
+            self.assertNotIn(foreign_id, second['removed'])
+            self.assertEqual(len(set(second['removed'])), len(second['removed']))
+
     def test_pipeline_archives_published_raw_report_without_losing_failed_copies(self):
         pipeline = (SCRIPT_PATH.parent.parent / "pipeline.kts").read_text(encoding="utf-8")
         commands = []

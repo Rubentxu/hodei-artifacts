@@ -48,6 +48,38 @@ CREDS=(
 
 mkdir -p "$WORK"
 
+# A successful create returns the immutable container ID. A name is never
+# enough to authorize removal: another run may have acquired it since then.
+console_cleanup() {
+  local id observed expected result=0
+  for id in "${alpha_id:-}" "${zero_id:-}"; do
+    [ -n "$id" ] || continue
+    expected="$id $run_token"
+    observed="$(podman container inspect --format '{{.Id}} {{index .Config.Labels "io.hodei.console.run"}}' "$id" 2>/dev/null)" || { printf 'cannot verify container %s\n' "$id" >&2; result=1; continue; }
+    if [ "$observed" = "$expected" ]; then
+      podman rm -f "$id" >/dev/null || { printf 'cleanup failed for container %s\n' "$id" >&2; result=1; }
+    else
+      printf 'cleanup refused for container %s: identity or ownership changed\n' "$id" >&2
+      result=1
+    fi
+  done
+  if [ -n "${network_id:-}" ]; then
+    expected="$network_id $run_token"
+    observed="$(podman network inspect --format '{{.ID}} {{index .Labels "io.hodei.console.run"}}' "$network_id" 2>/dev/null)" || { printf 'cannot verify network %s\n' "$network_id" >&2; return 1; }
+    if [ "$observed" = "$expected" ]; then
+      podman network rm "$network_id" >/dev/null || { printf 'cleanup failed for network %s\n' "$network_id" >&2; result=1; }
+    else
+      printf 'cleanup refused for network %s: identity or ownership changed\n' "$network_id" >&2
+      result=1
+    fi
+  fi
+  return "$result"
+}
+
+console_identity_valid() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
 # --- 1. The render of the chart ---------------------------------------------
 
 echo "==> the render of the chart"
@@ -140,45 +172,48 @@ else
   api_port="$(free_port)"
   lab="$WORK/lab"
   mkdir -p "$lab/zero-data" "$lab/alpha-data"
-  # The names of the containers and of the network cannot carry the path
-  # of the laboratory: podman admits letters, digits and a few marks, and
-  # the path of a temporary directory carries separators.
-  zero_name="hodei-console-zero"
-  alpha_name="hodei-console-alpha"
-  network_name="hodei-console-network"
+  # The nonce identifies this invocation, even when WORK is reused. No
+  # pre-existing resource is removed to make room for a new run.
+  run_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$run_token" =~ ^[0-9a-f]{32}$ ]] || { printf 'cannot create run identity\n' >&2; exit 1; }
+  zero_name="hodei-console-zero-$run_token"
+  alpha_name="hodei-console-alpha-$run_token"
+  network_name="hodei-console-network-$run_token"
+  zero_id=""
+  alpha_id=""
+  network_id=""
+  trap 'rc=$?; console_cleanup || rc=1; exit "$rc"' EXIT
 
   echo "==> starting the Dgraph of the smoke"
-  # The data of the alpha lives in named volumes: the container writes as
-  # its own user, and a directory of the host carries the ownership of the
-  # one that made it, so the write is refused.
-  zero_volume="hodei-console-zero-data"
-  alpha_volume="hodei-console-alpha-data"
-  # A run that was interrupted leaves its containers and its volumes
-  # behind, and the run that follows cannot use the names they hold. The
-  # leftovers of this laboratory are removed first: they carry the name of
-  # the laboratory, and nothing else is touched.
-  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
-  podman volume rm -f "$zero_volume" "$alpha_volume" >/dev/null 2>&1 || true
-  podman network rm "$network_name" >/dev/null 2>&1 || true
-  podman network create --internal "$network_name" >/dev/null 2>&1 || true
-  podman volume create "$zero_volume" >/dev/null
-  podman volume create "$alpha_volume" >/dev/null
+  podman network create --internal --label "io.hodei.console.run=$run_token" "$network_name" >/dev/null
+  network_identity="$(podman network inspect --format '{{.ID}} {{index .Labels "io.hodei.console.run"}}' "$network_name")"
+  read -r candidate_network_id candidate_network_owner <<<"$network_identity"
+  if ! console_identity_valid "$candidate_network_id" || [ "$candidate_network_owner" != "$run_token" ]; then
+    printf 'network identity or ownership could not be established\n' >&2
+    exit 1
+  fi
+  network_id="$candidate_network_id"
   # The key of the ACL has to carry 256 bits for HS256: a shorter one is
   # refused by the alpha before it answers anything. This key belongs to
   # the laboratory and to nothing else.
   printf '%s' "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
     >"$lab/hmac-secret"
-  podman run -d --name "$zero_name" --hostname dgraph-zero --network "$network_name" \
-    -v "$zero_volume:/dgraph-data" \
+  # The data is private to each container and disappears with that exact
+  # container; named volumes have no immutable identity for safe cleanup.
+  zero_id="$(podman run -d --name "$zero_name" --label "io.hodei.console.run=$run_token" \
+    --hostname dgraph-zero --network "$network_id" --tmpfs /dgraph-data:rw,mode=1777 \
     "$DGRAPH_IMAGE" dgraph zero --my=dgraph-zero:5080 --wal=/dgraph-data/zero \
-    --telemetry reports=false >/dev/null
-  podman run -d --name "$alpha_name" --hostname dgraph-alpha --network "$network_name" \
+    --telemetry reports=false)"
+  console_identity_valid "$zero_id" || { printf 'invalid zero container identity\n' >&2; zero_id=""; exit 1; }
+  alpha_id="$(podman run -d --name "$alpha_name" --label "io.hodei.console.run=$run_token" \
+    --hostname dgraph-alpha --network "$network_id" \
     -p "127.0.0.1:${alpha_port}:8080" -p "127.0.0.1:${grpc_port}:9080" \
-    -v "$alpha_volume:/dgraph-data" -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
+    --tmpfs /dgraph-data:rw,mode=1777 -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
     "$DGRAPH_IMAGE" dgraph alpha --my=dgraph-alpha:7080 --zero=dgraph-zero:5080 \
     --postings=/dgraph-data/p --wal=/dgraph-data/w \
     --acl "secret-file=/dgraph/secrets/hmac-secret; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256" \
-    --security "whitelist=0.0.0.0/0" --telemetry reports=false >/dev/null
+    --security "whitelist=0.0.0.0/0" --telemetry reports=false)"
+  console_identity_valid "$alpha_id" || { printf 'invalid alpha container identity\n' >&2; alpha_id=""; exit 1; }
 
   healthy=0
   for _ in $(seq 1 60); do
@@ -212,14 +247,14 @@ else
     curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
       -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
     echo "-- the log of the alpha:"
-    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    podman logs "$alpha_id" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
     not_run "the HTTP smoke: the Dgraph of the smoke did not become healthy"
   elif [ "$logged" != 1 ]; then
     echo "-- the login the alpha answers:"
     curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
       -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
     echo "-- the log of the alpha:"
-    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    podman logs "$alpha_id" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
     not_run "the HTTP smoke: the Dgraph of the smoke did not admit the login"
   else
     mkdir -p "$WORK/cas" "$WORK/spool"
@@ -303,8 +338,8 @@ else
     wait "$service_pid" 2>/dev/null || true
   fi
 
-  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
-  podman network rm "$network_name" >/dev/null 2>&1 || true
+  trap - EXIT
+  console_cleanup
 fi
 
 echo
