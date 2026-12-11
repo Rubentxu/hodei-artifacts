@@ -31,6 +31,54 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_openapi_concurrent_invocations_preserve_own_results(self):
+        script = SCRIPT_PATH.parent / 'check-openapi.sh'
+        for fault, expected in [('warning', 1), ('drift', 3)]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'docs/openapi').mkdir(parents=True)
+                (root / 'docs/openapi/openapi.yaml').write_text('input')
+                (root / 'docs/openapi/bundled.yaml').write_text('expected')
+                (root / 'target/openapi').mkdir(parents=True)
+                sentinel = root / 'target/openapi/lint.log'
+                sentinel.write_text('foreign evidence')
+                bindir = root / 'bin'
+                bindir.mkdir()
+                git = bindir / 'git'
+                git.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_ROOT"\n')
+                git.chmod(0o755)
+                npx = bindir / 'npx'
+                npx.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path(os.environ['FIXTURE_ROOT'])
+who = os.environ['FIXTURE_WHO']
+phase = sys.argv[3]
+(root / (who + '-' + phase)).touch()
+# Both invocations enter lint before either can finish; bundle is synchronized
+# only for drift because a warning intentionally stops before that phase.
+if phase == 'lint' or os.environ['FIXTURE_FAULT'] == 'drift':
+    other = 'bad' if who == 'good' else 'good'
+    until = time.monotonic() + 10
+    while not (root / (other + '-' + phase)).exists():
+        if time.monotonic() > until: sys.exit(99)
+        time.sleep(0.01)
+if phase == 'lint':
+    print('1 warning' if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'warning' else '0 errors and 0 warnings')
+else:
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('wrong' if who == 'bad' else 'expected')
+''')
+                npx.chmod(0o755)
+                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], FIXTURE_ROOT=str(root), FIXTURE_FAULT=fault)
+                jobs = [subprocess.Popen(['bash', str(script)], cwd=root, env=dict(env, FIXTURE_WHO=who), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('good', 'bad')]
+                outputs = [job.communicate(timeout=30) for job in jobs]
+                self.assertEqual([job.returncode for job in jobs], [0, expected], str(outputs))
+                self.assertEqual(sentinel.read_text(), 'foreign evidence')
+                runs = list((root / 'target/openapi').glob('run.*'))
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(sum('1 warning' in (run / 'lint.log').read_text() for run in runs), int(fault == 'warning'))
+                if fault == 'drift':
+                    self.assertEqual(sorted((run / 'bundled.generated.yaml').read_text() for run in runs), ['expected', 'wrong'])
+
     def test_helm_diagnostics_are_isolated_and_wrong_errors_cannot_pass(self):
         source = (SCRIPT_PATH.parent / 'test-helm-chart.sh').read_text()
         whitelist = source.split('# Capture each render', 1)[1].split('\n\ncheck "removed profile', 1)[0]
