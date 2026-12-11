@@ -31,6 +31,10 @@ pub enum Outcome {
     /// warned and advanced anyway says so in its trace.
     Warn,
     /// The promotion needs somebody's approval.
+    ///
+    /// Accept the separated input spelling without changing the existing
+    /// `REQUIREAPPROVAL` serialization of decisions and stored payloads.
+    #[serde(alias = "REQUIRE_APPROVAL")]
     RequireApproval,
     /// The promotion could not be decided.
     ///
@@ -318,6 +322,65 @@ fn state_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_alias_parses_without_changing_canonical_outcome() {
+        for spelling in ["REQUIREAPPROVAL", "REQUIRE_APPROVAL"] {
+            let outcome: Outcome = serde_json::from_value(serde_json::json!(spelling)).unwrap();
+            assert_eq!(outcome, Outcome::RequireApproval);
+            assert!(!outcome.advances());
+            assert_eq!(outcome.as_str(), "REQUIRE_APPROVAL");
+            assert_eq!(
+                serde_json::to_string(&outcome).unwrap(),
+                "\"REQUIREAPPROVAL\""
+            );
+        }
+    }
+
+    #[test]
+    fn approval_payload_roundtrips_with_unchanged_wire_bytes() {
+        let payload = r#"{"outcome":"REQUIREAPPROVAL","reasons":[],"requirements":[],"context_version":"v1","policy_id":"approval","policy_version":"1","schema_version":"1","capsule_hash":null,"evidence_ids":[],"risk_version":7,"decided_at":"2026-12-11T00:00:00Z"}"#;
+        let original: TrustDecision = serde_json::from_str(payload).unwrap();
+        assert_eq!(serde_json::to_string(&original).unwrap(), payload);
+        assert!(!original.advances());
+        let alternative = payload.replace("\"REQUIREAPPROVAL\"", "\"REQUIRE_APPROVAL\"");
+        let from_alias: TrustDecision = serde_json::from_str(&alternative).unwrap();
+        assert_eq!(from_alias, original);
+        assert_eq!(serde_json::to_string(&from_alias).unwrap(), payload);
+        assert_eq!(from_alias.outcome.as_str(), "REQUIRE_APPROVAL");
+    }
+
+    #[test]
+    fn approval_alias_keeps_other_outcomes_and_invalid_values_distinct() {
+        for (spelling, expected) in [
+            ("ALLOW", Outcome::Allow),
+            ("DENY", Outcome::Deny),
+            ("WARN", Outcome::Warn),
+            ("INDETERMINATE", Outcome::Indeterminate),
+        ] {
+            let outcome: Outcome = serde_json::from_value(serde_json::json!(spelling)).unwrap();
+            assert_eq!(outcome, expected);
+            assert_ne!(outcome, Outcome::RequireApproval);
+            assert_eq!(outcome.advances(), outcome == Outcome::Allow);
+            assert_eq!(serde_json::to_value(outcome).unwrap(), spelling);
+        }
+        for spelling in [
+            "APPROVED",
+            "APPROVAL",
+            "require_approval",
+            "RequireApproval",
+            "REQUIRE__APPROVAL",
+            "REQUIRE-APPROVAL",
+            "REQUIRE APPROVAL",
+            "REQUIRE_APPROVAL ",
+            "",
+        ] {
+            assert!(
+                serde_json::from_value::<Outcome>(serde_json::json!(spelling)).is_err(),
+                "{spelling}"
+            );
+        }
+    }
 
     #[test]
     fn a_warning_is_not_an_allow() {
