@@ -428,8 +428,8 @@ pipeline {
                         )
                     }
                     branch("contract (openapi)") {
-                        // Isolated API contract check (redocly lint + bundle sync).
-                        sh(measureCmd("contract (openapi)", "setup", "bash scripts/check-openapi.sh"))
+                        // Pinned local lint, legacy bundle sync, and exact served-byte contract.
+                        sh(measureCmd("contract (openapi)", "execution", "bash scripts/check-openapi.sh"))
                     }
                     branch("contract (helm chart)") {
                         // The chart contract runs in the lane of the repo,
