@@ -253,6 +253,22 @@ impl ReactiveRuntime {
         &self.store
     }
 
+    /// Reads one intent already named by an execution trace, without draining
+    /// or planning anything. Missing outboxes and storage failures are errors.
+    pub async fn intent_status(
+        &self,
+        identity: &str,
+    ) -> Result<Option<crate::intent::IntentStatus>, RuntimeError> {
+        let outbox = self
+            .outbox
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Unavailable("the runtime has no intent outbox".into()))?;
+        outbox
+            .status(identity)
+            .await
+            .map_err(RuntimeError::Unavailable)
+    }
+
     /// Delivers an event and runs what reacts to it.
     ///
     /// The chain is walked in breadth, with the budget counting, and every

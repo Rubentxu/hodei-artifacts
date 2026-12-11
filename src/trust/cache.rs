@@ -963,6 +963,27 @@ impl TrustLedger for CachedTrustLedger {
         result
     }
 
+    async fn publish_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .inner
+            .publish_snapshot(account, repository, digest, cause, at)
+            .await;
+        let mut store = self.write_store();
+        store.remove_by_ref(account, repository, digest);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(store);
+        self.forget_signal();
+        result
+    }
+
     async fn grant_fenced(
         &self,
         grants: &[TrustGrant],

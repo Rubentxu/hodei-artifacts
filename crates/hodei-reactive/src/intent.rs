@@ -240,7 +240,10 @@ pub trait IntentOutbox: Send + Sync {
 
     /// Reads one previously planned intent and its durable receipt.
     /// A missing row is not a completed effect; storage failures remain errors.
-    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String>;
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
+        let _ = identity;
+        Err("this outbox does not expose durable intent status".into())
+    }
 
     /// Tries to take an intent from `pending` (or from an expired lease)
     /// to `claimed`. One worker wins, and the loser knows it lost.

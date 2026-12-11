@@ -432,6 +432,9 @@ impl PlanningBehavior for PlannedGrantExpiryReaction {
                     "subject": subject,
                     "reason": ReasonCode::ExceptionExpired,
                     "at": scope.at.to_rfc3339(),
+                    // Versioned optional metadata; older intents still execute,
+                    // but cannot renew a grant without their original snapshot.
+                    "grant_fence": { "version": 1, "snapshot": event.payload.get("renewal_fences").and_then(|fences| fences.get(subject)).cloned() },
                 }),
             )],
             events: Vec::new(),
@@ -519,6 +522,9 @@ impl PlanningBehavior for PlannedPolicyDriftReaction {
                     // says exactly that.
                     "reason": ReasonCode::ExceptionExpired,
                     "at": scope.at.to_rfc3339(),
+                    // Versioned optional metadata; older intents still execute,
+                    // but cannot renew a grant without their original snapshot.
+                    "grant_fence": { "version": 1, "snapshot": event.payload.get("renewal_fences").and_then(|fences| fences.get(subject)).cloned() },
                 }),
             ));
         }
@@ -1068,16 +1074,22 @@ impl VulnerabilityReactor {
                     ))
             }
         };
-        if inventory_document.is_some() {
-            // Invalidate the same aggregate whose revision promotions captured.
-            // A missing grant is not a missing fence: an older snapshot may still
-            // be in flight, and must lose its eventual grant CAS.
-            let cause = format!(
+        if inventory_document.is_some() && self.inventory_writer.is_none() {
+            return Err(ReactorError::Unavailable(
+                "inventory evidence persistence is not wired".into(),
+            ));
+        }
+        let publication_cause = inventory_document.map(|document| {
+            format!(
                 "{event_id}:{}",
-                ContentDigest::of_bytes(inventory_document.unwrap_or_default().as_bytes()).value
-            );
+                ContentDigest::of_bytes(document.as_bytes()).value
+            )
+        });
+        if let Some(cause) = publication_cause.as_deref() {
+            // A durable pending publication blocks new snapshots and advances
+            // the same guard that rejects snapshots already in flight.
             self.ledger
-                .invalidate_snapshot(account, repository, digest, &cause, at)
+                .invalidate_snapshot(account, repository, digest, cause, at)
                 .await
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
         }
@@ -1150,6 +1162,12 @@ impl VulnerabilityReactor {
                 })?;
         }
         inventory_result?;
+        if let Some(cause) = publication_cause.as_deref() {
+            self.ledger
+                .publish_snapshot(account, repository, digest, cause, at)
+                .await
+                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        }
 
         Ok(AdvisoryAdmission {
             advisory: advisory_hrn.to_string(),
@@ -1246,7 +1264,7 @@ impl VulnerabilityReactor {
             let event = Event::new(
                 format!("evt-expiry-{}-{pass}", sanitize(&subject)),
                 EventKind::ExceptionExpired,
-                serde_json::json!({ "subject": subject, "pass": pass }),
+                serde_json::json!({ "subject": subject, "pass": pass, "renewal_fences": fences }),
                 now,
             );
             let report = self
@@ -1264,15 +1282,8 @@ impl VulnerabilityReactor {
             } else {
                 counters.already_said += 1;
             }
-            if !report.is_complete() {
-                return Err(ReactorError::Unavailable(
-                    "the renewal reaction is incomplete".into(),
-                ));
-            }
-            if report.duplicates.is_empty() {
-                self.renew_concessions(&rows, &fences, now, &mut counters)
-                    .await?;
-            }
+            self.renew_concessions(&rows, &report, now, &mut counters)
+                .await?;
         }
 
         {
@@ -1307,6 +1318,7 @@ impl VulnerabilityReactor {
                         "policy_version": version,
                         "account": account,
                         "subjects": Vec::from_iter(subjects),
+                        "renewal_fences": fences,
                     }),
                     now,
                 );
@@ -1325,15 +1337,8 @@ impl VulnerabilityReactor {
                 } else {
                     counters.already_said += 1;
                 }
-                if !report.is_complete() {
-                    return Err(ReactorError::Unavailable(
-                        "the renewal reaction is incomplete".into(),
-                    ));
-                }
-                if report.duplicates.is_empty() {
-                    self.renew_concessions(&rows, &fences, now, &mut counters)
-                        .await?;
-                }
+                self.renew_concessions(&rows, &report, now, &mut counters)
+                    .await?;
             }
         }
 
@@ -1392,10 +1397,81 @@ impl VulnerabilityReactor {
     async fn renew_concessions(
         &self,
         rows: &[&GrantSweepRow],
-        fences: &BTreeMap<String, hodei_catalog::trust::GrantFence>,
+        report: &DispatchReport,
         now: DateTime<Utc>,
         counters: &mut SweepCounters,
     ) -> Result<(), ReactorError> {
+        let mut fences = BTreeMap::new();
+        let mut observed_at = BTreeMap::new();
+        for execution in &report.executions {
+            for entry in &execution.trace {
+                let Some(identity) = entry.what.strip_prefix("intent:") else {
+                    continue;
+                };
+                let Some(status) = self
+                    .runtime
+                    .intent_status(identity)
+                    .await
+                    .map_err(|error| ReactorError::Unavailable(error.to_string()))?
+                else {
+                    return Err(ReactorError::Unavailable(
+                        "the renewal intent is missing".into(),
+                    ));
+                };
+                if status.intent.kind != "decision_reevaluation" {
+                    continue;
+                }
+                if status.state != "applied"
+                    || status.receipt != Some(hodei_reactive::intent::Receipt::Applied)
+                {
+                    return Err(ReactorError::Unavailable(
+                        "the renewal intent has no terminal receipt".into(),
+                    ));
+                }
+                let subject = status
+                    .intent
+                    .payload
+                    .get("subject")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        ReactorError::Unavailable("the renewal intent has no subject".into())
+                    })?;
+                let token = status.intent.payload.get("grant_fence").ok_or_else(|| {
+                    ReactorError::Unavailable(
+                        "the historical renewal intent has no snapshot fence".into(),
+                    )
+                })?;
+                if token.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+                    return Err(ReactorError::Unavailable(
+                        "the renewal fence version is unsupported".into(),
+                    ));
+                }
+                let fence: hodei_catalog::trust::GrantFence = serde_json::from_value(
+                    token
+                        .get("snapshot")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+                .map_err(|_| {
+                    ReactorError::Unavailable(
+                        "the historical renewal intent has no snapshot fence".into(),
+                    )
+                })?;
+                let at: DateTime<Utc> = serde_json::from_value(
+                    status
+                        .intent
+                        .payload
+                        .get("at")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+                .map_err(|_| {
+                    ReactorError::Unavailable("the renewal intent has no observation time".into())
+                })?;
+                fences.insert(subject.to_string(), fence);
+                observed_at.insert(subject.to_string(), at);
+            }
+        }
         let mut newest: BTreeMap<String, hodei_trust_policy::promotion::PromotionDecision> =
             BTreeMap::new();
         for row in rows {
@@ -1410,9 +1486,22 @@ impl VulnerabilityReactor {
                 .list_for_subject(&row.account, subject)
                 .await
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-            if let Some(decision) = decisions.into_iter().next() {
-                newest.insert(subject.to_string(), decision);
-            }
+            let at = observed_at.get(subject).ok_or_else(|| {
+                ReactorError::Unavailable(
+                    "the renewal snapshot is not in the original intent".into(),
+                )
+            })?;
+            let decision = decisions
+                .into_iter()
+                .find(|decision| {
+                    decision.request.requested_at == *at && decision.request.subject == subject
+                })
+                .ok_or_else(|| {
+                    ReactorError::Unavailable(
+                        "the original renewal decision cannot be identified".into(),
+                    )
+                })?;
+            newest.insert(subject.to_string(), decision);
         }
         let mut grants_by_subject: BTreeMap<String, Vec<hodei_catalog::TrustGrant>> =
             BTreeMap::new();

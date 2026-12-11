@@ -1056,6 +1056,12 @@ impl ImpactMaterializer for FailedRebuild {
 struct FailedOutbox(Arc<AtomicUsize>);
 #[async_trait]
 impl hodei_reactive::intent::IntentOutbox for FailedOutbox {
+    async fn status(
+        &self,
+        _: &str,
+    ) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+        Err("injected outbox failure".into())
+    }
     async fn put_pending(&self, _: &hodei_reactive::intent::Intent) -> Result<(), String> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Err("injected outbox failure".into())

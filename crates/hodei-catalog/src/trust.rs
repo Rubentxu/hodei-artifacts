@@ -156,7 +156,7 @@ impl TrustGrant {
 /// A snapshot's admission fence, read before evidence and risk are observed.
 ///
 /// This is the existing digest aggregate's revision, not a second ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantFence {
     /// The account of the evaluated subject.
     pub account: String,
@@ -202,6 +202,22 @@ pub trait TrustLedger: Send + Sync {
         let _ = (account, repository, digest, cause, at);
         Err(CatalogError::unavailable(
             "the ledger does not support snapshot invalidation",
+        ))
+    }
+
+    /// Marks an admitted snapshot publication terminal after its effects and bytes
+    /// have been durably confirmed. It closes the exact cause, never another update.
+    async fn publish_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let _ = (account, repository, digest, cause, at);
+        Err(CatalogError::unavailable(
+            "the ledger does not support snapshot publication",
         ))
     }
 
