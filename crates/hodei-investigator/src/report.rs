@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::{AIClaim, ClaimKind};
 use crate::read_set::{ReadKind, ReadSet};
-use crate::scope::Coverage;
+use crate::scope::{Coverage, RetrievalScope};
 use kernel::Hrn;
 
 /// The version of the report contract.
@@ -126,6 +126,8 @@ pub fn verify_statement(
 /// stamps. Closed predicates use `predicate|from` and must be established by
 /// the caller for the authorized scope; complete retrieval alone is not proof.
 /// Neither list may contain evidence outside the authorized retrieval scope.
+/// Without a retrieval scope, negative evidence and closed predicates cannot
+/// establish a contradiction. Use [`verify_statement_in_scope`] for that.
 pub fn verify_statement_with_coverage(
     statement: &str,
     citations: &[String],
@@ -133,6 +135,50 @@ pub fn verify_statement_with_coverage(
     coverage: Coverage,
     negative_relations: &[String],
     closed_predicates: &[String],
+) -> VerificationStatus {
+    verify_scoped(
+        statement,
+        citations,
+        read_set,
+        coverage,
+        negative_relations,
+        closed_predicates,
+        None,
+    )
+}
+
+/// Verifies a canonical assertion within the authorized retrieval scope.
+/// Closed predicates apply only to outgoing relations of the scoped subject;
+/// both endpoints must belong to its account and fit in its depth. The caller
+/// must establish the provenance of negative evidence and closure proofs.
+pub fn verify_statement_in_scope(
+    statement: &str,
+    citations: &[String],
+    read_set: &ReadSet,
+    coverage: Coverage,
+    negative_relations: &[String],
+    closed_predicates: &[String],
+    scope: &RetrievalScope,
+) -> VerificationStatus {
+    verify_scoped(
+        statement,
+        citations,
+        read_set,
+        coverage,
+        negative_relations,
+        closed_predicates,
+        Some(scope),
+    )
+}
+
+fn verify_scoped(
+    statement: &str,
+    citations: &[String],
+    read_set: &ReadSet,
+    coverage: Coverage,
+    negative_relations: &[String],
+    closed_predicates: &[String],
+    scope: Option<&RetrievalScope>,
 ) -> VerificationStatus {
     // The citations have to be evidence from the manifest: a citation that
     // is not in the read-set cannot be checked.
@@ -154,15 +200,39 @@ pub fn verify_statement_with_coverage(
         return VerificationStatus::Unverified;
     }
 
+    if !are_canonical_positives(statement, &asserted) {
+        return VerificationStatus::Unverifiable;
+    }
+
     let mut statuses = Vec::new();
     for (relation, from, to) in asserted {
+        let within_scope = scope.is_some_and(|scope| {
+            let Ok(from) = Hrn::from_string(&from) else {
+                return false;
+            };
+            let Ok(to) = Hrn::from_string(&to) else {
+                return false;
+            };
+            !scope.crosses_accounts()
+                && scope.max_depth > 0
+                && scope.max_nodes > 0
+                && scope.budget.max_relations > 0
+                && from.account_id() == scope.the_account()
+                && to.account_id() == scope.the_account()
+                && (from == scope.subject || to == scope.subject)
+        });
+        if scope.is_some() && !within_scope {
+            return VerificationStatus::Unverifiable;
+        }
         let identity = format!("{relation}|{from}|{to}");
         let known = read_set
             .stamps
             .iter()
             .any(|stamp| stamp.kind == ReadKind::Relation && stamp.resource == identity);
-        let negative = negative_relations.contains(&identity);
-        let closed = coverage == Coverage::Complete
+        let negative = within_scope && negative_relations.contains(&identity);
+        let closed = within_scope
+            && scope.is_some_and(|scope| from == scope.subject.to_string())
+            && coverage == Coverage::Complete
             && closed_predicates.contains(&format!("{relation}|{from}"));
         if negative || (!known && closed) {
             statuses.push(VerificationStatus::Contradicted);
@@ -179,6 +249,40 @@ pub fn verify_statement_with_coverage(
     } else {
         VerificationStatus::Verified
     }
+}
+
+// Only an entire, affirmative relation can be verified; qualifiers and
+// natural-language negation cannot be interpreted safely by token matching.
+fn are_canonical_positives(statement: &str, assertions: &[(String, String, String)]) -> bool {
+    let normalized = statement
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let body = normalized
+        .strip_prefix("¿está ")
+        .and_then(|text| text.strip_suffix('?'))
+        .unwrap_or(&normalized);
+    let clauses: Vec<_> = body.split(" and ").collect();
+    let matches = |clause: &str, (relation, from, to): &(String, String, String)| {
+        let phrases: &[&str] = match relation.as_str() {
+            "depends_on" => &["depends on", "depends", "depends_on"],
+            "contains" => &["contains"],
+            "affected_by" => &["affected by", "affected_by"],
+            "deployed_as" => &["deployed as", "deployed_as"],
+            _ => return false,
+        };
+        phrases.iter().any(|phrase| {
+            clause == format!("{} {phrase} {}", from.to_lowercase(), to.to_lowercase())
+        })
+    };
+    clauses.iter().all(|clause| {
+        assertions
+            .iter()
+            .any(|assertion| matches(clause, assertion))
+    }) && assertions
+        .iter()
+        .all(|assertion| clauses.iter().any(|clause| matches(clause, assertion)))
 }
 
 /// The canonical relations a statement asserts: two HRNs and a
@@ -335,16 +439,37 @@ pub fn build_report(
     read_set: &ReadSet,
     coverage: Coverage,
 ) -> InvestigationReport {
+    build_report_with_scope(subject, claims, read_set, coverage, None)
+}
+
+/// Builds a report using the original authorized scope for verification.
+pub fn build_scoped_report(
+    scope: &RetrievalScope,
+    claims: &[AIClaim],
+    read_set: &ReadSet,
+    coverage: Coverage,
+) -> InvestigationReport {
+    build_report_with_scope(&scope.subject, claims, read_set, coverage, Some(scope))
+}
+
+fn build_report_with_scope(
+    subject: &Hrn,
+    claims: &[AIClaim],
+    read_set: &ReadSet,
+    coverage: Coverage,
+    scope: Option<&RetrievalScope>,
+) -> InvestigationReport {
     let findings = claims
         .iter()
         .map(|claim| {
-            let status = verify_statement_with_coverage(
+            let status = verify_scoped(
                 &claim.statement,
                 &claim.citations,
                 read_set,
                 coverage,
                 &[],
                 &[],
+                scope,
             );
             Finding {
                 kind: the_finding_kind(claim.kind, status),
@@ -515,9 +640,10 @@ mod tests {
         let citations = vec!["evd-1".to_string()];
         let closed = vec![format!("depends_on|{from}")];
         let negative = vec![format!("depends_on|{from}|{to}")];
+        let scope = RetrievalScope::new(subject(), subject());
         let check = |coverage, negatives: &[String], predicates: &[String]| {
-            verify_statement_with_coverage(
-                &statement, &citations, &world, coverage, negatives, predicates,
+            verify_statement_in_scope(
+                &statement, &citations, &world, coverage, negatives, predicates, &scope,
             )
         };
         assert_eq!(
@@ -566,6 +692,98 @@ mod tests {
         assert_eq!(
             verify_statement(&format!("{to} contains {from}"), &["evd-1".into()], &world),
             VerificationStatus::Unverifiable
+        );
+    }
+
+    #[test]
+    fn closure_and_negative_evidence_do_not_escape_scope() {
+        let world = the_world();
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/app";
+        let to = "hrn:hodei:artifacts:eu-west-1:acme:Component/lib-v2";
+        let foreign = "hrn:hodei:artifacts:eu-west-1:other:Component/secret";
+        let other = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/other";
+        let cites = vec!["evd-1".into()];
+        let scope = RetrievalScope::new(subject(), subject());
+        let evaluate = |scope: &RetrievalScope, from: &str, to: &str| {
+            verify_statement_in_scope(
+                &format!("{from} depends on {to}"),
+                &cites,
+                &world,
+                Coverage::Complete,
+                &[format!("depends_on|{from}|{to}")],
+                &[format!("depends_on|{from}")],
+                scope,
+            )
+        };
+        assert_eq!(evaluate(&scope, from, to), VerificationStatus::Contradicted);
+        assert_eq!(
+            evaluate(&scope, from, foreign),
+            VerificationStatus::Unverifiable
+        );
+        assert_eq!(
+            evaluate(&scope, other, to),
+            VerificationStatus::Unverifiable
+        );
+        let mut shallow = scope.clone();
+        shallow.max_depth = 0;
+        assert_eq!(
+            evaluate(&shallow, from, to),
+            VerificationStatus::Unverifiable
+        );
+        assert_eq!(
+            verify_statement_with_coverage(
+                &format!("{from} depends on {to}"),
+                &cites,
+                &world,
+                Coverage::Complete,
+                &[format!("depends_on|{from}|{to}")],
+                &[format!("depends_on|{from}")]
+            ),
+            VerificationStatus::Unverifiable
+        );
+    }
+
+    #[test]
+    fn negative_or_qualified_text_never_becomes_a_verified_positive() {
+        let world = the_world();
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/app";
+        let to = "hrn:hodei:artifacts:eu-west-1:acme:Component/lib-v1";
+        let scope = RetrievalScope::new(subject(), subject());
+        for statement in [
+            format!("{from} no depends on {to}"),
+            format!("{from} does not depend on {to}"),
+            format!("not {from} depends on {to}"),
+            format!("{from} depends on {to} is false"),
+        ] {
+            let report = build_scoped_report(
+                &scope,
+                &[claim(&statement, ClaimKind::Fact, &["evd-1"])],
+                &world,
+                Coverage::Complete,
+            );
+            assert_ne!(
+                report.findings[0].kind,
+                FindingKind::VerifiedFact,
+                "{statement}"
+            );
+            assert_ne!(
+                report.findings[0].status,
+                VerificationStatus::Verified,
+                "{statement}"
+            );
+        }
+        assert_eq!(
+            verify_statement(
+                &format!("{from} depends on {to}"),
+                &["evd-1".into()],
+                &world
+            ),
+            VerificationStatus::Verified
+        );
+        let twice = format!("{from} depends on {to} and {from} depends on {to}");
+        assert_eq!(
+            verify_statement(&twice, &["evd-1".into()], &world),
+            VerificationStatus::Verified
         );
     }
 
