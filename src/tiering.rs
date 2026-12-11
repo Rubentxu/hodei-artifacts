@@ -15,8 +15,13 @@
 //! | `references` (roots of the repository naming the digest) | catalog ledger | used |
 //! | tier costs | deployment configuration | used |
 //! | read-route counters (`gets`, `heads`, `range_gets`, `bytes_served`) | the backend's own counters (HSP-415, `hodei-hub-s3::ReadRouteCounters`) | cited WHEN the backend keeps them, at STORE level |
-//! | access frequency, per digest | none: the counters are store-wide | **missing** |
-//! | last access, per digest | none: no per-digest read trace | **missing** |
+//! | access frequency, per digest across the deployment | process-local observations cover only one route | **globally missing** |
+//! | last access, per digest across the deployment | process-local observations cover only one route | **globally missing** |
+//!
+//! The advisor cites retained process-local observations separately. An explicit
+//! optional usage guard may defer advice from positive activity or return unknown
+//! when partial history cannot establish low usage. The base eligibility remains
+//! unchanged and never implies coverage of other routes or replicas.
 //!
 //! A missing fact is never invented or defaulted: it is listed in
 //! `missing_facts`, and recency means "since last written", never "since last
@@ -60,10 +65,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::recovery::{Migrator, RelocateOperation, Relocator};
 
-/// The facts that no part of the platform records per digest today: the
-/// read-route counters (HSP-415) are cumulative for a WHOLE store, so a
-/// digest's access frequency and last access remain unknown wherever they
-/// come from.
+/// Facts unavailable across the deployment. Process-local measurements are
+/// cited separately and do not imply complete per-digest coverage.
 pub const MISSING_FACTS: [&str; 2] = ["access_frequency", "last_access"];
 
 /// The read-route facts a backend MEASURED about its own reads (HSP-418).
@@ -88,6 +91,176 @@ pub struct MeasuredReads {
     pub source: String,
 }
 
+pub(crate) const USAGE_WINDOW_SECS: u64 = 3600;
+pub(crate) const USAGE_RETENTION_SECS: u64 = 24 * USAGE_WINDOW_SECS;
+pub(crate) const USAGE_MAX_WINDOWS: usize = 10_000;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct UsageWindow {
+    pub window_start: u64,
+    pub authorized: u64,
+    pub heads: u64,
+    pub started: u64,
+    pub ranges: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_mixed: u64,
+    pub cache_unknown: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub bytes_emitted: u64,
+    // A successful HEAD or the first server-side body poll, never completion.
+    pub last_access: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct UsageState {
+    windows: std::collections::BTreeMap<(String, String, String, u64), UsageWindow>,
+    pruned_window: Option<u64>,
+}
+
+/// Bounded, volatile observations for this server process only.
+#[derive(Debug, Default)]
+pub struct UsageObservations {
+    state: std::sync::Mutex<UsageState>,
+}
+
+impl UsageObservations {
+    pub(crate) fn update(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &str,
+        update: impl FnOnce(&mut UsageWindow),
+    ) {
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let now = elapsed.as_secs();
+        self.update_at(now, account, repository, digest, update);
+    }
+
+    fn update_at(
+        &self,
+        now: u64,
+        account: &str,
+        repository: &str,
+        digest: &str,
+        update: impl FnOnce(&mut UsageWindow),
+    ) {
+        let window = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.pruned_window != Some(window) {
+            state
+                .windows
+                .retain(|(_, _, _, start), _| start.saturating_add(USAGE_RETENTION_SECS) > now);
+            state.pruned_window = Some(window);
+        }
+        let windows = &mut state.windows;
+        let key = (
+            account.to_owned(),
+            repository.to_owned(),
+            digest.to_owned(),
+            window,
+        );
+        if !windows.contains_key(&key) && windows.len() >= USAGE_MAX_WINDOWS {
+            return;
+        }
+        let entry = windows.entry(key).or_insert_with(|| UsageWindow {
+            window_start: window,
+            ..UsageWindow::default()
+        });
+        update(entry);
+    }
+
+    pub(crate) fn mark_access(&self, account: &str, repository: &str, digest: &str) {
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let at = elapsed.as_secs();
+        self.update_at(at, account, repository, digest, |entry| {
+            entry.last_access = Some(entry.last_access.map_or(at, |last| last.max(at)));
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_windows(&self, account: &str, repository: &str, digest: &str, count: u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let current = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        let mut state = self.state.lock().unwrap();
+        for offset in 0..count {
+            let start = current.saturating_sub(offset * USAGE_WINDOW_SECS);
+            state.windows.insert(
+                (account.into(), repository.into(), digest.into(), start),
+                UsageWindow {
+                    window_start: start,
+                    authorized: 2,
+                    heads: 3,
+                    ranges: 4,
+                    started: 1,
+                    completed: 5,
+                    failed: 6,
+                    cancelled: 7,
+                    bytes_emitted: 8,
+                    cache_hits: 9,
+                    cache_misses: 10,
+                    cache_mixed: 11,
+                    cache_unknown: 12,
+                    last_access: Some(start),
+                    ..UsageWindow::default()
+                },
+            );
+        }
+        state.pruned_window = None;
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &str,
+    ) -> Vec<UsageWindow> {
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return Vec::new();
+        };
+        let now = elapsed.as_secs();
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let window = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        if state.pruned_window != Some(window) {
+            state
+                .windows
+                .retain(|(_, _, _, start), _| start.saturating_add(USAGE_RETENTION_SECS) > now);
+            state.pruned_window = Some(window);
+        }
+        let from = (
+            account.to_owned(),
+            repository.to_owned(),
+            digest.to_owned(),
+            0,
+        );
+        let through = (
+            account.to_owned(),
+            repository.to_owned(),
+            digest.to_owned(),
+            u64::MAX,
+        );
+        state
+            .windows
+            .range(from..=through)
+            .filter(|((_, _, _, start), _)| start.saturating_add(USAGE_RETENTION_SECS) > now)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
 const BYTES_PER_GIB: u128 = 1 << 30;
 
 /// One tier of the configured ladder.
@@ -108,6 +281,19 @@ pub struct TierConfig {
     /// repository: a widely shared blob stays hot.
     #[serde(default)]
     pub max_references: Option<u32>,
+}
+
+/// An explicit, read-only guard against recommending cold tiers from incomplete use data.
+/// No field has a default: enabling the guard requires all thresholds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageGuard {
+    /// A HEAD or stream start within this many seconds delays a cold recommendation.
+    pub recent_access_secs: u64,
+    /// Count observed stream starts in hourly windows wholly inside this lookback.
+    pub frequency_window_secs: u64,
+    /// At least this many starts delays a cold recommendation; incomplete streams count.
+    pub min_observed_starts: u64,
 }
 
 /// The `[tiering]` section: tiers, thresholds and the cost bounds of the endpoint.
@@ -143,6 +329,10 @@ pub struct TieringConfig {
     /// that could issue one.
     #[serde(default)]
     pub placement_enabled: bool,
+    /// Optional use-based deferral of advice. Absent preserves the legacy policy.
+    /// This guard never authorizes or executes placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_guard: Option<UsageGuard>,
 }
 
 fn default_cost_unit() -> String {
@@ -198,6 +388,30 @@ impl TieringConfig {
                 return Err(bad(format_args!(
                     "{name} must be between {low} and {high}, and {value} was given"
                 )));
+            }
+        }
+        if let Some(guard) = &self.usage_guard {
+            let minimum = usage_guard_min_response_bytes();
+            if self.max_response_bytes < minimum {
+                return Err(bad(format!(
+                    "usage_guard requires max_response_bytes >= {minimum}; configured {}",
+                    self.max_response_bytes
+                )));
+            }
+            if !(1..=USAGE_RETENTION_SECS).contains(&guard.recent_access_secs) {
+                return Err(bad(
+                    "usage_guard.recent_access_secs must fit retained history",
+                ));
+            }
+            if !(USAGE_WINDOW_SECS..=USAGE_RETENTION_SECS).contains(&guard.frequency_window_secs)
+                || guard.frequency_window_secs % USAGE_WINDOW_SECS != 0
+            {
+                return Err(bad(
+                    "usage_guard.frequency_window_secs must be whole retained hours",
+                ));
+            }
+            if guard.min_observed_starts == 0 {
+                return Err(bad("usage_guard.min_observed_starts must be positive"));
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -369,6 +583,294 @@ pub fn advise(tiers: &[TierConfig], facts: Facts) -> Option<Advice> {
     let mut advice = advise_measured(tiers, facts, None)?;
     advice.read_facts.clear();
     Some(advice)
+}
+
+pub(crate) fn advise_observed(
+    tiers: &[TierConfig],
+    facts: Facts,
+    windows: &[UsageWindow],
+) -> Option<Advice> {
+    let mut advice = advise(tiers, facts)?;
+    if !windows.is_empty() {
+        let starts = windows
+            .iter()
+            .fold(0u64, |sum, window| sum.saturating_add(window.started));
+        let last = windows.iter().filter_map(|window| window.last_access).max();
+        advice.read_facts.push(Citation {
+            fact: "observed_stream_starts",
+            value: Some(starts),
+            rule: "partial; local process and authorized repository".to_owned(),
+        });
+        advice.read_facts.push(Citation {
+            fact: "observed_last_access_unix_secs",
+            value: last,
+            rule: "HEAD or server stream start; not client receipt".to_owned(),
+        });
+    }
+    Some(advice)
+}
+
+/// Evaluates the explicitly configured guard using positive process-local facts.
+/// Missing or partial history cannot establish low usage, so it remains unknown.
+pub(crate) fn guarded_advice(
+    config: &TieringConfig,
+    facts: Facts,
+    windows: &[UsageWindow],
+    now: Option<u64>,
+) -> Option<serde_json::Value> {
+    let base = advise_observed(&config.tiers, facts, windows)?;
+    let mut entry = serde_json::to_value(&base).ok()?;
+    let Some(guard) = config.usage_guard.as_ref() else {
+        return Some(entry);
+    };
+    let hottest = config.tiers.first()?;
+    // A wall-clock rollback can leave future accesses inside the current hour.
+    // Reject the whole contaminated window for both signals, not just recency.
+    let timely_windows = windows.iter().filter(|window| {
+        now.is_some_and(|at| {
+            window.window_start <= at && window.last_access.is_some_and(|last| last <= at)
+        })
+    });
+    let last = timely_windows
+        .clone()
+        .filter_map(|window| window.last_access)
+        .max();
+    let cutoff = now.map(|at| at.saturating_sub(guard.frequency_window_secs));
+    let starts = cutoff.map(|cutoff| {
+        timely_windows
+            .filter(|window| window.window_start >= cutoff)
+            .fold(0u64, |sum, window| sum.saturating_add(window.started))
+    });
+    let signal = if let (Some(at), Some(last)) = (now, last)
+        && at
+            .checked_sub(last)
+            .is_some_and(|age| age <= guard.recent_access_secs)
+    {
+        Some(Citation {
+            fact: "observed_last_access_unix_secs",
+            value: Some(last),
+            rule: format!(
+                "within configured recent_access_secs {}",
+                guard.recent_access_secs
+            ),
+        })
+    } else if let Some(starts) = starts
+        && starts >= guard.min_observed_starts
+    {
+        Some(Citation {
+            fact: "observed_stream_starts",
+            value: Some(starts),
+            rule: format!(
+                ">= configured min_observed_starts {} in {} seconds; aligned hourly lower bound",
+                guard.min_observed_starts, guard.frequency_window_secs
+            ),
+        })
+    } else {
+        None
+    };
+    entry["base_recommended_tier"] = serde_json::json!(base.recommended_tier);
+    entry["base_monthly_cost_micro"] = serde_json::json!(base.monthly_cost_micro);
+    match signal {
+        Some(reason) => {
+            // Recompute citations and estimated cost for the effective hot tier.
+            let effective = advise(&config.tiers[..1], facts)?;
+            entry["recommended_tier"] = serde_json::json!(hottest.name);
+            entry["monthly_cost_micro"] = serde_json::json!(effective.monthly_cost_micro);
+            entry["reasons"] = serde_json::json!(effective.reasons);
+            entry["colder_tier_blocked_by"] = if base.recommended_tier != hottest.name {
+                serde_json::json!(reason)
+            } else {
+                serde_json::Value::Null
+            };
+            entry["usage_guard"] = serde_json::json!({"state": "deferred", "reason": reason,
+                "coverage": "partial; this process and authorized repository only"});
+        }
+        None => {
+            entry["recommended_tier"] = serde_json::Value::Null;
+            entry["monthly_cost_micro"] = serde_json::Value::Null;
+            entry["reasons"] = serde_json::json!([]);
+            entry["colder_tier_blocked_by"] = serde_json::Value::Null;
+            entry["usage_guard"] = serde_json::json!({"state": "unknown",
+                "reason": "partial history or invalid time; no effective recommendation"});
+        }
+    }
+    Some(entry)
+}
+
+fn summarize_usage(windows: &[crate::tiering::UsageWindow]) -> serde_json::Value {
+    if windows.is_empty() {
+        return serde_json::json!({"window_count": 0, "coverage": "partial; no observations"});
+    }
+    let mut total = crate::tiering::UsageWindow::default();
+    for w in windows {
+        total.authorized = total.authorized.saturating_add(w.authorized);
+        total.heads = total.heads.saturating_add(w.heads);
+        total.started = total.started.saturating_add(w.started);
+        total.ranges = total.ranges.saturating_add(w.ranges);
+        total.cache_hits = total.cache_hits.saturating_add(w.cache_hits);
+        total.cache_misses = total.cache_misses.saturating_add(w.cache_misses);
+        total.cache_mixed = total.cache_mixed.saturating_add(w.cache_mixed);
+        total.cache_unknown = total.cache_unknown.saturating_add(w.cache_unknown);
+        total.completed = total.completed.saturating_add(w.completed);
+        total.failed = total.failed.saturating_add(w.failed);
+        total.cancelled = total.cancelled.saturating_add(w.cancelled);
+        total.bytes_emitted = total.bytes_emitted.saturating_add(w.bytes_emitted);
+        total.last_access = total.last_access.max(w.last_access);
+    }
+    total.window_start = windows.first().map_or(0, |w| w.window_start);
+    serde_json::json!({
+        "window_count": windows.len(),
+        "window_seconds": crate::tiering::USAGE_WINDOW_SECS,
+        "retention_seconds": crate::tiering::USAGE_RETENTION_SECS,
+        "first_window": windows.first().map(|w| w.window_start),
+        "last_window": windows.last().map(|w| w.window_start),
+        "totals": total,
+        "coverage": "partial; one process/repository asset route; loss or restart possible",
+        "completion": "server body only",
+    })
+}
+
+pub(crate) fn advice_entry(
+    config: &TieringConfig,
+    facts: Facts,
+    windows: &[UsageWindow],
+    now: Option<u64>,
+    digest: &str,
+) -> Option<serde_json::Value> {
+    let mut entry = guarded_advice(config, facts, windows, now)?;
+    entry["observed_usage"] = summarize_usage(windows);
+    entry["cost_provenance"] = serde_json::json!("estimate; not measured or billed");
+    entry["digest"] = serde_json::json!(digest);
+    entry["status"] = serde_json::json!("advised");
+    Some(entry)
+}
+
+pub(crate) fn advice_envelope(
+    repository: &str,
+    config: &TieringConfig,
+    entries: Vec<serde_json::Value>,
+    rows: usize,
+    next_after: Option<&str>,
+    cut_by: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "repository": repository, "read_only": true, "cost_unit": config.cost_unit,
+        "tiers": config.tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        "entries": entries, "truncated": cut_by.is_some(), "truncated_by": cut_by,
+        "next_after": next_after, "rows_read": rows, "missing_facts": MISSING_FACTS,
+    })
+}
+
+/// The minimum reserves one full guarded entry using the production builders.
+/// Bounds: eight validated 32-byte tier names, 128 ASCII repository bytes
+/// (the repository creation contract), a SHA-512 digest/cursor, all numeric
+/// fields widened to u64::MAX and costs to 39 digits. Imported malformed names
+/// or digests remain subject to the endpoint's dynamic 413, not this floor.
+pub(crate) fn usage_guard_min_response_bytes() -> usize {
+    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let config = TieringConfig {
+            cost_unit: "U".repeat(8),
+            tiers: (0..8)
+                .map(|i| TierConfig {
+                    name: format!("{}{}", "t".repeat(31), i),
+                    monthly_cost_micro_per_gib: 1_000_000_000_000,
+                    min_age_secs: 0,
+                    min_size_bytes: 0,
+                    max_references: None,
+                })
+                .collect(),
+            max_digests: 1000,
+            max_rows: 100_000,
+            max_response_bytes: 4 * 1024 * 1024,
+            timeout_secs: 120,
+            max_concurrent: 32,
+            placement_enabled: false,
+            usage_guard: Some(UsageGuard {
+                recent_access_secs: 86400,
+                frequency_window_secs: 86400,
+                min_observed_starts: u64::MAX,
+            }),
+        };
+        let now = 1_000_000;
+        let mut window = UsageWindow {
+            window_start: now,
+            last_access: Some(1),
+            ..Default::default()
+        };
+        window.authorized = u64::MAX;
+        window.heads = u64::MAX;
+        window.started = u64::MAX;
+        window.ranges = u64::MAX;
+        window.cache_hits = u64::MAX;
+        window.cache_misses = u64::MAX;
+        window.cache_mixed = u64::MAX;
+        window.cache_unknown = u64::MAX;
+        window.completed = u64::MAX;
+        window.failed = u64::MAX;
+        window.cancelled = u64::MAX;
+        window.bytes_emitted = u64::MAX;
+        let windows = vec![window; 24];
+        let mut recent_windows = windows.clone();
+        for window in &mut recent_windows {
+            window.last_access = Some(now);
+        }
+        let facts = Facts {
+            size_bytes: 1 << 30,
+            age_secs: Some(u64::MAX),
+            references: u32::MAX,
+        };
+        let digest = format!("sha512:{}", "f".repeat(128));
+        let mut max_bytes = 0;
+        for (history, clock) in [
+            (&windows[..], Some(now)),
+            (&recent_windows[..], Some(now)),
+            (&windows[..], Some(now + 172800)),
+            (&[][..], None),
+        ] {
+            let Some(entry) = advice_entry(&config, facts, history, clock, &digest) else {
+                return usize::MAX;
+            };
+            let mut response = advice_envelope(
+                &"r".repeat(128),
+                &config,
+                vec![entry],
+                usize::MAX,
+                Some(&digest),
+                Some("digests"),
+            );
+            widen_budget_numbers(&mut response);
+            // `false` is one byte longer than `true`; reserve it with a cursor.
+            response["truncated"] = serde_json::json!(false);
+            let Some(entry) = response["entries"][0].as_object_mut() else {
+                return usize::MAX;
+            };
+            for field in [
+                "monthly_cost_micro",
+                "hottest_monthly_cost_micro",
+                "base_monthly_cost_micro",
+            ] {
+                // Quoting a 39-digit u128 is a conservative two-byte surplus.
+                if entry.get(field).is_some_and(|v| !v.is_null()) {
+                    entry.insert(field.into(), serde_json::json!("9".repeat(39)));
+                }
+            }
+            let Ok(bytes) = serde_json::to_vec(&response) else {
+                return usize::MAX;
+            };
+            max_bytes = max_bytes.max(bytes.len());
+        }
+        max_bytes
+    })
+}
+
+fn widen_budget_numbers(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(_) => *value = serde_json::json!(u64::MAX),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(widen_budget_numbers),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(widen_budget_numbers),
+        _ => {}
+    }
 }
 
 /// The same decision, with what the backend MEASURED about reads (HSP-418):
@@ -728,6 +1230,431 @@ mod tests {
 
     const DAY: u64 = 86_400;
 
+    fn guarded_config() -> TieringConfig {
+        let mut config = config(ladder());
+        config.usage_guard = Some(UsageGuard {
+            recent_access_secs: 60,
+            frequency_window_secs: 3600,
+            min_observed_starts: 3,
+        });
+        config
+    }
+
+    #[test]
+    fn usage_guard_absent_preserves_the_full_legacy_answer() {
+        let config = config(ladder());
+        let facts = facts(1 << 30, Some(200 * DAY), 1);
+        let answer = guarded_advice(&config, facts, &[], None).unwrap();
+        assert_eq!(
+            answer,
+            serde_json::to_value(advise(&config.tiers, facts).unwrap()).unwrap()
+        );
+        assert!(answer.get("usage_guard").is_none());
+    }
+
+    #[test]
+    fn usage_guard_recent_access_changes_cold_advice_and_estimated_cost() {
+        let config = guarded_config();
+        let now = 7200;
+        let windows = [UsageWindow {
+            window_start: now,
+            last_access: Some(now - 30),
+            ..Default::default()
+        }];
+        let answer = guarded_advice(
+            &config,
+            facts(1 << 30, Some(200 * DAY), 1),
+            &windows,
+            Some(now),
+        )
+        .unwrap();
+        assert_eq!(answer["base_recommended_tier"], "cold");
+        assert_eq!(answer["recommended_tier"], "hot");
+        assert_eq!(answer["usage_guard"]["state"], "deferred");
+        assert_eq!(
+            answer["usage_guard"]["reason"]["fact"],
+            "observed_last_access_unix_secs"
+        );
+        assert_eq!(answer["monthly_cost_micro"], 23_000_000);
+        assert_eq!(answer["base_monthly_cost_micro"], 4_000_000);
+    }
+
+    #[test]
+    fn usage_guard_rejects_future_access_inside_the_current_hour() {
+        let mut cfg = guarded_config();
+        cfg.usage_guard.as_mut().unwrap().min_observed_starts = 1;
+        let window = UsageWindow {
+            window_start: 7200,
+            last_access: Some(7300),
+            started: 1,
+            ..Default::default()
+        };
+        let result = guarded_advice(
+            &cfg,
+            facts(1 << 30, Some(200 * DAY), 1),
+            &[window],
+            Some(7250),
+        )
+        .unwrap();
+        assert_eq!(result["usage_guard"]["state"], "unknown");
+        assert!(result["recommended_tier"].is_null());
+    }
+
+    #[test]
+    fn usage_guard_clock_boundaries_filter_only_unusable_windows() {
+        let mut cfg = guarded_config();
+        let guard = cfg.usage_guard.as_mut().unwrap();
+        guard.recent_access_secs = 1;
+        guard.min_observed_starts = 1;
+        let facts = facts(1 << 30, Some(200 * DAY), 1);
+        for (now, start, last, expected, fact) in [
+            (7250, 7200, Some(7251), "unknown", None),
+            (7250, 10800, Some(7250), "unknown", None),
+            (7250, 10800, Some(10800), "unknown", None),
+            (7250, 7200, None, "unknown", None),
+            (
+                7250,
+                7200,
+                Some(7250),
+                "deferred",
+                Some("observed_last_access_unix_secs"),
+            ),
+            (
+                7200,
+                7200,
+                Some(7200),
+                "deferred",
+                Some("observed_last_access_unix_secs"),
+            ),
+            (
+                7250,
+                7200,
+                Some(7200),
+                "deferred",
+                Some("observed_stream_starts"),
+            ),
+            (
+                10800,
+                7200,
+                Some(7200),
+                "deferred",
+                Some("observed_stream_starts"),
+            ),
+            (10801, 7200, Some(7200), "unknown", None),
+        ] {
+            let window = UsageWindow {
+                window_start: start,
+                last_access: last,
+                started: 1,
+                ..Default::default()
+            };
+            let result = guarded_advice(&cfg, facts, &[window], Some(now)).unwrap();
+            assert_eq!(
+                result["usage_guard"]["state"], expected,
+                "now={now} start={start} last={last:?}"
+            );
+            if let Some(fact) = fact {
+                assert_eq!(result["usage_guard"]["reason"]["fact"], fact);
+                assert_eq!(result["recommended_tier"], "hot");
+            } else {
+                assert!(result["recommended_tier"].is_null());
+            }
+        }
+        cfg.usage_guard.as_mut().unwrap().recent_access_secs = 5;
+        let future = UsageWindow {
+            window_start: 10800,
+            last_access: Some(10900),
+            started: u64::MAX,
+            ..Default::default()
+        };
+        let valid = UsageWindow {
+            window_start: 7200,
+            last_access: Some(10799),
+            ..Default::default()
+        };
+        let result = guarded_advice(&cfg, facts, &[future, valid], Some(10801)).unwrap();
+        assert_eq!(result["usage_guard"]["state"], "deferred");
+        assert_eq!(result["usage_guard"]["reason"]["value"], 10799);
+        assert_eq!(
+            result["usage_guard"]["reason"]["fact"],
+            "observed_last_access_unix_secs"
+        );
+    }
+
+    #[test]
+    fn usage_guard_frequency_uses_only_in_window_starts_and_counts_incomplete_streams() {
+        let config = guarded_config();
+        let now = 10_800;
+        let window = UsageWindow {
+            window_start: 7200,
+            started: 3,
+            completed: 0,
+            cancelled: 3,
+            last_access: Some(7300),
+            ..Default::default()
+        };
+        let facts = facts(1 << 30, Some(200 * DAY), 1);
+        let answer = guarded_advice(&config, facts, &[window.clone()], Some(now)).unwrap();
+        assert_eq!(answer["recommended_tier"], "hot");
+        assert_eq!(
+            answer["usage_guard"]["reason"]["fact"],
+            "observed_stream_starts"
+        );
+        assert_eq!(answer["usage_guard"]["reason"]["value"], 3);
+        let old = UsageWindow {
+            window_start: 3600,
+            ..window.clone()
+        };
+        let future = UsageWindow {
+            window_start: 14_400,
+            last_access: Some(14_400),
+            ..window
+        };
+        for (windows, clock) in [
+            (vec![old], Some(now)),
+            (vec![future], Some(now)),
+            (vec![], Some(now)),
+            (vec![], None),
+        ] {
+            let answer = guarded_advice(&config, facts, &windows, clock).unwrap();
+            assert_eq!(answer["usage_guard"]["state"], "unknown");
+            assert!(answer["recommended_tier"].is_null());
+            assert!(answer["monthly_cost_micro"].is_null());
+            assert_eq!(answer["base_recommended_tier"], "cold");
+        }
+        let below = UsageWindow {
+            window_start: 7200,
+            started: 2,
+            ..Default::default()
+        };
+        let answer = guarded_advice(&config, facts, &[below], Some(now)).unwrap();
+        assert_eq!(answer["usage_guard"]["state"], "unknown");
+    }
+
+    #[test]
+    fn usage_guard_configuration_is_explicit_and_bounded() {
+        let text = r#"{"tiers":[{"name":"hot","monthly_cost_micro_per_gib":1}]}"#;
+        let config: TieringConfig = serde_json::from_str(text).unwrap();
+        assert!(config.usage_guard.is_none());
+        let mut json: serde_json::Value = serde_json::from_str(text).unwrap();
+        json["usage_guard"] = serde_json::json!({"recent_access_secs": 60});
+        assert!(serde_json::from_value::<TieringConfig>(json.clone()).is_err());
+        json["usage_guard"] = serde_json::json!({"recent_access_secs": 60, "frequency_window_secs": 3600, "min_observed_starts": 3});
+        let valid: TieringConfig = serde_json::from_value(json.clone()).unwrap();
+        assert!(valid.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<TieringConfig>(serde_json::to_value(&valid).unwrap()).unwrap(),
+            valid
+        );
+        for (field, value) in [
+            ("recent_access_secs", 0),
+            ("recent_access_secs", 86401),
+            ("frequency_window_secs", 3599),
+            ("frequency_window_secs", 86401),
+            ("min_observed_starts", 0),
+        ] {
+            let mut bad = json.clone();
+            bad["usage_guard"][field] = serde_json::json!(value);
+            assert!(
+                serde_json::from_value::<TieringConfig>(bad)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{field}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_guard_budget_rejects_below_floor_and_accepts_exact_boundary() {
+        let floor = usage_guard_min_response_bytes();
+        println!("usage_guard_min_response_bytes={floor}");
+        assert!(floor > 1372 && floor < 4 * 1024 * 1024);
+        let mut guarded = guarded_config();
+        for too_small in [1024, floor - 1] {
+            guarded.max_response_bytes = too_small;
+            assert!(
+                guarded
+                    .validate()
+                    .unwrap_err()
+                    .contains("usage_guard requires max_response_bytes")
+            );
+            assert!(TieringAdvisor::new(guarded.clone()).is_err());
+        }
+        guarded.max_response_bytes = floor;
+        assert!(guarded.validate().is_ok());
+        assert!(TieringAdvisor::new(guarded.clone()).is_ok());
+        guarded.usage_guard = None;
+        guarded.max_response_bytes = 1024;
+        assert!(guarded.validate().is_ok());
+    }
+
+    #[test]
+    fn usage_guard_budget_preserves_all_max_counters_and_bounded_names() {
+        let mut cfg = guarded_config();
+        cfg.max_response_bytes = usage_guard_min_response_bytes();
+        cfg.cost_unit = "U".repeat(8);
+        cfg.tiers = (0..8)
+            .map(|i| TierConfig {
+                name: format!("{}{}", "t".repeat(31), i),
+                monthly_cost_micro_per_gib: 1_000_000_000_000,
+                min_age_secs: 0,
+                min_size_bytes: 0,
+                max_references: None,
+            })
+            .collect();
+        cfg.usage_guard.as_mut().unwrap().min_observed_starts = u64::MAX;
+        let mut window = UsageWindow {
+            window_start: 7200,
+            started: u64::MAX,
+            last_access: Some(1),
+            ..Default::default()
+        };
+        window.authorized = u64::MAX;
+        window.heads = u64::MAX;
+        window.ranges = u64::MAX;
+        window.cache_hits = u64::MAX;
+        window.cache_misses = u64::MAX;
+        window.cache_mixed = u64::MAX;
+        window.cache_unknown = u64::MAX;
+        window.completed = u64::MAX;
+        window.failed = u64::MAX;
+        window.cancelled = u64::MAX;
+        window.bytes_emitted = u64::MAX;
+        let digest = format!("sha512:{}", "f".repeat(128));
+        for history in [vec![window; 24], vec![]] {
+            let item = advice_entry(
+                &cfg,
+                facts(1 << 30, Some(u64::MAX), u32::MAX),
+                &history,
+                Some(7200),
+                &digest,
+            )
+            .unwrap();
+            let response = advice_envelope(
+                &"r".repeat(128),
+                &cfg,
+                vec![item],
+                100_000,
+                Some(&digest),
+                Some("digests"),
+            );
+            let bytes = serde_json::to_vec(&response).unwrap();
+            println!(
+                "guard_bound_state={} bytes={} floor={}",
+                response["entries"][0]["usage_guard"]["state"],
+                bytes.len(),
+                cfg.max_response_bytes
+            );
+            assert!(bytes.len() <= cfg.max_response_bytes);
+            if !history.is_empty() {
+                let total = &response["entries"][0]["observed_usage"]["totals"];
+                assert_eq!(total.as_object().unwrap().len(), 14);
+                for field in [
+                    "authorized",
+                    "heads",
+                    "ranges",
+                    "started",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "bytes_emitted",
+                    "cache_hits",
+                    "cache_misses",
+                    "cache_mixed",
+                    "cache_unknown",
+                ] {
+                    assert_eq!(total[field], u64::MAX, "required metric {field}");
+                }
+                assert_eq!(
+                    response["entries"][0]["usage_guard"]["reason"]["value"],
+                    u64::MAX
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn observed_usage_is_partitioned_and_the_advisor_cites_only_measured_facts() {
+        let usage = UsageObservations::default();
+        usage.update("a", "repo", "one", |entry| entry.started += 1);
+        usage.mark_access("a", "repo", "one");
+        usage.update("b", "repo", "one", |entry| entry.started += 3);
+        usage.update("a", "repo", "two", |entry| entry.started += 5);
+        usage.update("a", "other-repo", "one", |entry| entry.started += 7);
+        assert_eq!(usage.snapshot("a", "other-repo", "one")[0].started, 7);
+        let windows = usage.snapshot("a", "repo", "one");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].started, 1);
+        assert!(usage.snapshot("c", "repo", "one").is_empty());
+        let advice = advise_observed(&ladder(), facts(100, Some(DAY), 1), &windows).unwrap();
+        assert!(
+            advice
+                .read_facts
+                .iter()
+                .any(|c| c.fact == "observed_stream_starts" && c.value == Some(1))
+        );
+        assert!(
+            advice
+                .read_facts
+                .iter()
+                .any(|c| c.fact == "observed_last_access_unix_secs" && c.value.is_some())
+        );
+        assert!(advice.missing_facts.contains(&"access_frequency"));
+        assert!(
+            advise_observed(&ladder(), facts(100, Some(DAY), 1), &[])
+                .unwrap()
+                .read_facts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn old_usage_is_not_returned_even_when_no_new_update_runs() {
+        let usage = UsageObservations::default();
+        usage.state.lock().unwrap().windows.insert(
+            ("a".into(), "repo".into(), "d".into(), 0),
+            UsageWindow::default(),
+        );
+        assert!(usage.snapshot("a", "repo", "d").is_empty());
+    }
+
+    #[test]
+    fn usage_capacity_drops_new_keys_but_preserves_existing_keys() {
+        let usage = UsageObservations::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let window = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        {
+            let mut state = usage.state.lock().unwrap();
+            for i in 0..USAGE_MAX_WINDOWS {
+                state.windows.insert(
+                    ("a".into(), "repo".into(), i.to_string(), window),
+                    UsageWindow::default(),
+                );
+            }
+        }
+        usage.update("a", "repo", "new", |entry| entry.started += 1);
+        usage.update("a", "repo", "0", |entry| entry.started += 1);
+        let state = usage.state.lock().unwrap();
+        assert_eq!(state.windows.len(), USAGE_MAX_WINDOWS);
+        assert!(
+            !state
+                .windows
+                .contains_key(&("a".into(), "repo".into(), "new".into(), window))
+        );
+        assert_eq!(
+            state
+                .windows
+                .get(&("a".into(), "repo".into(), "0".into(), window))
+                .unwrap()
+                .started,
+            1
+        );
+    }
+
     fn tier(name: &str, cost: u64, age: u64, size: u64, refs: Option<u32>) -> TierConfig {
         TierConfig {
             name: name.to_string(),
@@ -756,6 +1683,7 @@ mod tests {
             timeout_secs: 20,
             max_concurrent: 4,
             placement_enabled: false,
+            usage_guard: None,
         }
     }
 
