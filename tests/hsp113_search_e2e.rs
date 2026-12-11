@@ -505,6 +505,158 @@ async fn a_request_without_filters_is_the_walk_of_what_there_is() {
     assert!(!repositories.contains(&UNREADABLE));
 }
 
+#[tokio::test]
+async fn detail_reports_format_specific_download_operations() {
+    let (app, store, _trust, _tmp) = app().await;
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor(ACCOUNT, READABLE, RepositoryFormat::Raw),
+        )
+        .await
+        .unwrap();
+    store
+        .create_repository(ACCOUNT, descriptor(ACCOUNT, "apps", RepositoryFormat::Npm))
+        .await
+        .unwrap();
+    publish(
+        &store,
+        ACCOUNT,
+        READABLE,
+        "demo",
+        "1",
+        "demo/file.bin",
+        None,
+    )
+    .await;
+    publish(
+        &store,
+        ACCOUNT,
+        "apps",
+        "widget",
+        "1.0.0",
+        "widget/-/widget-1.0.0.tgz",
+        None,
+    )
+    .await;
+    publish(
+        &store, ACCOUNT, "apps", "widget", "metadata", "widget", None,
+    )
+    .await;
+    for (repo, path, expected) in [
+        (
+            READABLE,
+            "demo/file.bin",
+            json!({"kind":"direct", "surface":"repository", "repository":READABLE, "path":"demo/file.bin"}),
+        ),
+        (
+            "apps",
+            "widget/-/widget-1.0.0.tgz",
+            json!({"kind":"direct", "surface":"npm", "repository":"apps", "path":"widget/-/widget-1.0.0.tgz"}),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", repo, path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(body["download"], expected);
+        assert!(body["capsule"].is_object());
+    }
+    let response = app
+        .oneshot(package_request("alice", "apps", "widget"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(the_body(response).await["download"]["kind"], "unavailable");
+}
+
+#[tokio::test]
+async fn npm_destination_enforces_authorization_trust_and_format() {
+    let (app, store, trust, _tmp) = app().await;
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor(ACCOUNT, UNREADABLE, RepositoryFormat::Npm),
+        )
+        .await
+        .unwrap();
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor_with(
+                ACCOUNT,
+                TOOLS,
+                RepositoryFormat::Npm,
+                json!({"trust": {"serve": "trusted"}}),
+            ),
+        )
+        .await
+        .unwrap();
+    let path = "widget/-/widget-1.0.0.tgz";
+    let digest = publish(&store, ACCOUNT, TOOLS, "widget", "1.0.0", path, None).await;
+    let request = |repo: &str, surface: &str| {
+        Request::builder()
+            .method("HEAD")
+            .uri(format!("/{surface}/{repo}/{path}"))
+            .header("authorization", "Bearer alice")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request(UNREADABLE, "npm"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(TOOLS, "npm"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    trust
+        .grant(&[TrustGrant {
+            account: ACCOUNT.to_owned(),
+            repository: TOOLS.to_owned(),
+            digest,
+            decision_id: "dec-download".to_owned(),
+            actor: "alice".to_owned(),
+            granted_at: chrono::Utc::now(),
+            revoked_at: None,
+            revoked_by: None,
+            revoke_reason: None,
+            subject: None,
+            policy_version: None,
+            capsule_hash: None,
+            risk_version: None,
+            valid_until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(request(TOOLS, "npm"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.oneshot(request(TOOLS, "repository"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
 /// The detail view says where the bytes are, what was published, what
 /// it hangs from, what the evidence says and what has been decided.
 #[tokio::test]
