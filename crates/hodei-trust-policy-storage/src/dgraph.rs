@@ -2736,9 +2736,9 @@ mod publication_tests {
         let user = std::env::var("HODEI_GRAPH_IT_USER").expect("explicit lab ACL user");
         let password = std::env::var("HODEI_GRAPH_IT_PASSWORD").expect("explicit lab ACL password");
         let config = GraphClientConfig::from_toml_str(&format!(
-            "endpoint = {endpoint:?}\n[credentials]\nuserid = {user:?}\npassword = {password:?}\n"
+            "endpoint = {endpoint:?}\n[tls]\nenabled = false\nca_cert_path = \"\"\n[credentials]\nuserid = {user:?}\npassword = {password:?}\n"
         ))
-        .expect("lab configuration");
+        .unwrap_or_else(|_| panic!("the lab configuration is invalid"));
         let mut client = GraphClient::connect(config).await.expect("lab connection");
         client.login().await.expect("ACL login");
         let client = Arc::new(client);
