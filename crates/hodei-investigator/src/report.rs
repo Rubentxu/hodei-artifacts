@@ -15,9 +15,8 @@
 //! statement the canonical relations it asserts -- two HRNs and a
 //! relation word between them -- and compares them against the read-set's STAMPS,
 //! which are the relations the world really has.
-//! A statement that asserts a relation the world does not have is a
-//! CONTRADICTION, and a contradiction never produces a VerifiedFact,
-//! even if its citation is authentic.
+//! Absence from the read-set alone is not evidence that a relation does not
+//! exist. A contradiction requires explicit evidence or a proven closed scope.
 
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +110,30 @@ pub fn verify_statement(
     citations: &[String],
     read_set: &ReadSet,
 ) -> VerificationStatus {
+    verify_statement_with_coverage(
+        statement,
+        citations,
+        read_set,
+        Coverage::Partial { omitted: 0 },
+        &[],
+        &[],
+    )
+}
+
+/// Verifies a statement against explicit negative evidence and closed predicates.
+///
+/// Negative identities use the same `predicate|from|to` format as relation
+/// stamps. Closed predicates use `predicate|from` and must be established by
+/// the caller for the authorized scope; complete retrieval alone is not proof.
+/// Neither list may contain evidence outside the authorized retrieval scope.
+pub fn verify_statement_with_coverage(
+    statement: &str,
+    citations: &[String],
+    read_set: &ReadSet,
+    coverage: Coverage,
+    negative_relations: &[String],
+    closed_predicates: &[String],
+) -> VerificationStatus {
     // The citations have to be evidence from the manifest: a citation that
     // is not in the read-set cannot be checked.
     let citations_resolve = citations.iter().all(|citation| {
@@ -138,17 +161,21 @@ pub fn verify_statement(
             .stamps
             .iter()
             .any(|stamp| stamp.kind == ReadKind::Relation && stamp.resource == identity);
-        if known {
+        let negative = negative_relations.contains(&identity);
+        let closed = coverage == Coverage::Complete
+            && closed_predicates.contains(&format!("{relation}|{from}"));
+        if negative || (!known && closed) {
+            statuses.push(VerificationStatus::Contradicted);
+        } else if known {
             statuses.push(VerificationStatus::Verified);
         } else {
-            // The statement asserts a relation the world does not have:
-            // it is a contradiction, and a contradiction is never a
-            // verified fact, even if its citation is authentic.
-            statuses.push(VerificationStatus::Contradicted);
+            statuses.push(VerificationStatus::Unverifiable);
         }
     }
     if statuses.contains(&VerificationStatus::Contradicted) {
         VerificationStatus::Contradicted
+    } else if statuses.contains(&VerificationStatus::Unverifiable) {
+        VerificationStatus::Unverifiable
     } else {
         VerificationStatus::Verified
     }
@@ -296,7 +323,8 @@ fn the_basis(kind: ClaimKind, status: VerificationStatus) -> String {
                 .to_string()
         }
         VerificationStatus::Unverifiable => {
-            "the citations do not resolve in the read-set: nothing to check against".to_string()
+            "the available evidence or its coverage is insufficient to verify the statement"
+                .to_string()
         }
     }
 }
@@ -316,7 +344,14 @@ pub fn build_report(
     let findings = claims
         .iter()
         .map(|claim| {
-            let status = verify_statement(&claim.statement, &claim.citations, read_set);
+            let status = verify_statement_with_coverage(
+                &claim.statement,
+                &claim.citations,
+                read_set,
+                coverage,
+                &[],
+                &[],
+            );
             Finding {
                 kind: the_finding_kind(claim.kind, status),
                 statement: claim.statement.clone(),
@@ -382,10 +417,9 @@ mod tests {
         assert_eq!(report.findings[0].status, VerificationStatus::Verified);
     }
 
-    /// AC1: an AUTHENTIC citation that contradicts the model's text does NOT
-    /// produce a VerifiedFact: it is a contradicted EvidenceBackedClaim.
+    /// An authentic citation and a different target do not prove absence.
     #[test]
-    fn a_genuine_citation_that_contradicts_the_text_is_not_a_verified_fact() {
+    fn a_genuine_citation_does_not_prove_a_different_target_absent() {
         let world = the_world();
         // The model says lib-v2; the world has lib-v1. The citation is
         // authentic and resolves.
@@ -397,12 +431,7 @@ mod tests {
         );
         let report = build_report(&subject(), &[claim], &world, Coverage::Complete);
         assert_eq!(report.findings[0].kind, FindingKind::EvidenceBackedClaim);
-        assert_eq!(report.findings[0].status, VerificationStatus::Contradicted);
-        assert!(
-            report.findings[0].basis.contains("contradicts"),
-            "el limite se dice: {}",
-            report.findings[0].basis
-        );
+        assert_eq!(report.findings[0].status, VerificationStatus::Unverifiable);
     }
 
     /// A fact without verifiable support (a citation that does not resolve) fails
@@ -481,6 +510,49 @@ mod tests {
         let first = build_report(&subject(), &claims, &world, Coverage::Complete);
         let second = build_report(&subject(), &claims, &world, Coverage::Complete);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn absence_needs_explicit_negative_or_complete_closed_predicate() {
+        let world = the_world();
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/app";
+        let to = "hrn:hodei:artifacts:eu-west-1:acme:Component/lib-v2";
+        let statement = format!("{from} depends on {to}");
+        let citations = vec!["evd-1".to_string()];
+        let closed = vec![format!("depends_on|{from}")];
+        let negative = vec![format!("depends_on|{from}|{to}")];
+        let check = |coverage, negatives: &[String], predicates: &[String]| {
+            verify_statement_with_coverage(
+                &statement, &citations, &world, coverage, negatives, predicates,
+            )
+        };
+        assert_eq!(
+            check(Coverage::Complete, &[], &[]),
+            VerificationStatus::Unverifiable
+        );
+        assert_eq!(
+            check(Coverage::Partial { omitted: 1 }, &[], &closed),
+            VerificationStatus::Unverifiable
+        );
+        assert_eq!(
+            check(Coverage::Complete, &[], &closed),
+            VerificationStatus::Contradicted
+        );
+        assert_eq!(
+            check(Coverage::Partial { omitted: 1 }, &negative, &[]),
+            VerificationStatus::Contradicted
+        );
+        assert_eq!(
+            verify_statement_with_coverage(
+                &statement,
+                &["unknown".into()],
+                &world,
+                Coverage::Complete,
+                &negative,
+                &closed
+            ),
+            VerificationStatus::Unverifiable
+        );
     }
 
     fn subject() -> Hrn {
