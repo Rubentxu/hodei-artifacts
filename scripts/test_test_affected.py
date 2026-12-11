@@ -114,6 +114,32 @@ def _plan_for(root: Path, files: list[str], mode: str = "selective") -> dict:
         return planner.build_plan(_make_args(root, mode=mode), files)
 
 
+class FrontendAndInstallerSelectionTests(unittest.TestCase):
+    def test_frontend_selects_tests_and_type_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = _plan_for(Path(tmp), ["frontend/src/App.tsx"])
+            gates = {gate["gate"]: gate for gate in plan["gates"]}
+            self.assertEqual(gates["frontend"]["command"], "cd frontend && npm test")
+            self.assertEqual(gates["frontend:type-check"]["command"], "cd frontend && npm run type-check")
+            self.assertEqual(gates["frontend:type-check"]["kind"], "frontend")
+            self.assertNotIn("scripts:installer", gates)
+
+    def test_installer_inputs_select_one_gate_without_weakening_escalation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in planner.INSTALLER_INPUTS:
+                plan = _plan_for(root, [path])
+                matches = [gate for gate in plan["gates"] if gate["gate"] == "scripts:installer"]
+                self.assertEqual(len(matches), 1, path)
+                self.assertEqual(matches[0]["command"], "bash scripts/test-install.sh")
+                self.assertEqual(plan["execution_mode"], "full" if path == "Cargo.toml" else "selective", path)
+            plan = _plan_for(root, list(planner.INSTALLER_INPUTS))
+            self.assertEqual(sum(g["gate"] == "scripts:installer" for g in plan["gates"]), 1)
+            self.assertEqual(set(planner._gate_input_paths(matches[0], str(root), {})), planner.INSTALLER_INPUTS)
+            for path in ("src/lib.rs", "scripts/unknown-helper.sh", "Cargo.lock"):
+                self.assertNotIn("scripts:installer", {g["gate"] for g in _plan_for(root, [path])["gates"]})
+
+
 class FailClosedGlobalAndUnclassifiedTests(unittest.TestCase):
     def test_global_changes_escalate_fail_closed_to_all_crates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2419,6 +2445,73 @@ class DeclaredOmissionsTests(unittest.TestCase):
 
 class ExecutionReceiptTests(unittest.TestCase):
     """HSP-398 F15: reusable execution receipts bound to inputs, never to a runner."""
+
+    def test_installer_receipt_is_not_reused_when_gpg_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gate = {
+                "gate": "scripts:installer", "kind": "installer", "package": None,
+                "command": "bash scripts/test-install.sh", "reason": "installer changed",
+                "isolation": "exclusive", "parallelizable": False,
+                "shared_resources": [], "test_threads": 1,
+            }
+            other = {"gate": "other", "kind": "scripts", "package": None,
+                     "command": "bash scripts/other.sh", "reason": "other changed",
+                     "isolation": "isolated", "parallelizable": True,
+                     "shared_resources": [], "test_threads": None}
+            plan = {"gates": [gate, other], "compile_plan": [],
+                    "lanes": {"parallel_isolated": [other["gate"]], "serial_exclusive": [gate["gate"]]}}
+            installer = (
+                "#!/usr/bin/env bash\n"
+                "if ! command -v gpg >/dev/null 2>&1; then\n"
+                "  echo 'NOT_RUN: gpg missing' >&2; exit 77\n"
+                "fi\n"
+                "echo executed >> \"$TRACE_DIR/installer-runs\"\n"
+            )
+            bin_dir, trace_dir = _make_executor_repo(
+                root, plan, "import sys\nsys.exit(0)\n",
+                {"scripts/test-install.sh": installer, "scripts/other.sh": "#!/bin/sh\nexit 0\n"}
+            )
+            system_bin = root / "system-bin"
+            system_bin.mkdir()
+            for executable in Path("/usr/bin").iterdir():
+                if executable.name not in {"gpg", "gpg2"} and not executable.is_dir():
+                    (system_bin / executable.name).symlink_to(executable)
+            (root / ".git/info/exclude").write_text("system-bin/\n", encoding="utf-8")
+            fake_gpg = bin_dir / "gpg"
+            fake_gpg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_gpg.chmod(0o755)
+            env = {"PATH": f"{bin_dir}:{system_bin}"}
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertEqual(json.loads(_only_report(root).read_text())["result"], "PASS")
+            fake_gpg.unlink()
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            report = json.loads(_only_report(root).read_text())
+            self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+            self.assertEqual(report["result"], "NOT_RUN")
+            installer_result = next(g for g in report["gates"] if g["gate"] == "scripts:installer")
+            self.assertEqual(installer_result["status"], "NOT_RUN")
+            self.assertNotEqual(installer_result.get("accreditation"), "receipt")
+            self.assertEqual((trace_dir / "installer-runs").read_text().splitlines(), ["executed"])
+
+            # Reaccredit with the prerequisite restored, then exclude the
+            # installer: partial-run composition must still check the tool.
+            fake_gpg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_gpg.chmod(0o755)
+            restored = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env)
+            self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+            self.assertEqual(len((trace_dir / "installer-runs").read_text().splitlines()), 2)
+            fake_gpg.unlink()
+            partial = _run_affected_sh(root, bin_dir, trace_dir, extra_args=["--only-gates", "other"], extra_env=env)
+            report = json.loads(_only_report(root).read_text())
+            installer_result = next(g for g in report["gates"] if g["gate"] == "scripts:installer")
+            self.assertEqual(partial.returncode, 1, partial.stdout + partial.stderr)
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertEqual(installer_result["status"], "NOT_RUN")
+            self.assertNotEqual(installer_result.get("accreditation"), "receipt")
+            self.assertEqual(len((trace_dir / "installer-runs").read_text().splitlines()), 2)
+
 
     @staticmethod
     def _receipt_plan() -> dict:
