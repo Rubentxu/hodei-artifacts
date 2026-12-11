@@ -385,6 +385,221 @@ fn cors_layer(config: &AppConfig) -> CorsLayer {
         ])
 }
 
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    const ALLOWED_ORIGIN: &str = "https://console.example.com";
+
+    fn config(origins: &[&str]) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.security.cors_allowed_origins =
+            origins.iter().map(|origin| (*origin).to_string()).collect();
+        config
+    }
+
+    fn app(config: &AppConfig) -> Router {
+        Router::new()
+            .route(
+                "/artifact",
+                get(|| async {
+                    (
+                        [
+                            (header::ETAG, "\"digest\""),
+                            (header::LOCATION, "/artifact/version"),
+                        ],
+                        "artifact",
+                    )
+                }),
+            )
+            .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/denied", get(|| async { StatusCode::FORBIDDEN }))
+            .layer(cors_layer(config))
+    }
+
+    async fn preflight(config: &AppConfig, origin: &str, method: &str, headers: &str) -> Response {
+        app(config)
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/artifact")
+                    .header(header::ORIGIN, origin)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, method)
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, headers)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn tokens(response: &Response, name: header::HeaderName) -> Vec<String> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_patch() {
+        let response = preflight(
+            &config(&[ALLOWED_ORIGIN]),
+            ALLOWED_ORIGIN,
+            "PATCH",
+            "content-type",
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ALLOWED_ORIGIN
+        );
+        assert!(tokens(&response, header::ACCESS_CONTROL_ALLOW_METHODS).contains(&"patch".into()));
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_idempotency_key() {
+        let response = preflight(
+            &config(&[ALLOWED_ORIGIN]),
+            ALLOWED_ORIGIN,
+            "POST",
+            "Idempotency-Key",
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ALLOWED_ORIGIN
+        );
+        assert!(
+            tokens(&response, header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .contains(&"idempotency-key".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_exposes_response_metadata_without_fabricating_it() {
+        let app = app(&config(&[ALLOWED_ORIGIN]));
+        for path in ["/artifact", "/empty", "/denied"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::ORIGIN, ALLOWED_ORIGIN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                ALLOWED_ORIGIN
+            );
+            let exposed = tokens(&response, header::ACCESS_CONTROL_EXPOSE_HEADERS);
+            assert!(exposed.contains(&"etag".into()));
+            assert!(exposed.contains(&"location".into()));
+            assert!(!exposed.contains(&"*".into()));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            );
+            if path == "/artifact" {
+                assert_eq!(response.headers()[header::ETAG], "\"digest\"");
+                assert_eq!(response.headers()[header::LOCATION], "/artifact/version");
+            } else {
+                assert!(!response.headers().contains_key(header::ETAG));
+                assert!(!response.headers().contains_key(header::LOCATION));
+                assert_eq!(
+                    response.status(),
+                    if path == "/empty" {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_keeps_existing_methods_and_headers_explicit() {
+        let response = preflight(
+            &config(&[ALLOWED_ORIGIN]),
+            ALLOWED_ORIGIN,
+            "PATCH",
+            "authorization,content-type,idempotency-key",
+        )
+        .await;
+        let methods = tokens(&response, header::ACCESS_CONTROL_ALLOW_METHODS);
+        for method in ["get", "head", "post", "put", "delete"] {
+            assert!(methods.contains(&method.into()), "missing {method}");
+        }
+        assert!(!methods.contains(&"*".into()));
+        assert!(!methods.contains(&"trace".into()));
+        let headers = tokens(&response, header::ACCESS_CONTROL_ALLOW_HEADERS);
+        for name in [
+            "authorization",
+            "content-type",
+            "x-request-id",
+            "range",
+            "if-match",
+            "if-none-match",
+            "x-checksum-sha256",
+        ] {
+            assert!(headers.contains(&name.into()), "missing {name}");
+        }
+        assert!(!headers.contains(&"*".into()));
+        assert!(!headers.contains(&"x-untrusted".into()));
+    }
+
+    #[tokio::test]
+    async fn cors_rejects_foreign_origins_empty_config_and_wildcards() {
+        for (origins, origin) in [
+            (vec![ALLOWED_ORIGIN], "https://foreign.example.com"),
+            (vec![], ALLOWED_ORIGIN),
+            (vec!["*"], ALLOWED_ORIGIN),
+            (vec![ALLOWED_ORIGIN, "*/"], ALLOWED_ORIGIN),
+        ] {
+            let config = config(&origins);
+            let response = preflight(&config, origin, "PATCH", "idempotency-key").await;
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+            let response = app(&config)
+                .oneshot(
+                    Request::builder()
+                        .uri("/artifact")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            );
+        }
+    }
+}
+
 /// API v1 routes
 fn admin_v1_routes(app_state: AppState) -> Router {
     Router::new()
