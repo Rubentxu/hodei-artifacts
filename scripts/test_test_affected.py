@@ -2459,7 +2459,17 @@ if fault == 'race':
     while not (root/'start').exists():
         if time.monotonic() > deadline: os._exit(98)
         time.sleep(.01)
-if fault == 'acquired': p.cmd_receipts_check = lambda *a: os._exit(92)
+if fault == 'metadata-missing':
+    def unavailable(*a): raise ValueError('fixture metadata unavailable')
+    p._load_metadata_cached = unavailable
+if fault == 'mutant-binding':
+    original = p._v4_transition
+    def mutant(status, expected, current, previous_valid, reusable, new_log):
+        if status == 'FAIL' and expected is None and previous_valid:
+            return 'RECEIPT', 'reuse'
+        return original(status, expected, current, previous_valid, reusable, new_log)
+    p._v4_transition = mutant
+if fault == 'acquired': p._v4_binding = lambda *a: os._exit(92)
 if fault == 'object':
     original = p._v4_object
     def crash(*args): original(*args); os._exit(93)
@@ -2531,6 +2541,110 @@ getattr(p, 'cmd_receipts_v4_' + action)(a)
             self.assertIn('\tmiss\t', (root/'third.decisions').read_text())
             self.results(root, 'third', 'NOT_RUN', ('alpha', 'beta')); self.call(root, 'record', 'third')
             self.assertIsNone(self.state(root)[2])
+
+    def test_complete_binding_outcome_previous_receipt_matrix(self):
+        # 4 binding states x 4 canonical outcomes x previous receipt yes/no.
+        # The real v4 protocol runs in fresh child processes for both phases.
+        for binding in ('valid', 'absent', 'error-recovered', 'changed'):
+            for outcome in ('PASS', 'FAIL', 'NOT_RUN', 'RECEIPT'):
+                for previous in (False, True):
+                    with self.subTest(binding=binding, outcome=outcome, previous=previous), tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp); self.setup_store(root)
+                        if previous:
+                            self.call(root, 'check', 'baseline'); self.results(root, 'baseline')
+                            self.call(root, 'record', 'baseline')
+                        check_fault = 'metadata-missing' if binding in ('absent', 'error-recovered') else ''
+                        self.call(root, 'check', 'new', check_fault)
+                        if binding == 'changed': (root/'input').write_text('input-b')
+                        (root/'new.log').write_text('NEW execution log')
+                        (root/'new.results').write_text(f'alpha\t{outcome}\t1\t0\tlog: {root / "new.log"}\n')
+                        self.call(root, 'record', 'new', 'metadata-missing' if binding == 'absent' else '')
+                        expected = outcome if outcome in ('FAIL', 'NOT_RUN') else (
+                            outcome if binding == 'valid' and (outcome == 'PASS' or previous) else 'NOT_RUN')
+                        self.assertEqual((root/'new.results').read_text().split('\t')[1], expected)
+                        snapshot = self.state(root)[2]
+                        if expected in ('PASS', 'RECEIPT'):
+                            self.assertIsNotNone(snapshot)
+                            receipt = json.loads(snapshot)
+                            self.assertEqual(receipt['recorded_at'], 'new' if expected == 'PASS' else 'baseline')
+                            self.assertEqual(Path(receipt['log']).read_text(), 'NEW execution log' if expected == 'PASS' else 'executed fixture successfully\n')
+                        else:
+                            self.assertIsNone(snapshot, 'incompatible or uncertain binding may never reactivate prior PASS')
+                        self.assertIsNone(self.state(root)[1], 'a terminal validated protocol outcome ends only its own operation')
+
+    def test_matrix_oracle_detects_binding_guard_mutation(self):
+        for mutant in (False, True):
+            with self.subTest(mutant=mutant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); self.setup_store(root)
+                self.call(root, 'check', 'baseline'); self.results(root, 'baseline')
+                self.call(root, 'record', 'baseline')
+                self.call(root, 'check', 'new', 'metadata-missing')
+                self.results(root, 'new', 'FAIL')
+                self.call(root, 'record', 'new', 'mutant-binding' if mutant else '')
+                snapshot = self.state(root)[2]
+                if mutant:
+                    # Intentionally restore the unsafe transition in the child;
+                    # the same no-stale-PASS oracle must reject that mutant.
+                    with self.assertRaises(AssertionError): self.assertIsNone(snapshot)
+                else:
+                    self.assertIsNone(snapshot)
+
+    def test_metadata_failure_then_recovery_cannot_keep_pass_after_fail_cli_and_runner(self):
+        for entry in ('cli', 'runner'):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); fixture = ExecutionReceiptTests()
+                bindir, trace = fixture._make_receipt_repo(root)
+                cargo = bindir/'cargo'
+                # Mutate only this fixture's runtime outcome, not the package
+                # inputs. The previous receipt therefore has the SAME binding.
+                cargo.write_text(cargo.read_text().replace(
+                    "args = sys.argv[1:]", "args = sys.argv[1:]\nif os.environ.get('V4_FAIL_ALPHA') and '-p' in args and args[args.index('-p')+1] == 'alpha' and '--no-run' not in args: sys.exit(1)"))
+                env_extra = {'RECEIPT_STUB': str(root/'bin/receipt_stub')}
+                first = _run_affected_sh(root, bindir, trace, extra_env=env_extra)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                run = _only_report(root).parent
+                metadata = (run/'metadata.json').read_text()
+                if entry == 'cli':
+                    cache = root/'recoverable-metadata.json'; cache.write_text('{')
+                    args = ['--plan', str(run/'plan.json'), '--root', str(root),
+                            '--store-dir', str(fixture._receipt_store(root)),
+                            '--manifest', str(run/'schedule/artifacts.tsv'), '--metadata-cache', str(cache)]
+                    env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                    decisions = root/'recovered.decisions'
+                    checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                        *args, '--out', str(decisions)], env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+                    self.assertIn('test:alpha\tunavailable\t', decisions.read_text())
+                    cache.write_text(metadata)
+                    results = root/'recovered.results'; results.write_text('test:alpha\tFAIL\t1\t1\tfailed\n')
+                    recorded = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-record',
+                        *args, '--decisions', str(decisions), '--results', str(results), '--run-id', 'recovered'],
+                        env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                else:
+                    (root/'healthy-metadata.json').write_text(metadata)
+                    wrapper = root/'scripts/test-affected.py'
+                    wrapper.write_text(
+                        "import pathlib, sys\n"
+                        "if sys.argv[1] in ('receipts-v4-check','receipts-v4-record'):\n"
+                        "    p = pathlib.Path(sys.argv[sys.argv.index('--metadata-cache')+1])\n"
+                        "    p.write_text('{' if sys.argv[1] == 'receipts-v4-check' else pathlib.Path("
+                        + repr(str(root/'healthy-metadata.json')) + ").read_text())\n" + wrapper.read_text())
+                    result = _run_affected_sh(root, bindir, trace, extra_env=dict(env_extra, V4_FAIL_ALPHA='1'))
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    report = json.loads(_only_report(root).read_text())
+                    self.assertEqual(next(g for g in report['gates'] if g['gate'] == 'test:alpha')['status'], 'FAIL')
+                self.assertFalse(any(receipt['gate'] == 'test:alpha' for receipt in fixture._active_receipts(root)),
+                                 'metadata recovery must not reactivate the PASS predating this FAIL')
+                env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                next_decisions = root/'healthy-next.decisions'
+                checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                    '--plan', str(run/'plan.json'), '--root', str(root),
+                    '--store-dir', str(fixture._receipt_store(root)),
+                    '--manifest', str(run/'schedule/artifacts.tsv'), '--metadata-cache', str(run/'metadata.json'),
+                    '--out', str(next_decisions)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertIn('test:alpha\tmiss\t', next_decisions.read_text())
 
     def test_duplicate_or_malformed_outcome_keeps_the_guarantee_uncertain(self):
         for malformed in ('alpha\tPASS\n', 'alpha\t\t0\t0\tunknown\n',
