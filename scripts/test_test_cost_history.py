@@ -31,14 +31,46 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_openapi_gate_requires_pinned_local_tool_and_served_bytes(self):
+        source = (SCRIPT_PATH.parent / 'check-openapi.sh').read_text()
+        self.assertNotIn('npx -y', source)
+        self.assertIn('2.90.0', source)
+        self.assertIn('served.json', source)
+        self.assertIn('--example export_openapi', source)
+        self.assertIn('openapi::tests', source)
+        self.assertIn('router::openapi_tests', source)
+
+    def test_openapi_gate_refuses_wrong_installed_tool_without_cargo(self):
+        script = SCRIPT_PATH.parent / 'check-openapi.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / 'bin'
+            bindir.mkdir()
+            cli = root / 'cli.js'
+            cli.touch()
+            for name, body in {
+                'git': '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_ROOT"\n',
+                'node': '#!/bin/sh\nprintf "2.89.0\\n"\n',
+                'cargo': '#!/bin/sh\ntouch "$FIXTURE_ROOT/cargo-was-called"\nexit 99\n',
+            }.items():
+                path = bindir / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], REDOCLY_CLI=str(cli), FIXTURE_ROOT=str(root))
+            result = subprocess.run(['bash', str(script)], cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 77, result.stderr)
+            self.assertIn('NOT_RUN', result.stderr)
+            self.assertFalse((root / 'cargo-was-called').exists())
+
     def test_openapi_concurrent_invocations_preserve_own_results(self):
         script = SCRIPT_PATH.parent / 'check-openapi.sh'
-        for fault, expected in [('warning', 1), ('drift', 3)]:
+        for fault, expected in [('error', 1), ('warning', 0), ('drift', 3), ('incomplete', 1), ('export-drift', 3), ('zero-tests', 1)]:
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / 'docs/openapi').mkdir(parents=True)
                 (root / 'docs/openapi/openapi.yaml').write_text('input')
                 (root / 'docs/openapi/bundled.yaml').write_text('expected')
+                (root / 'docs/openapi/served.json').write_text('{}')
                 (root / 'target/openapi').mkdir(parents=True)
                 sentinel = root / 'target/openapi/lint.log'
                 sentinel.write_text('foreign evidence')
@@ -47,35 +79,63 @@ class TestCostHistoryTests(unittest.TestCase):
                 git = bindir / 'git'
                 git.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_ROOT"\n')
                 git.chmod(0o755)
-                npx = bindir / 'npx'
-                npx.write_text('''#!/usr/bin/env python3
-import os, pathlib, sys, time
+                cli = root / 'cli.js'
+                cli.touch()
+                node = bindir / 'node'
+                node.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys, time
 root = pathlib.Path(os.environ['FIXTURE_ROOT'])
 who = os.environ['FIXTURE_WHO']
-phase = sys.argv[3]
+phase = sys.argv[2]
+if phase == '--version':
+    print('2.90.0')
+    sys.exit(0)
 (root / (who + '-' + phase)).touch()
-# Both invocations enter lint before either can finish; bundle is synchronized
-# only for drift because a warning intentionally stops before that phase.
-if phase == 'lint' or os.environ['FIXTURE_FAULT'] == 'drift':
+# Synchronize the modular lint and bundle; the served lint belongs only to
+# the good invocation after a rejected error, so it must not wait for bad.
+if (phase == 'lint' and sys.argv[3].endswith('openapi.yaml')) or (phase == 'bundle' and os.environ['FIXTURE_FAULT'] not in ('error', 'incomplete')):
     other = 'bad' if who == 'good' else 'good'
     until = time.monotonic() + 10
     while not (root / (other + '-' + phase)).exists():
         if time.monotonic() > until: sys.exit(99)
         time.sleep(0.01)
 if phase == 'lint':
-    print('1 warning' if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'warning' else '0 errors and 0 warnings')
+    if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'incomplete':
+        print('{}')
+        sys.exit(0)
+    warnings = int(who == 'bad' and os.environ['FIXTURE_FAULT'] == 'warning')
+    errors = int(who == 'bad' and os.environ['FIXTURE_FAULT'] == 'error')
+    problems = [{'severity': 'error' if errors else 'warn', 'ruleId': 'fixture',
+                 'message': 'fixture diagnostic', 'location': [{'pointer': '#/paths'}]}] if errors or warnings else []
+    print(json.dumps({'totals': {'errors': errors, 'warnings': warnings, 'ignored': 0},
+                      'problems': problems, 'message': 'is valid'}))
 else:
-    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('wrong' if who == 'bad' else 'expected')
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('wrong' if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'drift' else 'expected')
 ''')
-                npx.chmod(0o755)
-                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], FIXTURE_ROOT=str(root), FIXTURE_FAULT=fault)
+                node.chmod(0o755)
+                cargo = bindir / 'cargo'
+                cargo.write_text('''#!/usr/bin/env python3
+import os, sys
+bad = os.environ['FIXTURE_WHO'] == 'bad'
+fault = os.environ['FIXTURE_FAULT']
+if sys.argv[1] == 'run':
+    print('wrong' if bad and fault == 'export-drift' else '{}', end='')
+else:
+    count = 0 if bad and fault == 'zero-tests' else 2
+    print(f'test result: ok. {count} passed; 0 failed;')
+''')
+                cargo.chmod(0o755)
+                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], REDOCLY_CLI=str(cli), FIXTURE_ROOT=str(root), FIXTURE_FAULT=fault)
                 jobs = [subprocess.Popen(['bash', str(script)], cwd=root, env=dict(env, FIXTURE_WHO=who), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('good', 'bad')]
                 outputs = [job.communicate(timeout=30) for job in jobs]
                 self.assertEqual([job.returncode for job in jobs], [0, expected], str(outputs))
                 self.assertEqual(sentinel.read_text(), 'foreign evidence')
                 runs = list((root / 'target/openapi').glob('run.*'))
                 self.assertEqual(len(runs), 2)
-                self.assertEqual(sum('1 warning' in (run / 'lint.log').read_text() for run in runs), int(fault == 'warning'))
+                self.assertEqual(sum(json.loads((run / 'lint.log').read_text()).get('totals', {}).get('warnings', 0) for run in runs), int(fault == 'warning'))
+                if fault == 'warning':
+                    self.assertIn('1 warnings', outputs[1][0])
+                    self.assertIn('WARNING fixture', outputs[1][0])
                 if fault == 'drift':
                     self.assertEqual(sorted((run / 'bundled.generated.yaml').read_text() for run in runs), ['expected', 'wrong'])
 

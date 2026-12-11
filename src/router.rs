@@ -13,7 +13,7 @@
 use crate::app_state::AppState;
 use crate::config::AppConfig;
 use crate::handlers::health::{health_check, liveness, readiness};
-use crate::openapi::create_api_doc;
+use crate::openapi::{CONTRACT_VERSION, DOCUMENT_URL, SERVED_DOCUMENT, served_document_sha256};
 use axum::{
     Router,
     body::Body,
@@ -133,7 +133,7 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
         // The OCI distribution pull surface.
         .merge(oci)
         // Swagger UI - serve at /swagger-ui
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", create_api_doc()))
+        .merge(documentation_routes())
         // Middleware layers (applied in reverse order)
         .layer(
             TraceLayer::new_for_http()
@@ -193,6 +193,84 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
     }
 
     router
+}
+
+fn documentation_routes() -> Router {
+    Router::new()
+        .route(DOCUMENT_URL, get(served_document))
+        .merge(SwaggerUi::new("/swagger-ui").config(utoipa_swagger_ui::Config::new([DOCUMENT_URL])))
+}
+
+async fn served_document() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE.as_str(), "application/json"),
+            ("x-openapi-contract-version", CONTRACT_VERSION),
+            ("x-openapi-sha256", served_document_sha256()),
+            ("x-binary-version", env!("CARGO_PKG_VERSION")),
+        ],
+        SERVED_DOCUMENT,
+    )
+}
+
+#[cfg(test)]
+mod openapi_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn served_document_is_exact_embedded_and_exported_contract() {
+        let response = documentation_routes()
+            .oneshot(
+                Request::builder()
+                    .uri(DOCUMENT_URL)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            response.headers()["x-openapi-contract-version"],
+            CONTRACT_VERSION
+        );
+        assert_eq!(
+            response.headers()["x-binary-version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        let digest = response.headers()["x-openapi-sha256"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), SERVED_DOCUMENT);
+        assert_eq!(body.as_ref(), crate::openapi::export_api_doc().unwrap());
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&body)));
+    }
+
+    #[tokio::test]
+    async fn swagger_fetches_the_same_document_resource() {
+        let response = documentation_routes()
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui/swagger-initializer.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let initializer = std::str::from_utf8(&body).unwrap();
+        assert!(initializer.contains(DOCUMENT_URL));
+        assert!(!initializer.contains("petstore.swagger.io"));
+    }
 }
 
 /// Fail closed on the administrative surface.
