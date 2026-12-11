@@ -83,16 +83,24 @@ val pipelineMode =
     }
 val pipelineBase = (System.getenv("HODEI_PIPELINE_BASE") ?: "main").trim().ifEmpty { "main" }
 
+// Each pipeline run owns its history directory; run IDs are safe path components.
+fun generatedUatRunId(): String = java.util.UUID.randomUUID().toString()
+val uatRunId = (System.getenv("HODEI_UAT_RUN_ID") ?: generatedUatRunId()).trim()
+require(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}").matches(uatRunId)) { "invalid HODEI_UAT_RUN_ID" }
+val pipelineReportsDir = "target/pipeline-runs/$uatRunId/target/reports"
+val pipelineCargoDir = "target/pipeline-runs/$uatRunId/cargo-target"
+val uatRunRoot = "target/uat/runs/$uatRunId"
+
 fun measureCmd(
     stage: String,
     phase: String,
     command: String,
     skipStatusFile: String? = null,
-    reportsDir: String = "target/reports",
+    reportsDir: String = pipelineReportsDir,
     scriptPath: String = "scripts/test-cost-history.py",
 ): String {
     val skipFlag = if (skipStatusFile != null) " --skip-status-file '$skipStatusFile'" else ""
-    return "python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag -- $command"
+    return "env HODEI_UAT_RUN_ID='$uatRunId' HODEI_UAT_ROOT='$uatRunRoot' CARGO_TARGET_DIR='$pipelineCargoDir' python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag -- $command"
 }
 
 // La variante que necesita el entorno: el comando se ejecuta con `bash -c`, y
@@ -105,11 +113,11 @@ fun measureShellCmd(
     phase: String,
     command: String,
     skipStatusFile: String? = null,
-    reportsDir: String = "target/reports",
+    reportsDir: String = pipelineReportsDir,
     scriptPath: String = "scripts/test-cost-history.py",
 ): String {
     val skipFlag = if (skipStatusFile != null) " --skip-status-file '$skipStatusFile'" else ""
-    return "python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag --shell '$command'"
+    return "env HODEI_UAT_RUN_ID='$uatRunId' HODEI_UAT_ROOT='$uatRunRoot' CARGO_TARGET_DIR='$pipelineCargoDir' python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag --shell '$command'"
 }
 
 // El toolchain del laboratorio del perfil packslip: el cliente `mise` y la
@@ -131,22 +139,10 @@ val packslipToolchain =
 // La identidad se puede fijar con `HODEI_UAT_RUN_ID`, y si no se fija la
 // genera la propia corrida: una raiz compartida por dos corridas es una
 // raiz donde la evidencia de una se puede leer como la de otra.
-fun generatedUatRunId(): String {
-    val stamp = java.time.Instant.now().toString().replace("-", "").replace(":", "").take(15)
-    val entropy = java.util.UUID.randomUUID().toString().replace("-", "").take(8)
-    return "$stamp-$entropy"
-}
-
-val uatRunId =
-    (System.getenv("HODEI_UAT_RUN_ID") ?: generatedUatRunId()).trim().ifEmpty { generatedUatRunId() }
-
 // La raiz de la evidencia de esta corrida. Los pasos la reciben por el
 // entorno (`HODEI_UAT_ROOT`), y los shell la expanden: el comando es el
 // mismo que ejecuta el pipeline, no una copia del que ejecuta el test.
-val uatRunRoot = "target/uat/runs/$uatRunId"
-
-// El entorno de la corrida: lo reciben los pasos que producen o leen la
-// evidencia de la UAT, y los shell lo expanden.
+// Steps that do not use the measurement wrapper still receive the run root.
 val uatEnv = listOf("HODEI_UAT_RUN_ID=$uatRunId", "HODEI_UAT_ROOT=$uatRunRoot")
 
 pipeline {
@@ -159,35 +155,26 @@ pipeline {
         stage("start (test cost history)") {
             withEnv(uatEnv) {
                 timestamps {
-                    sh("mkdir -p target/reports/runs")
-                    sh("python3 scripts/test-cost-history.py pipeline-start --out-dir target/reports --suite 'pipeline:$pipelineMode'")
+                    // Exclusively reserve the run identity before writing any evidence.
+                    sh("mkdir -p target/uat/runs && mkdir \"\$HODEI_UAT_ROOT\"")
+                    sh("mkdir -p target/uat-archive && mkdir \"target/uat-archive/\$HODEI_UAT_RUN_ID\"")
+                    sh("mkdir -p $pipelineReportsDir/runs")
+                    sh("python3 scripts/test-cost-history.py pipeline-start --out-dir $pipelineReportsDir --suite 'pipeline:$pipelineMode'")
                     // The root of the evidence of this run. It is empty when
                     // the run starts, so a report that is inside it is a
                     // report of this run and not of another one. The stamp
                     // is what tells a report of this run from a report that
                     // was already there.
-                    sh("mkdir -p \"\$HODEI_UAT_ROOT\"")
                     sh("printf '%s\n' \"\$HODEI_UAT_RUN_ID\" > \"\$HODEI_UAT_ROOT/run-id\"")
                     sh("touch \"\$HODEI_UAT_ROOT/started-at\"")
-                    // What the previous run left in the shared area is
-                    // archived, not destroyed: this run starts with a
-                    // clean area --so a producer does not mix its evidence
-                    // with the evidence of another run-- and the evidence of
-                    // the previous run is still there, under the archive of
-                    // this run.
-                    sh(
-                        "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/inherited\" && " +
-                            "for entry in target/uat/*; do " +
-                            "if [ ! -e \"\$entry\" ]; then continue; fi; " +
-                            "if [ \"\$entry\" = 'target/uat/runs' ]; then continue; fi; " +
-                            "mv \"\$entry\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/inherited/\" || exit 1; done"
-                    )
+                    // Shared historical slots are not ours to move or erase.
                 }
             }
         }
 
         if (pipelineMode == "selective") {
             stage("selective (affected blast radius)") {
+                withEnv(listOf("HODEI_TEST_COST_REPORTS_DIR=$pipelineReportsDir")) {
                 timestamps {
                     // Local selective mode: computes blast radius via scripts/test-affected.py,
                     // escalates fail-closed on global or unclassified changes, deduplicates
@@ -199,6 +186,7 @@ pipeline {
                             "bash scripts/test-affected.sh $pipelineBase",
                         )
                     )
+                }
                 }
             }
         } else {
@@ -640,7 +628,7 @@ pipeline {
                         "--test bootstrap_integration",
                         "--test hsp314_p2_graph_schema",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // HSP-378: el perfil Packslip (release/v1) con el cliente real `mise`
@@ -677,7 +665,7 @@ pipeline {
                             "integration (dgraph):packslip",
                             "execution",
                             "bash scripts/packslip-lab.sh \"${packslipToolchain}\" || code=\$?; if [ \"\${code:-0}\" = 2 ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
-                            skipStatusFile = "target/uat/packslip-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/packslip-it-status.txt",
                         )
                     )
                 // HSP-314 F4 S2a: las suites de comportamiento migradas al harness del
@@ -724,7 +712,7 @@ pipeline {
                         "--test iam_audit",
                         "--test playground_isolation",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // HSP-314 F4 S2c-seed: las suites que sembraban el motor embebido,
@@ -796,7 +784,7 @@ pipeline {
                         "--test hsp134_risk_facts_e2e",
                         "--test hsp137_ciclo_cve_e2e",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // El arranque con S3 inalcanzable y el GC fenced: el barrido
@@ -808,7 +796,7 @@ pipeline {
                             "integration (dgraph):s3-fenced-gc",
                             "execution",
                             "cargo test --workspace --test hsp138_s3_arranque_e2e -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // HSP-314 F4 S2b (lote A): el binario real sobre el perfil de grafo con
@@ -850,7 +838,7 @@ pipeline {
                         "--test hsp123_migration_e2e",
                         "--test hsp135_vigencia_e2e",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // Cargo, NuGet, Go, Helm, apt, yum, Terraform, Conan y Galaxy. Los
@@ -893,7 +881,7 @@ pipeline {
                         "--test hsp236_rpm_group",
                         "--test hsp300_go_sumdb",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // HSP-314 F4 S2b: la direccion publica del despliegue (HSP-238) y el
@@ -910,22 +898,13 @@ pipeline {
                         "--test hsp304_terraform_init",
                         "--test hsp313_signed_archive_url",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // Registry lab, upstreams reales (red externa), OCI proxy/group, raw,
                 // guias nativas, auditoria de formatos y el informe de conformidad
                 // cruda (`raw_conformity_uat`).
-                // El informe de la corrida anterior no es la evidencia de esta:
-                // la ranura publicada de la ruta historica se limpia antes de
-                // correr la suite, y sus bytes se archivan en vez de
-                // destruirse.
-                    sh(
-                        "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
-                            "if [ -f target/uat/raw-conformity.md ]; then " +
-                            "cp -f target/uat/raw-conformity.md \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/raw-conformity.md\" && " +
-                            "rm -f target/uat/raw-conformity.md; fi"
-                    )
+                // A report is read only from the exclusive root of this run.
                     sh(
                         measureCmd(
                             "integration (dgraph):raw-and-external",
@@ -944,7 +923,7 @@ pipeline {
                         "--test raw_conformity_uat",
                         "--test raw_hosted_restart_contract",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // The report of this run is the one of the root of this run,
@@ -958,31 +937,20 @@ pipeline {
                         "echo 'the conformity report is missing or is not from this run: the suite did not write it' >&2; " +
                         "exit 1; fi"
                 )
-                // The published slot keeps the historic place of the report:
-                // the contract of the report does not change with the run
-                // that produced it.
-                sh("cp -f \"\$HODEI_UAT_ROOT/raw-conformity.md\" target/uat/raw-conformity.md")
-                // El informe se lee en la salida de la ejecución: una
-                // conformidad que nadie puede leer no es una conformidad.
-                sh("cat target/uat/raw-conformity.md")
+                // A failed copy cannot remove the source evidence.
+                sh(
+                    "mkdir \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
+                        "cp -f \"\$HODEI_UAT_ROOT/raw-conformity.md\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/raw-conformity.md\""
+                )
+                sh("cat \"\$HODEI_UAT_ROOT/raw-conformity.md\"")
                 archiveArtifacts(
-                    artifacts = "$uatRunRoot/raw-conformity.md, target/uat/raw-conformity.md",
+                    artifacts = "$uatRunRoot/raw-conformity.md",
                     allowEmptyArchive = false,
                 )
                 // HSP-314 F4 S2c-B2: the OCI contract (pull and index), the doc-9
                 // UAT, the resolution bundle, the capsule, the raw hosted contract,
                 // the console and the capability matrix over the graph profile. A
-                // report of a previous run is not evidence of this one: the
-                // published slots are cleared before running, so that a suite
-                // that passes without writing them shows, and the bytes that
-                // were there are archived instead of destroyed.
-                sh(
-                    "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
-                        "for report in oci-index-conformity.md doc9.md oci-push-conformity.md; do " +
-                        "if [ -f \"target/uat/\$report\" ]; then " +
-                        "cp -f \"target/uat/\$report\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/\$report\" || exit 1; " +
-                        "rm -f \"target/uat/\$report\"; fi; done"
-                )
+                // Existing reports of other runs are not touched.
                     sh(
                         measureCmd(
                             "integration (dgraph):oci-and-doc9",
@@ -1008,7 +976,7 @@ pipeline {
                         // (HSP-201) and finishes the upload on the new process.
                         "--test oci_push_contract",
                     ).joinToString(" ") + " -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // La UAT de doc-9 trae sus dieciseis escenarios, cada uno
@@ -1026,26 +994,24 @@ pipeline {
                         "echo \"the report \$report is missing or is not from this run: the suite did not write it\" >&2; " +
                         "exit 1; fi; done"
                 )
-                // The published slots keep the historic places of the
-                // reports: the contract of a report does not change with
-                // the run that produced it.
+                // Preserve copies only under this run's exclusive archive.
                 sh(
                     "for report in doc9.md oci-index-conformity.md oci-push-conformity.md; do " +
-                        "cp -f \"\$HODEI_UAT_ROOT/\$report\" \"target/uat/\$report\"; done"
+                        "cp -f \"\$HODEI_UAT_ROOT/\$report\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/\$report\" || exit 1; done"
                 )
                 // La cuenta de escenarios: el informe tiene que traer
                 // los dieciseis, cada uno una vez. La comprobacion
                 // vive en un script porque el DSL de la pipeline no
                 // admite variables de shell en los literales, y una
                 // comprobacion con variables es lo que hace falta.
-                sh("bash scripts/check-doc9-uat.sh target/uat/doc9.md")
+                sh("bash scripts/check-doc9-uat.sh \"\$HODEI_UAT_ROOT/doc9.md\"")
                 // Y el del indice, las etiquetas y los referrers, que es
                 // **otro** informe otra vez: el del push certify el
                 // push, y un caso de referrers en el no dice nada de lo
                 // que el gate cree.
-                sh("cat target/uat/oci-index-conformity.md")
+                sh("cat \"\$HODEI_UAT_ROOT/oci-index-conformity.md\"")
                 archiveArtifacts(
-                    artifacts = "$uatRunRoot/oci-index-conformity.md, target/uat/oci-index-conformity.md",
+                    artifacts = "$uatRunRoot/oci-index-conformity.md",
                     allowEmptyArchive = false,
                 )
                 // El informe del push OCI es la evidencia de la otra
@@ -1055,18 +1021,18 @@ pipeline {
                 // de lo que el gate cree.
                 // Y el del push OCI, que dice que el protocolo se habla
                 // con un cliente de verdad.
-                sh("cat target/uat/oci-push-conformity.md")
+                sh("cat \"\$HODEI_UAT_ROOT/oci-push-conformity.md\"")
                 archiveArtifacts(
-                    artifacts = "$uatRunRoot/oci-push-conformity.md, target/uat/oci-push-conformity.md",
+                    artifacts = "$uatRunRoot/oci-push-conformity.md",
                     allowEmptyArchive = false,
                 )
                 // Y el de la UAT de doc-9, que es la evidencia de la
                 // puerta del hito: dieciseis escenarios, cada uno con su
                 // comando y su resultado, y la lista de lo que no se ha
                 // podido certificar.
-                sh("cat target/uat/doc9.md")
+                sh("cat \"\$HODEI_UAT_ROOT/doc9.md\"")
                 archiveArtifacts(
-                    artifacts = "$uatRunRoot/doc9.md, target/uat/doc9.md",
+                    artifacts = "$uatRunRoot/doc9.md",
                     allowEmptyArchive = false,
                 )
                 }
@@ -1083,22 +1049,9 @@ pipeline {
                     resource = "podman-and-dgraph",
                     reason = "exclusive Podman/RustFS/Dgraph containers, ports, and target/uat artifacts",
                 ) {
-                    // The evidence of the previous runs is archived, not
-                    // deleted: a run that destroys the evidence of the run
-                    // before it leaves a verdict that nobody can review.
-                    // The root of this run stays where it is: the evidence of
-                    // this run is still being written.
-                    // UAT-EVIDENCE-ARCHIVE: the evidence of the runs that
-                    // came before is archived, not destroyed.
-                    sh(
-                        "mkdir -p 'target/uat-archive' && " +
-                            "for run in target/uat/runs/*/; do " +
-                            "if [ ! -d \"\$run\" ]; then continue; fi; " +
-                            "name=\"\$(basename \"\$run\")\"; " +
-                            "if [ \"\$name\" = \"\$HODEI_UAT_RUN_ID\" ]; then continue; fi; " +
-                            "if [ ! -e \"target/uat-archive/\$name\" ]; then " +
-                            "mv \"\$run\" 'target/uat-archive/'; fi; done"
-                    )
+                    // UAT-EVIDENCE-ARCHIVE: every run remains at its own root;
+                    // another root may still have a live writer.
+                    sh("test -d \"\$HODEI_UAT_ROOT\"")
                     sh(
                         measureCmd(
                             "infrastructure:boot-and-containers",
@@ -1243,7 +1196,7 @@ pipeline {
                             "infrastructure:hsp192_gc_ledger_dgraph_it",
                             "execution",
                             "cargo test --workspace --test hsp192_gc_ledger_dgraph_it -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // Dos nodos reales sobre un mismo Dgraph (HSP-331): sin
@@ -1257,7 +1210,7 @@ pipeline {
                             "infrastructure:hsp331_gc_two_nodes_dgraph_it",
                             "execution",
                             "cargo test --workspace --test hsp331_gc_two_nodes_dgraph_it -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // El perfil HA minimo (HSP-145 AC1/AC4): DOS procesos reales
@@ -1273,7 +1226,7 @@ pipeline {
                             "infrastructure:hsp145_ha_failover_dgraph_it",
                             "execution",
                             "cargo test --workspace --test hsp145_ha_failover_dgraph_it -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // El humo del perfil productivo sobre la autoridad unica
@@ -1291,7 +1244,7 @@ pipeline {
                             "infrastructure:hsp209_profile_smoke_it",
                             "execution",
                             "cargo test --workspace --test hsp209_profile_smoke_it -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // El laboratorio de rendimiento del perfil de grafo (HSP-319 S1):
@@ -1304,7 +1257,7 @@ pipeline {
                             "infrastructure:hsp319_perf_lab_it",
                             "execution",
                             "cargo test --workspace --test hsp319_perf_lab_it -- --scales 200",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            skipStatusFile = "$uatRunRoot/dgraph-it-status.txt",
                         )
                     )
                 // El cierre productivo (HSP-213, HSP-314 F4): la promesa de que
@@ -1342,37 +1295,12 @@ pipeline {
                 ) {
                     sh("bash scripts/oci-e2e-preflight.sh")
                     sh(measureCmd("e2e:oci-conformance-build", "compile", "bash scripts/oci-conformance.sh"))
-                    // The detail of the official suite and the report of the
-                    // compatibility are cleared before the suite runs, and
-                    // their bytes are archived instead of destroyed.
+                    // The suite writes only under this run's evidence root.
                     sh(
-                        "mkdir -p \"target/uat-archive/\$HODEI_UAT_RUN_ID/published\" && " +
-                            "if [ -d target/uat/oci-conformance ]; then " +
-                            "mv -f target/uat/oci-conformance \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-conformance\" || exit 1; fi; " +
-                            "if [ -f target/uat/oci-compatibility.md ]; then " +
-                            "cp -f target/uat/oci-compatibility.md \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-compatibility.md\" || exit 1; " +
-                            "rm -f target/uat/oci-compatibility.md; fi"
-                    )
-                    sh("mkdir -p target/uat")
-                    sh(
-                        "python3 scripts/test-cost-history.py measure --out-dir target/reports " +
+                        "env CARGO_TARGET_DIR='$pipelineCargoDir' python3 scripts/test-cost-history.py measure --out-dir $pipelineReportsDir " +
                             "--stage 'e2e (real clients and conformance)' --phase execution " +
                             "--shell 'cargo test --workspace --test oci_e2e_contract -- --test-threads=1 " +
                             "> \"\$HODEI_UAT_ROOT/oci-e2e.log\" 2>&1; echo \$? > \"\$HODEI_UAT_ROOT/oci-e2e.status\"'"
-                    )
-                    // The detail of the official suite is written by the suite
-                    // in the shared place; the run takes it into its own
-                    // root, so the detail of a run is the detail of that run.
-                    sh(
-                        "if [ -d target/uat/oci-conformance ]; then " +
-                            "mv -f target/uat/oci-conformance \"\$HODEI_UAT_ROOT/oci-conformance\"; fi"
-                    )
-                    // The published slot keeps the historic place of the
-                    // report: the contract of the report does not change with
-                    // the run that produced it.
-                    sh(
-                        "if [ -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" ]; then " +
-                            "cp -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" target/uat/oci-compatibility.md; fi"
                     )
                     sh("cat \"\$HODEI_UAT_ROOT/oci-e2e.log\"")
                     sh("cat \"\$HODEI_UAT_ROOT/oci-compatibility.md\" || true")
@@ -1381,7 +1309,7 @@ pipeline {
                         allowEmptyArchive = true,
                     )
                     archiveArtifacts(
-                        artifacts = "$uatRunRoot/oci-compatibility.md, target/uat/oci-compatibility.md",
+                        artifacts = "$uatRunRoot/oci-compatibility.md",
                         allowEmptyArchive = true,
                     )
                     archiveArtifacts(
@@ -1402,7 +1330,7 @@ pipeline {
                             "echo 'the OCI compatibility report is missing or is not from this run: the suite did not write it' >&2; " +
                             "exit 1; fi"
                     )
-                    sh("bash scripts/check-oci-compatibility.sh target/uat/oci-compatibility.md")
+                    sh("bash scripts/check-oci-compatibility.sh \"\$HODEI_UAT_ROOT/oci-compatibility.md\"")
                 }
             }
             }
@@ -1416,7 +1344,7 @@ pipeline {
                             "frontend:npm-ci",
                             "setup",
                             "npm ci --ignore-scripts",
-                            reportsDir = "../target/reports",
+                            reportsDir = "../$pipelineReportsDir",
                             scriptPath = "../scripts/test-cost-history.py",
                         )
                     )
@@ -1425,7 +1353,7 @@ pipeline {
                             "frontend:unit",
                             "execution",
                             "npm test",
-                            reportsDir = "../target/reports",
+                            reportsDir = "../$pipelineReportsDir",
                             scriptPath = "../scripts/test-cost-history.py",
                         )
                     )
@@ -1434,7 +1362,7 @@ pipeline {
                             "frontend:type-check",
                             "compile",
                             "npm run type-check",
-                            reportsDir = "../target/reports",
+                            reportsDir = "../$pipelineReportsDir",
                             scriptPath = "../scripts/test-cost-history.py",
                         )
                     )
@@ -1444,7 +1372,7 @@ pipeline {
                             "frontend:playwright",
                             "execution",
                             "npx playwright test",
-                            reportsDir = "../target/reports",
+                            reportsDir = "../$pipelineReportsDir",
                             scriptPath = "../scripts/test-cost-history.py",
                         )
                     )
@@ -1466,21 +1394,21 @@ pipeline {
                         "--stage pipeline " +
                         "--phase execution " +
                         "--status auto " +
-                        "--started-at-file target/reports/.pipeline-start.json " +
-                        "--phases-file target/reports/.pipeline-phases.jsonl " +
+                        "--started-at-file $pipelineReportsDir/.pipeline-start.json " +
+                        "--phases-file $pipelineReportsDir/.pipeline-phases.jsonl " +
                         "--suite 'pipeline:$pipelineMode' " +
-                        "--out-dir target/reports " +
-                        "--verdict-out target/reports/delivery-verdict.json " +
+                        "--out-dir $pipelineReportsDir " +
+                        "--verdict-out $pipelineReportsDir/delivery-verdict.json " +
                         "--render"
                 )
                 archiveArtifacts(
-                    artifacts = "target/reports/index.html",
+                    artifacts = "$pipelineReportsDir/index.html",
                     allowEmptyArchive = false,
                 )
                 sh(
                     "python3 scripts/test-cost-history.py enforce-verdict " +
-                        "--out-dir target/reports " +
-                        "--input target/reports/delivery-verdict.json"
+                        "--out-dir $pipelineReportsDir " +
+                        "--input $pipelineReportsDir/delivery-verdict.json"
                 )
             }
         }

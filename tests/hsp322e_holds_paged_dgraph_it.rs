@@ -23,7 +23,13 @@ use hodei_evidence::ContentDigest;
 use hodei_graph_client::{GraphClient, GraphClientConfig};
 use hodei_hub::blob::{BlobStore, FileBlobStore};
 
-const UAT_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/uat/hsp322e");
+fn uat_root() -> std::path::PathBuf {
+    let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::var_os("HODEI_UAT_ROOT")
+        .map(|path| workspace.join(path))
+        .unwrap_or_else(|| workspace.join("target/uat"));
+    root.join("hsp322e")
+}
 
 /// More than the 1000 rows that used to be returned.
 const HOLDS: usize = 1500;
@@ -165,7 +171,7 @@ async fn a_gc_pass_with_more_than_1000_holds_reclaims_no_held_blob() {
     guarded(|store, placed| async move {
         let tag = format!("gc{}", &nonce()[8..]);
         let scope = format!("it322e{tag}");
-        let cas_root = std::path::Path::new(UAT_ROOT).join(format!("cas-{tag}"));
+        let cas_root = uat_root().join(format!("cas-{tag}"));
         std::fs::create_dir_all(&cas_root).expect("the UAT evidence directory");
         let content = Arc::new(FileBlobStore::new(&cas_root).expect("the file CAS"));
 

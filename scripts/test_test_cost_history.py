@@ -29,6 +29,30 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_dgraph_gate_writes_status_only_in_its_run_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('dgraph-it-gate.sh', 'packslip-lab.sh'):
+                path = scripts / name
+                path.write_text((SCRIPT_PATH.parent / name).read_text())
+                path.chmod(0o755)
+            processes = []
+            for name in ('first', 'second'):
+                env = dict(os.environ, HODEI_UAT_ROOT=str(root / 'target/uat/runs' / name),
+                           HODEI_UAT_RUN_ID=name, HODEI_LAB_RUN_ID=f'fixture-{name}', TMPDIR=str(root))
+                env.pop('HODEI_GRAPH_IT_ENDPOINT', None)
+                processes.append(subprocess.Popen(['bash', str(scripts / 'dgraph-it-gate.sh')], cwd=root, env=env,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            results = [p.communicate(timeout=10) for p in processes]
+            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+            for name in ('first', 'second'):
+                directory = root / 'target/uat/runs' / name
+                self.assertIn(f'HODEI_UAT_RUN_ID={name}', (directory / 'dgraph-it-status.txt').read_text())
+                self.assertTrue((directory / 'packslip-it-status.txt').exists())
+            self.assertFalse((root / 'target/uat/dgraph-it-status.txt').exists())
+
     def test_selective_runner_histories_are_disjoint_under_concurrency(self):
         spec = importlib.util.spec_from_file_location('affected_fixture', SCRIPT_PATH.parent / 'test_test_affected.py')
         assert spec is not None and spec.loader is not None
@@ -372,28 +396,33 @@ else: sys.exit('unexpected podman command: ' + repr(a))
         for match in re.finditer(r'sh\(\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+)\)', pipeline):
             parts = re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1))
             command = "".join(part.replace(r'\$', '$').replace(r'\"', '"') for part in parts)
-            if 'cp -f target/uat/raw-conformity.md' in command:
+            if 'cp -f "$HODEI_UAT_ROOT/raw-conformity.md"' in command:
                 commands.append(command)
         self.assertEqual(len(commands), 1)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            uat = root / 'target/uat'
-            uat.mkdir(parents=True)
-            report = uat / 'raw-conformity.md'
             for run in ('first', 'second'):
+                run_root = root / 'target/uat/runs' / run
+                run_root.mkdir(parents=True)
+                report = run_root / 'raw-conformity.md'
                 report.write_text(run, encoding='utf-8')
-                env = dict(os.environ, HODEI_UAT_RUN_ID=run)
+                (root / 'target/uat-archive' / run).mkdir(parents=True)
+                env = dict(os.environ, HODEI_UAT_RUN_ID=run, HODEI_UAT_ROOT=str(run_root))
                 subprocess.run(['bash', '-c', commands[0]], cwd=root, env=env, check=True)
                 archived = root / 'target/uat-archive' / run / 'published/raw-conformity.md'
                 self.assertEqual(archived.read_text(encoding='utf-8'), run)
-                self.assertFalse(report.exists())
+                self.assertEqual(report.read_text(encoding='utf-8'), run)
             fake_bin = root / 'bin'
             fake_bin.mkdir()
             cp = fake_bin / 'cp'
             cp.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
             cp.chmod(0o755)
+            run_root = root / 'target/uat/runs/failure'
+            run_root.mkdir(parents=True)
+            (root / 'target/uat-archive/failure').mkdir(parents=True)
+            report = run_root / 'raw-conformity.md'
             report.write_text('preserved', encoding='utf-8')
-            env = dict(os.environ, HODEI_UAT_RUN_ID='failure', PATH=f'{fake_bin}:{os.environ["PATH"]}')
+            env = dict(os.environ, HODEI_UAT_RUN_ID='failure', HODEI_UAT_ROOT=str(run_root), PATH=f'{fake_bin}:{os.environ["PATH"]}')
             result = subprocess.run(['bash', '-c', commands[0]], cwd=root, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(report.read_text(encoding='utf-8'), 'preserved')
@@ -1421,7 +1450,7 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
         self.assertNotIn("parallel {", dgraph_stage)
         self.assertIn('resource = "dgraph-alpha"', dgraph_stage)
         self.assertIn("--test-threads=1", dgraph_stage)
-        self.assertIn('skipStatusFile = "target/uat/dgraph-it-status.txt"', dgraph_stage)
+        self.assertIn('skipStatusFile = "$uatRunRoot/dgraph-it-status.txt"', dgraph_stage)
 
         infra_stage = text[text.index('stage("infrastructure (boot and processes)")'):text.index('stage("e2e (real clients and conformance)")')]
         self.assertNotIn("parallel {", infra_stage)
@@ -1774,7 +1803,7 @@ class UnifiedDeliveryVerdictTests(unittest.TestCase):
     def test_pipeline_kts_enforces_unified_delivery_verdict_in_report_stage(self):
         text = (Path(__file__).resolve().parent.parent / "pipeline.kts").read_text(encoding="utf-8")
         report_stage = text[text.index('stage("report (test cost history)")'):]
-        self.assertIn("--verdict-out target/reports/delivery-verdict.json", report_stage)
+        self.assertIn("--verdict-out $pipelineReportsDir/delivery-verdict.json", report_stage)
         self.assertIn("enforce-verdict", report_stage)
 
 

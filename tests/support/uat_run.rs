@@ -12,8 +12,7 @@
 //!    is running, so two runs do not write over each other.
 //! 2. The report that the pipeline checks is the one of this run: it is
 //!    newer than the start of the run.
-//! 3. The step of the pipeline that used to delete the evidence archives
-//!    it: the evidence of the previous runs is still on disk.
+//! 3. Other runs remain untouched, including runs that are still writing.
 //!
 //! The commands of the pipeline are not re-written here: they are read
 //! from `pipeline.kts` and executed as they are, so the check is about
@@ -237,12 +236,7 @@ fn the_evidence_of_the_previous_runs_is_archived_and_not_destroyed() {
         String::from_utf8_lossy(&outcome.stderr)
     );
 
-    let archived = sandbox
-        .path()
-        .join("target")
-        .join("uat-archive")
-        .join("the-previous-run")
-        .join("raw-conformity.md");
+    let archived = previous.join("raw-conformity.md");
     assert!(
         archived.is_file(),
         "the evidence of the previous run is still on disk: {archived:?}"

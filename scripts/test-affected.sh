@@ -63,7 +63,7 @@
 #                 verde entero)
 #   --report RUTA   donde escribe el informe JSON
 #
-# Cada corrida vive en su propio directorio target/test-affected/run.<pid>/
+# Every invocation keeps its own target/test-affected/run.<nonce>/ evidence.
 # (plan, schedule, results, phases, output y logs): dos corridas
 # concurrentes en el mismo checkout no se pisan (HSP-397). La cancelacion
 # (presupuesto, TERM/INT) re-verifica la identidad de cada grupo registrado
@@ -212,34 +212,13 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
 
 # ───────────────────────── el plan ─────────────────────────
 
-# El estado de cada corrida vive en su PROPIO directorio (HSP-397 F12):
-# plan, schedule, results, phases, output y logs van dentro de run.$$,
-# debajo de PLAN_DIR. Dos corridas concurrentes de este script en el
-# mismo checkout ya no comparten --ni se borran-- el estado: cada una
-# escribe y limpia solo su directorio. El pid se puede reciclar: por eso
-# la ruta de ESTA corrida se limpia siempre al empezar, y los restos de
-# corridas muertas se barren al arranque (un pid vivo de otra corrida
-# nunca se toca: se comprueba la existencia en /proc, no la senal).
+# Every invocation reserves a fresh directory atomically. A dead PID does
+# not prove ownership of its old directory, so previous evidence is retained.
 PLAN_DIR="${GIT_ROOT}/target/test-affected"
-RUN_ID="run.$$"
-RUN_DIR="${PLAN_DIR}/${RUN_ID}"
-
-prune_dead_run_dirs() {
-    local dir owner_pid
-    for dir in "${PLAN_DIR}"/run.*; do
-        [ -d "${dir}" ] || continue
-        [ "${dir}" != "${RUN_DIR}" ] || continue
-        owner_pid="$(basename "${dir}")"
-        owner_pid="${owner_pid#run.}"
-        case "${owner_pid}" in ''|*[!0-9]*) continue ;; esac
-        if [ ! -d "/proc/${owner_pid}" ]; then
-            rm -rf "${dir}"
-        fi
-    done
-}
-prune_dead_run_dirs
-rm -rf "${RUN_DIR}"
-mkdir -p "${RUN_DIR}/logs"
+mkdir -p "${PLAN_DIR}"
+RUN_DIR="$(mktemp -d "${PLAN_DIR}/run.XXXXXXXXXXXX")"
+RUN_ID="${RUN_DIR##*/}"
+mkdir "${RUN_DIR}/logs"
 
 if [ -z "${REPORT_PATH}" ]; then
     REPORT_PATH="${RUN_DIR}/report.json"
@@ -416,11 +395,8 @@ sanitize_key() {
 # la evidencia quedan guardados (plan, results, phases, logs, informe) y se
 # propone la reevaluacion seleccionable con --only-gates.
 #
-# El estado es POR CORRIDA (HSP-397 F12): todo, incluido el registro de
-# cancelacion y el flag de agotamiento, vive dentro de RUN_DIR (run.$$), asi
-# que dos corridas concurrentes del script no comparten registros ni flag,
-# un vigilante huerfano no puede barrer el registro de otra corrida y un
-# flag escrito por una corrida no rotula la de al lado.
+# Cancellation state and budget flags live in the uniquely reserved run
+# directory. An orphaned watchdog cannot affect another run's registry.
 #
 # El registro es POR ROL (HSP-397 F13): en la lane paralela el paso comparte
 # el grupo del worker (bash 5.3: hereda el grupo), asi que un registro de un
@@ -1770,7 +1746,7 @@ if [ -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
     INPUTS_DIR="${HISTORY_DIR}/inputs/${RUN_ID}"
     if mkdir -p "${INPUTS_DIR}/logs" \
         && cp "${REPORT_PATH}" "${INPUTS_DIR}/report.json" \
-        && { find "${INPUTS_DIR}/logs" -type f -name '*.log' -delete; find "${RUN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} +; } \
+        && find "${RUN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} + \
         && python3 "${SCRIPT_DIR}/test-cost-history.py" record \
             --source-type test-affected \
             --input "${INPUTS_DIR}/report.json" \

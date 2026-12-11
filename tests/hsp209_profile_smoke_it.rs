@@ -53,7 +53,7 @@ const PASSWORD_SENTINEL: &str = "__HSP209_PASSWORD_IN_ENVIRONMENT_ONLY__";
 
 /// The evidence directory of this task, at the crate root.
 fn evidence_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/uat/hsp209")
+    support::the_uat_root().join("hsp209")
 }
 
 /// The alpha config from the IT environment (the shape `connect`

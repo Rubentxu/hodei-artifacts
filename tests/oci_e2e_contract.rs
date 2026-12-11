@@ -1752,10 +1752,7 @@ fn the_conformance_binary() -> PathBuf {
 /// **evidence** of the compatibility declaration, and evidence that is
 /// deleted when the test ends cannot be archived or reviewed.
 fn the_conformance_results() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("uat")
-        .join("oci-conformance")
+    support::the_uat_root().join("oci-conformance")
 }
 
 /// The official suite's categories, with their status.

@@ -577,10 +577,10 @@ def _read_log_files(root: Path, name: str) -> list[Path]:
 
 
 def _only_report(root: Path) -> Path:
-    """The single run report a non-concurrent invocation leaves behind."""
+    """The latest completed report; earlier runs remain available."""
     reports = _read_run_reports(root)
-    assert len(reports) == 1, f"expected exactly one run report, found {reports}"
-    return reports[0]
+    assert reports, "expected at least one run report"
+    return max(reports, key=lambda report: report.stat().st_mtime_ns)
 
 
 def _read_trace_events(trace_dir: Path) -> list[dict]:
@@ -1466,12 +1466,8 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertFalse((root / "target/test-affected/budget.expired").exists())
 
     def test_a_stale_expired_flag_does_not_poison_a_budgetless_run(self):
-        # Found by the real-repo demonstration (HSP-392): a budget.expired
-        # left behind by a previous run cancelled the next budget-less run,
-        # because the flag was only cleaned inside the budget activation.
-        # HSP-397 moves every flag into the run's own directory and sweeps
-        # the leftovers of dead runs at startup: neither the old shared
-        # flag location nor a stale run directory may poison this run.
+        # A previous flag must not affect this run, and its evidence stays
+        # untouched even when its old PID no longer exists.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = self._budget_plan()
@@ -1494,9 +1490,7 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertEqual(report["result"], "PASS", statuses)
             self.assertEqual(proc.returncode, 0)
             self.assertNotIn("presupuesto", proc.stdout)
-            # The dead run's leftovers were swept; the live run's own
-            # directory remains.
-            self.assertFalse(stale_run.exists(), "stale run dir of a dead run survived")
+            self.assertTrue((stale_run / 'budget.expired').is_file(), 'foreign run evidence was removed')
             self.assertTrue(_only_report(root).parent.exists())
 
     @staticmethod
@@ -3790,8 +3784,7 @@ class TargetScopedPreflightAndVerdictTests(unittest.TestCase):
             (trace_dir / "events.jsonl").unlink()
             proc2 = subprocess.run(_affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env)
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
-            reports_all = sorted((root / "target" / "test-affected").glob("run.*/report.json"))
-            report2 = json.loads(reports_all[-1].read_text(encoding="utf-8"))
+            report2 = json.loads(_only_report(root).read_text(encoding="utf-8"))
             by_gate2 = {g["gate"]: g for g in report2["gates"]}
             self.assertEqual(by_gate2["test:kernel:lib"]["status"], "PASS")
             self.assertEqual(by_gate2["test:kernel:lib"]["accreditation"], "receipt")
