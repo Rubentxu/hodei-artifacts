@@ -28,6 +28,78 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_package_release_refuses_existing_or_concurrent_output(self):
+        source = SCRIPT_PATH.parent / 'package-release.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            product = root / 'product'
+            scripts = product / 'scripts'
+            scripts.mkdir(parents=True)
+            package = scripts / source.name
+            package.write_text(source.read_text())
+            (product / 'Cargo.toml').write_text('version = "1.0.0"\n')
+            for path in ('README.md', 'LICENSE', 'CHANGELOG.md', 'config/default.toml',
+                         'config/release.toml', 'config/community/schema.json',
+                         'config/community/policies.cedar', 'docs/community/quickstart.md',
+                         'scripts/community-quickstart.sh'):
+                file = product / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('fixture')
+            for name, body in {
+                'check-production-closure.sh': '#!/bin/sh\nexit 0\n',
+                'build-console.sh': '#!/bin/sh\nmkdir -p "$1/assets"\nprintf index > "$1/index.html"\nprintf asset > "$1/assets/test.js"\n',
+            }.items():
+                file = scripts / name
+                file.write_text(body)
+                file.chmod(0o755)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            rustc = bin_dir / 'rustc'
+            rustc.write_text('#!/bin/sh\nprintf "host: test-target\\n"\n')
+            rustc.chmod(0o755)
+            cargo = bin_dir / 'cargo'
+            cargo.write_text('''#!/bin/sh
+if [ "$1" = metadata ]; then
+  printf '{"target_directory":"%s"}\\n' "$FAKE_TARGET"
+else
+  mkdir -p "$FAKE_TARGET/debug"
+  printf '#!/bin/sh\\nexit 0\\n' > "$FAKE_TARGET/debug/hodei-artifacts-api"
+  chmod +x "$FAKE_TARGET/debug/hodei-artifacts-api"
+fi
+''')
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}', FAKE_TARGET=str(root / 'target'), HODEI_PACKAGE_PROFILE='debug', SOURCE_DATE_EPOCH='1')
+            out = root / 'out'
+            command = ['bash', str(package), str(out)]
+            processes = [subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [p.communicate(timeout=20) for p in processes]
+            self.assertEqual(sorted(p.returncode for p in processes), [0, 1], results)
+            archive = out / 'hodei-artifacts-api-1.0.0-test-target.tar.gz'
+            original = archive.read_bytes()
+            self.assertTrue(original)
+            rerun = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rerun.returncode, 0)
+            self.assertIn('fresh output directory', rerun.stderr)
+            self.assertEqual(archive.read_bytes(), original)
+            stage = out / 'stage/hodei-artifacts-api-1.0.0-test-target'
+            self.assertTrue((stage / 'web/index.html').is_file())
+            other = root / 'other'
+            (other / 'stage/hodei-artifacts-api-1.0.0-test-target').mkdir(parents=True)
+            marker = other / 'stage/hodei-artifacts-api-1.0.0-test-target/foreign'
+            marker.write_text('preserve')
+            refused = subprocess.run(['bash', str(package), str(other)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(marker.read_text(), 'preserve')
+            linked = root / 'linked'
+            linked.mkdir()
+            foreign = root / 'foreign-archive'
+            foreign.write_text('foreign data')
+            (linked / archive.name).symlink_to(foreign)
+            rejected_link = subprocess.run(['bash', str(package), str(linked)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rejected_link.returncode, 0)
+            self.assertEqual(foreign.read_text(), 'foreign data')
+            self.assertTrue((linked / archive.name).is_symlink())
+
     def test_console_standalone_without_doctor_skips_before_podman(self):
         smoke = SCRIPT_PATH.parent / 'test-console-distribution.sh'
         with tempfile.TemporaryDirectory() as tmp:
