@@ -227,7 +227,7 @@ describe('Canonical product routing & legacy aliases', () => {
     const skipLink = await screen.findByRole('link', {
       name: 'Skip to main content',
     });
-    expect(skipLink).toHaveAttribute('href', '#main-content');
+    expect(skipLink).toHaveAttribute('href', '/#main-content');
     const main = screen.getByRole('main');
     expect(main).toHaveAttribute('id', 'main-content');
     expect(main).toHaveAttribute('tabindex', '-1');
@@ -304,6 +304,49 @@ describe('Route authentication guard', () => {
 });
 
 describe('Published browser router', () => {
+  it('keeps the native skip link on the current document despite the runtime base', async () => {
+    const base = document.createElement('base');
+    base.href = '/portal/tools/';
+    document.head.prepend(base);
+    try {
+      act(() =>
+        useAuthStore.getState().login(authenticatedUser, 'token-router')
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      );
+      await act(async () => {
+        await router.navigate('/console/browse?sort=name#selected');
+      });
+      expect(
+        await screen.findByTestId('catalog-browse-page')
+      ).toBeInTheDocument();
+      const link = screen.getByRole('link', { name: 'Skip to main content' });
+      const target = new URL(link.getAttribute('href')!, document.baseURI);
+      expect(target.pathname + target.search + target.hash).toBe(
+        '/portal/tools/console/browse?sort=name#main-content'
+      );
+      await userEvent.click(link);
+      await waitFor(() =>
+        expect(
+          window.location.pathname +
+            window.location.search +
+            window.location.hash
+        ).toBe('/portal/tools/console/browse?sort=name#main-content')
+      );
+      expect(screen.getByRole('main')).toHaveAttribute('id', 'main-content');
+      expect(screen.getByRole('main')).toHaveAttribute('tabindex', '-1');
+    } finally {
+      base.remove();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
   it('keeps sign-in, return destination and navigation links under the runtime prefix', async () => {
     useAuthStore.getState().logout();
     const queryClient = new QueryClient({
@@ -347,6 +390,6 @@ describe('Published browser router', () => {
       .filter((href): href is string => !!href && !href.startsWith('#'));
     expect(links.length).toBeGreaterThan(0);
     for (const href of links) expect(href).toMatch(/^\/portal\/tools(?:\/|$)/);
-    useAuthStore.getState().logout();
+    act(() => useAuthStore.getState().logout());
   });
 });

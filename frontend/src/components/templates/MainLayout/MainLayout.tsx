@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useHref, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/layout/Header';
 import { NotificationProvider } from '@/components/providers/NotificationProvider';
@@ -12,6 +12,13 @@ import {
 const MainLayout = () => {
   const queryClient = useQueryClient();
   const session = useAuthStore(selectPrincipalSessionKey);
+  const location = useLocation();
+  // A fragment alone resolves against the build's base, not the current document.
+  const mainContentHref = useHref({
+    pathname: location.pathname,
+    search: location.search,
+    hash: '#main-content',
+  });
 
   // Ensure whatever QueryClient is mounted (singleton in app or custom client
   // in tests) clears and cancels queries on auth session epoch changes.
@@ -22,7 +29,7 @@ const MainLayout = () => {
   return (
     <div className="min-h-screen bg-[var(--hodei-canvas)] text-[var(--hodei-text)] transition-colors">
       <a
-        href="#main-content"
+        href={mainContentHref}
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-[var(--hodei-slate)] focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white focus:outline-none focus:ring-2 focus:ring-[var(--hodei-focus-ring)]"
       >
         Skip to main content
