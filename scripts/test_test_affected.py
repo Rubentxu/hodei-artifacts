@@ -114,6 +114,32 @@ def _plan_for(root: Path, files: list[str], mode: str = "selective") -> dict:
         return planner.build_plan(_make_args(root, mode=mode), files)
 
 
+class FrontendAndInstallerSelectionTests(unittest.TestCase):
+    def test_frontend_selects_tests_and_type_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = _plan_for(Path(tmp), ["frontend/src/App.tsx"])
+            gates = {gate["gate"]: gate for gate in plan["gates"]}
+            self.assertEqual(gates["frontend"]["command"], "cd frontend && npm test")
+            self.assertEqual(gates["frontend:type-check"]["command"], "cd frontend && npm run type-check")
+            self.assertEqual(gates["frontend:type-check"]["kind"], "frontend")
+            self.assertNotIn("scripts:installer", gates)
+
+    def test_installer_inputs_select_one_gate_without_weakening_escalation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in planner.INSTALLER_INPUTS:
+                plan = _plan_for(root, [path])
+                matches = [gate for gate in plan["gates"] if gate["gate"] == "scripts:installer"]
+                self.assertEqual(len(matches), 1, path)
+                self.assertEqual(matches[0]["command"], "bash scripts/test-install.sh")
+                self.assertEqual(plan["execution_mode"], "full" if path == "Cargo.toml" else "selective", path)
+            plan = _plan_for(root, list(planner.INSTALLER_INPUTS))
+            self.assertEqual(sum(g["gate"] == "scripts:installer" for g in plan["gates"]), 1)
+            self.assertEqual(set(planner._gate_input_paths(matches[0], str(root), {})), planner.INSTALLER_INPUTS)
+            for path in ("src/lib.rs", "scripts/unknown-helper.sh", "Cargo.lock"):
+                self.assertNotIn("scripts:installer", {g["gate"] for g in _plan_for(root, [path])["gates"]})
+
+
 class FailClosedGlobalAndUnclassifiedTests(unittest.TestCase):
     def test_global_changes_escalate_fail_closed_to_all_crates(self):
         with tempfile.TemporaryDirectory() as tmp:
