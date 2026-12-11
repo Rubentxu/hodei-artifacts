@@ -25,13 +25,111 @@ mod support;
 
 // These in-process regressions do not start the deployment or invoke Ansible.
 mod publication_receipt {
-    use super::support::mcp_mirror_lab::{ACCOUNT, MemoryCatalog, cedar_of, the_app_with_option};
+    use super::support::mcp_mirror_lab::{
+        ACCOUNT, MemoryCatalog, cedar_of, the_app_with_search_option,
+    };
     use super::the_member_bytes;
+    use async_trait::async_trait;
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
-    use hodei_catalog::RepositoryFormat;
+    use hodei_catalog::search::{SearchHit, SearchPage, SearchQuery};
+    use hodei_catalog::{
+        CatalogError, CatalogSearch, RepositoryDescriptor, RepositoryFormat, TrustState,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // The metadata double shares the writer's rows, filters before pagination,
+    // and declares truncation instead of treating a partial page as unique.
+    struct ReceiptSearch {
+        catalog: Arc<MemoryCatalog>,
+        truncated: AtomicBool,
+    }
+
+    #[async_trait]
+    impl CatalogSearch for ReceiptSearch {
+        async fn repositories(
+            &self,
+            account: &str,
+        ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
+            self.catalog.repositories(account).await
+        }
+
+        async fn search(
+            &self,
+            account: &str,
+            repositories: &[RepositoryDescriptor],
+            query: &SearchQuery,
+        ) -> Result<SearchPage, CatalogError> {
+            assert_eq!(
+                repositories.len(),
+                1,
+                "only the authorized route repository may be searched"
+            );
+            assert_eq!(repositories[0].account, account);
+            assert_eq!(
+                query.repository.as_deref(),
+                Some(repositories[0].repo_key.as_str())
+            );
+            assert!(
+                query.digest.is_some(),
+                "receipt lookup must be indexed by digest"
+            );
+            let state = self.catalog.state.lock().unwrap();
+            let mut hits: Vec<_> = state
+                .assets
+                .values()
+                .filter(|asset| asset.account == account)
+                .filter(|asset| {
+                    repositories
+                        .iter()
+                        .any(|repo| repo.repo_key == asset.repository)
+                })
+                .filter(|asset| {
+                    query
+                        .repository
+                        .as_ref()
+                        .is_none_or(|repo| repo == &asset.repository)
+                })
+                .filter(|asset| {
+                    query
+                        .digest
+                        .as_ref()
+                        .is_none_or(|digest| digest == &asset.digest)
+                })
+                .map(|asset| SearchHit {
+                    repository: asset.repository.clone(),
+                    format: repositories
+                        .iter()
+                        .find(|repo| repo.repo_key == asset.repository)
+                        .unwrap()
+                        .format,
+                    asset_path: asset.asset_path.clone(),
+                    package_name: asset.coordinates.package_name.clone(),
+                    package_version: asset.coordinates.package_version.clone(),
+                    digest: asset.digest.clone(),
+                    size_bytes: asset.size_bytes,
+                    trust_state: TrustState::Quarantined,
+                    updated_at: asset.updated_at,
+                })
+                .collect();
+            hits.sort_by(|left, right| left.asset_path.cmp(&right.asset_path));
+            let total = hits.len();
+            let truncated = self.truncated.load(Ordering::SeqCst);
+            Ok(SearchPage {
+                total: (!truncated).then_some(total),
+                more: truncated || total > query.offset + query.limit,
+                results: hits
+                    .into_iter()
+                    .skip(query.offset)
+                    .take(query.limit)
+                    .collect(),
+                limit: query.limit,
+                offset: query.offset,
+            })
+        }
+    }
     use serde_json::{Value, json};
     use sha2::Digest as _;
     use std::{io::Write, path::PathBuf, sync::Arc};
@@ -40,10 +138,15 @@ mod publication_receipt {
     struct Fixture {
         app: axum::Router,
         catalog: Arc<MemoryCatalog>,
+        search: Arc<ReceiptSearch>,
         directory: PathBuf,
     }
 
     fn fixture() -> Fixture {
+        fixture_with_search(true)
+    }
+
+    fn fixture_with_search(with_search: bool) -> Fixture {
         let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/uat/hsp457-2-galaxy-receipt/http");
         std::fs::create_dir_all(&evidence).unwrap();
@@ -66,10 +169,17 @@ mod publication_receipt {
             resource
         );"#,
         );
-        let app = the_app_with_option(None, catalog.clone(), &directory, authorizer);
+        let search = Arc::new(ReceiptSearch {
+            catalog: catalog.clone(),
+            truncated: AtomicBool::new(false),
+        });
+        let search_port = with_search.then(|| search.clone() as Arc<dyn CatalogSearch>);
+        let app =
+            the_app_with_search_option(None, catalog.clone(), &directory, authorizer, search_port);
         Fixture {
             app,
             catalog,
+            search,
             directory: directory.keep(),
         }
     }
@@ -167,6 +277,239 @@ mod publication_receipt {
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].digest.value, digest);
         assert_eq!(assets[0].asset_path, "artifacts/hodei/demo/1.0.0.tar.gz");
+    }
+
+    async fn publish_fixture(fixture: &Fixture) -> String {
+        let bytes = artifact();
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let (status, wire) = upload(fixture, &bytes, &digest).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&wire));
+        let document: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(document["task"], digest);
+        digest
+    }
+
+    async fn poll(
+        fixture: &Fixture,
+        repository: &str,
+        digest: &str,
+        token: &str,
+        method: &str,
+    ) -> (StatusCode, Vec<u8>) {
+        answer(
+            fixture,
+            method,
+            &format!("/galaxy/{repository}/api/v3/imports/collections/{digest}/"),
+            token,
+            vec![],
+            "application/json",
+        )
+        .await
+    }
+
+    async fn expect_error(
+        fixture: &Fixture,
+        repository: &str,
+        digest: &str,
+        token: &str,
+        expected: StatusCode,
+    ) {
+        let (status, bytes) = poll(fixture, repository, digest, token, "GET").await;
+        assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(document["errors"][0]["detail"].is_string());
+        assert!(document.get("finished_at").is_none());
+        let (head_status, body) = poll(fixture, repository, digest, token, "HEAD").await;
+        assert_eq!(head_status, status);
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_receipt_uses_the_immutable_publication_time() {
+        let fixture = fixture();
+        let digest = publish_fixture(&fixture).await;
+        let published_at = "2020-01-02T03:04:05Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        {
+            let mut rows = fixture.catalog.state.lock().unwrap();
+            for version in rows.versions.values_mut() {
+                version.published_at = published_at;
+            }
+        }
+        let expected = hodei_catalog::galaxy::import_task_document(&digest, published_at);
+        for _ in 0..2 {
+            let (status, wire) = poll(&fixture, "galaxy-hosted", &digest, "alice", "GET").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), expected);
+        }
+        let (status, body) = poll(&fixture, "galaxy-hosted", &digest, "alice", "HEAD").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn receipt_scope_comes_from_the_verified_account_and_authorized_repository() {
+        let fixture = fixture();
+        let digest = publish_fixture(&fixture).await;
+        expect_error(
+            &fixture,
+            "galaxy-empty",
+            &digest,
+            "alice",
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        // Both accounts own a repository with this key; the spoofed account header
+        // must not let Carol read Alice's publication.
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "carol",
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "bob",
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "invalid",
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn absent_search_does_not_prevent_publication_but_cannot_attest_completion() {
+        let fixture = fixture_with_search(false);
+        let digest = publish_fixture(&fixture).await;
+        assert_eq!(
+            fixture.catalog.the_assets(ACCOUNT, "galaxy-hosted").len(),
+            1
+        );
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "alice",
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_publication_does_not_create_a_completed_receipt() {
+        let fixture = fixture();
+        let bytes = artifact();
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        fixture
+            .catalog
+            .resist_the_write_of("artifacts/hodei/demo/1.0.0.tar.gz");
+        let (status, wire) = upload(&fixture, &bytes, &digest).await;
+        assert_eq!(
+            status,
+            StatusCode::PRECONDITION_FAILED,
+            "{}",
+            String::from_utf8_lossy(&wire)
+        );
+        assert!(
+            fixture
+                .catalog
+                .the_assets(ACCOUNT, "galaxy-hosted")
+                .is_empty()
+        );
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "alice",
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn truncated_and_ambiguous_search_results_do_not_attest_completion() {
+        let fixture = fixture();
+        let digest = publish_fixture(&fixture).await;
+        fixture.search.truncated.store(true, Ordering::SeqCst);
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "alice",
+            StatusCode::CONFLICT,
+        )
+        .await;
+        fixture.search.truncated.store(false, Ordering::SeqCst);
+        {
+            let mut rows = fixture.catalog.state.lock().unwrap();
+            let mut asset = rows.assets.values().next().unwrap().clone();
+            asset.asset_path = "artifacts/hodei/another/1.0.0.tar.gz".into();
+            asset.coordinates.package_name = "hodei.another".into();
+            rows.assets.insert(
+                (
+                    ACCOUNT.into(),
+                    "galaxy-hosted".into(),
+                    asset.asset_path.clone(),
+                ),
+                asset,
+            );
+        }
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "alice",
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unrelated_assets_and_withdrawn_publications_do_not_attest_completion() {
+        let fixture = fixture();
+        let digest = publish_fixture(&fixture).await;
+        {
+            let mut rows = fixture.catalog.state.lock().unwrap();
+            let mut asset = rows.assets.values().next().unwrap().clone();
+            rows.assets.clear();
+            asset.asset_path = "unrelated/readme.txt".into();
+            rows.assets.insert(
+                (
+                    ACCOUNT.into(),
+                    "galaxy-hosted".into(),
+                    asset.asset_path.clone(),
+                ),
+                asset,
+            );
+        }
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "alice",
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        fixture.catalog.state.lock().unwrap().assets.clear();
+        expect_error(
+            &fixture,
+            "galaxy-hosted",
+            &digest,
+            "alice",
+            StatusCode::NOT_FOUND,
+        )
+        .await;
     }
 }
 
