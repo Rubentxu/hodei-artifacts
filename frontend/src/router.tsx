@@ -15,7 +15,6 @@ import { ProfilePage } from '@/pages/profile';
 import { TokensPage } from '@/pages/settings/tokens';
 import { AdminPage, UsersPage } from '@/pages/admin';
 import { PoliciesPage } from '@/pages/settings/policies';
-import { OpenAPIDemoPage } from '@/pages/OpenAPIDemoPage';
 import Artifacts from '@/pages/Artifacts/Artifacts';
 import ConsoleRepositoriesPage from '@/pages/console/ConsoleRepositoriesPage';
 import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
@@ -148,7 +147,15 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/openapi-demo',
-        element: <OpenAPIDemoPage />,
+        element: (
+          <main>
+            <h1>OpenAPI demo unavailable</h1>
+            <p>
+              This demonstration used simulated data and is not available in the
+              production console.
+            </p>
+          </main>
+        ),
       },
       {
         path: '/console/usage',

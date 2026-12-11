@@ -96,8 +96,8 @@ const PoliciesPage = () => {
   return (
     <div>
       <PageHeader
-        title="IAM access policies"
-        subtitle="Manage Cedar access control policies, separate from trust policies"
+        title="Access Policies"
+        subtitle="Manage IAM Cedar access control policies, separate from trust policies"
       />
       <Card className="p-6">
         {error && <p role="alert">{error}</p>}
