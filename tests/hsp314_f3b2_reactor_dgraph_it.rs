@@ -40,7 +40,6 @@ use hodei_evidence::application::capsule::CapsuleAssembler;
 use hodei_evidence::application::projection::{ProjectionDelivery, ProjectionFrontier};
 use hodei_evidence::domain::delta::RelationDelta;
 use hodei_evidence::domain::graph::{NodeKind, RelationType};
-use hodei_evidence::ports::EvidenceStore;
 use hodei_evidence::ports::graph::{GraphReadLimits, GraphWriter};
 use hodei_evidence::{ContentDigest, EvidenceId, GraphChangeSet, GraphNode, GraphRelation};
 use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier};
