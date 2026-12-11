@@ -442,6 +442,52 @@ mod tests {
     use crate::config::GraphTlsConfig;
     use std::path::PathBuf;
 
+    // Reserve the path with create_new: concurrent processes and stale files
+    // cannot overwrite or delete each other's test material. Keep the public
+    // fixtures rather than unlinking an identity that may have been replaced.
+    fn private_ca(contents: &[u8]) -> PathBuf {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "hodei-graph-client-ca-{}-{}.crt",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    file.write_all(contents).expect("write private CA fixture");
+                    return path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("reserve private CA fixture: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_ca_fixtures_are_distinct_and_keep_their_own_bytes() {
+        let threads: Vec<_> = (0..16)
+            .map(|index| {
+                std::thread::spawn(move || {
+                    let bytes = format!("fixture-{index}");
+                    (private_ca(bytes.as_bytes()), bytes)
+                })
+            })
+            .collect();
+        let fixtures: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let unique: std::collections::HashSet<_> = fixtures.iter().map(|(path, _)| path).collect();
+        assert_eq!(unique.len(), fixtures.len());
+        for (path, expected) in fixtures {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+        }
+    }
+
     fn plaintext_config(endpoint: &str, connect_timeout_ms: u64) -> GraphClientConfig {
         GraphClientConfig {
             endpoint: endpoint.to_owned(),
@@ -548,8 +594,7 @@ NTIRPIiTabDj5Fyn/FLRtw==
         // at the material. A failure at the material would mean the file was
         // never loaded, and a deployment would fail with a broken CA instead
         // of an unreachable alpha.
-        let ca = std::env::temp_dir().join("hodei-graph-client-declared-ca.crt");
-        std::fs::write(&ca, A_CA_CERTIFICATE.as_bytes()).expect("the CA is written");
+        let ca = private_ca(A_CA_CERTIFICATE.as_bytes());
         let mut config = plaintext_config("127.0.0.1:1", 500);
         config.tls.enabled = true;
         config.tls.ca_cert_path = Some(ca.clone());
@@ -563,16 +608,13 @@ NTIRPIiTabDj5Fyn/FLRtw==
             ),
             "the declared CA must be accepted before the connection: {error}"
         );
-        let _ = std::fs::remove_file(&ca);
     }
 
     #[tokio::test]
     async fn tls_material_that_is_not_pem_text_is_a_typed_error() {
         let mut config = plaintext_config("127.0.0.1:1", 500);
         config.tls.enabled = true;
-        let ca = std::env::temp_dir().join("hodei-graph-client-invalid-ca.crt");
-        std::fs::write(&ca, b"\x00\x01\x02definitely not a pem document")
-            .expect("write the fake CA");
+        let ca = private_ca(b"\x00\x01\x02definitely not a pem document");
         config.tls.ca_cert_path = Some(ca);
         let error = GraphClient::connect(config)
             .await

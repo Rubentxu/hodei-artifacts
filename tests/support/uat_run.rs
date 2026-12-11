@@ -111,6 +111,56 @@ fn the_evidence(root: &Path, name: &str, content: &str) {
     fs::write(root.join(name), content).expect("the evidence is written");
 }
 
+/// Both producers keep evidence under their own root and reject the old
+/// shared-path mutation; no graph service or performance workload is run.
+#[test]
+fn approved_stack_and_perf_paths_are_isolated_under_concurrency() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let roots = [
+        the_root(sandbox.path(), "run-a"),
+        the_root(sandbox.path(), "run-b"),
+    ];
+    let foreign = sandbox.path().join("foreign.txt");
+    fs::write(&foreign, "keep").unwrap();
+    let threads: Vec<_> = roots
+        .iter()
+        .enumerate()
+        .map(|(index, root)| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let report =
+                    super::support::write_approved_stack_evidence(&root, &format!("stack-{index}"))
+                        .unwrap();
+                let perf = super::support::perf_report_path(Some(root.into_os_string()));
+                fs::create_dir_all(perf.parent().unwrap()).unwrap();
+                fs::write(&perf, format!("perf-{index}")).unwrap();
+                (report, perf)
+            })
+        })
+        .collect();
+    let outputs: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    assert_ne!(outputs[0].0, outputs[1].0);
+    assert_ne!(outputs[0].1, outputs[1].1);
+    for (index, (report, perf)) in outputs.iter().enumerate() {
+        assert!(report.starts_with(&roots[index]));
+        assert!(perf.starts_with(&roots[index]));
+        assert_eq!(
+            fs::read_to_string(report).unwrap(),
+            format!("stack-{index}")
+        );
+        assert_eq!(fs::read_to_string(perf).unwrap(), format!("perf-{index}"));
+    }
+    assert_eq!(fs::read_to_string(foreign).unwrap(), "keep");
+    // Mutation: the former fixed path is outside both distinct run roots.
+    let mutant = super::support::perf_report_path(None);
+    assert!(!mutant.starts_with(&roots[0]) && !mutant.starts_with(&roots[1]));
+    let shared_mutant = sandbox.path().join("target/hsp381-approved-stack.txt");
+    assert!(!shared_mutant.starts_with(&roots[0]) && !shared_mutant.starts_with(&roots[1]));
+}
+
 /// The producer of the evidence writes inside the root of the run that is
 /// running.
 ///

@@ -343,14 +343,7 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
     // is the raw material to write it.
     // A fresh persistent directory prevents two test processes from overwriting
     // each other's evidence, even outside the pipeline.
-    let evidence_root = support::the_uat_root();
-    fs::create_dir_all(&evidence_root).expect("the evidence root");
-    let evidence_path = tempfile::Builder::new()
-        .prefix("hsp381-")
-        .tempdir_in(&evidence_root)
-        .expect("the evidence directory")
-        .keep();
-    fs::write(evidence_path.join("hsp381-approved-stack.txt"), evidence)
+    support::write_approved_stack_evidence(&support::the_uat_root(), &evidence)
         .expect("the evidence is written");
 
     drop(service);
