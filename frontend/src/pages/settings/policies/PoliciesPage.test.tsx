@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { server } from '@/shared/test/mocks/server';
 import PoliciesPage from './PoliciesPage';
 import { iamPolicyService } from '@/features/policies/services/policyApi';
 
@@ -49,29 +51,60 @@ describe('IAM policy route', () => {
       'IAM policy created'
     );
   });
-  it('allows an independently authorized create when listing is denied', async () => {
-    vi.mocked(iamPolicyService.list).mockRejectedValue({
-      status: 403,
-      message: 'List denied',
-    });
-    vi.mocked(iamPolicyService.create).mockResolvedValue({
-      hrn: 'policy-hrn',
-      content: 'permit;',
-      description: null,
-    });
+  it('keeps HTTP creation success separate from a denied list refresh', async () => {
+    const actual = await vi.importActual<
+      typeof import('@/features/policies/services/policyApi')
+    >('@/features/policies/services/policyApi');
+    vi.mocked(iamPolicyService.list).mockImplementation(
+      actual.iamPolicyService.list
+    );
+    vi.mocked(iamPolicyService.create).mockImplementation(
+      actual.iamPolicyService.create
+    );
+    const calls: string[] = [];
+    const content = 'permit(principal, action, resource);';
+    server.use(
+      http.get('/api/v1/iam/policies', () => {
+        calls.push('GET denied');
+        return HttpResponse.json({ message: 'List denied' }, { status: 403 });
+      }),
+      http.post('/api/v1/iam/policies', async ({ request }) => {
+        expect(await request.json()).toEqual({
+          policy_id: 'sample',
+          policy_content: content,
+          description: '',
+          attached_principals: [],
+        });
+        calls.push('POST accepted');
+        return HttpResponse.json({
+          hrn: 'hrn:hodei:iam::acme:Policy/sample',
+          content,
+          description: null,
+        });
+      })
+    );
     render(<PoliciesPage />);
     expect(await screen.findByRole('alert')).toHaveTextContent('List denied');
+    expect(screen.queryByRole('status')).toBeNull();
     fireEvent.change(screen.getByLabelText('Policy ID'), {
       target: { value: 'sample' },
     });
     fireEvent.change(screen.getByLabelText('Cedar content'), {
-      target: { value: 'permit;' },
+      target: { value: content },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(await screen.findByRole('status')).toHaveTextContent(
       'IAM policy created'
     );
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Saved, but the list could not be refreshed: List denied'
+      )
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('IAM policy created');
+    expect(calls).toEqual(['GET denied', 'POST accepted', 'GET denied']);
     expect(iamPolicyService.create).toHaveBeenCalledOnce();
+    expect(iamPolicyService.list).toHaveBeenCalledTimes(2);
   });
   it('shows refusal without a success message', async () => {
     vi.mocked(iamPolicyService.create).mockRejectedValue({

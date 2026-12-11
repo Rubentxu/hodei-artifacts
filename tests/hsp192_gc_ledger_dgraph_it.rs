@@ -45,7 +45,13 @@ use hodei_hub::blob::{BlobStore, FileBlobStore};
 
 /// The HSP-192 evidence directory: the test object stores
 /// live here and are NEVER deleted (workspace convention).
-const UAT_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/uat/hsp192");
+fn uat_root() -> std::path::PathBuf {
+    let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::var_os("HODEI_UAT_ROOT")
+        .map(|path| workspace.join(path))
+        .unwrap_or_else(|| workspace.join("target/uat"));
+    root.join("hsp192")
+}
 
 const GRACE: Duration = Duration::ZERO;
 
@@ -658,7 +664,7 @@ async fn the_coordinated_pass_sweeps_the_orphan_and_leaves_the_referenced_alone(
     let store = open_store(client).await;
     let scope = account("sweep");
 
-    let cas_root = std::path::Path::new(UAT_ROOT).join(format!("cas-{scope}"));
+    let cas_root = uat_root().join(format!("cas-{scope}"));
     std::fs::create_dir_all(&cas_root).expect("the UAT evidence directory");
     let content = Arc::new(FileBlobStore::new(&cas_root).expect("the file CAS"));
 
@@ -852,7 +858,7 @@ async fn an_account_with_roots_and_no_repository_row_still_retains_its_digest() 
     let store = open_store(Arc::clone(&client)).await;
     let owner = account("norepo");
 
-    let cas_root = std::path::Path::new(UAT_ROOT).join(format!("cas-{owner}"));
+    let cas_root = uat_root().join(format!("cas-{owner}"));
     std::fs::create_dir_all(&cas_root).expect("the UAT evidence directory");
     let content = Arc::new(FileBlobStore::new(&cas_root).expect("the file CAS"));
 

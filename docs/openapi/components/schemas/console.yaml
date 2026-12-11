@@ -609,7 +609,7 @@ CatalogCapsule:
 CatalogPackage:
   type: object
   required:
-    [repository, asset_path, package_name, package_version, digest, size_bytes, updated_at, blob, published, lineage, capsule, trust]
+    [repository, asset_path, package_name, package_version, digest, size_bytes, updated_at, download, blob, published, lineage, capsule, trust]
   properties:
     repository:
       type: string
@@ -626,6 +626,21 @@ CatalogPackage:
     updated_at:
       type: string
       format: date-time
+    download:
+      description: Operación seleccionada por el servidor; la ruta efectiva aplica autorización y confianza.
+      oneOf:
+        - type: object
+          required: [kind, surface, repository, path]
+          properties:
+            kind: { type: string, enum: [direct] }
+            surface: { type: string, enum: [repository, npm] }
+            repository: { type: string }
+            path: { type: string }
+        - type: object
+          required: [kind, reason]
+          properties:
+            kind: { type: string, enum: [unavailable] }
+            reason: { type: string }
     blob: { $ref: './console.yaml#/CatalogBlob' }
     published: { $ref: './console.yaml#/CatalogPublished' }
     lineage: { $ref: './console.yaml#/CatalogLineage' }

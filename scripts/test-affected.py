@@ -47,6 +47,9 @@ Propiedad de los ficheros (HSP-293):
     solo si el fichero es `.rs`.
 """
 import argparse
+import contextlib
+import sqlite3
+import uuid
 import hashlib
 import json
 import os
@@ -2748,6 +2751,306 @@ def cmd_receipts_record(args):
     print(f"recibos: {recorded} registrados, {reused} reutilizados (tienda: {store_dir})")
 
 
+# Receipt protocol v4. Legacy mutable receipt files are NEVER read from the
+# shared v4 store; only the source/artifact identity computation is shared.
+# SQLite owns the active reference and fencing generation; published objects are
+# exclusive, immutable-by-protocol files. No database lock spans gate execution.
+# An unfinished operation remains active indefinitely, even across a reboot.
+# This fences cooperative v4 writers, not legacy binaries or arbitrary host I/O.
+def _v4_connect(store):
+    os.makedirs(store, exist_ok=True)
+    db = sqlite3.connect(os.path.join(store, "receipts.sqlite3"), timeout=10)
+    db.execute("PRAGMA synchronous=FULL")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS guarantees (
+            gate TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0,
+            owner TEXT, receipt TEXT);
+        CREATE TABLE IF NOT EXISTS events (
+            sequence INTEGER PRIMARY KEY, gate TEXT NOT NULL,
+            generation INTEGER NOT NULL, operation TEXT NOT NULL,
+            outcome TEXT NOT NULL, evidence TEXT NOT NULL);
+    """)
+    return db
+
+
+def _v4_event(db, gate, generation, owner, outcome, evidence):
+    db.execute("INSERT INTO events(gate,generation,operation,outcome,evidence) VALUES(?,?,?,?,?)",
+               (gate, generation, owner, outcome, evidence))
+
+
+def _v4_binding(args, gate, plan):
+    """Return (SHA256 | None, reusable). Absence is never a truthy sentinel.
+
+    Executed PASS can exist without a compiled-artifact manifest, but it may
+    not become a reusable cargo receipt. Uncomputable inputs cannot accredit
+    either a new execution or reuse. FAIL/NOT_RUN never need a binding to
+    revoke this guarantee's previous active PASS.
+    """
+    try:
+        root = os.path.abspath(args.root)
+        metadata = _load_metadata_cached(args, root)
+        by_name = {package.name: package for package in build_packages(metadata)}
+        manifest = _load_artifact_manifest(args.manifest)
+        binding = compute_receipt_id(gate, root, by_name, manifest,
+                                     _selection_overlay_paths(plan, root))
+        if not isinstance(binding, str) or not SHA256_HEX_RE.fullmatch(binding):
+            return None, False
+        is_cargo = (gate.get("command") or "").startswith("cargo test")
+        reusable = not is_cargo or not package_gate_has_no_artifacts(
+            gate, manifest.get(gate.get("compile_group") or "", {}))
+        return binding, reusable
+    except (Exception, SystemExit):
+        return None, False
+
+
+def _v4_snapshot(raw):
+    try:
+        value = json.loads(raw) if raw else None
+        return value if isinstance(value, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _v4_wire_binding(raw):
+    return raw if isinstance(raw, str) and SHA256_HEX_RE.fullmatch(raw) else None
+
+
+def _v4_can_reuse(receipt, binding, reusable):
+    return (binding is not None and reusable and receipt is not None
+            and receipt.get("status") == "PASS" and receipt.get("receipt_id") == binding
+            and _receipt_log_matches(receipt))
+
+
+def cmd_receipts_v4_check(args):
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    rows = []
+    store = os.path.abspath(args.store_dir)
+    with contextlib.closing(_v4_connect(store)) as db:
+        for gate in plan["gates"]:
+            name = gate["gate"]
+            token = uuid.uuid4().hex
+            # Reserve BEFORE inspecting evidence. A crash at any subsequent
+            # instruction leaves uncertainty, never a reusable stale PASS.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT OR IGNORE INTO guarantees(gate) VALUES(?)", (name,))
+                generation, owner, receipt = db.execute(
+                    "SELECT generation,owner,receipt FROM guarantees WHERE gate=?", (name,)).fetchone()
+                if owner is not None:
+                    rows.append([name, "blocked", "-", "-", "v4: operacion activa o incierta", "-", str(generation)])
+                    continue
+                generation += 1
+                db.execute("UPDATE guarantees SET generation=?,owner=? WHERE gate=?",
+                           (generation, token, name))
+                _v4_event(db, name, generation, token, "BEGIN", args.out)
+            binding, reusable = _v4_binding(args, gate, plan)
+            snapshot = _v4_snapshot(receipt)
+            if binding is None:
+                decision, reason = "unavailable", "v4: entradas no computables"
+            elif snapshot is None or snapshot.get("receipt_id") != binding:
+                decision, reason = "miss", "v4: sin recibo para estas entradas"
+            elif not _v4_can_reuse(snapshot, binding, reusable):
+                decision, reason = "unvalidated", "v4: falta artefacto o evidencia verificable"
+            else:
+                decision, reason = "reuse", "v4: mismas entradas y evidencia verificada"
+            rows.append([name, decision, binding or "-", str(snapshot.get("log") or "-") if snapshot else "-",
+                         reason, token, str(generation)])
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "x", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write("\t".join(row) + "\n")
+    for row in rows:
+        print("\t".join(row[:5]))
+
+
+def _v4_object(store, payload):
+    # Never overwrite, rename over, or unlink a publication. An interrupted
+    # creation is an unreferenced object, not evidence a reader may discover.
+    objects = os.path.join(store, "objects")
+    os.makedirs(objects, exist_ok=True)
+    path = os.path.join(objects, uuid.uuid4().hex + ".log")
+    with open(path, "xb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fchmod(handle.fileno(), 0o400)
+        os.fsync(handle.fileno())
+    # Persist the directory entry before SQLite can commit a reference to it.
+    fd = os.open(objects, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _v4_transition(status, expected, current, previous_valid, reusable, new_log):
+    """The complete outcome matrix, independent of legacy sentinel semantics.
+
+    Incompatible terminal results ALWAYS revoke the active PASS. Success
+    requires a binding on BOTH sides; reuse additionally needs the previous
+    immutable evidence, while executed success requires a NEW execution log.
+    """
+    bound = expected is not None and current is not None and expected == current
+    if status in ("FAIL", "NOT_RUN"):
+        return status, "revoke"
+    if status == "RECEIPT" and bound and previous_valid:
+        return "RECEIPT", "reuse"
+    if status == "PASS" and bound and new_log:
+        return "PASS", "publish" if reusable else "executed-only"
+    return "NOT_RUN", "revoke"
+
+
+def _v4_execution_log(row, store, previous):
+    if "log: " not in row[4]:
+        return None, None
+    source = os.path.realpath(row[4].split("log: ", 1)[1].split(";", 1)[0].strip())
+    # A previous publication is evidence for REUSE, not proof of a new
+    # execution. Reject aliases/symlinks into the store and the prior source.
+    if os.path.commonpath([source, os.path.realpath(store)]) == os.path.realpath(store):
+        return None, None
+    if previous and previous.get("source_log") == source:
+        return None, None
+    try:
+        with open(source, "rb") as handle:
+            return handle.read(), source
+    except OSError:
+        return None, None
+
+
+def cmd_receipts_v4_record(args):
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    with open(args.results, encoding="utf-8") as handle:
+        results = [line.rstrip("\n").split("\t") for line in handle if line.strip()]
+    decisions = {}
+    if args.decisions and os.path.exists(args.decisions):
+        with open(args.decisions, encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) == 7:
+                    decisions[fields[0]] = fields
+    gates = {gate["gate"]: gate for gate in plan["gates"]}
+    # Normalize at the public boundary ONCE, before any state transition.
+    # Unknown, malformed or duplicate outcomes retain their durable owner:
+    # treating them as terminal would silently reopen an uncertain guarantee.
+    invalid = set()
+    seen = set()
+    allowed = {"PASS", "PASSED", "OK", "SUCCESS", "RECEIPT", "FAIL", "FAILED", "ERROR", "NOT_RUN"}
+    for row in results:
+        if not row or row[0] not in gates:
+            continue
+        name = row[0]
+        if name in seen:
+            invalid.add(name)
+        seen.add(name)
+        raw = row[1].strip().upper() if len(row) >= 2 else ""
+        if len(row) < 5 or raw not in allowed:
+            invalid.add(name)
+        else:
+            row[1] = "RECEIPT" if raw == "RECEIPT" else normalize_guarantee_status(raw)
+    for row in results:
+        if row and row[0] in invalid:
+            row[1:] = ["NOT_RUN", "0", "77", "v4: estado desconocido, incompleto o duplicado; reserva incierta"]
+    store = os.path.abspath(args.store_dir)
+    with contextlib.closing(_v4_connect(store)) as db:
+        for row in results:
+            if len(row) < 5 or row[0] not in gates or row[0] in invalid:
+                continue
+            name, status = row[:2]
+            decision = decisions.get(name)
+            candidate = None
+            valid = False
+            owned = False
+            if decision and decision[5] != "-":
+                with db:
+                    state = db.execute("SELECT generation,owner,receipt FROM guarantees WHERE gate=?", (name,)).fetchone()
+                owned = state is not None and (str(state[0]), state[1]) == (decision[6], decision[5])
+                if owned:
+                    # Prepare outside the database transaction. Any crash or
+                    # error leaves the durable owner; no timeout releases it.
+                    gate = gates[name]
+                    previous = _v4_snapshot(state[2])
+                    expected = _v4_wire_binding(decision[2])
+                    current, reusable = _v4_binding(args, gate, plan)
+                    previous_valid = _v4_can_reuse(previous, current, reusable)
+                    payload, source = _v4_execution_log(row, store, previous) if status == "PASS" else (None, None)
+                    outcome, action = _v4_transition(status, expected, current, previous_valid,
+                                                     reusable, payload is not None)
+                    # HSP-466: the preflight cannot be bypassed by reuse,
+                    # partial composition, or loss of GPG during execution.
+                    if name == "scripts:installer" and shutil.which("gpg") is None and outcome in ("PASS", "RECEIPT"):
+                        outcome, action = "NOT_RUN", "revoke"
+                    publication = None
+                    if action == "reuse":
+                        candidate = dict(previous)
+                        candidate.setdefault("reuse_provenance", []).append({"run_id": args.run_id, "commit": args.commit})
+                        candidate["reuses"] = int(candidate.get("reuses") or 0) + 1
+                    elif action in ("publish", "executed-only"):
+                        publication = {
+                            "schema": RECEIPT_SCHEMA, "gate": name, "kind": gate.get("kind"),
+                            "command": gate.get("command"), "receipt_id": current,
+                            "status": "PASS", "recorded_at": args.run_id, "commit": args.commit,
+                            "runner": {"run_id": args.run_id, "host": os.uname().nodename},
+                            "inputs": {"sources": None, "relevant_environment": compute_relevant_environment(gate),
+                                       "lane": compute_lane_binding(gate)},
+                            "log": _v4_object(store, payload),
+                            "log_sha256": hashlib.sha256(payload).hexdigest(),
+                            "source_log": source, "reusable": action == "publish",
+                        }
+                        candidate = publication if action == "publish" else None
+                    # FAIL, NOT_RUN and rejected success revoke unconditionally:
+                    # absent/recovered/changed bindings never preserve a prior
+                    # PASS accidentally. Only the exact owner can do this.
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        changed = db.execute(
+                            "UPDATE guarantees SET owner=NULL,receipt=? WHERE gate=? AND generation=? AND owner=?",
+                            (json.dumps(candidate) if candidate else None, name, int(decision[6]), decision[5])).rowcount
+                        if changed:
+                            _v4_event(db, name, int(decision[6]), decision[5], outcome,
+                                      json.dumps(candidate or publication) if candidate or publication else row[4])
+                            valid = outcome in ("PASS", "RECEIPT")
+                        else:
+                            valid = False
+            if status in ("PASS", "RECEIPT") and not valid:
+                row[1:] = ["NOT_RUN", "0", "77", "v4: acreditacion bloqueada; operacion incierta, fencing o evidencia no verificable"]
+    # This file belongs to this invocation. The final report consumes the
+    # fenced outcomes, not the provisional PASS produced by a worker.
+    _write_bytes_atomically(args.results, ("\n".join("\t".join(row) for row in results) + "\n").encode())
+
+
+def cmd_receipts_v4_status(args):
+    """Expose recovery generations without inferring any process liveness."""
+    with contextlib.closing(_v4_connect(os.path.abspath(args.store_dir))) as db:
+        rows = db.execute("SELECT gate,generation,owner,receipt FROM guarantees ORDER BY gate").fetchall()
+        print(json.dumps([{
+            "gate": gate, "generation": generation,
+            "state": "UNCERTAIN_OR_ACTIVE" if owner is not None else "IDLE",
+            "has_receipt": receipt is not None,
+        } for gate, generation, owner, receipt in rows], indent=2))
+
+
+def cmd_receipts_v4_recover(args):
+    # This is an explicit operator attestation, NOT a liveness detector. No
+    # PID, lease, age, or missing controller establishes cessation of writers.
+    # Revocation only is always safe; reopening additionally requires evidence
+    # that all writers have ceased. Never automatically assert resources clear.
+    if not args.evidence_ref.strip():
+        raise ValueError("recovery requires a nonempty evidence reference")
+    with contextlib.closing(_v4_connect(os.path.abspath(args.store_dir))) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT generation,owner FROM guarantees WHERE gate=?", (args.gate,)).fetchone()
+            if state is None or state[0] != args.generation:
+                raise ValueError("stale or absent recovery generation")
+            owner = None if args.writers_ceased else "QUARANTINED:" + uuid.uuid4().hex
+            db.execute("UPDATE guarantees SET generation=generation+1,owner=?,receipt=NULL WHERE gate=?",
+                       (owner, args.gate))
+            _v4_event(db, args.gate, state[0] + 1, state[1] or "-",
+                      "REOPEN_ATTESTED" if args.writers_ceased else "QUARANTINE", args.evidence_ref)
+
+
 # ───────────── las omisiones declaradas (HSP-398 F14) ─────────────
 #
 # Los skips legitimos son solo los opcionales DECLARADOS. La declaracion no
@@ -3496,6 +3799,34 @@ def main():
     receipts_record.add_argument("--run-id", default="")
     receipts_record.add_argument("--commit", default="")
     receipts_record.set_defaults(handler=cmd_receipts_record)
+
+    for verb, handler in (("receipts-v4-check", cmd_receipts_v4_check),
+                          ("receipts-v4-record", cmd_receipts_v4_record)):
+        command = subparsers.add_parser(verb, help="receipts v4: durable per-guarantee fencing")
+        command.add_argument("--plan", required=True)
+        command.add_argument("--root", required=True)
+        command.add_argument("--manifest", default="")
+        command.add_argument("--store-dir", required=True)
+        command.add_argument("--metadata-cache", default="")
+        if verb.endswith("check"):
+            command.add_argument("--out", required=True)
+        else:
+            command.add_argument("--results", required=True)
+            command.add_argument("--decisions", required=True)
+            command.add_argument("--run-id", default="")
+            command.add_argument("--commit", default="")
+        command.set_defaults(handler=handler)
+    status = subparsers.add_parser("receipts-v4-status", help="list durable generations for explicit recovery; no PID inference")
+    status.add_argument("--store-dir", required=True)
+    status.set_defaults(handler=cmd_receipts_v4_status)
+    recover = subparsers.add_parser("receipts-v4-recover", help="explicit quarantine or attested reopening; never automatic")
+    recover.add_argument("--store-dir", required=True)
+    recover.add_argument("--gate", required=True)
+    recover.add_argument("--generation", required=True, type=int)
+    recover.add_argument("--evidence-ref", required=True)
+    recover.add_argument("--writers-ceased", action="store_true",
+                         help="operator attests ALL writers ceased; a missing PID is NOT evidence")
+    recover.set_defaults(handler=cmd_receipts_v4_recover)
 
     check_omissions = subparsers.add_parser(
         "check-omissions",

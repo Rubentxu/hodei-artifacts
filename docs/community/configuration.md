@@ -519,15 +519,58 @@ tiene al menos `min_age_secs` de antigüedad (si el almacén no guarda fecha, la
 edad se desconoce y solo cumple un tier con `min_age_secs = 0`), mide al menos
 `min_size_bytes` y lo nombran como mucho `max_references` raíces del
 repositorio. La recomendación es el tier elegible **más frío**; el más caliente
-no lleva condiciones, así que siempre hay uno. Los hechos que la plataforma no
-registra (frecuencia de acceso y última lectura) no se inventan: se listan en
-`missing_facts`. Lo que un backend S3 sí mide de verdad — los contadores de
-ruta de lectura de HSP-415 (`gets`, `heads`, `range_gets`, `bytes_served`) — se
-cita tal cual, a nivel de almacén y con su procedencia (`read_facts`); un
-backend sin contadores (el almacén de ficheros) lo declara, nunca lo estima.
+no lleva condiciones, así que siempre hay uno. Los hechos globales de uso no se inventan: permanecen en `missing_facts`.
+La captura del adaptador de activos de `/repository/...` es independiente del
+asesor: agrega por cuenta, repositorio solicitado, digest y hora en este proceso,
+con 24 horas de retención perezosa y un máximo global de 10000 ventanas. No es
+persistente ni incluye otras réplicas, otras rutas o respuestas derivadas. La
+respuesta del asesor expone totales retenidos en `observed_usage`; la cobertura
+siempre es parcial. HEAD y el primer sondeo del cuerpo del servidor fijan el
+último acceso; terminar o cancelar no lo actualiza. Los bytes y el fin son hechos
+del servidor, no prueba de recepción, instalación ni ejecución del cliente.
+
+La tabla opcional `[tiering.usage_guard]` no tiene umbrales implícitos. Si falta,
+la selección conserva la política de edad/tamaño/referencias. Si existe, una
+lectura reciente o suficientes inicios observados aplazan la recomendación fría
+al tier base, con estado `deferred` y la comparación medida. Sin señal positiva,
+la historia parcial no prueba poco uso: estado `unknown`, `recommended_tier`
+y `monthly_cost_micro` nulos. `base_recommended_tier` y
+`base_monthly_cost_micro` conservan la selección estimada sin el guard. El guard
+no ejecuta ni autoriza movimientos; las decisiones explícitas de colocación
+siguen su contrato separado. La regla de edad sigue siendo desde escritura,
+no se reinterpreta como lectura.
+
+```toml
+# Ejemplo de política explícita del operador, no valores predeterminados.
+[tiering.usage_guard]
+recent_access_secs = 900
+frequency_window_secs = 3600
+min_observed_starts = 10
+```
+
+`recent_access_secs` admite 1..86400; `frequency_window_secs`, múltiplos de
+3600 entre 3600 y 86400; `min_observed_starts` debe ser positivo. Los tres campos
+son obligatorios al declarar la tabla. La frecuencia cuenta inicios, también
+incompletos, de ventanas horarias cuyo inicio cae dentro del intervalo indicado:
+es un límite inferior, nunca una extrapolación de contadores globales. La
+captura parcial actual no permite certificar enfriamiento con el guard activo.
+Las ventanas con inicio o último acceso futuros (también dentro de la misma
+hora tras retroceder el reloj), o sin instante de acceso, se excluyen tanto de
+recencia como de frecuencia. Sin otra señal válida, el resultado es Unknown,
+no cero actividad ni una recomendación fría.
+Los costes siguen siendo estimaciones de precios configurados, no facturación.
+Con `usage_guard` activo, el mínimo de `max_response_bytes` se calcula con el
+serializador y los constructores de respuesta de producción: incluye contadores
+`u64` máximos, costes de hasta 39 dígitos, ocho tiers de 32 bytes, sus motivos,
+repositorio de 128 caracteres ASCII y digest/cursor SHA-512. Un valor inferior
+se rechaza al validar/construir, con `usage_guard requires max_response_bytes >= N`.
+La cota reserva una entrada completa acotada; claves/digests heredados no
+validados u otras entradas extraordinarias siguen pudiendo producir 413.
+Sin `usage_guard` se conserva el mínimo histórico de 1024, sin cambios de defaults.
 
 | Clave | Por defecto | Variable de entorno | Qué hace |
 | --- | --- | --- | --- |
+| `usage_guard` | ausente | — (tabla opcional del fichero) | Aplaza el frío ante actividad medida; devuelve Unknown cuando no hay cobertura suficiente. |
 | `cost_unit` | `"USD"` | `HODEI_TIERING__COST_UNIT` | Etiqueta de las cifras de coste. De 1 a 8 caracteres alfanuméricos. |
 | `tiers` | obligatoria | — (solo en el fichero) | La escalera de tiers, **del más caliente al más frío**: entre 1 y 8 entradas (`[[tiering.tiers]]`). Ver la tabla de abajo. |
 | `max_digests` | `200` | `HODEI_TIERING__MAX_DIGESTS` | Dígests que una respuesta puede asesorar (1 a 1000). Es también el tope del parámetro `limit` de la petición. |

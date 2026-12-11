@@ -1384,6 +1384,7 @@ fn executor_with(
         timeout_secs: 20,
         max_concurrent: 4,
         placement_enabled,
+        usage_guard: None,
     };
     let advisor = Arc::new(TieringAdvisor::new(config).expect("the ladder validates"));
     let migrator = Arc::new(scenario.migrator());

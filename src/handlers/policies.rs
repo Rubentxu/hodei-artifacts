@@ -25,7 +25,10 @@ use std::collections::HashMap;
 pub struct ValidatePolicyRequest {
     /// Cedar policy content to validate
     pub content: String,
-    /// Whether to use schema-based validation
+    /// Use the configured schema policy (default: true). False checks Cedar
+    /// syntax only, without reading schema storage or asserting compatibility.
+    /// With true, no ordinary schema preserves syntax-only validation; an
+    /// explicitly authoritative schema that cannot be loaded remains an error.
     #[serde(default = "default_use_schema")]
     pub use_schema: bool,
 }
@@ -143,10 +146,12 @@ pub async fn validate_policy(
         content: request.content,
     };
 
-    let result =
-        state.validate_policy.validate(command).await.map_err(|e| {
-            ApiError::InternalServerError(format!("Failed to validate policy: {}", e))
-        })?;
+    let result = if request.use_schema {
+        state.validate_policy.validate(command).await
+    } else {
+        state.validate_policy.validate_syntax(command).await
+    }
+    .map_err(|e| ApiError::InternalServerError(format!("Failed to validate policy: {}", e)))?;
 
     Ok(Json(ValidatePolicyResponse {
         is_valid: result.is_valid,
@@ -400,6 +405,199 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use hodei_policies::build_schema::error::BuildSchemaError;
+    use hodei_policies::load_schema::ports::SchemaStoragePort;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct SchemaSpy {
+        content: Option<String>,
+        unavailable: bool,
+        latest_reads: Arc<AtomicUsize>,
+        named_reads: Arc<AtomicUsize>,
+    }
+
+    impl SchemaSpy {
+        fn answer(&self) -> Result<Option<String>, BuildSchemaError> {
+            if self.unavailable {
+                Err(BuildSchemaError::SchemaStorageError(
+                    "storage unavailable".into(),
+                ))
+            } else {
+                Ok(self.content.clone())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SchemaStoragePort for SchemaSpy {
+        async fn save_schema(
+            &self,
+            _: String,
+            _: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            panic!("validation must not save a schema")
+        }
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            self.latest_reads.fetch_add(1, Ordering::SeqCst);
+            self.answer()
+        }
+        async fn get_schema_by_version(
+            &self,
+            version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            assert_eq!(version, "active");
+            self.named_reads.fetch_add(1, Ordering::SeqCst);
+            self.answer()
+        }
+        async fn delete_schema(&self, _: &str) -> Result<bool, BuildSchemaError> {
+            panic!("validation must not delete a schema")
+        }
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            panic!("validation must not list schema versions")
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_http_honors_schema_mode_without_changing_default_or_authority() {
+        use crate::config::AppConfig;
+        use crate::quota::QuotaLimits;
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, header},
+        };
+        use hodei_catalog::RepositoryFormat;
+        use hodei_policies::features::validate_policy::use_case::ValidatePolicyUseCase;
+        use tower::ServiceExt;
+
+        let fragment = cedar_policy::SchemaFragment::from_cedarschema_str(
+            "namespace Iam { entity User; } action \"CreateUser\" appliesTo { principal: [Iam::User], resource: [Iam::User] };"
+        ).unwrap().0.to_json_value().unwrap();
+        let stored_schema = serde_json::json!({
+            "format": "cedar-schema-fragments-v1",
+            "fragments": [fragment],
+        })
+        .to_string();
+        for authoritative in [false, true] {
+            for schema_state in ["valid", "absent", "invalid", "unavailable"] {
+                let spy = Arc::new(SchemaSpy {
+                    content: match schema_state {
+                        "valid" => Some(stored_schema.clone()),
+                        "invalid" => Some("not a schema".into()),
+                        _ => None,
+                    },
+                    unavailable: schema_state == "unavailable",
+                    latest_reads: Arc::new(AtomicUsize::new(0)),
+                    named_reads: Arc::new(AtomicUsize::new(0)),
+                });
+                let validator = if authoritative {
+                    ValidatePolicyUseCase::with_authoritative_schema(spy.clone(), "active")
+                } else {
+                    ValidatePolicyUseCase::with_schema_storage(spy.clone())
+                };
+                let harness = UploadTestHarness::new_wired(
+                    RepositoryFormat::Raw,
+                    "validation-fixture",
+                    serde_json::json!({}),
+                    UploadBudgetLimits::for_body_limit(64 * 1024),
+                    QuotaLimits::default(),
+                    |mut state| {
+                        state.validate_policy = Arc::new(validator);
+                        state
+                    },
+                );
+                let mut config = AppConfig::default();
+                config.security.admin_api_enabled = true;
+                let router = crate::router::build_router(harness.state.clone(), &config);
+                for use_schema in [None, Some(true), Some(false)] {
+                    for (content, syntax_valid, schema_valid) in [
+                        (
+                            "permit(principal == Iam::User::\"alice\", action == Action::\"CreateUser\", resource == Iam::User::\"bob\");",
+                            true,
+                            true,
+                        ),
+                        (
+                            "permit(principal == Nope::Ghost::\"alice\", action, resource);",
+                            true,
+                            false,
+                        ),
+                        ("permit(principal, action);", false, false),
+                        ("   ", false, false),
+                    ] {
+                        spy.latest_reads.store(0, Ordering::SeqCst);
+                        spy.named_reads.store(0, Ordering::SeqCst);
+                        let mut payload = serde_json::json!({ "content": content });
+                        if let Some(flag) = use_schema {
+                            payload["use_schema"] = flag.into();
+                        }
+                        let response = router
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .method("POST")
+                                    .uri("/api/v1/policies/validate")
+                                    .header(header::AUTHORIZATION, "Bearer test-token")
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Body::from(payload.to_string()))
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        let enabled = use_schema.unwrap_or(true);
+                        let schema_error = enabled
+                            && syntax_valid
+                            && (matches!(schema_state, "invalid" | "unavailable")
+                                || authoritative && schema_state == "absent");
+                        assert_eq!(
+                            response.status(),
+                            if schema_error {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            } else {
+                                StatusCode::OK
+                            },
+                            "authoritative={authoritative} schema={schema_state} flag={use_schema:?} policy={content}"
+                        );
+                        let body: serde_json::Value = serde_json::from_slice(
+                            &to_bytes(response.into_body(), 16 * 1024).await.unwrap(),
+                        )
+                        .unwrap();
+                        if schema_error {
+                            assert!(
+                                body["error"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("Failed to validate policy")
+                            );
+                        } else {
+                            let expected = syntax_valid
+                                && (!enabled || schema_state == "absent" || schema_valid);
+                            assert_eq!(
+                                body["is_valid"], expected,
+                                "authoritative={authoritative} schema={schema_state} flag={use_schema:?} policy={content}"
+                            );
+                            assert_eq!(body["errors"].as_array().unwrap().is_empty(), expected);
+                        }
+                        let reads = usize::from(enabled && syntax_valid);
+                        assert_eq!(
+                            spy.latest_reads.load(Ordering::SeqCst),
+                            if authoritative { 0 } else { reads },
+                            "latest schema flag={use_schema:?}"
+                        );
+                        assert_eq!(
+                            spy.named_reads.load(Ordering::SeqCst),
+                            if authoritative { reads } else { 0 },
+                            "authoritative schema flag={use_schema:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_validate_policy_request_default_use_schema() {

@@ -26,27 +26,28 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 SRC="$ROOT/docs/openapi/openapi.yaml"
 BUNDLED="$ROOT/docs/openapi/bundled.yaml"
-OUT="$ROOT/target/openapi/bundled.generated.yaml"
-
-# The output directory lives under target/, which a clean checkout lacks.
+# Every invocation owns a fresh directory, including standalone calls. Preserve
+# the logs and generated bundle for inspection; never clean up another run.
 mkdir -p "$ROOT/target/openapi"
+RUN_DIR="$(mktemp -d "$ROOT/target/openapi/run.XXXXXXXXXXXX")"
+OUT="$RUN_DIR/bundled.generated.yaml"
 
 # 1. Lint: limpio significa cero errores y cero avisos. La configuración
 #    de las reglas vive en redocly.yaml, con sus excepciones escritas.
-if ! npx -y @redocly/cli lint "$SRC" > "$ROOT/target/openapi/lint.log" 2>&1; then
-    echo "the OpenAPI contract does not validate clean (see target/openapi/lint.log):" >&2
-    grep -E "^\[[0-9]+\]|Validation failed" "$ROOT/target/openapi/lint.log" | head -10 >&2
+if ! npx -y @redocly/cli lint "$SRC" > "$RUN_DIR/lint.log" 2>&1; then
+    echo "the OpenAPI contract does not validate clean (see $RUN_DIR/lint.log):" >&2
+    grep -E "^\[[0-9]+\]|Validation failed" "$RUN_DIR/lint.log" | head -10 >&2
     exit 1
 fi
-if grep -qE "[0-9]+ (error|warning)" "$ROOT/target/openapi/lint.log" \
-   && ! grep -qE "0 errors and 0 warnings|is valid" "$ROOT/target/openapi/lint.log"; then
-    echo "the OpenAPI contract validates with warnings (see target/openapi/lint.log)" >&2
+if grep -qE "[0-9]+ (error|warning)" "$RUN_DIR/lint.log" \
+   && ! grep -qE "0 errors and 0 warnings|is valid" "$RUN_DIR/lint.log"; then
+    echo "the OpenAPI contract validates with warnings (see $RUN_DIR/lint.log)" >&2
     exit 1
 fi
 
 # 2. Bundle: el contrato entero, en un fichero.
-if ! npx -y @redocly/cli bundle "$SRC" -o "$OUT" > "$ROOT/target/openapi/bundle.log" 2>&1; then
-    echo "the OpenAPI contract cannot be bundled (see target/openapi/bundle.log)" >&2
+if ! npx -y @redocly/cli bundle "$SRC" -o "$OUT" > "$RUN_DIR/bundle.log" 2>&1; then
+    echo "the OpenAPI contract cannot be bundled (see $RUN_DIR/bundle.log)" >&2
     exit 2
 fi
 
@@ -58,7 +59,7 @@ fi
 if ! diff -q "$BUNDLED" "$OUT" > /dev/null 2>&1; then
     echo "the bundled contract drifted from the modular source:" >&2
     echo "  regenerate it with: npx -y @redocly/cli bundle docs/openapi/openapi.yaml -o docs/openapi/bundled.yaml" >&2
-    diff "$BUNDLED" "$OUT" | head -20 >&2
+    diff "$BUNDLED" "$OUT" | head -20 >&2 || true
     exit 3
 fi
 

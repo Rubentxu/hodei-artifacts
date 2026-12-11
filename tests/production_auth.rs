@@ -1,4 +1,6 @@
 //! Production bootstrap with a real JWT verifier and Cedar policy bundle.
+//! The partial-permission test composes the real HTTP/security/use-case stack
+//! over test-only memory storage; it does not measure bootstrap or durability.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -496,6 +498,286 @@ async fn short_hs256_secret_fails_bootstrap() {
         err.to_string().contains("32 bytes"),
         "unexpected error: {err}"
     );
+}
+
+mod partial_iam_permissions {
+    use super::{AUDIENCE, ISSUER, SCHEMA, TEST_JWKS, request, rs256_token};
+    use async_trait::async_trait;
+    use axum::http::StatusCode;
+    use cedar_policy::{Entities, Schema};
+    use hodei_artifacts_api::{
+        AppConfig, app_state::AppState, auth::JwtAuthenticator, authorization::SharedAuthorizer,
+        composition_root::CompositionRoot, router::build_router,
+    };
+    use hodei_authz::{cedar::CedarAuthorizer, hrn_mapper::HrnCedarMapper};
+    use hodei_iam::features::{
+        create_policy::{
+            dto::{CreatePolicyCommand, CreatedPolicy},
+            error::CreatePolicyError,
+            ports::CreatePolicyPort,
+        },
+        delete_policy::{error::DeletePolicyError, ports::DeletePolicyPort},
+        evaluate_iam_policies::ports::{PolicyFinderError, PolicyFinderPort},
+        get_policy::{dto::PolicyView, error::GetPolicyError, ports::PolicyReader},
+        list_policies::{
+            dto::{ListPoliciesQuery, ListPoliciesResponse},
+            error::ListPoliciesError,
+            ports::PolicyLister,
+        },
+        update_policy::{
+            dto::{PolicyView as UpdatedPolicyView, UpdatePolicyCommand},
+            error::UpdatePolicyError,
+            ports::UpdatePolicyPort,
+        },
+    };
+    use hodei_policies::build_schema::{error::BuildSchemaError, ports::SchemaStoragePort};
+    use kernel::{
+        Hrn,
+        domain::policy::{HodeiPolicy, HodeiPolicySet, PolicyId},
+    };
+    use serde_json::json;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const SCHEMA_ID: &str = "partial-iam-schema";
+    const UNUSED_OPERATION: &str = "operation outside the memory fixture's scope";
+
+    // Only the storage ports are doubles. Recorded commands survive router clones
+    // within this test, not a process restart or a database failure.
+    #[derive(Clone, Default)]
+    struct MemoryIamStorage {
+        writes: Arc<Mutex<Vec<CreatePolicyCommand>>>,
+        list_calls: Arc<AtomicUsize>,
+        schema_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SchemaStoragePort for MemoryIamStorage {
+        async fn save_schema(
+            &self,
+            _schema_json: String,
+            _version: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            assert_eq!(
+                version, SCHEMA_ID,
+                "validation must use the declared schema"
+            );
+            self.schema_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(
+                json!({
+                    "format": "cedar-schema-fragments-v1",
+                    "fragments": [serde_json::from_str::<serde_json::Value>(SCHEMA).unwrap()]
+                })
+                .to_string(),
+            ))
+        }
+
+        async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+    }
+
+    #[async_trait]
+    impl CreatePolicyPort for MemoryIamStorage {
+        async fn create(
+            &self,
+            command: CreatePolicyCommand,
+        ) -> Result<CreatedPolicy, CreatePolicyError> {
+            let mut writes = self.writes.lock().unwrap();
+            if writes
+                .iter()
+                .any(|stored| stored.policy_id == command.policy_id)
+            {
+                return Err(CreatePolicyError::PolicyAlreadyExists(command.policy_id));
+            }
+            let policy = HodeiPolicy::new(
+                PolicyId::new(command.policy_id.clone()),
+                command.policy_content.clone(),
+            );
+            writes.push(command);
+            Ok(CreatedPolicy {
+                policy,
+                created_at: None,
+                updated_at: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PolicyReader for MemoryIamStorage {
+        async fn get_by_hrn(&self, _hrn: &Hrn) -> Result<PolicyView, GetPolicyError> {
+            Err(GetPolicyError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyLister for MemoryIamStorage {
+        async fn list(
+            &self,
+            _query: ListPoliciesQuery,
+        ) -> Result<ListPoliciesResponse, ListPoliciesError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ListPoliciesError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl UpdatePolicyPort for MemoryIamStorage {
+        async fn update(
+            &self,
+            _command: UpdatePolicyCommand,
+        ) -> Result<UpdatedPolicyView, UpdatePolicyError> {
+            Err(UpdatePolicyError::StorageError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl DeletePolicyPort for MemoryIamStorage {
+        async fn delete(&self, _policy_id: &str) -> Result<(), DeletePolicyError> {
+            Err(DeletePolicyError::StorageError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyFinderPort for MemoryIamStorage {
+        async fn get_effective_policies(
+            &self,
+            _principal_hrn: &Hrn,
+        ) -> Result<HodeiPolicySet, PolicyFinderError> {
+            Err(PolicyFinderError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    fn partial_permissions_app(storage: Arc<MemoryIamStorage>) -> axum::Router {
+        let policy = r#"permit(
+            principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+            action == Admin::Action::"AccessAdminApi",
+            resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/post-iam-policies"
+        );"#;
+        let cedar = CedarAuthorizer::from_policies(
+            policy,
+            Entities::empty(),
+            Arc::new(HrnCedarMapper),
+            Schema::from_json_str(SCHEMA).unwrap(),
+        )
+        .unwrap();
+        let root = CompositionRoot::production_with_authoritative_schema(
+            storage.clone(),
+            storage,
+            Some(SCHEMA_ID.into()),
+        );
+        let state = AppState::from_composition_root("test".into(), root)
+            .with_authenticator(Arc::new(JwtAuthenticator::from_jwks(
+                serde_json::from_str(TEST_JWKS).unwrap(),
+                ISSUER.into(),
+                AUDIENCE.into(),
+            )))
+            .with_authorization(Arc::new(SharedAuthorizer::new(Arc::new(cedar))));
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        build_router(state, &config)
+    }
+
+    #[tokio::test]
+    async fn real_jwt_and_cedar_allow_create_without_list_over_memory_storage() {
+        let storage = Arc::new(MemoryIamStorage::default());
+        let app = partial_permissions_app(storage.clone());
+        let alice = rs256_token(
+            "hrn:hodei:iam::acme:User/alice",
+            "acme",
+            AUDIENCE,
+            4_000_000_000,
+        );
+        let path = "/api/v1/iam/policies";
+        let content =
+            "permit(principal, action == Artifacts::Action::\"ReadRepository\", resource);";
+        let payload = json!({
+            "policy_id": "partial-access",
+            "policy_content": content,
+            "description": "Created without list permission",
+            "attached_principals": ["hrn:hodei:iam::acme:User/alice"]
+        });
+
+        let (status, _) = request(&app, "GET", path, Some(&alice), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 0);
+        assert!(storage.writes.lock().unwrap().is_empty());
+
+        let (status, body) = request(&app, "POST", path, Some(&alice), Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::OK, "create: {body:?}");
+        assert_eq!(body["hrn"], "hrn:hodei:iam::acme:Policy/partial-access");
+        assert_eq!(body["content"], content);
+        assert_eq!(body["description"], payload["description"]);
+        assert_eq!(body["attached_principals"], payload["attached_principals"]);
+        assert_eq!(storage.schema_reads.load(Ordering::SeqCst), 1);
+        let stored_before_refresh = {
+            let writes = storage.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            let mut expected = payload.clone();
+            expected["policy_id"] = json!("acme~partial-access");
+            let stored = serde_json::to_value(&writes[0]).unwrap();
+            assert_eq!(stored, expected);
+            stored
+        };
+
+        let (status, _) = request(&app, "GET", path, Some(&alice), None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "refresh must remain independently denied"
+        );
+        assert_eq!(storage.list_calls.load(Ordering::SeqCst), 0);
+
+        let wrong_audience = rs256_token(
+            "hrn:hodei:iam::acme:User/alice",
+            "acme",
+            "other-audience",
+            4_000_000_000,
+        );
+        let mut second_payload = payload;
+        second_payload["policy_id"] = json!("invalid-jwt-write");
+        let (status, _) = request(
+            &app,
+            "POST",
+            path,
+            Some(&wrong_audience),
+            Some(second_payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let writes = storage.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1, "refresh and invalid JWT must not write");
+        assert_eq!(
+            serde_json::to_value(&writes[0]).unwrap(),
+            stored_before_refresh
+        );
+        assert_eq!(storage.schema_reads.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

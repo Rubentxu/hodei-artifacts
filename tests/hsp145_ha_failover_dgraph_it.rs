@@ -49,7 +49,9 @@ use support::{
 
 /// The evidence directory: the JSON of each run is NEVER deleted
 /// (the workspace convention for UAT evidence).
-const UAT_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/uat/hsp145");
+fn uat_root() -> PathBuf {
+    support::the_uat_root().join("hsp145")
+}
 
 /// The kill must catch the commit IN FLIGHT: the throttle keeps the body
 /// arriving for seconds, and the test fires once the staging holds a real
@@ -354,8 +356,9 @@ fn eventually(what: &str, seconds: u64, check: impl Fn() -> bool) {
 }
 
 fn write_evidence(name: &str, value: serde_json::Value) {
-    std::fs::create_dir_all(UAT_ROOT).expect("the evidence directory");
-    let path = PathBuf::from(UAT_ROOT).join(name);
+    let root = uat_root();
+    std::fs::create_dir_all(&root).expect("the evidence directory");
+    let path = root.join(name);
     std::fs::write(
         &path,
         serde_json::to_string_pretty(&value).expect("the JSON"),

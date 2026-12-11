@@ -82,9 +82,8 @@ pub struct VexReference {
     pub status: crate::vex::VexStatus,
     /// Whether the statement was verified.
     ///
-    /// A statement that nobody verified is a statement that somebody
-    /// wrote: it can move the state, but it does not silence the finding
-    /// on its own, and the finding keeps saying that it was there.
+    /// An unverified `Affected` statement can move the state to affected;
+    /// unverified statements cannot establish that the finding is unaffected.
     pub verified: bool,
 }
 
@@ -125,9 +124,9 @@ pub fn state_without_vex(
 ///
 /// The rules are the ones that matter:
 ///
-/// - A statement that says **not affected** moves the finding to
-///   `Unaffected`, and it keeps the reference to the statement so that a
-///   reader can see why.
+/// - A verified statement that says **not affected** moves the finding to
+///   `Unaffected` and records its reference. An unverified statement does
+///   not change the finding.
 /// - A statement that says **affected** moves it to `Affected`.
 /// - A statement that says **fixed** moves it to `Unaffected` only if it
 ///   was verified: an unverified claim that something is fixed is a claim,
@@ -145,7 +144,8 @@ pub fn apply_vex(finding: &mut Finding, statement: &VexStatement) {
     let status = statement.status;
 
     let new_state = match status {
-        crate::vex::VexStatus::NotAffected => Some(AffectedState::Unaffected),
+        crate::vex::VexStatus::NotAffected if verified => Some(AffectedState::Unaffected),
+        crate::vex::VexStatus::NotAffected => None,
         crate::vex::VexStatus::Affected => Some(AffectedState::Affected),
         crate::vex::VexStatus::Fixed => {
             if verified {
@@ -241,6 +241,27 @@ mod tests {
         apply_vex(&mut finding, &statement);
         assert_eq!(finding.state, AffectedState::Unaffected);
         assert_eq!(finding.vex.expect("the reference is there").id, "vex-1");
+    }
+
+    #[test]
+    fn an_unverified_not_affected_statement_never_changes_the_finding() {
+        let statement =
+            VexStatement::not_affected("vex-1", "org.example:lib-b", VexStatus::NotAffected, false);
+        for state in [
+            AffectedState::Affected,
+            AffectedState::Unknown,
+            AffectedState::Unaffected,
+        ] {
+            let mut finding = a_finding(state);
+            finding.vex = Some(VexReference {
+                id: "previous".to_string(),
+                status: VexStatus::Affected,
+                verified: true,
+            });
+            let original = finding.clone();
+            apply_vex(&mut finding, &statement);
+            assert_eq!(finding, original);
+        }
     }
 
     #[test]

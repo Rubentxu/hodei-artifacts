@@ -822,3 +822,379 @@ fn the_admission_rules_are_the_same_rules_the_memory_ledger_applies() {
         Err(QuotaRefusal::UploadsSaturated { .. })
     ));
 }
+
+#[tokio::test]
+async fn concurrent_pins_and_releases_confirm_only_durable_effects() {
+    let Some((_client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("pin-release");
+    let account = "account";
+    let now = Utc::now();
+    let until = now + ChronoDuration::seconds(120);
+    store
+        .reserve(
+            &tenant,
+            account,
+            "ticket",
+            &QuotaObserved::fresh(),
+            Some(10),
+            &the_limits(),
+            "worker",
+            until,
+        )
+        .await
+        .unwrap();
+    let limits = the_limits();
+    let (a, b) = tokio::join!(
+        store.pin(&tenant, account, "ticket", 100, &limits, until, now),
+        store.pin(&tenant, account, "ticket", 200, &limits, until, now),
+    );
+    a.unwrap();
+    b.unwrap();
+    let pinned = store.observe(&tenant, account).await.unwrap();
+    assert_eq!(pinned.in_flight, 200);
+    assert_eq!(pinned.active, 1);
+    let (a, b) = tokio::join!(
+        store.release(&tenant, account, "ticket"),
+        store.release(&tenant, account, "ticket")
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    let released = store.observe(&tenant, account).await.unwrap();
+    assert_eq!(released.in_flight, 0);
+    assert_eq!(released.active, 0);
+    assert!(!store.release(&tenant, account, "ticket").await.unwrap());
+    assert!(matches!(
+        store
+            .pin(&tenant, account, "ticket", 300, &the_limits(), until, now)
+            .await,
+        Err(QuotaFailure::Graph(QuotaGraphError::NotReserved { .. }))
+    ));
+}
+
+/// Holds selected uncompressed gRPC response DATA frames after the authority
+/// produced their JSON, without substituting the production client or store.
+/// This plaintext laboratory barrier requires the JSON marker in one frame;
+/// unsupported fragmentation fails the bounded wait, never passes the oracle.
+struct ResponseBarrier {
+    endpoint: String,
+    armed: Arc<AtomicU64>,
+    arrived: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Semaphore>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ResponseBarrier {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ResponseBarrier {
+    async fn start(target: String, needle: &'static [u8]) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let armed = Arc::new(AtomicU64::new(0));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Semaphore::new(0));
+        let (remaining, reached, proceed) = (armed.clone(), arrived.clone(), resume.clone());
+        let task = tokio::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let outgoing = tokio::net::TcpStream::connect(target).await.unwrap();
+            let (mut client_read, mut client_write) = incoming.into_split();
+            let (mut server_read, mut server_write) = outgoing.into_split();
+            let upstream = tokio::io::copy(&mut client_read, &mut server_write);
+            let downstream = async move {
+                loop {
+                    let mut header = [0u8; 9];
+                    if server_read.read_exact(&mut header).await.is_err() {
+                        break;
+                    }
+                    let length = ((header[0] as usize) << 16)
+                        | ((header[1] as usize) << 8)
+                        | header[2] as usize;
+                    assert!(length <= 16_777_215);
+                    let mut payload = vec![0; length];
+                    server_read.read_exact(&mut payload).await.unwrap();
+                    let count = remaining.load(Ordering::SeqCst);
+                    if header[3] == 0
+                        && payload.windows(needle.len()).any(|part| part == needle)
+                        && count > 0
+                        && remaining
+                            .compare_exchange(count, count - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        reached.notify_one();
+                        proceed.acquire().await.unwrap().forget();
+                    }
+                    if client_write.write_all(&header).await.is_err() {
+                        break;
+                    }
+                    if client_write.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { _ = upstream => {}, _ = downstream => {} }
+        });
+        Self {
+            endpoint,
+            armed,
+            arrived,
+            resume,
+            task,
+        }
+    }
+
+    async fn wait(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.arrived.notified())
+            .await
+            .expect("the selected authority response must reach the barrier");
+    }
+
+    async fn close(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+
+    async fn store(&self) -> Arc<DgraphQuotaStore> {
+        let mut config = config_from_env().expect("Dgraph endpoint is required");
+        config.endpoint = self.endpoint.clone();
+        let mut client = GraphClient::connect(config).await.unwrap();
+        client.login().await.unwrap();
+        Arc::new(DgraphQuotaStore::open(Arc::new(client)).await.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn renewed_ticket_survives_an_expired_listing() {
+    assert_renewal_survives(b"hodei.quota.ticket.key").await;
+}
+
+#[tokio::test]
+async fn renewed_ticket_survives_an_expired_read_before_cas() {
+    assert_renewal_survives(b"\"led\"").await;
+}
+
+async fn assert_renewal_survives(needle: &'static [u8]) {
+    let _guard = SERIAL.lock().await;
+    let Some((client, direct)) = open_store().await else {
+        return;
+    };
+    let relay = ResponseBarrier::start(config_from_env().unwrap().endpoint, needle).await;
+    let reconciler = relay.store().await;
+    let tenant = run_tenant("renewed-listing");
+    let limits = the_limits();
+    let now = Utc::now();
+    direct
+        .reserve(
+            &tenant,
+            "account",
+            "ticket",
+            &QuotaObserved::fresh(),
+            Some(10),
+            &limits,
+            "owner",
+            now + ChronoDuration::seconds(1),
+        )
+        .await
+        .unwrap();
+    let cutoff = now + ChronoDuration::seconds(2);
+    let own_key = format!("{}/tickets/ticket", ledger_key_of(&tenant, "account"));
+    relay.armed.store(1, Ordering::SeqCst);
+    let sweep = reconciler.release_expired(cutoff);
+    let interleave = async {
+        relay.wait().await;
+        direct
+            .pin(
+                &tenant,
+                "account",
+                "ticket",
+                20,
+                &limits,
+                now + ChronoDuration::minutes(2),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.observe(&tenant, "account").await.unwrap().in_flight,
+            20
+        );
+        let query = format!(
+            "{{ q(func: eq(hodei.quota.ticket.key, {})) {{ hodei.quota.ticket.lease_until }} }}",
+            dql_string(&own_key)
+        );
+        let response = client.execute_dql(&query).await.unwrap();
+        let renewed_until = chrono::DateTime::parse_from_rfc3339(
+            response.json["q"][0]["hodei.quota.ticket.lease_until"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(renewed_until > cutoff);
+        eprintln!(
+            "barrier reached; renewal confirmed: cutoff={cutoff}, lease={renewed_until}, in_flight=20"
+        );
+        relay.resume.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(sweep, interleave);
+    let after = direct.observe(&tenant, "account").await.unwrap();
+    let state = the_ticket_state(&client, &own_key).await;
+    eprintln!("reconciliation={result:?}, after={after:?}, ticket_state={state}");
+    relay.close().await;
+    assert!(
+        !result.unwrap().contains(&own_key),
+        "a renewed ticket must not be reconciled"
+    );
+    assert_eq!((after.in_flight, after.active, after.revision), (20, 1, 2));
+    assert_eq!(state, "reserved");
+}
+
+#[tokio::test]
+async fn pin_and_release_exhaustion_is_explicit_after_eight_fresh_conflicts() {
+    let _guard = SERIAL.lock().await;
+    let Some((_client, direct)) = open_store().await else {
+        return;
+    };
+    let limits = the_limits();
+    let now = Utc::now();
+    let until = now + ChronoDuration::minutes(2);
+    for releasing in [false, true] {
+        let relay = ResponseBarrier::start(config_from_env().unwrap().endpoint, b"\"led\"").await;
+        let contender = relay.store().await;
+        let tenant = run_tenant("exhaustion");
+        direct
+            .reserve(
+                &tenant,
+                "account",
+                "ticket",
+                &QuotaObserved::fresh(),
+                Some(10),
+                &limits,
+                "owner",
+                until,
+            )
+            .await
+            .unwrap();
+        relay.armed.store(8, Ordering::SeqCst);
+        let operation = async {
+            if releasing {
+                contender.release(&tenant, "account", "ticket").await
+            } else {
+                contender
+                    .pin(&tenant, "account", "ticket", 100, &limits, until, now)
+                    .await
+                    .map(|()| true)
+                    .map_err(|failure| match failure {
+                        QuotaFailure::Graph(error) => error,
+                        QuotaFailure::Refusal(error) => panic!("unexpected refusal: {error}"),
+                    })
+            }
+        };
+        let invalidate_each_basis = async {
+            for round in 1..=8 {
+                relay.wait().await;
+                direct
+                    .pin(
+                        &tenant,
+                        "account",
+                        "ticket",
+                        10 + round,
+                        &limits,
+                        until,
+                        now,
+                    )
+                    .await
+                    .unwrap();
+                relay.resume.add_permits(1);
+            }
+        };
+        let (result, ()) = tokio::join!(operation, invalidate_each_basis);
+        let after = direct.observe(&tenant, "account").await.unwrap();
+        eprintln!("release={releasing}, result={result:?}, after={after:?}");
+        assert_eq!(relay.armed.load(Ordering::SeqCst), 0);
+        relay.close().await;
+        assert!(matches!(
+            result,
+            Err(QuotaGraphError::RetryExhausted { attempts: 8, .. })
+        ));
+        assert_eq!(
+            (after.stored, after.in_flight, after.active, after.revision),
+            (0, 18, 1, 9)
+        );
+    }
+}
+
+#[tokio::test]
+async fn pin_rechecks_a_release_and_release_rechecks_pinned_bytes() {
+    let _guard = SERIAL.lock().await;
+    let Some((_client, direct)) = open_store().await else {
+        return;
+    };
+    let limits = the_limits();
+    let now = Utc::now();
+    let until = now + ChronoDuration::minutes(2);
+    for releasing in [false, true] {
+        let relay = ResponseBarrier::start(config_from_env().unwrap().endpoint, b"\"led\"").await;
+        let contender = relay.store().await;
+        let tenant = run_tenant("terminal-conflict");
+        direct
+            .reserve(
+                &tenant,
+                "account",
+                "ticket",
+                &QuotaObserved::fresh(),
+                Some(10),
+                &limits,
+                "owner",
+                until,
+            )
+            .await
+            .unwrap();
+        relay.armed.store(1, Ordering::SeqCst);
+        let operation = async {
+            if releasing {
+                contender.release(&tenant, "account", "ticket").await
+            } else {
+                contender
+                    .pin(&tenant, "account", "ticket", 100, &limits, until, now)
+                    .await
+                    .map(|()| true)
+                    .map_err(|failure| match failure {
+                        QuotaFailure::Graph(error) => error,
+                        QuotaFailure::Refusal(error) => panic!("unexpected refusal: {error}"),
+                    })
+            }
+        };
+        let invalidate_basis = async {
+            relay.wait().await;
+            if releasing {
+                direct
+                    .pin(&tenant, "account", "ticket", 20, &limits, until, now)
+                    .await
+                    .unwrap();
+            } else {
+                assert!(direct.release(&tenant, "account", "ticket").await.unwrap());
+            }
+            relay.resume.add_permits(1);
+        };
+        let (result, ()) = tokio::join!(operation, invalidate_basis);
+        let after = direct.observe(&tenant, "account").await.unwrap();
+        eprintln!("release={releasing}, terminal conflict result={result:?}, after={after:?}");
+        relay.close().await;
+        if releasing {
+            assert!(result.unwrap());
+            assert_eq!(after.revision, 3);
+        } else {
+            assert!(
+                matches!(result, Err(QuotaGraphError::NotReserved { state, .. }) if state == "released")
+            );
+            assert_eq!(after.revision, 2);
+        }
+        assert_eq!((after.stored, after.in_flight, after.active), (0, 0, 0));
+        assert!(!direct.release(&tenant, "account", "ticket").await.unwrap());
+    }
+}

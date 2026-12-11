@@ -19,6 +19,7 @@ import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 
+import { downloadAsset } from '../../api/consoleApi';
 import { PackageDetailView } from '../../components/PackageDetailView';
 
 /** The digest of the asset. */
@@ -35,6 +36,12 @@ const thePackage = {
   digest: { algorithm: 'sha256', value: theDigest },
   size_bytes: 2048,
   updated_at: '2026-11-17T00:00:00Z',
+  download: {
+    kind: 'direct',
+    surface: 'repository',
+    repository: 'libs',
+    path: 'requests/2.32.3/requests-2.32.3.tar.gz',
+  },
   blob: {
     digest: { algorithm: 'sha256', value: theDigest },
     scope: 'global',
@@ -81,7 +88,118 @@ describe('PackageDetailView', () => {
   });
 
   afterEach(() => {
+    useAuthStore.getState().setToken(null);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('uses the server-selected npm surface with the session credential', async () => {
+    const user = userEvent.setup();
+    let authorization: string | null = null;
+    let requested = false;
+    useAuthStore.getState().setToken('npm-token');
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          download: {
+            kind: 'direct',
+            surface: 'npm',
+            repository: 'apps',
+            path: 'widget/-/widget-1.0.0.tgz',
+          },
+        })
+      ),
+      http.get('/npm/apps/widget/-/widget-1.0.0.tgz', ({ request }) => {
+        requested = true;
+        authorization = request.headers.get('authorization');
+        return new HttpResponse('bytes');
+      })
+    );
+    vi.stubGlobal(
+      'URL',
+      Object.assign(URL, {
+        createObjectURL: () => 'blob:test',
+        revokeObjectURL: () => {},
+      })
+    );
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="x" />
+      </MemoryRouter>
+    );
+    await user.click(await screen.findByRole('button', { name: 'Download' }));
+    await waitFor(() => expect(requested).toBe(true));
+    expect(authorization).toBe('Bearer npm-token');
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    {
+      surface: 'npm' as const,
+      repository: 'apps',
+      path: 'widget/-/widget-1.0.0+build.tgz',
+      expected: '/npm/apps/widget/-/widget-1.0.0+build.tgz',
+    },
+    {
+      surface: 'npm' as const,
+      repository: 'apps',
+      path: '@acme/widget/-/widget-1.0.0+build.tgz',
+      expected: '/npm/apps/%40acme/widget/-/widget-1.0.0+build.tgz',
+    },
+    {
+      surface: 'repository' as const,
+      repository: 'libs',
+      path: 'raw/file+name.bin',
+      expected: '/repository/libs/raw/file%2Bname.bin',
+    },
+    {
+      surface: 'repository' as const,
+      repository: 'libs',
+      path: 'com/acme/widget/1.0.0+build/widget-1.0.0+build.jar',
+      expected:
+        '/repository/libs/com/acme/widget/1.0.0%2Bbuild/widget-1.0.0%2Bbuild.jar',
+    },
+  ])(
+    'preserves protocol-specific download encoding for $path',
+    async ({ surface, repository, path, expected }) => {
+      let requestedPath = '';
+      let authorization: string | null = null;
+      useAuthStore.getState().setToken('encoding-token');
+      server.use(
+        http.get('*', ({ request }) => {
+          requestedPath = new URL(request.url).pathname;
+          authorization = request.headers.get('authorization');
+          return new HttpResponse('bytes');
+        })
+      );
+      await downloadAsset({ kind: 'direct', surface, repository, path });
+      expect(requestedPath).toBe(expected);
+      expect(authorization).toBe('Bearer encoding-token');
+    }
+  );
+
+  it('does not offer a download when the service reports it unavailable', async () => {
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          download: { kind: 'unavailable', reason: 'Use the native client.' },
+        })
+      )
+    );
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="x" />
+      </MemoryRouter>
+    );
+    expect(
+      await screen.findByText('Use the native client.')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Download' })
+    ).not.toBeInTheDocument();
   });
 
   it('says what the asset is in the Overview tab by default', async () => {

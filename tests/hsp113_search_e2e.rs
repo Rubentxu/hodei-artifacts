@@ -177,11 +177,24 @@ async fn app_with(
     Arc<hodei_trust_policy_storage::DgraphTrustStore>,
     Workdir,
 ) {
+    app_with_content_routes(authorizer, true).await
+}
+
+async fn app_with_content_routes(
+    authorizer: Arc<dyn AuthorizerPort>,
+    enabled: bool,
+) -> (
+    axum::Router,
+    Arc<DgraphCatalogStore>,
+    Arc<hodei_trust_policy_storage::DgraphTrustStore>,
+    Workdir,
+) {
     let tmp = Workdir::new();
     let store = Arc::new(tmp.tenant().catalog_store().await);
 
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
+    config.security.raw_api_enabled = enabled;
     tmp.apply(&mut config);
 
     let state = bootstrap(
@@ -503,6 +516,330 @@ async fn a_request_without_filters_is_the_walk_of_what_there_is() {
     assert!(repositories.contains(&READABLE));
     assert!(repositories.contains(&"apps"));
     assert!(!repositories.contains(&UNREADABLE));
+}
+
+#[tokio::test]
+async fn detail_disables_downloads_when_content_routes_are_not_mounted() {
+    let (app, store, _trust, _tmp) = app_with_content_routes(cedar(), false).await;
+    for (repo, format, path, surface) in [
+        (
+            READABLE,
+            RepositoryFormat::Raw,
+            "demo/file.bin",
+            "repository",
+        ),
+        (
+            TOOLS,
+            RepositoryFormat::Maven2,
+            "com/acme/demo/1/demo-1.jar",
+            "repository",
+        ),
+        (
+            "apps",
+            RepositoryFormat::Npm,
+            "widget/-/widget-1.0.0.tgz",
+            "npm",
+        ),
+    ] {
+        store
+            .create_repository(ACCOUNT, descriptor(ACCOUNT, repo, format))
+            .await
+            .unwrap();
+        publish(&store, ACCOUNT, repo, "demo", "1", path, None).await;
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", repo, path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(body["download"]["kind"], "unavailable");
+        assert!(
+            body["download"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+        assert!(body["download"].get("surface").is_none());
+        let request = Request::builder()
+            .uri(format!("/{surface}/{repo}/{path}"))
+            .header("authorization", "Bearer alice")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[tokio::test]
+async fn detail_reports_format_specific_download_operations() {
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+    let (app, store, _trust, tmp) = app().await;
+    let content = FileBlobStore::new(tmp.path().join("cas")).unwrap();
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor(ACCOUNT, READABLE, RepositoryFormat::Raw),
+        )
+        .await
+        .unwrap();
+    store
+        .create_repository(ACCOUNT, descriptor(ACCOUNT, "apps", RepositoryFormat::Npm))
+        .await
+        .unwrap();
+    publish(
+        &store,
+        ACCOUNT,
+        READABLE,
+        "demo",
+        "1",
+        "demo/file.bin",
+        None,
+    )
+    .await;
+    publish(
+        &store,
+        ACCOUNT,
+        "apps",
+        "widget",
+        "1.0.0",
+        "widget/-/widget-1.0.0.tgz",
+        None,
+    )
+    .await;
+    publish(
+        &store, ACCOUNT, "apps", "widget", "metadata", "widget", None,
+    )
+    .await;
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor(ACCOUNT, TOOLS, RepositoryFormat::Maven2),
+        )
+        .await
+        .unwrap();
+    let maven_path = "com/acme/demo/1/demo-1.jar";
+    publish(
+        &store,
+        ACCOUNT,
+        TOOLS,
+        "com.acme:demo",
+        "1",
+        maven_path,
+        None,
+    )
+    .await;
+    for (repo, path, expected) in [
+        (
+            TOOLS,
+            maven_path,
+            json!({"kind":"direct", "surface":"repository", "repository":TOOLS, "path":maven_path}),
+        ),
+        (
+            READABLE,
+            "demo/file.bin",
+            json!({"kind":"direct", "surface":"repository", "repository":READABLE, "path":"demo/file.bin"}),
+        ),
+        (
+            "apps",
+            "widget/-/widget-1.0.0.tgz",
+            json!({"kind":"direct", "surface":"npm", "repository":"apps", "path":"widget/-/widget-1.0.0.tgz"}),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", repo, path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(body["download"], expected);
+        assert!(body["capsule"].is_object());
+        content.put(path.as_bytes()).await.unwrap();
+        let operation = &body["download"];
+        let uri = format!(
+            "/{}/{}/{}",
+            operation["surface"].as_str().unwrap(),
+            operation["repository"].as_str().unwrap(),
+            operation["path"].as_str().unwrap()
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], path.as_bytes());
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let response = app
+        .oneshot(package_request("alice", "apps", "widget"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(the_body(response).await["download"]["kind"], "unavailable");
+}
+
+#[tokio::test]
+async fn npm_build_metadata_downloads_keep_literal_plus() {
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+    let (app, store, _trust, tmp) = app().await;
+    store
+        .create_repository(ACCOUNT, descriptor(ACCOUNT, "apps", RepositoryFormat::Npm))
+        .await
+        .unwrap();
+    let content = FileBlobStore::new(tmp.path().join("cas")).unwrap();
+    for (name, path) in [
+        ("widget", "widget/-/widget-1.0.0+build.tgz"),
+        ("@acme/widget", "@acme/widget/-/widget-1.0.0+build.tgz"),
+    ] {
+        publish(&store, ACCOUNT, "apps", name, "1.0.0+build", path, None).await;
+        content.put(path.as_bytes()).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", "apps", path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(
+            body["download"],
+            json!({
+                "kind": "direct", "surface": "npm", "repository": "apps", "path": path,
+            })
+        );
+        // This is the protocol URI expected independently by the consumer's URL test.
+        let uri = format!("/npm/apps/{}", path.replace('@', "%40"));
+        let request = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("authorization", "Bearer alice")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], path.as_bytes());
+        let encoded_plus = uri.replace('+', "%2B");
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&encoded_plus))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "the npm grammar does not decode an escaped plus"
+        );
+    }
+}
+
+#[tokio::test]
+async fn npm_destination_enforces_authorization_trust_and_format() {
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+    let (app, store, trust, tmp) = app().await;
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor(ACCOUNT, UNREADABLE, RepositoryFormat::Npm),
+        )
+        .await
+        .unwrap();
+    store
+        .create_repository(
+            ACCOUNT,
+            descriptor_with(
+                ACCOUNT,
+                TOOLS,
+                RepositoryFormat::Npm,
+                json!({"trust": {"serve": "trusted"}}),
+            ),
+        )
+        .await
+        .unwrap();
+    let path = "widget/-/widget-1.0.0.tgz";
+    let digest = publish(&store, ACCOUNT, TOOLS, "widget", "1.0.0", path, None).await;
+    FileBlobStore::new(tmp.path().join("cas"))
+        .unwrap()
+        .put(path.as_bytes())
+        .await
+        .unwrap();
+    let request = |repo: &str, surface: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/{surface}/{repo}/{path}"))
+            .header("authorization", "Bearer alice")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request(UNREADABLE, "npm"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(TOOLS, "npm"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    trust
+        .grant(&[TrustGrant {
+            account: ACCOUNT.to_owned(),
+            repository: TOOLS.to_owned(),
+            digest,
+            decision_id: "dec-download".to_owned(),
+            actor: "alice".to_owned(),
+            granted_at: chrono::Utc::now(),
+            revoked_at: None,
+            revoked_by: None,
+            revoke_reason: None,
+            subject: None,
+            policy_version: Some("1.0.0".to_owned()),
+            capsule_hash: None,
+            risk_version: None,
+            valid_until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(request(TOOLS, "npm"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.oneshot(request(TOOLS, "repository"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 /// The detail view says where the bytes are, what was published, what
