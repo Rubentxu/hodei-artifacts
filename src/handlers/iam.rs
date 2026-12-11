@@ -871,6 +871,25 @@ mod tests {
         assert_eq!(query.offset, 0);
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn policy_list_query_extracts_offset_beyond_u32() {
+        use axum::extract::FromRequestParts;
+
+        let offset_beyond_u32 = u64::from(u32::MAX) + 1;
+        let request = axum::http::Request::builder()
+            .uri(format!("/api/v1/iam/policies?offset={offset_beyond_u32}"))
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = request.into_parts();
+        let Query(query) = Query::<ListPoliciesQueryParams>::from_request_parts(&mut parts, &())
+            .await
+            .expect("the runtime query extractor accepts a 64-bit offset");
+
+        assert_eq!(query.limit, default_limit());
+        assert_eq!(query.offset, usize::try_from(offset_beyond_u32).unwrap());
+    }
+
     #[test]
     fn test_iam_api_error_response() {
         let error = IamApiError::BadRequest("Invalid input".to_string());
