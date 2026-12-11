@@ -306,9 +306,11 @@ pub fn cksum(bytes: &[u8]) -> String {
     hodei_evidence::ContentDigest::of_bytes(bytes).value
 }
 
-/// The index line of a version: the header the client sent, plus
-/// the cksum the service computes and the `yanked` that nobody can change
-/// without rewriting the version.
+/// Builds the index line of a new publication from its metadata and the
+/// service-computed archive checksum. Publication dependency fields are
+/// translated to index fields; existing stored lines are not rewritten.
+///
+/// Returns an error if the crate identity or dependency metadata is malformed.
 pub fn index_line(header: &Map<String, Value>, cksum: &str) -> Result<Value, CargoError> {
     let name = header
         .get("name")
@@ -321,10 +323,15 @@ pub fn index_line(header: &Map<String, Value>, cksum: &str) -> Result<Value, Car
     let mut line = Map::new();
     line.insert("name".into(), json!(normalize(name)?));
     line.insert("vers".into(), json!(version));
-    line.insert(
-        "deps".into(),
-        header.get("deps").cloned().unwrap_or(json!([])),
-    );
+    let dependencies = match header.get("deps") {
+        None => Vec::new(),
+        Some(Value::Array(dependencies)) => dependencies
+            .iter()
+            .map(index_dependency)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(CargoError::InvalidPayload("dependencies must be an array")),
+    };
+    line.insert("deps".into(), Value::Array(dependencies));
     line.insert("cksum".into(), json!(cksum));
     line.insert(
         "features".into(),
@@ -341,6 +348,40 @@ pub fn index_line(header: &Map<String, Value>, cksum: &str) -> Result<Value, Car
         line.insert("v".into(), v.clone());
     }
     Ok(Value::Object(line))
+}
+
+fn index_dependency(dependency: &Value) -> Result<Value, CargoError> {
+    let mut dependency = dependency
+        .as_object()
+        .ok_or(CargoError::InvalidPayload("a dependency must be an object"))?
+        .clone();
+    let name = dependency
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(CargoError::InvalidPayload("a dependency has no name"))?
+        .to_string();
+    let requirement = dependency
+        .remove("version_req")
+        .filter(Value::is_string)
+        .ok_or(CargoError::InvalidPayload(
+            "a dependency has no version requirement",
+        ))?;
+    dependency.insert("req".into(), requirement);
+    // The publish API names the original package; the index names the alias.
+    let package = match dependency.remove("explicit_name_in_toml") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(alias)) => {
+            dependency.insert("name".into(), json!(alias));
+            json!(name)
+        }
+        Some(_) => {
+            return Err(CargoError::InvalidPayload(
+                "a dependency alias must be a string",
+            ));
+        }
+    };
+    dependency.insert("package".into(), package);
+    Ok(Value::Object(dependency))
 }
 
 /// The `config.json` document of the sparse index: where the client will
