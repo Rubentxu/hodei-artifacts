@@ -964,6 +964,33 @@ fn the_claims(uri: &OriginalUri) -> Result<Claims, Failure> {
     })
 }
 
+// Borrowing the request keeps verification before body consumption and binds the
+// signature to the actual HTTP method, not the method the caller expected.
+fn verified_upload_claims(
+    signer: &crate::signed_url::SignedUrls,
+    request: &Request<Body>,
+    uri: &OriginalUri,
+    repository_key: &str,
+    now: i64,
+) -> Result<Claims, Failure> {
+    let claims = the_claims(uri)?;
+    signer
+        .verify(
+            request.method().as_str(),
+            uri.path(),
+            repository_key,
+            &claims,
+            now,
+        )
+        .map_err(|_| {
+            Failure::the_failure(
+                StatusCode::FORBIDDEN,
+                "the upload URL is not one this hub issued",
+            )
+        })?;
+    Ok(claims)
+}
+
 /// The absolute URL of a capability, signed for the method and the path it
 /// names.
 ///
@@ -1028,22 +1055,13 @@ async fn the_upload(
     let WriteRoute::LfsPut(model, oid, size) = object else {
         return Err(Failure::the_absence());
     };
-    let claims = the_claims(uri)?;
-    state
-        .signed_urls
-        .verify(
-            request.method().as_str(),
-            uri.path(),
-            repository_key,
-            &claims,
-            Utc::now().timestamp(),
-        )
-        .map_err(|_| {
-            Failure::the_failure(
-                StatusCode::FORBIDDEN,
-                "the upload URL is not one this hub issued",
-            )
-        })?;
+    let claims = verified_upload_claims(
+        &state.signed_urls,
+        &request,
+        uri,
+        repository_key,
+        Utc::now().timestamp(),
+    )?;
     // The account is the one the signature covers: it is not read from the
     // request, because the request carries no credential at all.
     let account = claims.account.clone();
@@ -2250,6 +2268,69 @@ mod method_tests {
                     assert_eq!(response.headers()[header::ALLOW], allowed);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_handler_checks_the_request_method_without_consuming_the_body() {
+        use crate::signed_url::{SignedUrls, SigningKey};
+        let signer = SignedUrls::new(vec![SigningKey::new("test", &[7; 32]).unwrap()], 60).unwrap();
+        let path = format!("/hf/hosted/lfs/put/hodei/model/{DIGEST}/3");
+        let scope = Scope {
+            method: "PUT",
+            path: &path,
+            repository: "hosted",
+            account: "acme",
+            subject: "alice",
+        };
+        let claims = signer.issue(&scope, 1_000).unwrap();
+        for method in ["PUT", "POST", "PATCH", "DELETE", "GET", "HEAD"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{path}?{}", claims.to_query()))
+                .body(Body::from("unconsumed"))
+                .unwrap();
+            let uri = OriginalUri(request.uri().clone());
+            let result = verified_upload_claims(&signer, &request, &uri, "hosted", 1_001);
+            if method == "PUT" {
+                let accepted = result.expect("the legitimate PUT capability");
+                assert_eq!(accepted.account, "acme");
+                assert_eq!(accepted.subject, "alice");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().into_response().status(),
+                    StatusCode::FORBIDDEN,
+                    "{method} must not use a PUT signature"
+                );
+            }
+            assert_eq!(
+                axum::body::to_bytes(request.into_body(), 32).await.unwrap(),
+                "unconsumed"
+            );
+        }
+        for (request_path, repository, now) in [
+            (format!("{path}0?{}", claims.to_query()), "hosted", 1_001),
+            (format!("{path}?{}", claims.to_query()), "other", 1_001),
+            (
+                format!("{path}?{}", claims.to_query()),
+                "hosted",
+                claims.expires_at + crate::signed_url::CLOCK_SKEW_SECS + 1,
+            ),
+            (path.clone(), "hosted", 1_001),
+        ] {
+            let request = Request::builder()
+                .method("PUT")
+                .uri(request_path)
+                .body(Body::empty())
+                .unwrap();
+            let uri = OriginalUri(request.uri().clone());
+            assert_eq!(
+                verified_upload_claims(&signer, &request, &uri, repository, now)
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
         }
     }
 
