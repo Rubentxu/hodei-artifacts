@@ -2238,6 +2238,204 @@ mod method_tests {
 
     const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+    #[tokio::test]
+    async fn router_rejects_wrong_write_methods_before_effects_and_accepts_signed_bytes() {
+        use crate::public_url::PublicUrl;
+        use crate::quota::QuotaLimits;
+        use crate::signed_url::{SignedUrls, SigningKey};
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+        use hodei_hub::blob::BlobStore;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::ServiceExt;
+
+        let signer = SignedUrls::new(vec![SigningKey::new("test", &[7; 32]).unwrap()], 60).unwrap();
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Hf,
+            "hf-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+            |state| {
+                state
+                    .with_signed_urls(signer)
+                    .with_public_url(PublicUrl::of(Some("https://hf.invalid"), &[]).unwrap())
+            },
+        );
+        let payload = b"method-bound-object";
+        let digest = ContentDigest::of_bytes(payload);
+        let model = "hodei/method-check";
+        let base = "/hf/hf-hosted";
+        let batch_path = format!("{base}/{model}.git/info/lfs/objects/batch");
+        let request = |method: &str, path: &str, body: Body, authenticated: bool| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json");
+            if authenticated {
+                builder = builder.header(header::AUTHORIZATION, "Bearer test-token");
+            }
+            builder.body(body).unwrap()
+        };
+        let body_polls = Arc::new(AtomicUsize::new(0));
+        let unread_body = || {
+            let polls = body_polls.clone();
+            Body::from_stream(futures_util::stream::once(async move {
+                polls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from_static(b"must-not-be-read"))
+            }))
+        };
+        let routes = [
+            (format!("{base}/api/repos/create"), "POST"),
+            (format!("{base}/api/models/{model}/preupload/main"), "POST"),
+            (batch_path.clone(), "POST"),
+            (format!("{base}/api/models/{model}/commit/main"), "POST"),
+            (format!("{base}/api/models/{model}/branch/main"), "POST"),
+            (
+                format!("{base}/lfs/verify/{model}/{}", digest.value),
+                "POST",
+            ),
+            (
+                format!("{base}/lfs/put/{model}/{}/{}", digest.value, payload.len()),
+                "PUT",
+            ),
+        ];
+        for (path, allowed) in routes {
+            for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+                if method == allowed {
+                    continue;
+                }
+                for authenticated in [false, true] {
+                    let response = harness
+                        .router
+                        .clone()
+                        .oneshot(request(method, &path, unread_body(), authenticated))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "{method} {path}"
+                    );
+                    assert_eq!(response.headers()[header::ALLOW], allowed);
+                    if method == "HEAD" {
+                        assert!(
+                            axum::body::to_bytes(response.into_body(), 1024)
+                                .await
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                    assert_eq!(body_polls.load(Ordering::SeqCst), 0);
+                    assert_eq!(harness.catalog.asset_count(), 0);
+                    assert!(!harness.store.exists(&digest).await.unwrap());
+                    assert!(harness.store.staging_entries().unwrap().is_empty());
+                }
+            }
+        }
+        let batch_body = json!({
+            "operation": "upload",
+            "objects": [{ "oid": digest.value, "size": payload.len() }],
+        })
+        .to_string();
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request("POST", &batch_path, Body::from(batch_body), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let document: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let upload = Url::parse(
+            document["objects"][0]["actions"]["upload"]["href"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let upload_path = format!("{}?{}", upload.path(), upload.query().unwrap());
+        for method in ["GET", "HEAD", "POST", "PATCH", "DELETE"] {
+            let response = harness
+                .router
+                .clone()
+                .oneshot(request(method, &upload_path, unread_body(), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], "PUT");
+            if method == "HEAD" {
+                assert!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        for path in [
+            upload_path.replace(
+                &format!("/{}?", payload.len()),
+                &format!("/{}?", payload.len() + 1),
+            ),
+            upload_path.replacen("/hf/hf-hosted/", "/hf/other-hosted/", 1),
+            upload.path().to_string(),
+        ] {
+            let response = harness
+                .router
+                .clone()
+                .oneshot(request("PUT", &path, unread_body(), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(body_polls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.catalog.asset_count(), 0);
+        assert!(!harness.store.exists(&digest).await.unwrap());
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &upload_path,
+                Body::from(payload.as_slice()),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(harness.store.get(&digest).await.unwrap(), payload);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+        let verify = Url::parse(
+            document["objects"][0]["actions"]["verify"]["href"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let verify_path = format!("{}?{}", verify.path(), verify.query().unwrap());
+        let verify_body = json!({ "oid": digest.value, "size": payload.len() }).to_string();
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request("POST", &verify_path, Body::from(verify_body), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            harness.catalog.asset_count(),
+            0,
+            "uploading bytes alone publishes no revision"
+        );
+        assert_eq!(harness.store.get(&digest).await.unwrap(), payload);
+    }
+
     #[test]
     fn write_routes_accept_only_the_method_used_by_the_hub_client() {
         let paths = [
