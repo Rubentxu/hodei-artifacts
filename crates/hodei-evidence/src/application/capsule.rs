@@ -239,6 +239,9 @@ fn inventory_coverage(links: &[EvidenceLink]) -> DimensionState {
         let Some(scope) = &link.inventory_scope else {
             return DimensionState::Unknown;
         };
+        if scope.subject_reference.is_empty() {
+            return DimensionState::Unknown;
+        }
         let mut found = None;
         for composition in &scope.compositions {
             if !composition.assemblies.contains(&scope.subject_reference) {
