@@ -625,17 +625,27 @@ printf 'fixture passed\\n'
             root = Path(tmp)
             bin_dir, trace_dir = fixture._make_executor_repo(
                 root, plan, 'import sys\nsys.exit(0)\n',
-                {'scripts/fixture.sh': '#!/bin/sh\nsleep 1\nprintf "fixture-%s\\n" "$FIXTURE_MARK"\n'})
+                {'scripts/fixture.sh': '#!/bin/sh\ntouch "$TRACE_DIR/fixture-entered"\nwhile [ ! -f "$TRACE_DIR/fixture-release" ]; do sleep 0.01; done\nprintf "fixture-%s\\n" "$FIXTURE_MARK"\n'})
             reports = [root / 'target/pipeline-runs' / name / 'target/reports' for name in ('first', 'second')]
             processes = [fixture._start_affected_sh(root, bin_dir, trace_dir, extra_env={
-                'HODEI_TEST_COST_REPORTS_DIR': str(report), 'FIXTURE_MARK': mark,
-            }) for report, mark in zip(reports, ('first', 'second'))]
-            results = [p.communicate(timeout=40) for p in processes]
-            self.assertTrue(all(p.returncode == 0 for p in processes), results)
+                'HODEI_TEST_COST_REPORTS_DIR': str(reports[0]), 'FIXTURE_MARK': 'first'})]
+            try:
+                deadline = time.monotonic() + 10
+                while not (trace_dir/'fixture-entered').exists():
+                    self.assertLess(time.monotonic(), deadline); time.sleep(.01)
+                processes.append(fixture._start_affected_sh(root, bin_dir, trace_dir, extra_env={
+                    'HODEI_TEST_COST_REPORTS_DIR': str(reports[1]), 'FIXTURE_MARK': 'second'}))
+                blocked = processes[1].communicate(timeout=30)
+                self.assertEqual(processes[1].returncode, 1, blocked)
+            finally:
+                (trace_dir/'fixture-release').touch()
+            owner = processes[0].communicate(timeout=30)
+            self.assertEqual(processes[0].returncode, 0, owner)
             for report, mark, other in zip(reports, ('first', 'second'), ('second', 'first')):
                 self.assertEqual(len(list((report / 'runs').glob('*.json'))), 1)
                 logs = '\n'.join(path.read_text() for path in (report / 'inputs').rglob('*.log'))
-                self.assertIn(f'fixture-{mark}', logs)
+                if mark == 'first': self.assertIn(f'fixture-{mark}', logs)
+                else: self.assertNotIn('fixture-second', logs)
                 self.assertNotIn(f'fixture-{other}', logs)
             self.assertFalse((root / 'target/reports').exists())
             outside = root / 'outside/target/reports'

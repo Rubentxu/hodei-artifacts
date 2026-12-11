@@ -2818,10 +2818,15 @@ def cmd_receipts_v4_check(args):
                 local.out = os.path.join(view, "decision.tsv")
                 with open(local.plan, "w", encoding="utf-8") as handle:
                     json.dump(dict(plan, gates=[gate]), handle)
-                with contextlib.redirect_stdout(io.StringIO()):
-                    cmd_receipts_check(local)
-                with open(local.out, encoding="utf-8") as handle:
-                    decision = handle.readline().rstrip("\n").split("\t")
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        cmd_receipts_check(local)
+                    with open(local.out, encoding="utf-8") as handle:
+                        decision = handle.readline().rstrip("\n").split("\t")
+                except (Exception, SystemExit):
+                    # The reservation is durable even if metadata is absent.
+                    # Run the gate, but never grant uncomputable receipt credit.
+                    decision = [name, "unavailable", "-", "-", "v4: entradas no computables"]
                 # Preserve the five-column decision contract; trailing fields
                 # are the private capability and fencing generation.
                 rows.append(decision + [token, str(generation)])
@@ -2842,8 +2847,8 @@ def _v4_object(store, payload):
     with open(path, "xb") as handle:
         handle.write(payload)
         handle.flush()
+        os.fchmod(handle.fileno(), 0o400)
         os.fsync(handle.fileno())
-    os.chmod(path, 0o400)
     # Persist the directory entry before SQLite can commit a reference to it.
     fd = os.open(objects, os.O_RDONLY)
     try:
@@ -2884,7 +2889,10 @@ def cmd_receipts_v4_record(args):
                     # Prepare outside the database transaction. Any crash or
                     # error leaves the durable owner; no timeout releases it.
                     with tempfile.TemporaryDirectory(prefix="receipt-v4-publish-") as view:
-                        _v4_view(view, name, json.loads(state[2]) if state[2] else None)
+                        # A new execution MUST produce new evidence. If the
+                        # legacy writer declines publication, an older receipt
+                        # in the view must not masquerade as this run's PASS.
+                        _v4_view(view, name, json.loads(state[2]) if state[2] and status != "PASS" else None)
                         local = copy.copy(args)
                         local.store_dir = view
                         local.plan = os.path.join(view, "plan.json")
@@ -2899,9 +2907,8 @@ def cmd_receipts_v4_record(args):
                         if os.path.exists(path):
                             with open(path, encoding="utf-8") as handle:
                                 candidate = json.load(handle)
+                        publication = None
                         if status in ("PASS", "RECEIPT"):
-                            valid = (candidate is not None and candidate.get("receipt_id") == decision[2]
-                                     and _receipt_log_matches(candidate))
                             # Re-evaluate the exact binding at finalization,
                             # not merely the identifier read before the gate.
                             check = copy.copy(local)
@@ -2909,12 +2916,29 @@ def cmd_receipts_v4_record(args):
                             with contextlib.redirect_stdout(io.StringIO()):
                                 cmd_receipts_check(check)
                             with open(check.out, encoding="utf-8") as handle:
-                                valid = valid and handle.readline().split("\t")[1] == "reuse"
+                                current = handle.readline().rstrip("\n").split("\t")
+                            valid = (candidate is not None and candidate.get("receipt_id") == decision[2]
+                                     and _receipt_log_matches(candidate) and current[1] == "reuse")
+                            publication = None
+                            if status == "PASS" and candidate is None:
+                                # HSP-398 permits an executed PASS without a
+                                # reusable receipt (e.g. no artifact manifest).
+                                # Preserve that distinction, with an immutable
+                                # execution log and unchanged source binding.
+                                log_path = row[4].split("log: ", 1)[-1].split(";", 1)[0].strip()
+                                valid = (current[1] != "unavailable" and current[2] == decision[2]
+                                         and os.path.isfile(log_path))
+                                if valid:
+                                    with open(log_path, "rb") as handle:
+                                        payload = handle.read()
+                                    publication = {"log": _v4_object(store, payload),
+                                                   "log_sha256": hashlib.sha256(payload).hexdigest(),
+                                                   "reusable": False}
                             # HSP-466: GPG remains mandatory even if it vanished
                             # after preflight or a reused receipt decision.
                             if name == "scripts:installer" and shutil.which("gpg") is None:
                                 valid = False
-                            if valid and status == "PASS":
+                            if valid and status == "PASS" and candidate is not None:
                                 with open(candidate["log"], "rb") as handle:
                                     payload = handle.read()
                                 valid = hashlib.sha256(payload).hexdigest() == candidate["log_sha256"]
@@ -2932,7 +2956,7 @@ def cmd_receipts_v4_record(args):
                             if changed:
                                 _v4_event(db, name, int(decision[6]), decision[5],
                                           status if valid or status not in ("PASS", "RECEIPT") else "UNVALIDATED",
-                                          json.dumps(candidate) if candidate else row[4])
+                                          json.dumps(candidate or publication) if candidate or publication else row[4])
                             else:
                                 valid = False
             if status in ("PASS", "RECEIPT") and not valid:

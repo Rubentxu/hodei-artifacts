@@ -548,10 +548,10 @@ write_result_file() {
 # Su identidad nunca incluye quien corre: una garantia acreditada no se
 # re-ejecuta porque cambie el agente, la sesion o la tarea; se invalida
 # SOLO cuando cambia una entrada relevante. La tienda vive fuera de los
-# run.* (target/test-affected/receipts-v4): compartida entre corridas nuevas.
-# No importa PASS legacy. Reservas inciertas no caducan: bloquean solo su
-# garantia hasta cuarentena o reapertura explicitamente acreditada via
-# `test-affected.py receipts-v4-recover` (nunca ausencia de PID).
+# run.* (target/test-affected/receipts-v4), shared across new invocations.
+# Legacy PASS is never imported. Uncertain reservations do not expire and
+# block only their guarantee until explicit quarantine or attested reopening
+# via `test-affected.py receipts-v4-recover` (never a missing PID).
 declare -A RECEIPT_DECISION=()
 declare -A RECEIPT_ID=()
 declare -A RECEIPT_LOG=()
