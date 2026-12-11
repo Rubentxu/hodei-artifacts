@@ -265,10 +265,6 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 continue;
             }
 
-            read_set.read(ReadStamp::evidence(
-                record.id().to_string(),
-                record.content().digest.to_string(),
-            ));
             let bytes = self.content.get(&record.content().digest).await;
             let fact = match bytes {
                 Err(_) => ScopedFact {
@@ -297,6 +293,10 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                         status: FactStatus::Undecodable,
                     },
                     Ok(text) => {
+                        read_set.read(ReadStamp::evidence(
+                            record.id().to_string(),
+                            record.content().digest.to_string(),
+                        ));
                         loaded += 1;
                         if let Some(size) = size {
                             *used_bytes += size;
@@ -332,6 +332,9 @@ impl<G: GraphSource> InvestigationRetriever<G> {
     ) -> Result<Vec<ScopedFact>, String> {
         let subject = &scope.subject;
         let mut facts = Vec::new();
+        if scope.max_depth == 0 {
+            return Ok(facts);
+        }
 
         let mut relations = self.graph.relations_from(&self.tenant, subject).await?;
         relations.extend(
@@ -365,6 +368,9 @@ impl<G: GraphSource> InvestigationRetriever<G> {
             } else {
                 vec![subject.clone(), relation.from.clone()]
             };
+            if path.len() > scope.max_depth.saturating_add(1) {
+                continue;
+            }
             if kept >= budget {
                 *omitted += 1;
                 facts.push(ScopedFact {
@@ -496,6 +502,7 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
         read_set.stamps.retain(|stamp| match stamp.kind {
             hodei_investigator::read_set::ReadKind::Evidence => facts.iter().any(|fact| {
                 fact.kind == NodeKind::Evidence
+                    && fact.status == FactStatus::Loaded
                     && !fact.evidence_id.is_empty()
                     && fact.evidence_id == stamp.resource
             }),

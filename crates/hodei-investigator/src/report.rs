@@ -263,22 +263,16 @@ fn the_hrn_substrings(text: &str) -> Vec<String> {
 }
 
 fn the_last_hrn_before(before: &str, hrns: &[String]) -> Option<String> {
-    // The text is lowercase: the HRNs are compared in lowercase
-    // too, because "Artifact" and "artifact" are the same HRN here.
-    let lowered = before.to_lowercase();
-    let mut best: Option<String> = None;
-    for hrn in hrns {
-        if lowered.contains(&hrn.to_lowercase()) {
-            best = Some(hrn.clone());
-        }
-    }
-    best
+    let nearest = the_hrn_substrings(before).pop()?;
+    hrns.iter()
+        .find(|hrn| hrn.eq_ignore_ascii_case(&nearest))
+        .cloned()
 }
 
 fn the_first_hrn_after(after: &str, hrns: &[String]) -> Option<String> {
-    let lowered = after.to_lowercase();
+    let nearest = the_hrn_substrings(after).into_iter().next()?;
     hrns.iter()
-        .find(|hrn| lowered.contains(&hrn.to_lowercase()))
+        .find(|hrn| hrn.eq_ignore_ascii_case(&nearest))
         .cloned()
 }
 
@@ -551,6 +545,26 @@ mod tests {
                 &negative,
                 &closed
             ),
+            VerificationStatus::Unverifiable
+        );
+    }
+
+    #[test]
+    fn prefix_hrns_are_selected_as_complete_tokens() {
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/app";
+        let to = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/a";
+        let mut world = ReadSet::empty();
+        world.read(crate::read_set::ReadStamp::evidence("evd-1", "sha256:aaa"));
+        world.read(crate::read_set::ReadStamp::relation(
+            format!("contains|{from}|{to}"),
+            "evd-1",
+        ));
+        assert_eq!(
+            verify_statement(&format!("{from} contains {to}"), &["evd-1".into()], &world),
+            VerificationStatus::Verified
+        );
+        assert_eq!(
+            verify_statement(&format!("{to} contains {from}"), &["evd-1".into()], &world),
             VerificationStatus::Unverifiable
         );
     }

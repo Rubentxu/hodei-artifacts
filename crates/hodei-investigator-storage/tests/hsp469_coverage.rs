@@ -2,13 +2,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use hodei_evidence::domain::evidence::{EvidenceId, EvidenceRecord, Producer};
+use hodei_evidence::domain::evidence::{
+    EvidenceId, EvidenceRecord, EvidenceType, EvidenceVerification, Normalization, Producer,
+    SourceRef,
+};
 use hodei_evidence::domain::graph::{GraphRelation, RelationType};
-use hodei_evidence::{EvidenceStore, StoreError};
+use hodei_evidence::{ContentDigest, ContentRef, ContentStore, EvidenceStore, StoreError};
 use hodei_evidence_storage::InMemoryContentStore;
 use hodei_investigator::investigator::EvidenceRetriever;
 use hodei_investigator::read_set::ReadKind;
-use hodei_investigator::scope::{Coverage, EvidenceReadAuthorizer, RetrievalScope};
+use hodei_investigator::report::{VerificationStatus, verify_statement};
+use hodei_investigator::scope::{Coverage, EvidenceReadAuthorizer, FactStatus, RetrievalScope};
 use hodei_investigator_storage::{GraphSource, InvestigationRetriever};
 use kernel::Hrn;
 
@@ -36,6 +40,59 @@ impl EvidenceStore for EmptyEvidence {
         Ok(vec![])
     }
 }
+struct Records(Vec<EvidenceRecord>);
+#[async_trait]
+impl EvidenceStore for Records {
+    async fn put(&self, _: EvidenceRecord) -> Result<EvidenceId, StoreError> {
+        unreachable!()
+    }
+    async fn get(&self, _: &EvidenceId) -> Result<Option<EvidenceRecord>, StoreError> {
+        Ok(None)
+    }
+    async fn find_by_external_id(
+        &self,
+        _: &Producer,
+        _: &str,
+    ) -> Result<Option<EvidenceRecord>, StoreError> {
+        Ok(None)
+    }
+    async fn evidence_of_subject(
+        &self,
+        _: &str,
+        _: &Hrn,
+    ) -> Result<Vec<EvidenceRecord>, StoreError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Content(Option<Result<Vec<u8>, StoreError>>);
+#[async_trait]
+impl ContentStore for Content {
+    async fn put(&self, _: Vec<u8>) -> Result<ContentDigest, StoreError> {
+        unreachable!()
+    }
+    async fn get(&self, _: &ContentDigest) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.clone().transpose()
+    }
+    async fn size(&self, _: &ContentDigest) -> Result<Option<u64>, StoreError> {
+        Ok(Some(4))
+    }
+}
+
+fn evidence(subject: &Hrn) -> EvidenceRecord {
+    EvidenceRecord::builder(EvidenceId::new("shared"), subject.clone())
+        .evidence_type(EvidenceType::Sbom)
+        .subjects(vec![subject.clone()])
+        .source(SourceRef::by_external_id("shared"))
+        .content(ContentRef::by_digest(ContentDigest::of_bytes(b"data")))
+        .observed_at(Utc::now())
+        .recorded_at(Utc::now())
+        .verification(EvidenceVerification::verified("dsse"))
+        .normalization(Normalization::new("cyclonedx", "1.0.0"))
+        .producer(Producer::new("connector", "test").with_version("1.0.0"))
+        .build()
+}
+
 struct Graph(Vec<GraphRelation>);
 #[async_trait]
 impl GraphSource for Graph {
@@ -133,6 +190,96 @@ async fn denied_resource_count_is_not_disclosed() {
     let second = two.retrieve(&scope).await.unwrap();
     assert_eq!(first, second);
     assert_eq!(first.coverage, Coverage::Partial { omitted: 0 });
+}
+
+#[tokio::test]
+async fn zero_depth_never_counts_out_of_scope_relations() {
+    let subject = hrn("app");
+    let mut scope = RetrievalScope::new(subject.clone(), subject.clone());
+    scope.max_depth = 0;
+    scope.budget.max_relations = 0;
+    let with_relations = retriever(&subject).retrieve(&scope).await.unwrap();
+    let empty = InvestigationRetriever::new(
+        Arc::new(EmptyEvidence),
+        Arc::new(InMemoryContentStore::new()),
+        Graph(vec![]),
+        Arc::new(DenySecret),
+        subject.clone(),
+    )
+    .retrieve(&scope)
+    .await
+    .unwrap();
+    assert_eq!(with_relations, empty);
+    assert_eq!(with_relations.coverage, Coverage::Complete);
+    assert!(with_relations.facts.is_empty());
+    assert!(with_relations.read_set.stamps.is_empty());
+}
+
+#[tokio::test]
+async fn inaccessible_content_never_resolves_a_citation_even_with_a_shared_relation_support() {
+    let subject = hrn("app");
+    let target = hrn("library");
+    let scope = RetrievalScope::new(subject.clone(), subject.clone());
+    let scenarios = [
+        (None, FactStatus::Missing),
+        (
+            Some(Err(StoreError::Unavailable("offline".into()))),
+            FactStatus::Unavailable,
+        ),
+        (Some(Ok(vec![0xff])), FactStatus::Undecodable),
+        (Some(Ok(b"data".to_vec())), FactStatus::Loaded),
+    ];
+    for (response, status) in scenarios {
+        let loaded = status == FactStatus::Loaded;
+        let source = InvestigationRetriever::new(
+            Arc::new(Records(vec![evidence(&subject)])),
+            Arc::new(Content(response)),
+            Graph(vec![edge(&subject, &target)]),
+            Arc::new(DenySecret),
+            subject.clone(),
+        );
+        let result = source.retrieve(&scope).await.unwrap();
+        assert_eq!(
+            result
+                .facts
+                .iter()
+                .find(|fact| fact.evidence_id == "shared"
+                    && fact.kind == hodei_evidence::domain::graph::NodeKind::Evidence)
+                .unwrap()
+                .status,
+            status
+        );
+        assert_eq!(
+            result
+                .read_set
+                .stamps
+                .iter()
+                .any(|stamp| stamp.kind == ReadKind::Evidence),
+            loaded
+        );
+        assert_eq!(
+            result
+                .read_set
+                .stamps
+                .iter()
+                .filter(|stamp| stamp.kind == ReadKind::Relation)
+                .count(),
+            1
+        );
+        let statement = format!("{subject} contains {target}");
+        let expected = if loaded {
+            VerificationStatus::Verified
+        } else {
+            VerificationStatus::Unverifiable
+        };
+        assert_eq!(
+            verify_statement(&statement, &["shared".to_string()], &result.read_set),
+            expected
+        );
+        if !loaded {
+            assert_eq!(result.coverage, Coverage::Partial { omitted: 0 });
+        }
+    }
 }
 
 #[tokio::test]
