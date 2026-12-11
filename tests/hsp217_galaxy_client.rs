@@ -23,6 +23,153 @@
 
 mod support;
 
+// These in-process regressions do not start the deployment or invoke Ansible.
+mod publication_receipt {
+    use super::support::mcp_mirror_lab::{ACCOUNT, MemoryCatalog, cedar_of, the_app_with_option};
+    use super::the_member_bytes;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use hodei_catalog::RepositoryFormat;
+    use serde_json::{Value, json};
+    use sha2::Digest as _;
+    use std::{io::Write, path::PathBuf, sync::Arc};
+    use tower::ServiceExt;
+
+    struct Fixture {
+        app: axum::Router,
+        catalog: Arc<MemoryCatalog>,
+        directory: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/uat/hsp457-2-galaxy-receipt/http");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let directory = tempfile::tempdir_in(evidence).unwrap();
+        let catalog = Arc::new(MemoryCatalog::default());
+        for account in [ACCOUNT, "other"] {
+            for repository in ["galaxy-hosted", "galaxy-empty"] {
+                catalog.add_repository(account, repository, RepositoryFormat::Galaxy);
+            }
+        }
+        let authorizer = cedar_of(
+            r#"permit(
+            principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+            action in [Artifacts::Action::"UploadAsset", Artifacts::Action::"DownloadAsset"],
+            resource
+        );
+        permit(
+            principal == Iam::User::"hrn:hodei:iam::other:User/carol",
+            action == Artifacts::Action::"DownloadAsset",
+            resource
+        );"#,
+        );
+        let app = the_app_with_option(None, catalog.clone(), &directory, authorizer);
+        Fixture {
+            app,
+            catalog,
+            directory: directory.keep(),
+        }
+    }
+
+    async fn answer(
+        fixture: &Fixture,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> (StatusCode, Vec<u8>) {
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Token {token}"))
+                    .header("x-account-id", ACCOUNT)
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+        let capture = format!("{}-{}-{}.json", method, token, path.replace('/', "_"));
+        std::fs::write(fixture.directory.join(capture), &bytes).unwrap();
+        (status, bytes)
+    }
+
+    fn artifact() -> Vec<u8> {
+        let manifest = json!({"collection_info": {
+            "namespace": "hodei", "name": "demo", "version": "1.0.0",
+            "dependencies": {}
+        }})
+        .to_string();
+        let mut tar = the_member_bytes("MANIFEST.json", manifest.as_bytes());
+        tar.extend_from_slice(&[0; 1024]);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&tar).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    async fn upload(fixture: &Fixture, bytes: &[u8], digest: &str) -> (StatusCode, Vec<u8>) {
+        let boundary = "receipt-boundary";
+        let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n{digest}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hodei-demo-1.0.0.tar.gz\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        answer(
+            fixture,
+            "POST",
+            "/galaxy/galaxy-hosted/api/v3/artifacts/collections/",
+            "alice",
+            body,
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn unknown_content_and_legacy_tasks_are_not_completed() {
+        let fixture = fixture();
+        for task in ["deadbeef".to_string(), "a".repeat(32), "b".repeat(64)] {
+            let path = format!("/galaxy/galaxy-hosted/api/v3/imports/collections/{task}/");
+            let (status, bytes) =
+                answer(&fixture, "GET", &path, "alice", vec![], "application/json").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{task}");
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(error["errors"][0]["detail"].is_string());
+            let (head_status, head_body) =
+                answer(&fixture, "HEAD", &path, "alice", vec![], "application/json").await;
+            assert_eq!(head_status, status);
+            assert!(head_body.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn published_task_names_the_committed_content() {
+        let fixture = fixture();
+        let bytes = artifact();
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        std::fs::write(fixture.directory.join("collection.tar.gz"), &bytes).unwrap();
+        let (status, wire) = upload(&fixture, &bytes, &digest).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&wire));
+        let document: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(document, hodei_catalog::galaxy::publish_document(&digest));
+        let assets = fixture.catalog.the_assets(ACCOUNT, "galaxy-hosted");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].digest.value, digest);
+        assert_eq!(assets[0].asset_path, "artifacts/hodei/demo/1.0.0.tar.gz");
+    }
+}
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
