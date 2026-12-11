@@ -872,3 +872,149 @@ async fn concurrent_pins_and_releases_confirm_only_durable_effects() {
         Err(QuotaFailure::Graph(QuotaGraphError::NotReserved { .. }))
     ));
 }
+
+/// Holds selected uncompressed gRPC response DATA frames after the authority
+/// produced their JSON, without substituting the production client or store.
+struct ResponseBarrier {
+    endpoint: String,
+    armed: Arc<AtomicU64>,
+    arrived: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Semaphore>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ResponseBarrier {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ResponseBarrier {
+    async fn start(target: String, needle: &'static [u8]) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let armed = Arc::new(AtomicU64::new(0));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Semaphore::new(0));
+        let (remaining, reached, proceed) = (armed.clone(), arrived.clone(), resume.clone());
+        let task = tokio::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let outgoing = tokio::net::TcpStream::connect(target).await.unwrap();
+            let (mut client_read, mut client_write) = incoming.into_split();
+            let (mut server_read, mut server_write) = outgoing.into_split();
+            let upstream = tokio::io::copy(&mut client_read, &mut server_write);
+            let downstream = async move {
+                loop {
+                    let mut header = [0u8; 9];
+                    if server_read.read_exact(&mut header).await.is_err() {
+                        break;
+                    }
+                    let length = ((header[0] as usize) << 16)
+                        | ((header[1] as usize) << 8)
+                        | header[2] as usize;
+                    assert!(length <= 16_777_215);
+                    let mut payload = vec![0; length];
+                    server_read.read_exact(&mut payload).await.unwrap();
+                    if header[3] == 0
+                        && payload.windows(needle.len()).any(|part| part == needle)
+                        && remaining
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                    {
+                        reached.notify_one();
+                        proceed.acquire().await.unwrap().forget();
+                    }
+                    if client_write.write_all(&header).await.is_err() {
+                        break;
+                    }
+                    if client_write.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { _ = upstream => {}, _ = downstream => {} }
+        });
+        Self {
+            endpoint,
+            armed,
+            arrived,
+            resume,
+            task,
+        }
+    }
+
+    async fn wait(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.arrived.notified())
+            .await
+            .expect("the selected authority response must reach the barrier");
+    }
+
+    async fn store(&self) -> Arc<DgraphQuotaStore> {
+        let mut config = config_from_env().expect("Dgraph endpoint is required");
+        config.endpoint = self.endpoint.clone();
+        let mut client = GraphClient::connect(config).await.unwrap();
+        client.login().await.unwrap();
+        Arc::new(DgraphQuotaStore::open(Arc::new(client)).await.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn renewed_ticket_survives_an_expired_listing() {
+    let _guard = SERIAL.lock().await;
+    let Some((_client, direct)) = open_store().await else {
+        return;
+    };
+    let relay = ResponseBarrier::start(
+        config_from_env().unwrap().endpoint,
+        b"hodei.quota.ticket.key",
+    )
+    .await;
+    let reconciler = relay.store().await;
+    let tenant = run_tenant("renewed-listing");
+    let limits = the_limits();
+    let now = Utc::now();
+    direct
+        .reserve(
+            &tenant,
+            "account",
+            "ticket",
+            &QuotaObserved::fresh(),
+            Some(10),
+            &limits,
+            "owner",
+            now + ChronoDuration::seconds(1),
+        )
+        .await
+        .unwrap();
+    relay.armed.store(1, Ordering::SeqCst);
+    let sweep = reconciler.release_expired(now + ChronoDuration::seconds(2));
+    let interleave = async {
+        relay.wait().await;
+        direct
+            .pin(
+                &tenant,
+                "account",
+                "ticket",
+                20,
+                &limits,
+                now + ChronoDuration::minutes(2),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.observe(&tenant, "account").await.unwrap().in_flight,
+            20
+        );
+        relay.resume.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(sweep, interleave);
+    let own_key = format!("{}/tickets/ticket", ledger_key_of(&tenant, "account"));
+    assert!(
+        !result.unwrap().contains(&own_key),
+        "a renewed ticket must not be reconciled"
+    );
+    let after = direct.observe(&tenant, "account").await.unwrap();
+    assert_eq!((after.in_flight, after.active), (20, 1));
+}
