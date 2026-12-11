@@ -762,7 +762,7 @@ async fn npm_destination_enforces_authorization_trust_and_format() {
             revoked_by: None,
             revoke_reason: None,
             subject: None,
-            policy_version: None,
+            policy_version: Some("1.0.0".to_owned()),
             capsule_hash: None,
             risk_version: None,
             valid_until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
