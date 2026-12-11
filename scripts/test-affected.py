@@ -2871,10 +2871,31 @@ def cmd_receipts_v4_record(args):
                 if len(fields) == 7:
                     decisions[fields[0]] = fields
     gates = {gate["gate"]: gate for gate in plan["gates"]}
+    # Normalize at the public boundary ONCE, before any state transition.
+    # Unknown, malformed or duplicate outcomes retain their durable owner:
+    # treating them as terminal would silently reopen an uncertain guarantee.
+    invalid = set()
+    seen = set()
+    allowed = {"PASS", "PASSED", "OK", "SUCCESS", "RECEIPT", "FAIL", "FAILED", "ERROR", "NOT_RUN"}
+    for row in results:
+        if not row or row[0] not in gates:
+            continue
+        name = row[0]
+        if name in seen:
+            invalid.add(name)
+        seen.add(name)
+        raw = row[1].strip().upper() if len(row) >= 2 else ""
+        if len(row) < 5 or raw not in allowed:
+            invalid.add(name)
+        else:
+            row[1] = "RECEIPT" if raw == "RECEIPT" else normalize_guarantee_status(raw)
+    for row in results:
+        if row and row[0] in invalid:
+            row[1:] = ["NOT_RUN", "0", "77", "v4: estado desconocido, incompleto o duplicado; reserva incierta"]
     store = os.path.abspath(args.store_dir)
     with contextlib.closing(_v4_connect(store)) as db:
         for row in results:
-            if len(row) < 5 or row[0] not in gates:
+            if len(row) < 5 or row[0] not in gates or row[0] in invalid:
                 continue
             name, status = row[:2]
             decision = decisions.get(name)
@@ -2964,6 +2985,17 @@ def cmd_receipts_v4_record(args):
     # This file belongs to this invocation. The final report consumes the
     # fenced outcomes, not the provisional PASS produced by a worker.
     _write_bytes_atomically(args.results, ("\n".join("\t".join(row) for row in results) + "\n").encode())
+
+
+def cmd_receipts_v4_status(args):
+    """Expose recovery generations without inferring any process liveness."""
+    with contextlib.closing(_v4_connect(os.path.abspath(args.store_dir))) as db:
+        rows = db.execute("SELECT gate,generation,owner,receipt FROM guarantees ORDER BY gate").fetchall()
+        print(json.dumps([{
+            "gate": gate, "generation": generation,
+            "state": "UNCERTAIN_OR_ACTIVE" if owner is not None else "IDLE",
+            "has_receipt": receipt is not None,
+        } for gate, generation, owner, receipt in rows], indent=2))
 
 
 def cmd_receipts_v4_recover(args):
@@ -3751,6 +3783,9 @@ def main():
             command.add_argument("--run-id", default="")
             command.add_argument("--commit", default="")
         command.set_defaults(handler=handler)
+    status = subparsers.add_parser("receipts-v4-status", help="list durable generations for explicit recovery; no PID inference")
+    status.add_argument("--store-dir", required=True)
+    status.set_defaults(handler=cmd_receipts_v4_status)
     recover = subparsers.add_parser("receipts-v4-recover", help="explicit quarantine or attested reopening; never automatic")
     recover.add_argument("--store-dir", required=True)
     recover.add_argument("--gate", required=True)

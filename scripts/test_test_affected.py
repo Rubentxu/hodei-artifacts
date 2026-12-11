@@ -2532,6 +2532,63 @@ getattr(p, 'cmd_receipts_v4_' + action)(a)
             self.results(root, 'third', 'NOT_RUN', ('alpha', 'beta')); self.call(root, 'record', 'third')
             self.assertIsNone(self.state(root)[2])
 
+    def test_duplicate_or_malformed_outcome_keeps_the_guarantee_uncertain(self):
+        for malformed in ('alpha\tPASS\n', 'alpha\t\t0\t0\tunknown\n',
+                          'alpha\tPASS\t0\t0\tlog: missing\nalpha\tERROR\t0\t1\tfailed\n'):
+            with self.subTest(row=malformed), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); self.setup_store(root)
+                self.call(root, 'check', 'first'); self.results(root, 'first')
+                self.call(root, 'record', 'first')
+                self.call(root, 'check', 'bad')
+                (root/'bad.results').write_text(malformed)
+                self.call(root, 'record', 'bad')
+                self.assertTrue(all(row.split('\t')[1] == 'NOT_RUN'
+                                    for row in (root/'bad.results').read_text().splitlines()))
+                self.assertIsNotNone(self.state(root)[1])
+                self.call(root, 'check', 'next')
+                self.assertIn('\tblocked\t', (root/'next.decisions').read_text())
+
+    def test_public_cli_normalizes_all_status_aliases_and_rejects_unknown(self):
+        statuses = [('PASS', 'NOT_RUN'), ('PASSED', 'NOT_RUN'), ('OK', 'NOT_RUN'),
+                    ('SUCCESS', 'NOT_RUN'), ('FAIL', 'FAIL'), ('FAILED', 'FAIL'),
+                    ('ERROR', 'FAIL'), ('NOT_RUN', 'NOT_RUN'), ('garbage', 'NOT_RUN'),
+                    ('  passed  ', 'NOT_RUN'), (' receipt ', 'RECEIPT')]
+        for status, expected in statuses:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp); fixture = ExecutionReceiptTests()
+                bindir, trace = fixture._make_receipt_repo(root)
+                env_extra = {'RECEIPT_STUB': str(root/'bin/receipt_stub')}
+                first = _run_affected_sh(root, bindir, trace, extra_env=env_extra)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                run = _only_report(root).parent
+                args = ['--plan', str(run/'plan.json'), '--root', str(root),
+                        '--store-dir', str(fixture._receipt_store(root)),
+                        '--manifest', str(run/'schedule/artifacts.tsv'),
+                        '--metadata-cache', str(run/'metadata.json')]
+                env = dict(os.environ, PATH=str(bindir)+os.pathsep+os.environ['PATH'], **env_extra)
+                decisions = root/'alias.decisions'
+                checked = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-check',
+                    *args, '--out', str(decisions)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertIn('test:alpha\treuse\t', decisions.read_text())
+                results = root/'alias.results'
+                results.write_text(f'test:alpha\t{status}\t1\t0\tlog: {root / "missing-new.log"}\n')
+                recorded = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-record',
+                    *args, '--decisions', str(decisions), '--results', str(results),
+                    '--run-id', 'alias-new'], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                self.assertEqual(results.read_text().split('\t')[1], expected)
+                receipt = next((r for r in fixture._active_receipts(root) if r['gate'] == 'test:alpha'), None)
+                import sqlite3
+                with contextlib.closing(sqlite3.connect(fixture._receipt_store(root)/'receipts.sqlite3')) as db:
+                    owner = db.execute("SELECT owner FROM guarantees WHERE gate='test:alpha'").fetchone()[0]
+                if status == 'garbage':
+                    self.assertIsNotNone(owner, 'unknown status must retain uncertainty, not reopen the guarantee')
+                elif expected != 'RECEIPT':
+                    self.assertIsNone(receipt, 'an alias must not retain an old reusable PASS')
+                else:
+                    self.assertIsNotNone(receipt)
+
     def test_executed_pass_without_artifact_manifest_is_not_a_reusable_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2657,6 +2714,11 @@ if sys.argv[1] == 'receipts-v4-record':
             root = Path(tmp); self.setup_store(root)
             self.call(root, 'check', 'dead', 'acquired', 92)
             self.assertIsNotNone(self.state(root)[1])
+            status = subprocess.run([sys.executable, str(SCRIPT_PATH), 'receipts-v4-status',
+                '--store-dir', str(root/'receipts-v4')], capture_output=True, text=True, timeout=10)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout), [{'gate': 'alpha', 'generation': 1,
+                'state': 'UNCERTAIN_OR_ACTIVE', 'has_receipt': False}])
             self.setup_store(root, ('alpha', 'beta'))
             self.call(root, 'check', 'next')
             rows = (root/'next.decisions').read_text().splitlines()
