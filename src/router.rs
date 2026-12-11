@@ -368,12 +368,14 @@ fn cors_layer(config: &AppConfig) -> CorsLayer {
             Method::HEAD,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
         ])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::HeaderName::from_static("x-request-id"),
+            header::HeaderName::from_static("idempotency-key"),
             // The headers that the raw content surface needs to do what it
             // promises: without them, a browser cannot ask for a range,
             // nor write conditionally, nor declare the digest of what it
@@ -383,6 +385,7 @@ fn cors_layer(config: &AppConfig) -> CorsLayer {
             header::IF_NONE_MATCH,
             header::HeaderName::from_static("x-checksum-sha256"),
         ])
+        .expose_headers([header::ETAG, header::LOCATION])
 }
 
 #[cfg(test)]
