@@ -29,6 +29,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE=full
+case "${1:-}" in
+  --chart-only) MODE=chart; shift ;;
+  --contract) MODE=contract; shift ;;
+esac
 WORK_BASE="${1:-${TMPDIR:-/tmp}}"
 mkdir -p "$WORK_BASE"
 WORK="$(mktemp -d "$WORK_BASE/hodei-console-smoke-XXXXXXXX")"
@@ -152,13 +157,51 @@ else
       ko "the chart does not render the console"
     fi
 
-    without="$(helm template t "$CHART" "${CREDS[@]}" --set console.enabled=false 2>&1 || true)"
-    if grep -q "HODEI_CONSOLE__" <<<"$without"; then
-      ko "the chart renders the console of a deployment that does not want it"
+    if without="$(helm template t "$CHART" "${CREDS[@]}" --set console.enabled=false 2>&1)"; then
+      # Empty overrides the official image's /app/web instead of inheriting it.
+      if grep -A1 'name: HODEI_CONSOLE__ROOT' <<<"$without" | grep -q 'value: ""' &&
+        ! grep -q 'name: HODEI_CONSOLE__API_BASE_URL' <<<"$without"; then
+        ok "the disabled chart overrides the image console root with an empty value"
+      else
+        ko "the disabled chart inherits the image console root"
+      fi
     else
-      ok "the chart renders no console when the deployment does not want one"
+      ko "the disabled chart fails to render"
+      printf '%s\n' "$without" >&2
     fi
   fi
+fi
+
+# The focused contract builds the real frontend once and drives the production
+# fallback in process. It starts no service, socket, database or container.
+if [ "$MODE" != full ]; then
+  [ "$fail" = 0 ] || exit 1
+  [ "$skip" = 0 ] || exit 77
+  if [ "$MODE" = chart ]; then
+    ok "the chart contract"
+    exit 0
+  fi
+  if [ ! -x "$ROOT/frontend/node_modules/.bin/vite" ]; then
+    not_run "the contract requires an already provisioned private frontend installation"
+    exit 77
+  fi
+  build_root="${HODEI_CONSOLE_BUILD_ROOT:-$WORK/web}"
+  if [ -z "${HODEI_CONSOLE_BUILD_ROOT:-}" ]; then
+    (
+      cd "$ROOT/frontend"
+      npm run type-check
+      ./node_modules/.bin/vite build --outDir "$build_root"
+    ) >"$WORK/frontend-build.log" 2>&1 || { ko "frontend build (see $WORK/frontend-build.log)"; exit 1; }
+  else
+    printf 'reusing frontend build: %s\n' "$build_root"
+    [ -f "$build_root/index.html" ] || { ko "the supplied build has no document"; exit 1; }
+  fi
+  (
+    cd "$ROOT"
+    HODEI_CONSOLE_BUILD_ROOT="$build_root" cargo test --locked --offline --test console_surface -- --include-ignored --nocapture
+  ) >"$WORK/console-surface.log" 2>&1 || { ko "in-process fallback (see $WORK/console-surface.log)"; exit 1; }
+  ok "real build entry, deep links and dependency URLs through the in-process fallback"
+  exit 0
 fi
 
 # --- 2. The release carries the console -------------------------------------

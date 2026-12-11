@@ -23,6 +23,7 @@ import ConsolePackagePage from '@/pages/console/ConsolePackagePage';
 import ConsoleAccountUsagePage from '@/pages/console/ConsoleAccountUsagePage';
 import ConsolePolicyStudioPage from '@/pages/console/ConsolePolicyStudioPage';
 
+import { readRuntimeConfig } from '@/shared/lib/runtimeConfig';
 import { MainLayout } from '@/components/templates/MainLayout';
 import {
   AdministrativeRequired,
@@ -185,4 +186,6 @@ export const routeConfig: RouteObject[] = [
   },
 ];
 
-export const router = createBrowserRouter(routeConfig);
+export const router = createBrowserRouter(routeConfig, {
+  basename: readRuntimeConfig().basePath,
+});

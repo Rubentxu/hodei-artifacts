@@ -10,8 +10,8 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [react()],
 
-    // Base public path when served in production
-    base: env.VITE_BASE_PATH || '/',
+    // Runtime supplies an absolute document base before any relative build URL.
+    base: './',
 
     // Build configuration
     build: {

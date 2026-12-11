@@ -1,9 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+vi.hoisted(async () => {
+  // Browser navigation uses Node's Request, so its signals must share that realm.
+  const { transferableAbortController } = await import('node:util');
+  const controller = transferableAbortController();
+  vi.stubGlobal('AbortController', controller.constructor);
+  vi.stubGlobal('AbortSignal', controller.signal.constructor);
+  Object.assign(globalThis, {
+    __HODEI_CONSOLE_CONFIG__: {
+      basePath: '/portal/tools',
+      apiBaseUrl: '/api/v1',
+    },
+  });
+  window.history.replaceState(null, '', '/portal/tools/');
+});
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
-import { MemoryRouter, useLocation, useRoutes } from 'react-router-dom';
-import { routeConfig } from '@/router';
+import {
+  MemoryRouter,
+  RouterProvider,
+  useLocation,
+  useRoutes,
+} from 'react-router-dom';
+import { routeConfig, router } from '@/router';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import type { User } from '@/shared/types';
@@ -279,5 +300,53 @@ describe('Route authentication guard', () => {
       screen.queryByRole('heading', { name: /Sign in to Hodei Artifacts/i })
     ).not.toBeInTheDocument();
     notFoundView.unmount();
+  });
+});
+
+describe('Published browser router', () => {
+  it('keeps sign-in, return destination and navigation links under the runtime prefix', async () => {
+    useAuthStore.getState().logout();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    server.use(
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json({ account: 'acme' })
+      )
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      await router.navigate('/console/browse?sort=name#selected');
+    });
+    expect(
+      await screen.findByRole('heading', {
+        name: /Sign in to Hodei Artifacts/i,
+      })
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/portal/tools/login');
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value)).toString('base64url');
+    const credential = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: 'alice', account: 'acme' })}.signature`;
+    await userEvent.type(screen.getByLabelText('Access token'), credential);
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(
+      await screen.findByTestId('catalog-browse-page')
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        window.location.pathname + window.location.search + window.location.hash
+      ).toBe('/portal/tools/console/browse?sort=name#selected')
+    );
+    const links = screen
+      .getAllByRole('link')
+      .map(link => link.getAttribute('href'))
+      .filter((href): href is string => !!href && !href.startsWith('#'));
+    expect(links.length).toBeGreaterThan(0);
+    for (const href of links) expect(href).toMatch(/^\/portal\/tools(?:\/|$)/);
+    useAuthStore.getState().logout();
   });
 });
