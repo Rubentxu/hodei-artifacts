@@ -33,6 +33,8 @@ mkdir -p "$WORK_BASE"
 WORK="$(mktemp -d "$WORK_BASE/hodei-console-smoke-XXXXXXXX")"
 printf 'console smoke evidence: %s\n' "$WORK"
 CHART="$ROOT/charts/hodei-artifacts"
+# A workspace may provide lab-doctor; standalone checkouts can point to an
+# installed copy. Its absence skips the process smoke before provisioning.
 LAB_DOCTOR="${HODEI_LAB_DOCTOR:-$ROOT/../hodei-home/scripts/lab-doctor.sh}"
 
 fail=0
@@ -180,6 +182,8 @@ if ! command -v podman >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; the
   not_run "the HTTP smoke: podman or curl is not installed"
 elif [ -z "${package:-}" ]; then
   not_run "the HTTP smoke: there is no release to run"
+elif [ ! -x "$LAB_DOCTOR" ]; then
+  not_run "the HTTP smoke: fenced lab-doctor is unavailable; set HODEI_LAB_DOCTOR to an installed copy"
 else
   DGRAPH_IMAGE="docker.io/dgraph/dgraph:v25.5.1"
   # The ports are taken free, not fixed: a port that something else
@@ -417,4 +421,8 @@ if [ "$fail" != 0 ]; then
   echo "FAILED: the smoke of the distribution of the console found ${fail} failure(s)."
   exit 1
 fi
-echo "PASSED: the smoke of the distribution of the console. NOT_RUN: ${skip}."
+if [ "$skip" != 0 ]; then
+  echo "NOT_RUN: ${skip} part(s) of the distribution smoke could not run."
+  exit 77
+fi
+echo "PASSED: the smoke of the distribution of the console."

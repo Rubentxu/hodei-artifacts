@@ -28,6 +28,48 @@ tch = load_module()
 
 
 class TestCostHistoryTests(unittest.TestCase):
+    def test_console_standalone_without_doctor_skips_before_podman(self):
+        smoke = SCRIPT_PATH.parent / 'test-console-distribution.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / 'product/scripts'
+            scripts.mkdir(parents=True)
+            standalone = scripts / smoke.name
+            standalone.write_text(smoke.read_text())
+            package = scripts / 'package-release.sh'
+            package.write_text('#!/bin/sh\nmkdir -p "$1"\ncp "$FIXTURE_ARCHIVE" "$1/release.tar.gz"\n')
+            package.chmod(0o755)
+            fixture = root / 'fixture/pkg'
+            (fixture / 'web/assets').mkdir(parents=True)
+            (fixture / 'web/index.html').write_text('index')
+            (fixture / 'web/assets/a.js').write_text('asset')
+            (fixture / 'bin').mkdir()
+            binary = fixture / 'bin/hodei-artifacts-api'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o755)
+            archive = root / 'release.tar.gz'
+            subprocess.run(['tar', '-czf', str(archive), '-C', str(fixture.parent), 'pkg'], check=True)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            helm = fake_bin / 'helm'
+            helm.write_text('''#!/bin/sh
+case "$*" in *console.enabled=false*) exit 0;; esac
+printf 'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n'
+''')
+            helm.chmod(0o755)
+            podman = fake_bin / 'podman'
+            podman.write_text('#!/bin/sh\ntouch "$PODMAN_CALLED"\nexit 1\n')
+            podman.chmod(0o755)
+            marker = root / 'podman-called'
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ["PATH"]}', FIXTURE_ARCHIVE=str(archive), PODMAN_CALLED=str(marker))
+            env.pop('HODEI_LAB_DOCTOR', None)
+            result = subprocess.run(['bash', str(standalone), str(root / 'work')], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 77, result.stderr)
+            self.assertIn('lab-doctor is unavailable', result.stdout)
+            self.assertIn('NOT_RUN:', result.stdout)
+            self.assertNotIn('PASSED:', result.stdout)
+            self.assertFalse(marker.exists())
+
     def test_console_work_directory_is_unique_under_concurrency(self):
         smoke = (SCRIPT_PATH.parent / 'test-console-distribution.sh').read_text(encoding='utf-8')
         setup = smoke[smoke.index('WORK_BASE='):smoke.index('CHART=')]
