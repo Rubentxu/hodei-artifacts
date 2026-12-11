@@ -238,6 +238,10 @@ pub trait IntentOutbox: Send + Sync {
     /// once.
     async fn put_pending(&self, intent: &Intent) -> Result<(), String>;
 
+    /// Reads one previously planned intent and its durable receipt.
+    /// A missing row is not a completed effect; storage failures remain errors.
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String>;
+
     /// Tries to take an intent from `pending` (or from an expired lease)
     /// to `claimed`. One worker wins, and the loser knows it lost.
     async fn claim(
@@ -365,6 +369,15 @@ impl InMemoryIntentOutbox {
 
 #[async_trait::async_trait]
 impl IntentOutbox for InMemoryIntentOutbox {
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
+        let rows = self.inner.lock().map_err(|error| error.to_string())?;
+        Ok(rows.get(identity).map(|row| IntentStatus {
+            intent: row.intent.clone(),
+            state: row.state.clone(),
+            attempts: 0,
+            receipt: row.receipt.clone(),
+        }))
+    }
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("the outbox is not poisoned");
         inner

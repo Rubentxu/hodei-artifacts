@@ -117,6 +117,38 @@ impl NodeLedger {
 
 #[async_trait]
 impl TrustLedger for NodeLedger {
+    async fn grant_fence(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+    ) -> Result<hodei_catalog::trust::GrantFence, CatalogError> {
+        self.cut()?;
+        self.inner.grant_fence(account, repository, digest).await
+    }
+
+    async fn invalidate_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.cut()?;
+        self.inner
+            .invalidate_snapshot(account, repository, digest, cause, at)
+            .await
+    }
+
+    async fn grant_fenced(
+        &self,
+        grants: &[TrustGrant],
+        fence: &hodei_catalog::trust::GrantFence,
+    ) -> Result<(), CatalogError> {
+        self.cut()?;
+        self.inner.grant_fenced(grants, fence).await
+    }
     async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
         self.cut()?;
         self.inner.grant(grants).await

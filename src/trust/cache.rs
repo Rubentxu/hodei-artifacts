@@ -933,6 +933,52 @@ impl CachedTrustLedger {
 
 #[async_trait]
 impl TrustLedger for CachedTrustLedger {
+    async fn grant_fence(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+    ) -> Result<hodei_catalog::trust::GrantFence, CatalogError> {
+        self.inner.grant_fence(account, repository, digest).await
+    }
+
+    async fn invalidate_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .inner
+            .invalidate_snapshot(account, repository, digest, cause, at)
+            .await;
+        let mut store = self.write_store();
+        store.remove_by_ref(account, repository, digest);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(store);
+        self.forget_signal();
+        result
+    }
+
+    async fn grant_fenced(
+        &self,
+        grants: &[TrustGrant],
+        fence: &hodei_catalog::trust::GrantFence,
+    ) -> Result<(), CatalogError> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let result = self.inner.grant_fenced(grants, fence).await;
+        let mut store = self.write_store();
+        for grant in grants {
+            store.remove_by_ref(&grant.account, &grant.repository, &grant.digest);
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(store);
+        self.forget_signal();
+        result
+    }
     async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
         // Bump generation before the ledger write so reads already in flight
         // cannot insert stale snapshots, and again under the store write lock

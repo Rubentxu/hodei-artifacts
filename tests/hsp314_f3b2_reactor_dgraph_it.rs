@@ -1210,7 +1210,7 @@ impl hodei_reactive::intent::IntentExecutor for PendingProbeExecutor {
 }
 
 #[tokio::test]
-async fn duplicate_plan_does_not_prove_pending_intent_was_applied() {
+async fn duplicate_delivery_finishes_the_recorded_pending_intent() {
     use hodei_reactive::events::{Event, EventKind};
     use hodei_reactive::execution::{Budget, ExecutionOutcome};
     use hodei_reactive::intent::InMemoryIntentOutbox;
@@ -1246,8 +1246,10 @@ async fn duplicate_plan_does_not_prove_pending_intent_was_applied() {
             | ExecutionOutcome::Unknown { .. }
             | ExecutionOutcome::Cut { .. }
     )));
-    assert_eq!(outbox.state_of(identity).as_deref(), Some("pending"));
-    assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+    assert!(second.incomplete.is_empty());
+    assert_eq!(second.applied.len(), 1);
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("applied"));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 2);
     assert_eq!(
         runtime
             .resume(at + Duration::seconds(1))
@@ -1255,7 +1257,7 @@ async fn duplicate_plan_does_not_prove_pending_intent_was_applied() {
             .unwrap()
             .applied
             .len(),
-        1
+        0
     );
     assert_eq!(outbox.state_of(identity).as_deref(), Some("applied"));
 }

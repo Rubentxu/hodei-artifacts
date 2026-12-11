@@ -153,12 +153,71 @@ impl TrustGrant {
     }
 }
 
+/// A snapshot's admission fence, read before evidence and risk are observed.
+///
+/// This is the existing digest aggregate's revision, not a second ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantFence {
+    /// The account of the evaluated subject.
+    pub account: String,
+    /// The repository of the evaluated subject.
+    pub repository: String,
+    /// The evaluated subject's digest, including when a manifest covers children.
+    pub digest: ContentDigest,
+    /// The durable aggregate revision observed before the snapshot.
+    pub revision: u64,
+}
+
 /// The grant ledger.
 ///
 /// It does not authorize: whoever decides whether a person can promote or revoke is the
 /// service's gate, before getting here.
 #[async_trait]
 pub trait TrustLedger: Send + Sync {
+    /// Captures the existing digest aggregate's revision before reading a snapshot.
+    /// Unsupported ledgers fail closed; wrappers must forward to their authority.
+    async fn grant_fence(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+    ) -> Result<GrantFence, CatalogError> {
+        let _ = (account, repository, digest);
+        Err(CatalogError::unavailable(
+            "the ledger does not support admission fences",
+        ))
+    }
+
+    /// Advances the same snapshot fence without deciding whether a grant is valid.
+    /// The cause makes retries idempotent. An empty grant set still advances it.
+    /// Implementations must record the invalidation durably with the revision.
+    async fn invalidate_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let _ = (account, repository, digest, cause, at);
+        Err(CatalogError::unavailable(
+            "the ledger does not support snapshot invalidation",
+        ))
+    }
+
+    /// Commits all grants only if the captured snapshot fence still holds.
+    /// The comparison, grant rows and audit events must be one transaction.
+    /// Unsupported implementations never fall back to an unfenced grant.
+    async fn grant_fenced(
+        &self,
+        grants: &[TrustGrant],
+        fence: &GrantFence,
+    ) -> Result<(), CatalogError> {
+        let _ = (grants, fence);
+        Err(CatalogError::unavailable(
+            "the ledger does not support fenced grants",
+        ))
+    }
     /// Writes the grants of a decision, all or none.
     ///
     /// Repeating a grant (same account, repository, digest and
@@ -195,8 +254,9 @@ pub trait TrustLedger: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<u64, CatalogError>;
 
-    /// Revokes all the grants of a digest, whichever decision
-    /// granted them. Returns how many were active.
+    /// Revokes all grants of a digest and advances its snapshot fence,
+    /// even when no grants exist. Returns how many grants were active.
+    /// A snapshot captured before this revocation cannot grant afterward.
     async fn revoke_digest(
         &self,
         account: &str,
@@ -278,7 +338,7 @@ pub trait TrustLedger: Send + Sync {
     ///   which a caching layer reads as "no signal, the TTL rules": a
     ///   `TrustLedger` wrapper that forgets to forward it silently turns a
     ///   shared authority into a silent one and removes the bound.
-    /// - The watermark only covers **revocations**. A policy change or the
+    /// - The watermark covers revocations and snapshot invalidations. A policy change or the
     ///   expiry of `valid_until` is not signalled by it: those are judged
     ///   per request by `TrustGrant::is_active_at` and by the policy plane,
     ///   and nothing here promises that a cached entry honors them "never".

@@ -984,6 +984,7 @@ impl DgraphTrustStore {
         account: &str,
         filter: &str,
         scope_tag: &str,
+        fence_scope: Option<&GuardScope>,
         actor: &str,
         reason: &str,
         at: DateTime<Utc>,
@@ -1001,8 +1002,9 @@ impl DgraphTrustStore {
         );
         let now = dql_string(&rfc3339(at));
         let event_key = dql_string(&format!(
-            "revoked|{account}|{scope_tag}|{actor}|{}",
-            rfc3339(at)
+            "revoked|{account}|{scope_tag}|{actor}|{}|{}",
+            rfc3339(at),
+            ContentDigest::of_bytes(reason.as_bytes()).value
         ));
         let event = format!(
             "_:event <dgraph.type> \"{EVENT_TYPE}\" .\n\
@@ -1012,8 +1014,7 @@ impl DgraphTrustStore {
              _:event <hodei.trust.event.actor> {actor} .\n\
              _:event <hodei.trust.event.reason> {reason} .\n\
              _:event <hodei.trust.event.at> {now} .\n\
-             _:event <hodei.trust.event.payload> {payload} .\n\
-             _:event <hodei.trust.event.grant> uid(live) .\n",
+             _:event <hodei.trust.event.payload> {payload} .\n",
             account = dql_string(account),
             actor = dql_string(actor),
             reason = dql_string(reason),
@@ -1033,11 +1034,59 @@ impl DgraphTrustStore {
         let update = format!(
             "uid(live) <hodei.trust.grant.revoked_at> {now} .\n\
              uid(live) <hodei.trust.grant.revoked_by> {actor} .\n\
-             uid(live) <hodei.trust.grant.revoke_reason> {reason} .\n",
+             uid(live) <hodei.trust.grant.revoke_reason> {reason} .\n\
+             _:event <hodei.trust.event.grant> uid(live) .\n",
             now = now,
             actor = dql_string(actor),
             reason = dql_string(reason),
         );
+        if let Some(scope) = fence_scope {
+            // Reuse the aggregate guard and this revocation's existing event identity.
+            // Even an empty live set invalidates snapshots taken before this admission.
+            let operation = OperationId::new(&format!(
+                "revoke-{}",
+                ContentDigest::of_bytes(event_key.as_bytes()).value
+            ))
+            .map_err(|error| DgraphTrustError::Corrupt(error.to_string()))?;
+            let lines = query
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .to_string();
+            self.guards
+                .execute_guarded_composite(
+                    scope,
+                    &operation,
+                    RevisionDemand::Advance,
+                    GuardedEffect {
+                        query_lines: vec![lines],
+                        set_nquads: event.clone(),
+                        recorded_result: event_key.clone(),
+                    },
+                    &|revision| {
+                        vec![GraphMutationBlock::set_if(
+                            format!("{} AND gt(len(live), 0)", parent_gate(revision)),
+                            update.clone(),
+                        )]
+                    },
+                )
+                .await?;
+            let response = query_json(&self.client, &format!(
+                "{{ q(func: eq(hodei.trust.event.key, {event_key})) {{ hodei.trust.event.grant {{ uid }} }} }}"
+            )).await?;
+            let events = response.get("q").and_then(Value::as_array).ok_or_else(|| {
+                DgraphTrustError::Corrupt("the revocation event did not answer".into())
+            })?;
+            if events.len() != 1 {
+                return Err(DgraphTrustError::Corrupt(
+                    "the revocation event is not unique".into(),
+                ));
+            }
+            return Ok(events[0]
+                .get("hodei.trust.event.grant")
+                .and_then(Value::as_array)
+                .map_or(0, |grants| grants.len() as u64));
+        }
         let json = upsert_retrying(&self.client, &|| GraphUpsertTransaction {
             query: query.clone(),
             blocks: vec![GraphMutationBlock::set_if(
@@ -1053,6 +1102,141 @@ impl DgraphTrustStore {
 
 #[async_trait]
 impl TrustLedger for DgraphTrustStore {
+    async fn grant_fence(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+    ) -> Result<hodei_catalog::trust::GrantFence, CatalogError> {
+        Ok(hodei_catalog::trust::GrantFence {
+            account: account.into(),
+            repository: repository.into(),
+            digest: digest.clone(),
+            revision: self.aggregate_revision(account, repository, digest).await?,
+        })
+    }
+
+    async fn invalidate_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let scope = self.aggregate_scope(account, repository, digest)?;
+        let event_key = format!(
+            "invalidated|{}|{cause}",
+            aggregate_key(account, repository, digest)
+        );
+        let operation = OperationId::new(&format!(
+            "invalidate-{}",
+            ContentDigest::of_bytes(event_key.as_bytes()).value
+        ))
+        .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let event = format!(
+            "_:event <dgraph.type> \"{EVENT_TYPE}\" .\n\
+             _:event <hodei.trust.event.key> {} .\n\
+             _:event <hodei.trust.event.kind> \"invalidated\" .\n\
+             _:event <hodei.trust.event.account> {} .\n\
+             _:event <hodei.trust.event.repository> {} .\n\
+             _:event <hodei.trust.event.digest> {} .\n\
+             _:event <hodei.trust.event.at> {} .\n\
+             _:event <hodei.trust.event.payload> {} .\n",
+            dql_string(&event_key),
+            dql_string(account),
+            dql_string(repository),
+            dql_string(&digest.to_string()),
+            dql_string(&rfc3339(at)),
+            dql_string(
+                &serde_json::json!({"kind":"invalidated", "cause":cause,
+                "account":account, "repository":repository, "digest":digest.to_string()})
+                .to_string()
+            )
+        );
+        self.guards
+            .execute_guarded(
+                &scope,
+                &operation,
+                RevisionDemand::Advance,
+                GuardedEffect {
+                    query_lines: Vec::new(),
+                    set_nquads: event,
+                    recorded_result: event_key,
+                },
+            )
+            .await
+            .map_err(DgraphTrustError::from)?;
+        Ok(())
+    }
+
+    async fn grant_fenced(
+        &self,
+        grants: &[TrustGrant],
+        fence: &hodei_catalog::trust::GrantFence,
+    ) -> Result<(), CatalogError> {
+        let first = grants
+            .first()
+            .ok_or_else(|| CatalogError::unavailable("no grants to activate"))?;
+        if grants.iter().any(|grant| {
+            grant.account != fence.account
+                || grant.repository != fence.repository
+                || grant.decision_id != first.decision_id
+        }) {
+            return Err(CatalogError::unavailable(
+                "the grants do not share the fenced decision scope",
+            ));
+        }
+        let scope = self.aggregate_scope(&fence.account, &fence.repository, &fence.digest)?;
+        let operation = OperationId::new(&format!(
+            "grant-{}-{}",
+            aggregate_key(&fence.account, &fence.repository, &fence.digest),
+            first.decision_id
+        ))
+        .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let mut lines = Vec::new();
+        let mut blocks = Vec::new();
+        for (index, grant) in grants.iter().enumerate() {
+            let variable = format!("gk{index}");
+            let row = format!("_:grantrow{index}");
+            let event = format!("_:grantevent{index}");
+            lines.push(format!(
+                "{variable} as var(func: eq(hodei.trust.grant.key, {}))",
+                dql_string(&grant_key(grant))
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{} AND eq(len({variable}), 0)", parent_gate(fence.revision)),
+                format!(
+                    "{}{}",
+                    grant_nquads(grant, &row),
+                    event_nquads(
+                        "granted",
+                        &format!("granted|{}", grant_key(grant)),
+                        grant,
+                        None,
+                        grant.granted_at,
+                        &row,
+                        &event
+                    )
+                ),
+            ));
+        }
+        self.guards
+            .execute_guarded_composite(
+                &scope,
+                &operation,
+                RevisionDemand::At(fence.revision),
+                GuardedEffect {
+                    query_lines: lines,
+                    set_nquads: String::new(),
+                    recorded_result: first.decision_id.clone(),
+                },
+                &|_| blocks.clone(),
+            )
+            .await
+            .map_err(DgraphTrustError::from)?;
+        Ok(())
+    }
     async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
         self.write_grants(grants).await.map_err(Into::into)
     }
@@ -1076,6 +1260,7 @@ impl TrustLedger for DgraphTrustStore {
             account,
             &filter,
             &format!("decision:{decision_id}"),
+            None,
             actor,
             reason,
             at,
@@ -1100,6 +1285,7 @@ impl TrustLedger for DgraphTrustStore {
             account,
             &filter,
             &format!("decision:{decision_id}"),
+            None,
             actor,
             reason,
             at,
@@ -1129,6 +1315,7 @@ impl TrustLedger for DgraphTrustStore {
             account,
             &filter,
             &format!("digest:{}", digest),
+            Some(&self.aggregate_scope(account, repository, digest)?),
             actor,
             reason,
             at,
@@ -1186,7 +1373,7 @@ impl TrustLedger for DgraphTrustStore {
     async fn revocation_watermark(&self) -> Result<Option<u64>, CatalogError> {
         let response = query_json(
             &self.client,
-            "{ q(func: eq(hodei.trust.event.kind, \"revoked\")) { total: count(uid) } }",
+            "{ q(func: eq(hodei.trust.event.kind, [\"revoked\", \"invalidated\"])) { total: count(uid) } }",
         )
         .await
         .map_err(CatalogError::from)?;
@@ -1428,9 +1615,7 @@ pub enum DgraphIntentError {
     /// A receipt arrived while the intent is still claimed but its lease
     /// is dead: the claim does not exist any more, whatever the state
     /// field says.
-    #[error(
-        "the claim of intent {identity} has no live lease, so nobody can receive this receipt"
-    )]
+    #[error("the claim of intent {identity} has no live lease, so nobody can receive this receipt")]
     LeaseDead {
         /// The intent the receipt spoke about.
         identity: String,
@@ -2232,6 +2417,38 @@ impl DgraphIntentStore {
 
 #[async_trait]
 impl IntentOutbox for DgraphIntentStore {
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
+        let query = format!(
+            "{{ q(func: eq(hodei.intent.key, {})) {{ {INTENT_FIELDS} hodei.intent.receipt }} }}",
+            dql_string(identity),
+        );
+        let response = query_json(&self.client, &query)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = response
+            .get("q")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "the intent status query did not answer".to_string())?;
+        if rows.len() > 1 {
+            return Err("multiple rows name one intent".into());
+        }
+        let Some(node) = rows.first() else {
+            return Ok(None);
+        };
+        let intent = intent_of(node)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the intent has no payload".to_string())?;
+        let receipt = text_of(node, "hodei.intent.receipt")
+            .map(|text| serde_json::from_str::<Receipt>(&text))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        Ok(Some(IntentStatus {
+            intent,
+            state: state_of(node).map_err(|error| error.to_string())?,
+            attempts: generation_of(node).map_err(|error| error.to_string())?,
+            receipt,
+        }))
+    }
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         self.say_intent(intent).await.map_err(Into::into)
     }

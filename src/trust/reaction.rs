@@ -1068,6 +1068,19 @@ impl VulnerabilityReactor {
                     ))
             }
         };
+        if inventory_document.is_some() {
+            // Invalidate the same aggregate whose revision promotions captured.
+            // A missing grant is not a missing fence: an older snapshot may still
+            // be in flight, and must lose its eventual grant CAS.
+            let cause = format!(
+                "{event_id}:{}",
+                ContentDigest::of_bytes(inventory_document.unwrap_or_default().as_bytes()).value
+            );
+            self.ledger
+                .invalidate_snapshot(account, repository, digest, &cause, at)
+                .await
+                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        }
         self.graph
             .apply(changes.with_cause(event_id.clone()))
             .await
@@ -1106,16 +1119,7 @@ impl VulnerabilityReactor {
             .dispatch_planned(event, at)
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-        if report.cut.is_some()
-            || report.executions.iter().any(|execution| {
-                matches!(
-                    execution.outcome,
-                    hodei_reactive::execution::ExecutionOutcome::Failed { .. }
-                        | hodei_reactive::execution::ExecutionOutcome::Unknown { .. }
-                        | hodei_reactive::execution::ExecutionOutcome::Cut { .. }
-                )
-            })
-        {
+        if !report.is_complete() {
             return Err(ReactorError::Unavailable(
                 "the security reaction did not complete".into(),
             ));
@@ -1232,6 +1236,7 @@ impl VulnerabilityReactor {
         }
 
         for (subject, rows) in lapsed {
+            let fences = self.capture_renewal_fences(&rows).await?;
             // The pass is the rounded minute: a sweep every minute says
             // each lapse once, and a redelivered pass finds its own
             // execution record and does nothing. The effect key carries
@@ -1249,16 +1254,30 @@ impl VulnerabilityReactor {
                 .dispatch_planned(event, now)
                 .await
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+            if !report.is_complete() {
+                return Err(ReactorError::Unavailable(
+                    "the renewal reaction is incomplete".into(),
+                ));
+            }
             if report.duplicates.is_empty() {
                 counters.expired_reevaluated += 1;
             } else {
                 counters.already_said += 1;
             }
-            self.renew_concessions(&rows, now, &mut counters).await?;
+            if !report.is_complete() {
+                return Err(ReactorError::Unavailable(
+                    "the renewal reaction is incomplete".into(),
+                ));
+            }
+            if report.duplicates.is_empty() {
+                self.renew_concessions(&rows, &fences, now, &mut counters)
+                    .await?;
+            }
         }
 
         {
             for (account, rows) in drifted {
+                let fences = self.capture_renewal_fences(&rows).await?;
                 let Some(version) = active_by_account.get(&account).cloned().flatten() else {
                     continue;
                 };
@@ -1296,12 +1315,25 @@ impl VulnerabilityReactor {
                     .dispatch_planned(event, now)
                     .await
                     .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+                if !report.is_complete() {
+                    return Err(ReactorError::Unavailable(
+                        "the renewal reaction is incomplete".into(),
+                    ));
+                }
                 if report.duplicates.is_empty() {
                     counters.superseded_reevaluated += 1;
                 } else {
                     counters.already_said += 1;
                 }
-                self.renew_concessions(&rows, now, &mut counters).await?;
+                if !report.is_complete() {
+                    return Err(ReactorError::Unavailable(
+                        "the renewal reaction is incomplete".into(),
+                    ));
+                }
+                if report.duplicates.is_empty() {
+                    self.renew_concessions(&rows, &fences, now, &mut counters)
+                        .await?;
+                }
             }
         }
 
@@ -1316,9 +1348,51 @@ impl VulnerabilityReactor {
     /// not a concession gets nothing: its old concession was already
     /// revoked by the requester, and inventing a grant here would be
     /// deciding, which this module does not do.
+    async fn capture_renewal_fences(
+        &self,
+        rows: &[&GrantSweepRow],
+    ) -> Result<BTreeMap<String, hodei_catalog::trust::GrantFence>, ReactorError> {
+        let mut fences = BTreeMap::new();
+        for row in rows {
+            let Some(subject) = row.subject.as_deref() else {
+                continue;
+            };
+            if fences.contains_key(subject) {
+                continue;
+            }
+            let hrn = Hrn::from_string(subject).ok_or_else(|| {
+                ReactorError::Unavailable("the grant subject cannot be read".into())
+            })?;
+            let text = digest_of_subject(&hrn).map_err(ReactorError::Unavailable)?;
+            let (algorithm, value) = text.split_once(':').ok_or_else(|| {
+                ReactorError::Unavailable("the subject digest cannot be read".into())
+            })?;
+            let digest = ContentDigest {
+                algorithm: match algorithm {
+                    "sha256" => hodei_evidence::DigestAlgorithm::Sha256,
+                    "sha512" => hodei_evidence::DigestAlgorithm::Sha512,
+                    _ => {
+                        return Err(ReactorError::Unavailable(
+                            "unsupported subject digest".into(),
+                        ));
+                    }
+                },
+                value: value.into(),
+            };
+            let fence = self
+                .ledger
+                .grant_fence(&row.account, &row.repository, &digest)
+                .await
+                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+            fences.insert(subject.into(), fence);
+        }
+        Ok(fences)
+    }
+
     async fn renew_concessions(
         &self,
         rows: &[&GrantSweepRow],
+        fences: &BTreeMap<String, hodei_catalog::trust::GrantFence>,
         now: DateTime<Utc>,
         counters: &mut SweepCounters,
     ) -> Result<(), ReactorError> {
@@ -1340,6 +1414,8 @@ impl VulnerabilityReactor {
                 newest.insert(subject.to_string(), decision);
             }
         }
+        let mut grants_by_subject: BTreeMap<String, Vec<hodei_catalog::TrustGrant>> =
+            BTreeMap::new();
         for row in rows {
             let Some(subject) = row.subject.as_deref() else {
                 continue;
@@ -1371,11 +1447,20 @@ impl VulnerabilityReactor {
                 risk_version: Some(decision.trust.risk_version),
                 valid_until: Some(self.plane.validity_of(decision, now)),
             };
+            grants_by_subject
+                .entry(subject.into())
+                .or_default()
+                .push(grant);
+        }
+        for (subject, grants) in grants_by_subject {
+            let fence = fences.get(&subject).ok_or_else(|| {
+                ReactorError::Unavailable("the renewal snapshot has no admission fence".into())
+            })?;
             self.ledger
-                .grant(std::slice::from_ref(&grant))
+                .grant_fenced(&grants, fence)
                 .await
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-            counters.regenerated += 1;
+            counters.regenerated += grants.len();
         }
         Ok(())
     }

@@ -185,6 +185,74 @@ async fn the_intent_crosses_the_outbox_and_lands_once() {
     assert_eq!(executor.touches(), 1, "un intent, un toque, ni uno mas");
 }
 
+#[tokio::test]
+async fn duplicate_delivery_recovers_only_its_recorded_pending_intents() {
+    let (runtime, executor, outbox) = the_runtime(Answer::FailsOnce);
+    let now = Utc::now();
+    runtime.dispatch_planned(the_event(), now).await.unwrap();
+    let mut unrelated = outbox
+        .status(&the_identity())
+        .await
+        .unwrap()
+        .unwrap()
+        .intent;
+    unrelated.identity = "unrelated".into();
+    unrelated.origin.event.event_id = "another-event".into();
+    outbox.put_pending(&unrelated).await.unwrap();
+
+    let report = runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert_eq!(report.applied.len(), 1);
+    assert!(report.incomplete.is_empty());
+    assert_eq!(executor.touches(), 2);
+    assert_eq!(outbox.receipt_of(&the_identity()), Some(Receipt::Applied));
+    assert_eq!(outbox.state_of("unrelated").as_deref(), Some("pending"));
+    let repeated = runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert_eq!(repeated.suppressed.len(), 1);
+    assert_eq!(executor.touches(), 2);
+}
+
+#[tokio::test]
+async fn duplicate_delivery_does_not_report_another_workers_live_claim_as_applied() {
+    let (runtime, executor, outbox) = the_runtime(Answer::FailsOnce);
+    let now = Utc::now();
+    runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert!(
+        outbox
+            .claim(
+                &the_identity(),
+                "another-worker",
+                now + Duration::seconds(10),
+                now
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let report = runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert_eq!(report.incomplete, vec![the_identity()]);
+    assert!(report.applied.is_empty());
+    assert!(report.suppressed.is_empty());
+    assert_eq!(executor.touches(), 1);
+    assert_eq!(outbox.state_of(&the_identity()).as_deref(), Some("claimed"));
+    let recovered = runtime
+        .dispatch_planned(the_event(), now + Duration::seconds(11))
+        .await
+        .unwrap();
+    assert_eq!(recovered.applied.len(), 1);
+    assert!(recovered.incomplete.is_empty());
+}
+
+#[tokio::test]
+async fn duplicate_unknown_receipt_is_incomplete_and_never_blindly_retried() {
+    let (runtime, executor, _) = the_runtime(Answer::UnknownOnce);
+    let now = Utc::now();
+    runtime.dispatch_planned(the_event(), now).await.unwrap();
+    let report = runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert_eq!(report.incomplete, vec![the_identity()]);
+    assert!(report.suppressed.is_empty());
+    assert_eq!(executor.touches(), 1);
+}
+
 /// The fall between saying and doing: the retryable receipt returns the intent
 /// to the market, and the resume claims and applies it, without repeating the
 /// effect.
@@ -236,6 +304,12 @@ struct LosesTheFirstSay {
 
 #[async_trait::async_trait]
 impl IntentOutbox for LosesTheFirstSay {
+    async fn status(
+        &self,
+        identity: &str,
+    ) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+        self.inner.status(identity).await
+    }
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         if self.said.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err("the process died before saying".to_string());

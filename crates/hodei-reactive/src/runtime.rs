@@ -67,9 +67,27 @@ pub struct DispatchReport {
     pub cut: Option<String>,
     /// The events that were delivered and were already known.
     pub duplicates: Vec<String>,
+    /// Planned intents without a confirmed durable `Applied` receipt.
+    /// Pending, claimed, failed and unknown intents are never successful effects.
+    pub incomplete: Vec<String>,
 }
 
 impl DispatchReport {
+    /// Whether every attempted effect has a confirmed terminal result.
+    /// A duplicate plan alone is not evidence that its intents finished.
+    pub fn is_complete(&self) -> bool {
+        self.cut.is_none()
+            && self.incomplete.is_empty()
+            && self.executions.iter().all(|execution| {
+                !matches!(
+                    execution.outcome,
+                    ExecutionOutcome::Failed { .. }
+                        | ExecutionOutcome::Unknown { .. }
+                        | ExecutionOutcome::Cut { .. }
+                )
+            })
+    }
+
     /// The execution of a behaviour.
     pub fn execution_of(&self, behavior: &str) -> Option<&ExecutionRecord> {
         self.executions
@@ -336,6 +354,40 @@ impl ReactiveRuntime {
                 if let Some(previous) = self.store.execution_of(&key).await {
                     match previous.outcome {
                         ExecutionOutcome::Completed => {
+                            // Recover only the intents already recorded for this event.
+                            // Replanning or draining the outbox would change the scope.
+                            for entry in &previous.trace {
+                                let Some(identity) = entry.what.strip_prefix("intent:") else {
+                                    continue;
+                                };
+                                let status = outbox
+                                    .status(identity)
+                                    .await
+                                    .map_err(RuntimeError::Unavailable)?
+                                    .ok_or_else(|| {
+                                        RuntimeError::Unavailable(format!(
+                                            "the recorded intent {identity} is missing"
+                                        ))
+                                    })?;
+                                if status.intent.origin.event.event_id != current.id
+                                    || status.intent.origin.behavior != planner.name()
+                                    || status.intent.tenant != tenant
+                                {
+                                    return Err(RuntimeError::Unavailable(
+                                        "the recorded intent does not belong to this execution"
+                                            .into(),
+                                    ));
+                                }
+                                self.work_intent(
+                                    &outbox,
+                                    &executor,
+                                    &status.intent,
+                                    &status.intent.origin.event,
+                                    now,
+                                    &mut report,
+                                )
+                                .await;
+                            }
                             report.duplicates.push(current.id.clone());
                             let record =
                                 previous.clone().finished(ExecutionOutcome::Duplicate, now);
@@ -577,9 +629,16 @@ impl ReactiveRuntime {
                 return;
             }
             Ok(None) => {
-                // Lost the race: the intent belongs to another claim, and
-                // the effect it carries is not ours to repeat.
-                report.suppressed.push(intent.as_effect());
+                // Losing a claim is not proof that the other worker finished.
+                match outbox.status(&intent.identity).await {
+                    Ok(Some(status))
+                        if status.state == "applied"
+                            && status.receipt == Some(Receipt::Applied) =>
+                    {
+                        report.suppressed.push(intent.as_effect());
+                    }
+                    _ => report.incomplete.push(intent.identity.clone()),
+                }
                 return;
             }
             Ok(Some(_)) => {}
@@ -596,16 +655,40 @@ impl ReactiveRuntime {
             .iter()
             .any(|applied| applied.idempotency_key == intent.idempotency_key);
         if already {
-            let _ = outbox
+            match outbox
                 .record_receipt(&intent.identity, &Receipt::Applied)
-                .await;
-            report.suppressed.push(intent.as_effect());
+                .await
+            {
+                Ok(())
+                    if matches!(outbox.status(&intent.identity).await,
+                        Ok(Some(status)) if status.state == "applied" && status.receipt == Some(Receipt::Applied)
+                    ) =>
+                {
+                    report.suppressed.push(intent.as_effect())
+                }
+                _ => report.incomplete.push(intent.identity.clone()),
+            }
             return;
         }
 
         // The touch, and the receipt of what became of it.
         let receipt = executor.apply(intent).await;
-        let _ = outbox.record_receipt(&intent.identity, &receipt).await;
+        if outbox
+            .record_receipt(&intent.identity, &receipt)
+            .await
+            .is_err()
+        {
+            report.incomplete.push(intent.identity.clone());
+            return;
+        }
+        if receipt == Receipt::Applied
+            && !matches!(outbox.status(&intent.identity).await,
+                Ok(Some(status)) if status.state == "applied" && status.receipt == Some(Receipt::Applied)
+            )
+        {
+            report.incomplete.push(intent.identity.clone());
+            return;
+        }
         match receipt {
             Receipt::Applied => {
                 self.store.record_effect(intent.as_effect()).await;

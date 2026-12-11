@@ -40,13 +40,13 @@ pub struct AcceptAdvisoryRequest {
     /// subject the projection names, same as in the promotion.
     pub digest: String,
     /// The OSV advisory, as the standard publishes it.
-    pub advisory: serde_json::Value,
+    pub advisory: Box<serde_json::value::RawValue>,
     /// The CycloneDX inventory of the affected artifact, when the issuer
     /// has it: it is what writes the components and the `affected_by` in
     /// the graph. Without it, the advisory is admitted as a loose fact and the
     /// re-evaluation only touches whatever the already-projected inventory names.
     #[serde(default)]
-    pub inventory: Option<serde_json::Value>,
+    pub inventory: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// Why the admission could not run.
@@ -103,14 +103,6 @@ fn parse_digest(text: &str) -> Option<ContentDigest> {
     digest.is_well_formed().then_some(digest)
 }
 
-/// The document of a JSON body as text: the standard's reader asks for
-/// text, and the already-parsed value is re-serialized canonically so
-/// that the evidence identifier is the same for everyone who
-/// states the same advisory.
-fn document_of(value: &serde_json::Value) -> String {
-    value.to_string()
-}
-
 /// `POST /api/v1/advisories/accept`
 pub async fn accept(
     State(state): State<AppState>,
@@ -150,8 +142,9 @@ pub async fn accept(
         })?;
     let region = repository.hrn.region().to_string();
 
-    let advisory_text = document_of(&request.advisory);
-    let inventory_text = request.inventory.as_ref().map(document_of);
+    // Raw fragments retain the producer's formatting and member order.
+    let advisory_text = request.advisory.get();
+    let inventory_text = request.inventory.as_ref().map(|value| value.get());
     let digest = parse_digest(&request.digest).ok_or_else(|| {
         AdvisoryApiError::new(
             StatusCode::BAD_REQUEST,
@@ -171,8 +164,8 @@ pub async fn accept(
             &region,
             &request.repository,
             &digest,
-            &advisory_text,
-            inventory_text.as_deref(),
+            advisory_text,
+            inventory_text,
         )
         .await;
 
@@ -202,4 +195,62 @@ pub async fn accept(
         &correlation,
     );
     Ok((StatusCode::OK, Json(admission)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::Request,
+        routing::post,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn http_json_extraction_preserves_original_document_fragments() {
+        let advisory = "{ \"id\" : \"TEST-1\",\n \"modified\": \"2026-01-01T00:00:00Z\" }";
+        let inventory = "{\n \"z\": 1e0, \"a\" : [ ], \"escaped\": \"\\u0061\"\n}";
+        let body = format!(
+            "{{\"repository\":\"releases\",\"digest\":\"sha256:abc\",\"advisory\":{advisory},\"inventory\":{inventory}}}"
+        );
+        let app = Router::new().route(
+            "/",
+            post(|Json(request): Json<AcceptAdvisoryRequest>| async move {
+                format!(
+                    "{}\n{}",
+                    request.advisory.get(),
+                    request.inventory.unwrap().get()
+                )
+            }),
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            format!("{advisory}\n{inventory}").as_bytes()
+        );
+    }
+
+    #[test]
+    fn omitted_and_null_inventory_keep_the_existing_optional_contract() {
+        for inventory in ["", ",\"inventory\":null"] {
+            let request: AcceptAdvisoryRequest = serde_json::from_str(&format!(
+                "{{\"repository\":\"releases\",\"digest\":\"sha256:abc\",\"advisory\":{{}}{inventory}}}"
+            )).unwrap();
+            assert!(request.inventory.is_none());
+        }
+    }
 }
