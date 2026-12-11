@@ -71,6 +71,11 @@ admite 1..86400 segundos; la frecuencia, horas enteras de 3600..86400 segundos;
 el mínimo de inicios es positivo. Las ventanas cuya hora inicial queda dentro
 del lookback dan un límite inferior de inicios observados; también cuentan los
 streams incompletos. HEAD informa recencia pero no frecuencia de streams.
+Un retroceso del reloj puede dejar accesos futuros dentro de la misma hora:
+el guard excluye de ambas señales toda ventana cuyo inicio o último acceso
+quede en el futuro, o cuyo instante de acceso falte. No se convierte en cero
+uso: sin otra señal válida, la evaluación permanece `unknown`. Una ventana
+válida independiente todavía puede justificar un aplazamiento conservador.
 
 La respuesta distingue la recomendación base de su evaluación:
 

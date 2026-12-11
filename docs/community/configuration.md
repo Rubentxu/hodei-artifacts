@@ -554,6 +554,10 @@ son obligatorios al declarar la tabla. La frecuencia cuenta inicios, también
 incompletos, de ventanas horarias cuyo inicio cae dentro del intervalo indicado:
 es un límite inferior, nunca una extrapolación de contadores globales. La
 captura parcial actual no permite certificar enfriamiento con el guard activo.
+Las ventanas con inicio o último acceso futuros (también dentro de la misma
+hora tras retroceder el reloj), o sin instante de acceso, se excluyen tanto de
+recencia como de frecuencia. Sin otra señal válida, el resultado es Unknown,
+no cero actividad ni una recomendación fría.
 Los costes siguen siendo estimaciones de precios configurados, no facturación.
 Con `usage_guard` activo, el mínimo de `max_response_bytes` se calcula con el
 serializador y los constructores de respuesta de producción: incluye contadores

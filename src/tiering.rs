@@ -624,14 +624,21 @@ pub(crate) fn guarded_advice(
         return Some(entry);
     };
     let hottest = config.tiers.first()?;
-    let last = windows.iter().filter_map(|window| window.last_access).max();
+    // A wall-clock rollback can leave future accesses inside the current hour.
+    // Reject the whole contaminated window for both signals, not just recency.
+    let timely_windows = windows.iter().filter(|window| {
+        now.is_some_and(|at| {
+            window.window_start <= at && window.last_access.is_some_and(|last| last <= at)
+        })
+    });
+    let last = timely_windows
+        .clone()
+        .filter_map(|window| window.last_access)
+        .max();
     let cutoff = now.map(|at| at.saturating_sub(guard.frequency_window_secs));
     let starts = cutoff.map(|cutoff| {
-        windows
-            .iter()
-            .filter(|window| {
-                window.window_start >= cutoff && now.is_some_and(|at| window.window_start <= at)
-            })
+        timely_windows
+            .filter(|window| window.window_start >= cutoff)
             .fold(0u64, |sum, window| sum.saturating_add(window.started))
     });
     let signal = if let (Some(at), Some(last)) = (now, last)
@@ -684,7 +691,7 @@ pub(crate) fn guarded_advice(
             entry["reasons"] = serde_json::json!([]);
             entry["colder_tier_blocked_by"] = serde_json::Value::Null;
             entry["usage_guard"] = serde_json::json!({"state": "unknown",
-                "reason": "partial history cannot establish low usage; no effective recommendation"});
+                "reason": "partial history or invalid time; no effective recommendation"});
         }
     }
     Some(entry)
@@ -804,6 +811,10 @@ pub(crate) fn usage_guard_min_response_bytes() -> usize {
         window.cancelled = u64::MAX;
         window.bytes_emitted = u64::MAX;
         let windows = vec![window; 24];
+        let mut recent_windows = windows.clone();
+        for window in &mut recent_windows {
+            window.last_access = Some(now);
+        }
         let facts = Facts {
             size_bytes: 1 << 30,
             age_secs: Some(u64::MAX),
@@ -813,7 +824,7 @@ pub(crate) fn usage_guard_min_response_bytes() -> usize {
         let mut max_bytes = 0;
         for (history, clock) in [
             (&windows[..], Some(now)),
-            (&windows[..], Some(1)),
+            (&recent_windows[..], Some(now)),
             (&windows[..], Some(now + 172800)),
             (&[][..], None),
         ] {
@@ -1266,6 +1277,108 @@ mod tests {
         );
         assert_eq!(answer["monthly_cost_micro"], 23_000_000);
         assert_eq!(answer["base_monthly_cost_micro"], 4_000_000);
+    }
+
+    #[test]
+    fn usage_guard_rejects_future_access_inside_the_current_hour() {
+        let mut cfg = guarded_config();
+        cfg.usage_guard.as_mut().unwrap().min_observed_starts = 1;
+        let window = UsageWindow {
+            window_start: 7200,
+            last_access: Some(7300),
+            started: 1,
+            ..Default::default()
+        };
+        let result = guarded_advice(
+            &cfg,
+            facts(1 << 30, Some(200 * DAY), 1),
+            &[window],
+            Some(7250),
+        )
+        .unwrap();
+        assert_eq!(result["usage_guard"]["state"], "unknown");
+        assert!(result["recommended_tier"].is_null());
+    }
+
+    #[test]
+    fn usage_guard_clock_boundaries_filter_only_unusable_windows() {
+        let mut cfg = guarded_config();
+        let guard = cfg.usage_guard.as_mut().unwrap();
+        guard.recent_access_secs = 1;
+        guard.min_observed_starts = 1;
+        let facts = facts(1 << 30, Some(200 * DAY), 1);
+        for (now, start, last, expected, fact) in [
+            (7250, 7200, Some(7251), "unknown", None),
+            (7250, 10800, Some(7250), "unknown", None),
+            (7250, 10800, Some(10800), "unknown", None),
+            (7250, 7200, None, "unknown", None),
+            (
+                7250,
+                7200,
+                Some(7250),
+                "deferred",
+                Some("observed_last_access_unix_secs"),
+            ),
+            (
+                7200,
+                7200,
+                Some(7200),
+                "deferred",
+                Some("observed_last_access_unix_secs"),
+            ),
+            (
+                7250,
+                7200,
+                Some(7200),
+                "deferred",
+                Some("observed_stream_starts"),
+            ),
+            (
+                10800,
+                7200,
+                Some(7200),
+                "deferred",
+                Some("observed_stream_starts"),
+            ),
+            (10801, 7200, Some(7200), "unknown", None),
+        ] {
+            let window = UsageWindow {
+                window_start: start,
+                last_access: last,
+                started: 1,
+                ..Default::default()
+            };
+            let result = guarded_advice(&cfg, facts, &[window], Some(now)).unwrap();
+            assert_eq!(
+                result["usage_guard"]["state"], expected,
+                "now={now} start={start} last={last:?}"
+            );
+            if let Some(fact) = fact {
+                assert_eq!(result["usage_guard"]["reason"]["fact"], fact);
+                assert_eq!(result["recommended_tier"], "hot");
+            } else {
+                assert!(result["recommended_tier"].is_null());
+            }
+        }
+        cfg.usage_guard.as_mut().unwrap().recent_access_secs = 5;
+        let future = UsageWindow {
+            window_start: 10800,
+            last_access: Some(10900),
+            started: u64::MAX,
+            ..Default::default()
+        };
+        let valid = UsageWindow {
+            window_start: 7200,
+            last_access: Some(10799),
+            ..Default::default()
+        };
+        let result = guarded_advice(&cfg, facts, &[future, valid], Some(10801)).unwrap();
+        assert_eq!(result["usage_guard"]["state"], "deferred");
+        assert_eq!(result["usage_guard"]["reason"]["value"], 10799);
+        assert_eq!(
+            result["usage_guard"]["reason"]["fact"],
+            "observed_last_access_unix_secs"
+        );
     }
 
     #[test]
