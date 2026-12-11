@@ -1159,6 +1159,107 @@ async fn failed_rebuild_or_dispatch_never_reaches_inventory_writer() {
     }
 }
 
+struct PendingProbePlanner;
+#[async_trait]
+impl hodei_reactive::intent::PlanningBehavior for PendingProbePlanner {
+    fn name(&self) -> &str {
+        "pending_probe"
+    }
+    fn subscription(&self) -> hodei_reactive::events::Subscription {
+        hodei_reactive::events::Subscription::to(
+            hodei_reactive::events::EventKind::VulnerabilityAccepted,
+        )
+    }
+    fn guard(&self, _: &hodei_reactive::events::Event) -> hodei_reactive::behavior::GuardOutcome {
+        hodei_reactive::behavior::GuardOutcome::Pass
+    }
+    async fn plan(
+        &self,
+        event: &hodei_reactive::events::Event,
+        scope: &hodei_reactive::intent::ReadScope,
+    ) -> Result<hodei_reactive::intent::Plan, hodei_reactive::behavior::BehaviorError> {
+        let origin =
+            hodei_reactive::intent::IntentOrigin::of(self.name(), event, &scope.origin.causation);
+        let intent = hodei_reactive::intent::Intent::new(
+            origin,
+            &scope.tenant,
+            "probe",
+            "one",
+            "one",
+            serde_json::json!({}),
+        );
+        Ok(hodei_reactive::intent::Plan {
+            intents: vec![intent],
+            events: vec![],
+        })
+    }
+}
+struct PendingProbeExecutor(AtomicUsize);
+#[async_trait]
+impl hodei_reactive::intent::IntentExecutor for PendingProbeExecutor {
+    async fn apply(&self, _: &hodei_reactive::intent::Intent) -> hodei_reactive::intent::Receipt {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            hodei_reactive::intent::Receipt::Failed {
+                reason: "injected transient failure".into(),
+                retryable: true,
+            }
+        } else {
+            hodei_reactive::intent::Receipt::Applied
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_plan_does_not_prove_pending_intent_was_applied() {
+    use hodei_reactive::events::{Event, EventKind};
+    use hodei_reactive::execution::{Budget, ExecutionOutcome};
+    use hodei_reactive::intent::InMemoryIntentOutbox;
+    use hodei_reactive::runtime::{InMemoryExecutionStore, ReactiveRuntime};
+    let outbox = Arc::new(InMemoryIntentOutbox::empty());
+    let executor = Arc::new(PendingProbeExecutor(AtomicUsize::new(0)));
+    let mut runtime =
+        ReactiveRuntime::new(Arc::new(InMemoryExecutionStore::empty()), Budget::default())
+            .with_tenant("acme");
+    runtime.with_outbox(outbox.clone());
+    runtime.register_planned(Arc::new(PendingProbePlanner), executor.clone());
+    let at = Utc::now();
+    let event = Event::new(
+        "pending-probe",
+        EventKind::VulnerabilityAccepted,
+        serde_json::json!({}),
+        at,
+    );
+    let first = runtime.dispatch_planned(event.clone(), at).await.unwrap();
+    assert!(
+        first
+            .executions
+            .iter()
+            .any(|e| matches!(e.outcome, ExecutionOutcome::Failed { .. }))
+    );
+    let identity = "intent:pending_probe:pending-probe:one";
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("pending"));
+    let second = runtime.dispatch_planned(event, at).await.unwrap();
+    assert!(!second.duplicates.is_empty());
+    assert!(second.executions.iter().all(|e| !matches!(
+        e.outcome,
+        ExecutionOutcome::Failed { .. }
+            | ExecutionOutcome::Unknown { .. }
+            | ExecutionOutcome::Cut { .. }
+    )));
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("pending"));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime
+            .resume(at + Duration::seconds(1))
+            .await
+            .unwrap()
+            .applied
+            .len(),
+        1
+    );
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("applied"));
+}
+
 /// HSP-318 (M6-UAT-01): a new CVE does not rewrite the past. The prior ALLOW
 /// stays in the history and a NEW DENY decision is written next to it that
 /// names the decision it supersedes (its correlation is the prior id).
