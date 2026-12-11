@@ -40,6 +40,123 @@ use crate::raw::{conditional, path, policy, range};
 
 const CONTENT_TYPE: &str = "application/octet-stream";
 
+struct UsagePreparation {
+    usage: std::sync::Arc<crate::tiering::UsageObservations>,
+    account: String,
+    repository: String,
+    digest: String,
+    pending: bool,
+}
+
+impl Drop for UsagePreparation {
+    fn drop(&mut self) {
+        if self.pending {
+            self.usage
+                .update(&self.account, &self.repository, &self.digest, |entry| {
+                    entry.cancelled = entry.cancelled.saturating_add(1);
+                });
+        }
+    }
+}
+
+struct UsageTransfer {
+    usage: std::sync::Arc<crate::tiering::UsageObservations>,
+    account: String,
+    repository: String,
+    digest: String,
+    origin: hodei_hub::blob::ReadOriginTracker,
+    started: bool,
+    finished: bool,
+}
+
+impl Drop for UsageTransfer {
+    fn drop(&mut self) {
+        self.usage
+            .update(&self.account, &self.repository, &self.digest, |entry| {
+                let counter = match self.origin.origin() {
+                    hodei_hub::blob::ReadOrigin::HotCache => &mut entry.cache_hits,
+                    hodei_hub::blob::ReadOrigin::Underlying => &mut entry.cache_misses,
+                    hodei_hub::blob::ReadOrigin::Mixed => &mut entry.cache_mixed,
+                    hodei_hub::blob::ReadOrigin::Unknown => &mut entry.cache_unknown,
+                };
+                *counter = counter.saturating_add(1);
+            });
+        if !self.finished {
+            self.usage
+                .update(&self.account, &self.repository, &self.digest, |entry| {
+                    entry.cancelled = entry.cancelled.saturating_add(1);
+                });
+        }
+    }
+}
+
+fn observed_body(body: Body, transfer: UsageTransfer) -> Body {
+    use futures_util::StreamExt;
+    let stream = body.into_data_stream();
+    Body::from_stream(futures_util::stream::unfold(
+        (stream, transfer),
+        |(mut stream, mut transfer)| async move {
+            if transfer.finished {
+                return None;
+            }
+            if !transfer.started {
+                transfer.started = true;
+                transfer.usage.mark_access(
+                    &transfer.account,
+                    &transfer.repository,
+                    &transfer.digest,
+                );
+                transfer.usage.update(
+                    &transfer.account,
+                    &transfer.repository,
+                    &transfer.digest,
+                    |entry| {
+                        entry.started = entry.started.saturating_add(1);
+                    },
+                );
+            }
+            match stream.next().await {
+                Some(Ok(bytes)) => {
+                    transfer.usage.update(
+                        &transfer.account,
+                        &transfer.repository,
+                        &transfer.digest,
+                        |entry| {
+                            entry.bytes_emitted =
+                                entry.bytes_emitted.saturating_add(bytes.len() as u64);
+                        },
+                    );
+                    Some((Ok::<_, axum::Error>(bytes), (stream, transfer)))
+                }
+                Some(Err(error)) => {
+                    transfer.finished = true;
+                    transfer.usage.update(
+                        &transfer.account,
+                        &transfer.repository,
+                        &transfer.digest,
+                        |entry| {
+                            entry.failed = entry.failed.saturating_add(1);
+                        },
+                    );
+                    Some((Err(error), (stream, transfer)))
+                }
+                None => {
+                    transfer.finished = true;
+                    transfer.usage.update(
+                        &transfer.account,
+                        &transfer.repository,
+                        &transfer.digest,
+                        |entry| {
+                            entry.completed = entry.completed.saturating_add(1);
+                        },
+                    );
+                    None
+                }
+            }
+        },
+    ))
+}
+
 /// The header where the client declares the content digest.
 ///
 /// It is not mandatory: if absent, the digest is computed over what
@@ -1057,165 +1174,241 @@ async fn the_content_of(
     .await
     .map_err(the_admission_error)?;
 
-    let etag = conditional::the_etag(&asset.digest);
-    let outcome = conditional::the_read_condition(
-        conditional::the_if_match(headers).as_deref(),
-        conditional::the_if_none_match(headers).as_deref(),
-        Some(&etag),
-    );
-    match outcome {
-        conditional::ReadOutcome::Failed => return Err(RawApiError::PreconditionFailed),
-        conditional::ReadOutcome::NotModified => {
-            // The client already has this content: 304, with the tag
-            // so that it knows which one it has.
-            let mut response = StatusCode::NOT_MODIFIED.into_response();
-            apply_common_headers(&mut response, &etag, &correlation);
-            apply_cache_headers(&mut response, &served);
-            apply_group_headers(&mut response, &resolved_by);
-            return Ok((response, correlation));
-        }
-        conditional::ReadOutcome::Serve => {}
-    }
-
-    let length = asset.size_bytes;
-    let request = match range::the_range(
-        headers
-            .get(header::RANGE)
-            .and_then(|value| value.to_str().ok()),
-        length,
-    ) {
-        Ok(request) => request,
-        Err(range::RangeError::Unsatisfiable) => {
-            return Err(RawApiError::RangeNotSatisfiable(length));
-        }
+    let usage_account = context.account().as_str().to_owned();
+    let usage_repository = target.repository.clone();
+    let usage_digest = asset.digest.to_string();
+    state
+        .usage
+        .update(&usage_account, &usage_repository, &usage_digest, |entry| {
+            entry.authorized = entry.authorized.saturating_add(1);
+        });
+    let mut preparation = UsagePreparation {
+        usage: state.usage.clone(),
+        account: usage_account.clone(),
+        repository: usage_repository.clone(),
+        digest: usage_digest.clone(),
+        pending: true,
     };
+    let outcome: Result<(Response, String), RawApiError> = async {
+        let etag = conditional::the_etag(&asset.digest);
+        let outcome = conditional::the_read_condition(
+            conditional::the_if_match(headers).as_deref(),
+            conditional::the_if_none_match(headers).as_deref(),
+            Some(&etag),
+        );
+        match outcome {
+            conditional::ReadOutcome::Failed => return Err(RawApiError::PreconditionFailed),
+            conditional::ReadOutcome::NotModified => {
+                if head {
+                    state
+                        .usage
+                        .mark_access(&usage_account, &usage_repository, &usage_digest);
+                    state
+                        .usage
+                        .update(&usage_account, &usage_repository, &usage_digest, |entry| {
+                            entry.heads = entry.heads.saturating_add(1);
+                        });
+                }
+                // The client already has this content: 304, with the tag
+                // so that it knows which one it has.
+                let mut response = StatusCode::NOT_MODIFIED.into_response();
+                apply_common_headers(&mut response, &etag, &correlation);
+                apply_cache_headers(&mut response, &served);
+                apply_group_headers(&mut response, &resolved_by);
+                return Ok((response, correlation));
+            }
+            conditional::ReadOutcome::Serve => {}
+        }
 
-    // The transfer is the common verified reader (HSP-405): every byte
-    // on the wire comes from **what was verified** -- the verdict's own
-    // buffer on the small route, bounded chunks of the verified spool on
-    // the large one. A handler that read the source again would serve
-    // what nobody verified, and would hold memory proportional to what
-    // the client asked for; neither happens here.
-    let reader = the_verified_reader(state)?;
+        let length = asset.size_bytes;
+        let request = match range::the_range(
+            headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok()),
+            length,
+        ) {
+            Ok(request) => request,
+            Err(range::RangeError::Unsatisfiable) => {
+                return Err(RawApiError::RangeNotSatisfiable(length));
+            }
+        };
 
-    // The per-fragment route: when the deployment opted in and the
-    // content's evidence is registered in its authority, the content is
-    // served from its VERIFIED BLOCKS -- one block at a time, with no
-    // spool at all. A content without evidence keeps the strict route
-    // below (which refuses it when it does not fit the declared spool
-    // ceiling), and evidence that does not check is a refusal: doubt
-    // never serves.
-    let manifest = if head {
-        crate::manifest_route::TheRoute::NotApplicable
-    } else {
-        crate::manifest_route::the_route(state, &asset.digest, length).await?
-    };
+        // The transfer is the common verified reader (HSP-405): every byte
+        // on the wire comes from **what was verified** -- the verdict's own
+        // buffer on the small route, bounded chunks of the verified spool on
+        // the large one. A handler that read the source again would serve
+        // what nobody verified, and would hold memory proportional to what
+        // the client asked for; neither happens here.
+        let reader = the_verified_reader(state)?;
 
-    // `HEAD` brings no body, but it brings **the same headers** that
-    // `GET` would bring: the length it states is that of the response, which
-    // with a chunk is the chunk's, and not that of the whole content. A
-    // `HEAD` that says `Content-Length: 100` and a `GET` that returns ten
-    // bytes are two servers that do not know each other.
-    let (body, status, content_range, response_length) = match request {
-        range::RangeRequest::Whole => {
-            if head {
-                (Body::empty(), StatusCode::OK, None, length)
-            } else {
-                match manifest {
-                    crate::manifest_route::TheRoute::Source(source) => {
-                        let blocks = source
-                            .the_whole()
-                            .await
-                            .map_err(crate::manifest_route::the_refusal)?;
-                        (
-                            the_verified_blocks_body(TheVerifiedBlocks::Whole(blocks)),
-                            StatusCode::OK,
-                            None,
-                            length,
-                        )
-                    }
-                    crate::manifest_route::TheRoute::NotApplicable => {
-                        let content = reader
-                            .the_whole(&asset.digest, Some(length))
-                            .await
-                            .map_err(|error| the_verified_error(&error))?;
-                        let served = content.the_length();
-                        (the_verified_body(content), StatusCode::OK, None, served)
+        // The per-fragment route: when the deployment opted in and the
+        // content's evidence is registered in its authority, the content is
+        // served from its VERIFIED BLOCKS -- one block at a time, with no
+        // spool at all. A content without evidence keeps the strict route
+        // below (which refuses it when it does not fit the declared spool
+        // ceiling), and evidence that does not check is a refusal: doubt
+        // never serves.
+        let manifest = if head {
+            crate::manifest_route::TheRoute::NotApplicable
+        } else {
+            crate::manifest_route::the_route(state, &asset.digest, length).await?
+        };
+
+        // `HEAD` brings no body, but it brings **the same headers** that
+        // `GET` would bring: the length it states is that of the response, which
+        // with a chunk is the chunk's, and not that of the whole content. A
+        // `HEAD` that says `Content-Length: 100` and a `GET` that returns ten
+        // bytes are two servers that do not know each other.
+        let mut usage_origin = hodei_hub::blob::ReadOriginTracker::default();
+        let (body, status, content_range, response_length) = match request {
+            range::RangeRequest::Whole => {
+                if head {
+                    (Body::empty(), StatusCode::OK, None, length)
+                } else {
+                    match manifest {
+                        crate::manifest_route::TheRoute::Source(source) => {
+                            let blocks = source
+                                .the_whole()
+                                .await
+                                .map_err(crate::manifest_route::the_refusal)?;
+                            usage_origin = blocks.origin_tracker();
+                            (
+                                the_verified_blocks_body(TheVerifiedBlocks::Whole(blocks)),
+                                StatusCode::OK,
+                                None,
+                                length,
+                            )
+                        }
+                        crate::manifest_route::TheRoute::NotApplicable => {
+                            let (content, origin) = reader
+                                .the_whole_observed(&asset.digest, Some(length))
+                                .await
+                                .map_err(|error| the_verified_error(&error))?;
+                            usage_origin.observe(origin);
+                            let served = content.the_length();
+                            (the_verified_body(content), StatusCode::OK, None, served)
+                        }
                     }
                 }
             }
-        }
-        range::RangeRequest::Single { first, last } => {
-            let served = last - first + 1;
-            let content_range = range::the_content_range(first, last, length);
-            if head {
-                (
-                    Body::empty(),
-                    StatusCode::PARTIAL_CONTENT,
-                    Some(content_range),
-                    served,
-                )
-            } else {
-                match manifest {
-                    crate::manifest_route::TheRoute::Source(source) => {
-                        let blocks = source
-                            .the_window(first, served)
-                            .await
-                            .map_err(crate::manifest_route::the_refusal)?;
-                        (
-                            the_verified_blocks_body(TheVerifiedBlocks::Window(blocks)),
-                            StatusCode::PARTIAL_CONTENT,
-                            Some(content_range),
-                            served,
-                        )
-                    }
-                    crate::manifest_route::TheRoute::NotApplicable => {
-                        let content = reader
-                            .the_range(&asset.digest, Some(length), first, served)
-                            .await
-                            .map_err(|error| the_verified_error(&error))?;
-                        (
-                            the_verified_window_body(content, Some((first, served))),
-                            StatusCode::PARTIAL_CONTENT,
-                            Some(content_range),
-                            served,
-                        )
+            range::RangeRequest::Single { first, last } => {
+                let served = last - first + 1;
+                let content_range = range::the_content_range(first, last, length);
+                if head {
+                    (
+                        Body::empty(),
+                        StatusCode::PARTIAL_CONTENT,
+                        Some(content_range),
+                        served,
+                    )
+                } else {
+                    match manifest {
+                        crate::manifest_route::TheRoute::Source(source) => {
+                            let blocks = source
+                                .the_window(first, served)
+                                .await
+                                .map_err(crate::manifest_route::the_refusal)?;
+                            usage_origin = blocks.origin_tracker();
+                            (
+                                the_verified_blocks_body(TheVerifiedBlocks::Window(blocks)),
+                                StatusCode::PARTIAL_CONTENT,
+                                Some(content_range),
+                                served,
+                            )
+                        }
+                        crate::manifest_route::TheRoute::NotApplicable => {
+                            let (content, origin) = reader
+                                .the_whole_observed(&asset.digest, Some(length))
+                                .await
+                                .map_err(|error| the_verified_error(&error))?;
+                            usage_origin.observe(origin);
+                            (
+                                the_verified_window_body(content, Some((first, served))),
+                                StatusCode::PARTIAL_CONTENT,
+                                Some(content_range),
+                                served,
+                            )
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
-    let mut response = (status, body).into_response();
-    apply_common_headers(&mut response, &etag, &correlation);
-    apply_cache_headers(&mut response, &served);
-    apply_group_headers(&mut response, &resolved_by);
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE));
-    response
-        .headers_mut()
-        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    // The content is binary and is not rendered: this is stated, so that the
-    // browser does not make it up.
-    response.headers_mut().insert(
-        header::HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    if let Some(content_range) = content_range
-        && let Ok(value) = HeaderValue::from_str(&content_range)
-    {
-        response.headers_mut().insert(header::CONTENT_RANGE, value);
+        if head {
+            state
+                .usage
+                .mark_access(&usage_account, &usage_repository, &usage_digest);
+        }
+        state
+            .usage
+            .update(&usage_account, &usage_repository, &usage_digest, |entry| {
+                if head {
+                    entry.heads = entry.heads.saturating_add(1);
+                }
+                if matches!(request, range::RangeRequest::Single { .. }) {
+                    entry.ranges = entry.ranges.saturating_add(1);
+                }
+            });
+        let body = if head {
+            body
+        } else {
+            observed_body(
+                body,
+                UsageTransfer {
+                    usage: state.usage.clone(),
+                    account: usage_account,
+                    repository: usage_repository,
+                    digest: usage_digest,
+                    origin: usage_origin,
+                    started: false,
+                    finished: false,
+                },
+            )
+        };
+        let mut response = (status, body).into_response();
+        apply_common_headers(&mut response, &etag, &correlation);
+        apply_cache_headers(&mut response, &served);
+        apply_group_headers(&mut response, &resolved_by);
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE));
+        response
+            .headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        // The content is binary and is not rendered: this is stated, so that the
+        // browser does not make it up.
+        response.headers_mut().insert(
+            header::HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        if let Some(content_range) = content_range
+            && let Ok(value) = HeaderValue::from_str(&content_range)
+        {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+        // The verified length is known before the first byte is served: the
+        // response declares it on the wire as before. A `HEAD` says how much
+        // the response brings, and the response brings nothing; a `GET` of a
+        // streaming body would otherwise be answered chunked, which would be
+        // a change of the contract the clients already read.
+        if let Ok(value) = HeaderValue::from_str(&response_length.to_string()) {
+            response.headers_mut().insert(header::CONTENT_LENGTH, value);
+        }
+        Ok((response, correlation))
     }
-    // The verified length is known before the first byte is served: the
-    // response declares it on the wire as before. A `HEAD` says how much
-    // the response brings, and the response brings nothing; a `GET` of a
-    // streaming body would otherwise be answered chunked, which would be
-    // a change of the contract the clients already read.
-    if let Ok(value) = HeaderValue::from_str(&response_length.to_string()) {
-        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    .await;
+    preparation.pending = false;
+    if outcome.is_err() {
+        state.usage.update(
+            &preparation.account,
+            &preparation.repository,
+            &preparation.digest,
+            |entry| {
+                entry.failed = entry.failed.saturating_add(1);
+            },
+        );
     }
-    Ok((response, correlation))
+    outcome
 }
 
 /// The digest the client declares, if it declares one.
@@ -2420,6 +2613,417 @@ mod tests {
         RepositoryFormat, RepositoryMode,
     };
     use kernel::Hrn as CanonicalHrn;
+
+    #[tokio::test]
+    async fn usage_records_server_completion_and_bytes_without_claiming_client_receipt() {
+        let usage = std::sync::Arc::new(crate::tiering::UsageObservations::default());
+        let body = observed_body(
+            Body::from("abc"),
+            UsageTransfer {
+                usage: usage.clone(),
+                account: "a".into(),
+                repository: "repo".into(),
+                digest: "d".into(),
+                origin: Default::default(),
+                started: false,
+                finished: false,
+            },
+        );
+        assert_eq!(to_bytes(body, 10).await.unwrap().len(), 3);
+        let windows = usage.snapshot("a", "repo", "d");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            (
+                windows[0].started,
+                windows[0].completed,
+                windows[0].bytes_emitted
+            ),
+            (1, 1, 3)
+        );
+        assert_eq!(windows[0].cancelled, 0);
+        assert!(usage.snapshot("other", "repo", "d").is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_records_drop_before_poll_as_cancelled_not_completed() {
+        let usage = std::sync::Arc::new(crate::tiering::UsageObservations::default());
+        let body = observed_body(
+            Body::from("abc"),
+            UsageTransfer {
+                usage: usage.clone(),
+                account: "a".into(),
+                repository: "repo".into(),
+                digest: "d".into(),
+                origin: Default::default(),
+                started: false,
+                finished: false,
+            },
+        );
+        drop(body);
+        let windows = usage.snapshot("a", "repo", "d");
+        assert_eq!(
+            (
+                windows[0].started,
+                windows[0].completed,
+                windows[0].cancelled
+            ),
+            (0, 0, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_records_partial_drop_and_failed_stream_distinctly() {
+        use futures_util::StreamExt;
+        let usage = std::sync::Arc::new(crate::tiering::UsageObservations::default());
+        let transfer = || UsageTransfer {
+            usage: usage.clone(),
+            account: "a".into(),
+            repository: "repo".into(),
+            digest: "d".into(),
+            origin: Default::default(),
+            started: false,
+            finished: false,
+        };
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abc")),
+            Ok(bytes::Bytes::from_static(b"def")),
+        ]);
+        let mut partial = observed_body(Body::from_stream(chunks), transfer()).into_data_stream();
+        assert_eq!(partial.next().await.unwrap().unwrap().len(), 3);
+        usage.update("a", "repo", "d", |entry| entry.last_access = Some(123));
+        drop(partial);
+        assert_eq!(usage.snapshot("a", "repo", "d")[0].last_access, Some(123));
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"xy")),
+            Err(std::io::Error::other("read failed")),
+        ]);
+        assert!(
+            to_bytes(observed_body(Body::from_stream(chunks), transfer()), 100)
+                .await
+                .is_err()
+        );
+        let window = usage.snapshot("a", "repo", "d").pop().unwrap();
+        assert_eq!(
+            (
+                window.started,
+                window.cancelled,
+                window.failed,
+                window.completed,
+                window.bytes_emitted
+            ),
+            (2, 1, 1, 0, 5)
+        );
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abc")),
+            Ok(bytes::Bytes::from_static(b"def")),
+        ]);
+        let mut complete = observed_body(Body::from_stream(chunks), transfer()).into_data_stream();
+        assert_eq!(complete.next().await.unwrap().unwrap().len(), 3);
+        usage.update("a", "repo", "d", |entry| entry.last_access = Some(123));
+        assert_eq!(complete.next().await.unwrap().unwrap().len(), 3);
+        assert!(complete.next().await.is_none());
+        drop(complete);
+        assert_eq!(usage.snapshot("a", "repo", "d")[0].last_access, Some(123));
+    }
+
+    #[tokio::test]
+    async fn usage_router_observes_head_range_cache_and_completion() {
+        use crate::quota::QuotaLimits;
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+        use hodei_hub::hot_cache::{HotBlobCache, HotCacheConfig};
+        use tower::ServiceExt;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Raw,
+            "raw-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+            |state| {
+                let source = state.content_store.clone().unwrap();
+                let cache = HotBlobCache::open(
+                    source,
+                    HotCacheConfig::over(cache_dir.path().to_path_buf()),
+                )
+                .unwrap();
+                state.with_content_store(std::sync::Arc::new(cache))
+            },
+        );
+        let request = |method: &str, body: Body| {
+            Request::builder()
+                .method(method)
+                .uri("/repository/raw-hosted/example.bin")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(body)
+                .unwrap()
+        };
+        let published = harness
+            .router
+            .clone()
+            .oneshot(request("PUT", Body::from("abc")))
+            .await
+            .unwrap();
+        assert!(published.status().is_success(), "{}", published.status());
+        let first = harness
+            .router
+            .clone()
+            .oneshot(request("GET", Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(&to_bytes(first.into_body(), 10).await.unwrap()[..], b"abc");
+        let usage_digest = ContentDigest::of_bytes(b"abc").to_string();
+        harness
+            .state
+            .usage
+            .update("acme", "raw-hosted", &usage_digest, |entry| {
+                entry.last_access = None
+            });
+        let head = harness
+            .router
+            .clone()
+            .oneshot(request("HEAD", Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(to_bytes(head.into_body(), 10).await.unwrap().is_empty());
+        assert!(
+            harness
+                .state
+                .usage
+                .snapshot("acme", "raw-hosted", &usage_digest)[0]
+                .last_access
+                .is_some()
+        );
+        let ranged = Request::builder()
+            .method("GET")
+            .uri("/repository/raw-hosted/example.bin")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::RANGE, "bytes=0-1")
+            .body(Body::empty())
+            .unwrap();
+        let response = harness.router.clone().oneshot(ranged).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            &to_bytes(response.into_body(), 10).await.unwrap()[..],
+            b"ab"
+        );
+        let rejected = Request::builder()
+            .method("GET")
+            .uri("/repository/raw-hosted/example.bin")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::RANGE, "bytes=99-100")
+            .body(Body::empty())
+            .unwrap();
+        let response = harness.router.clone().oneshot(rejected).await.unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let digest = ContentDigest::of_bytes(b"abc").to_string();
+        let window = harness
+            .state
+            .usage
+            .snapshot("acme", "raw-hosted", &digest)
+            .pop()
+            .unwrap();
+        assert_eq!(window.failed, 1);
+        assert_eq!(
+            (
+                window.authorized,
+                window.heads,
+                window.ranges,
+                window.started,
+                window.completed,
+                window.bytes_emitted
+            ),
+            (4, 1, 1, 2, 2, 5)
+        );
+        assert_eq!(
+            (window.cache_misses, window.cache_hits, window.cache_unknown),
+            (1, 1, 0)
+        );
+
+        harness
+            .state
+            .usage
+            .update("acme", "secret-repo", &digest, |entry| entry.started = 999);
+        harness
+            .state
+            .usage
+            .update("other-account", "raw-hosted", &digest, |entry| {
+                entry.started = 777
+            });
+        let ledger = std::sync::Arc::new(UsageLedger(ContentDigest::of_bytes(b"abc")));
+        let gc =
+            crate::gc::GcService::new(ledger, harness.store.clone(), std::time::Duration::ZERO)
+                .unwrap();
+        let ladder = crate::tiering::TieringConfig {
+            cost_unit: "USD".into(),
+            tiers: vec![crate::tiering::TierConfig {
+                name: "hot".into(),
+                monthly_cost_micro_per_gib: 1,
+                min_age_secs: 0,
+                min_size_bytes: 0,
+                max_references: None,
+            }],
+            max_digests: 10,
+            max_rows: 100,
+            max_response_bytes: 16384,
+            timeout_secs: 5,
+            max_concurrent: 1,
+            placement_enabled: false,
+        };
+        let base_state = harness.state.clone().with_gc(std::sync::Arc::new(gc));
+        let state = base_state.clone().with_tiering(std::sync::Arc::new(
+            crate::tiering::TieringAdvisor::new(ladder.clone()).unwrap(),
+        ));
+        let mut config = crate::config::AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.security.admin_api_enabled = true;
+        let router = crate::router::build_router(state, &config);
+        let request = Request::builder()
+            .uri("/api/v1/storage/tiering/advice?repository=raw-hosted")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let advice = router.oneshot(request).await.unwrap();
+        assert_eq!(advice.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(advice.into_body(), 16384).await.unwrap()).unwrap();
+        let entry = &json["entries"][0];
+        assert_eq!(entry["digest"], digest);
+        assert_eq!(entry["observed_usage"]["totals"]["started"], 2);
+        assert_eq!(entry["observed_usage"]["totals"]["bytes_emitted"], 5);
+        assert!(
+            entry["read_facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|fact| fact["fact"] == "observed_stream_starts" && fact["value"] == 2)
+        );
+        assert!(
+            entry["cost_provenance"]
+                .as_str()
+                .unwrap()
+                .contains("not measured")
+        );
+        harness
+            .state
+            .usage
+            .seed_windows("acme", "raw-hosted", &digest, 24);
+        let mut minimum = ladder;
+        minimum.max_response_bytes = 1024;
+        let state = base_state.with_tiering(std::sync::Arc::new(
+            crate::tiering::TieringAdvisor::new(minimum).unwrap(),
+        ));
+        let router = crate::router::build_router(state, &config);
+        let request = Request::builder()
+            .uri("/api/v1/storage/tiering/advice?repository=raw-hosted")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(bytes.len() <= 1024);
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(body["entries"][0]["observed_usage"]["window_count"], 24);
+        assert!(
+            body["entries"][0]["observed_usage"]["coverage"]
+                .as_str()
+                .unwrap()
+                .contains("partial")
+        );
+        let totals = &body["entries"][0]["observed_usage"]["totals"];
+        for (field, expected) in [
+            ("authorized", 48),
+            ("heads", 72),
+            ("ranges", 96),
+            ("started", 24),
+            ("completed", 120),
+            ("failed", 144),
+            ("cancelled", 168),
+            ("bytes_emitted", 192),
+            ("cache_hits", 216),
+            ("cache_misses", 240),
+            ("cache_mixed", 264),
+            ("cache_unknown", 288),
+        ] {
+            assert_eq!(totals[field], expected, "{field}");
+        }
+        assert!(totals["last_access"].as_u64().is_some());
+        println!("complete_24_windows_response_bytes={}", bytes.len());
+    }
+
+    struct UsageLedger(ContentDigest);
+
+    #[async_trait]
+    impl hodei_catalog::ContentLedger for UsageLedger {
+        async fn content_roots(&self) -> Result<Vec<hodei_catalog::ContentRoot>, CatalogError> {
+            Ok(Vec::new())
+        }
+        async fn holds(&self) -> Result<Vec<hodei_catalog::ContentHold>, CatalogError> {
+            Ok(Vec::new())
+        }
+        async fn place_hold(&self, _: &hodei_catalog::ContentHold) -> Result<(), CatalogError> {
+            Err(CatalogError::unavailable("read only"))
+        }
+        async fn release_hold(&self, _: &str) -> Result<bool, CatalogError> {
+            Err(CatalogError::unavailable("read only"))
+        }
+        async fn pending_run(&self) -> Result<Option<hodei_catalog::GcRun>, CatalogError> {
+            Ok(None)
+        }
+        async fn last_swept_run(&self) -> Result<Option<hodei_catalog::GcRun>, CatalogError> {
+            Ok(None)
+        }
+        async fn open_run(&self, _: &hodei_catalog::GcRun) -> Result<(), CatalogError> {
+            Err(CatalogError::unavailable("read only"))
+        }
+        async fn complete_run(
+            &self,
+            _: &str,
+            _: u64,
+            _: u64,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), CatalogError> {
+            Err(CatalogError::unavailable("read only"))
+        }
+        async fn record_deletion(&self, _: &hodei_catalog::GcDeletion) -> Result<(), CatalogError> {
+            Err(CatalogError::unavailable("read only"))
+        }
+        async fn deletion_of(
+            &self,
+            _: &ContentDigest,
+        ) -> Result<Option<hodei_catalog::GcDeletion>, CatalogError> {
+            Ok(None)
+        }
+        fn supports_fenced_pass(&self) -> bool {
+            true
+        }
+        async fn root_page(
+            &self,
+            account: &str,
+            after: Option<&str>,
+            _: usize,
+        ) -> Result<hodei_catalog::RootPage, CatalogError> {
+            let roots = if account == "acme" && after.is_none() {
+                vec![hodei_catalog::ContentRoot {
+                    kind: hodei_catalog::RootKind::Asset,
+                    account: "acme".into(),
+                    repository: "raw-hosted".into(),
+                    subject: "example.bin".into(),
+                    digest: self.0.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(hodei_catalog::RootPage {
+                roots,
+                has_more: false,
+            })
+        }
+    }
 
     struct StaticAuth;
     #[async_trait]

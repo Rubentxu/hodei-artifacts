@@ -182,6 +182,7 @@ impl std::fmt::Debug for VerifiedManifestSource {
 /// it is compared with the sealed table, so a block that does not check
 /// is a refusal and not one byte of it is ever handed out.
 pub struct VerifiedBlockStream {
+    origin: crate::blob::ReadOriginTracker,
     /// The session the content comes from; taken when the stream ends.
     session: Option<Box<dyn BlobReadSession>>,
     /// The evidence: the table of block hashes under the anchor.
@@ -206,12 +207,20 @@ pub struct VerifiedBlockStream {
 }
 
 impl VerifiedBlockStream {
+    /// A shared view of the origin observed by this stream.
+    pub fn origin_tracker(&self) -> crate::blob::ReadOriginTracker {
+        self.origin.clone()
+    }
+
     fn new(
         session: Box<dyn BlobReadSession>,
         evidence: IntegrityManifest,
         trusted_length: u64,
     ) -> Self {
+        let origin = crate::blob::ReadOriginTracker::default();
+        origin.observe(session.read_origin());
         Self {
+            origin,
             session: Some(session),
             block: Vec::with_capacity(evidence.block_size as usize),
             hasher: Sha256::new(),
@@ -368,6 +377,7 @@ impl std::fmt::Debug for VerifiedBlockStream {
 /// sealed table, and only then does the window's part of it go out. The
 /// memory the stream holds is one block.
 pub struct VerifiedWindowStream {
+    origin: crate::blob::ReadOriginTracker,
     /// The store the content comes from.
     store: Arc<dyn BlobStore>,
     /// The digest the content is named by.
@@ -392,6 +402,11 @@ pub struct VerifiedWindowStream {
 }
 
 impl VerifiedWindowStream {
+    /// A shared view of the origins observed by this window's sessions.
+    pub fn origin_tracker(&self) -> crate::blob::ReadOriginTracker {
+        self.origin.clone()
+    }
+
     fn new(
         store: Arc<dyn BlobStore>,
         digest: ContentDigest,
@@ -412,6 +427,7 @@ impl VerifiedWindowStream {
             u32::try_from((offset + length - 1) / block_size).unwrap_or(u32::MAX)
         };
         Self {
+            origin: crate::blob::ReadOriginTracker::default(),
             store,
             digest,
             trusted_length,
@@ -453,6 +469,7 @@ impl VerifiedWindowStream {
                 },
             )
             .await?;
+        self.origin.observe(session.read_origin());
         let mut hasher = Sha256::new();
         let mut bytes: Vec<u8> = Vec::with_capacity(block_len as usize);
         loop {
@@ -519,5 +536,121 @@ impl std::fmt::Debug for VerifiedWindowStream {
             .field("length", &self.length)
             .field("block_size", &self.evidence.block_size)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod usage_origin_tests {
+    use super::*;
+    use crate::blob::{
+        BlobReadSession, BlobWriteSession, InMemoryBlobStore, ReadOrigin, ReadPolicy,
+        ReadSessionInfo,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OriginSession {
+        inner: Box<dyn BlobReadSession>,
+        origin: ReadOrigin,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobReadSession for OriginSession {
+        fn the_info(&self) -> &ReadSessionInfo {
+            self.inner.the_info()
+        }
+        fn read_origin(&self) -> ReadOrigin {
+            self.origin
+        }
+        async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+            self.inner.next_chunk().await
+        }
+        fn bytes_read(&self) -> u64 {
+            self.inner.bytes_read()
+        }
+        async fn close(&mut self) -> Result<(), BlobError> {
+            self.inner.close().await
+        }
+    }
+
+    struct AlternatingStore {
+        inner: InMemoryBlobStore,
+        opens: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for AlternatingStore {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            self.inner.get(digest).await
+        }
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
+        async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.get_with(digest, policy).await
+        }
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            let inner = self.inner.open_read(digest, request).await?;
+            let origin = if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                ReadOrigin::HotCache
+            } else {
+                ReadOrigin::Underlying
+            };
+            Ok(Box::new(OriginSession { inner, origin }))
+        }
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_origin_tracks_mixed_verified_window_sessions() {
+        let store = Arc::new(AlternatingStore {
+            inner: InMemoryBlobStore::empty(),
+            opens: AtomicUsize::new(0),
+        });
+        let content = vec![7u8; 2048];
+        let digest = store.put(&content).await.unwrap();
+        let hash: [u8; 32] = Sha256::digest(&content[..1024]).into();
+        let manifest = IntegrityManifest {
+            version: crate::integrity_manifest::MANIFEST_VERSION,
+            algorithm: 1,
+            block_size: 1024,
+            total_length: 2048,
+            blob_digest: digest.clone(),
+            block_hashes: vec![hash, hash],
+        };
+        let mut window = VerifiedWindowStream::new(store, digest, 2048, manifest, 0, 2048);
+        let origin = window.origin_tracker();
+        assert_eq!(origin.origin(), ReadOrigin::Unknown);
+        assert_eq!(window.the_next_chunk().await.unwrap().unwrap().len(), 1024);
+        assert_eq!(origin.origin(), ReadOrigin::HotCache);
+        assert_eq!(window.the_next_chunk().await.unwrap().unwrap().len(), 1024);
+        assert_eq!(origin.origin(), ReadOrigin::Mixed);
+        assert!(window.the_next_chunk().await.unwrap().is_none());
     }
 }

@@ -3,8 +3,9 @@
 //! `?repository=<key>[&after=sha256:<hex>][&limit=<n>]`. For each digest the
 //! repository references, the answer recommends a tier from the ladder the
 //! deployment configured and cites every fact it used (size, age, references,
-//! cost); the facts the platform does not have (access frequency, last access)
-//! are declared missing. Nothing is placed, moved or written. The rules:
+//! cost). Process-local observations are cited separately with partial coverage;
+//! global access frequency and recency remain missing. Counts do not alter the
+//! configured eligibility rules. Nothing is placed, moved or written. The rules:
 //!
 //! - Cedar decides **who** with the dedicated action `ExploreStorageTiering` on
 //!   the repository, **before** the ledger or the store are read; no other
@@ -39,7 +40,7 @@ use crate::handlers::correlation_id;
 use crate::handlers::freezes::{FreezeFailure, audit, gate};
 use crate::handlers::repair::ANY_FORMAT;
 use crate::resolution::{ResolutionError, the_context, the_repository_in};
-use crate::tiering::{Facts, MISSING_FACTS, advise};
+use crate::tiering::{Facts, MISSING_FACTS, advise_observed};
 
 /// The query of `GET /api/v1/storage/tiering/advice`.
 #[derive(Debug, Deserialize)]
@@ -60,6 +61,39 @@ fn parse_digest(text: &str) -> Option<ContentDigest> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then(|| ContentDigest::sha256(hex))
+}
+
+fn summarize_usage(windows: &[crate::tiering::UsageWindow]) -> Value {
+    if windows.is_empty() {
+        return json!({"window_count": 0, "coverage": "partial; no observations"});
+    }
+    let mut total = crate::tiering::UsageWindow::default();
+    for w in windows {
+        total.authorized = total.authorized.saturating_add(w.authorized);
+        total.heads = total.heads.saturating_add(w.heads);
+        total.started = total.started.saturating_add(w.started);
+        total.ranges = total.ranges.saturating_add(w.ranges);
+        total.cache_hits = total.cache_hits.saturating_add(w.cache_hits);
+        total.cache_misses = total.cache_misses.saturating_add(w.cache_misses);
+        total.cache_mixed = total.cache_mixed.saturating_add(w.cache_mixed);
+        total.cache_unknown = total.cache_unknown.saturating_add(w.cache_unknown);
+        total.completed = total.completed.saturating_add(w.completed);
+        total.failed = total.failed.saturating_add(w.failed);
+        total.cancelled = total.cancelled.saturating_add(w.cancelled);
+        total.bytes_emitted = total.bytes_emitted.saturating_add(w.bytes_emitted);
+        total.last_access = total.last_access.max(w.last_access);
+    }
+    total.window_start = windows.first().map_or(0, |w| w.window_start);
+    json!({
+        "window_count": windows.len(),
+        "window_seconds": crate::tiering::USAGE_WINDOW_SECS,
+        "retention_seconds": crate::tiering::USAGE_RETENTION_SECS,
+        "first_window": windows.first().map(|w| w.window_start),
+        "last_window": windows.last().map(|w| w.window_start),
+        "totals": total,
+        "coverage": "partial; one process/repository asset route; loss or restart possible",
+        "completion": "server body only",
+    })
 }
 
 fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
@@ -164,55 +198,101 @@ pub async fn advice(
                     "rows"
                 }
             });
-            // The envelope (tiers, missing facts, counters) is reserved up front.
-            let budget = config.max_response_bytes.saturating_sub(512);
+            // Reserve the complete envelope and a worst-case digest cursor.
+            let cursor_len = scan
+                .digests
+                .iter()
+                .map(|(digest, _)| digest.to_string().len())
+                .chain(scan.next_after.iter().map(String::len))
+                .max()
+                .unwrap_or(0)
+                .max(71);
+            let needs_cursor = scan.digests.len() > 1 || scan.next_after.is_some();
+            let envelope = json!({
+                "repository": repository, "read_only": true, "cost_unit": config.cost_unit,
+                "tiers": config.tiers.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+                "entries": [], "truncated": false,
+                "truncated_by": if needs_cursor { Some("digests") } else { None },
+                "next_after": if needs_cursor { Some("f".repeat(cursor_len)) } else { None },
+                "rows_read": scan.rows_read, "missing_facts": MISSING_FACTS,
+            });
+            let budget = config.max_response_bytes.saturating_sub(
+                serde_json::to_vec(&envelope)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX),
+            );
             for (digest, references) in &scan.digests {
-                let facts = async {
-                    let size = store.length(digest).await?;
-                    let age = store.age(digest).await?;
-                    Ok::<_, BlobError>((size, age))
-                }
-                .await;
-                let entry = match facts {
-                    Ok((size_bytes, age)) => {
-                        let facts = Facts {
-                            size_bytes,
-                            age_secs: age.map(|age| age.as_secs()),
-                            references: *references,
-                        };
-                        let Some(advice) = advise(&config.tiers, facts) else {
+                let mut entry = {
+                    let facts = async {
+                        let size = store.length(digest).await?;
+                        let age = store.age(digest).await?;
+                        Ok::<_, BlobError>((size, age))
+                    }
+                    .await;
+                    match facts {
+                        Ok((size_bytes, age)) => {
+                            let facts = Facts {
+                                size_bytes,
+                                age_secs: age.map(|age| age.as_secs()),
+                                references: *references,
+                            };
+                            let windows =
+                                state
+                                    .usage
+                                    .snapshot(&account, &repository, &digest.to_string());
+                            let Some(advice) = advise_observed(&config.tiers, facts, &windows)
+                            else {
+                                return Err((
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "E_TIERING_FAILED",
+                                    "the configured ladder gave no advice",
+                                ));
+                            };
+                            let mut entry = serde_json::to_value(&advice).unwrap_or_default();
+                            entry["observed_usage"] = summarize_usage(&windows);
+                            entry["cost_provenance"] =
+                                Value::String("estimate; not measured or billed".to_string());
+                            entry["digest"] = Value::String(digest.to_string());
+                            entry["status"] = Value::String("advised".to_string());
+                            entry
+                        }
+                        // The ledger names bytes the store does not have: that is a
+                        // finding for the scrub, not a tier.
+                        Err(BlobError::NotFound) => json!({
+                            "digest": digest.to_string(),
+                            "status": "blob_missing",
+                            "recommended_tier": null,
+                            "references": references,
+                            "missing_facts": ["size_bytes", "age_secs"],
+                        }),
+                        Err(error) => {
+                            tracing::error!(%error, "the tiering advice could not read the store");
                             return Err((
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 "E_TIERING_FAILED",
-                                "the configured ladder gave no advice",
+                                "the content store could not be read",
                             ));
-                        };
-                        let mut entry = serde_json::to_value(&advice).unwrap_or_default();
-                        entry["digest"] = Value::String(digest.to_string());
-                        entry["status"] = Value::String("advised".to_string());
-                        entry
-                    }
-                    // The ledger names bytes the store does not have: that is a
-                    // finding for the scrub, not a tier.
-                    Err(BlobError::NotFound) => json!({
-                        "digest": digest.to_string(),
-                        "status": "blob_missing",
-                        "recommended_tier": null,
-                        "references": references,
-                        "missing_facts": ["size_bytes", "age_secs"],
-                    }),
-                    Err(error) => {
-                        tracing::error!(%error, "the tiering advice could not read the store");
-                        return Err((
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "E_TIERING_FAILED",
-                            "the content store could not be read",
-                        ));
+                        }
                     }
                 };
-                let size = serde_json::to_vec(&entry)
+                let mut size = serde_json::to_vec(&entry)
                     .map(|bytes| bytes.len() + 1)
                     .unwrap_or(usize::MAX);
+                if entries.is_empty() && size > budget && entry.get("observed_usage").is_some() {
+                    let window_count = entry["observed_usage"]["window_count"].clone();
+                    let totals = entry["observed_usage"]["totals"].clone();
+                    if let Some(fields) = entry.as_object_mut() {
+                        fields.remove("read_facts");
+                    }
+                    entry["observed_usage"] = json!({
+                        "window_count": window_count,
+                        "totals": totals,
+                        "coverage": "partial; process/repo; server only"
+                    });
+                    size = serde_json::to_vec(&entry)
+                        .map(|bytes| bytes.len() + 1)
+                        .unwrap_or(usize::MAX);
+                }
                 if used.saturating_add(size) > budget {
                     if entries.is_empty() {
                         return Err((

@@ -15,8 +15,11 @@
 //! | `references` (roots of the repository naming the digest) | catalog ledger | used |
 //! | tier costs | deployment configuration | used |
 //! | read-route counters (`gets`, `heads`, `range_gets`, `bytes_served`) | the backend's own counters (HSP-415, `hodei-hub-s3::ReadRouteCounters`) | cited WHEN the backend keeps them, at STORE level |
-//! | access frequency, per digest | none: the counters are store-wide | **missing** |
-//! | last access, per digest | none: no per-digest read trace | **missing** |
+//! | access frequency, per digest across the deployment | process-local observations cover only one route | **globally missing** |
+//! | last access, per digest across the deployment | process-local observations cover only one route | **globally missing** |
+//!
+//! The advisor cites retained process-local observations separately. They do not
+//! change tier eligibility and never imply coverage of other routes or replicas.
 //!
 //! A missing fact is never invented or defaulted: it is listed in
 //! `missing_facts`, and recency means "since last written", never "since last
@@ -60,10 +63,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::recovery::{Migrator, RelocateOperation, Relocator};
 
-/// The facts that no part of the platform records per digest today: the
-/// read-route counters (HSP-415) are cumulative for a WHOLE store, so a
-/// digest's access frequency and last access remain unknown wherever they
-/// come from.
+/// Facts unavailable across the deployment. Process-local measurements are
+/// cited separately and do not imply complete per-digest coverage.
 pub const MISSING_FACTS: [&str; 2] = ["access_frequency", "last_access"];
 
 /// The read-route facts a backend MEASURED about its own reads (HSP-418).
@@ -86,6 +87,176 @@ pub struct MeasuredReads {
     /// Where the numbers come from: the counter's own name and slice (for
     /// example `hodei-hub-s3::ReadRouteCounters, HSP-415, since boot`).
     pub source: String,
+}
+
+pub(crate) const USAGE_WINDOW_SECS: u64 = 3600;
+pub(crate) const USAGE_RETENTION_SECS: u64 = 24 * USAGE_WINDOW_SECS;
+pub(crate) const USAGE_MAX_WINDOWS: usize = 10_000;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct UsageWindow {
+    pub window_start: u64,
+    pub authorized: u64,
+    pub heads: u64,
+    pub started: u64,
+    pub ranges: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_mixed: u64,
+    pub cache_unknown: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub bytes_emitted: u64,
+    // A successful HEAD or the first server-side body poll, never completion.
+    pub last_access: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct UsageState {
+    windows: std::collections::BTreeMap<(String, String, String, u64), UsageWindow>,
+    pruned_window: Option<u64>,
+}
+
+/// Bounded, volatile observations for this server process only.
+#[derive(Debug, Default)]
+pub struct UsageObservations {
+    state: std::sync::Mutex<UsageState>,
+}
+
+impl UsageObservations {
+    pub(crate) fn update(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &str,
+        update: impl FnOnce(&mut UsageWindow),
+    ) {
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let now = elapsed.as_secs();
+        self.update_at(now, account, repository, digest, update);
+    }
+
+    fn update_at(
+        &self,
+        now: u64,
+        account: &str,
+        repository: &str,
+        digest: &str,
+        update: impl FnOnce(&mut UsageWindow),
+    ) {
+        let window = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.pruned_window != Some(window) {
+            state
+                .windows
+                .retain(|(_, _, _, start), _| start.saturating_add(USAGE_RETENTION_SECS) > now);
+            state.pruned_window = Some(window);
+        }
+        let windows = &mut state.windows;
+        let key = (
+            account.to_owned(),
+            repository.to_owned(),
+            digest.to_owned(),
+            window,
+        );
+        if !windows.contains_key(&key) && windows.len() >= USAGE_MAX_WINDOWS {
+            return;
+        }
+        let entry = windows.entry(key).or_insert_with(|| UsageWindow {
+            window_start: window,
+            ..UsageWindow::default()
+        });
+        update(entry);
+    }
+
+    pub(crate) fn mark_access(&self, account: &str, repository: &str, digest: &str) {
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let at = elapsed.as_secs();
+        self.update_at(at, account, repository, digest, |entry| {
+            entry.last_access = Some(entry.last_access.map_or(at, |last| last.max(at)));
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_windows(&self, account: &str, repository: &str, digest: &str, count: u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let current = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        let mut state = self.state.lock().unwrap();
+        for offset in 0..count {
+            let start = current.saturating_sub(offset * USAGE_WINDOW_SECS);
+            state.windows.insert(
+                (account.into(), repository.into(), digest.into(), start),
+                UsageWindow {
+                    window_start: start,
+                    authorized: 2,
+                    heads: 3,
+                    ranges: 4,
+                    started: 1,
+                    completed: 5,
+                    failed: 6,
+                    cancelled: 7,
+                    bytes_emitted: 8,
+                    cache_hits: 9,
+                    cache_misses: 10,
+                    cache_mixed: 11,
+                    cache_unknown: 12,
+                    last_access: Some(start),
+                    ..UsageWindow::default()
+                },
+            );
+        }
+        state.pruned_window = None;
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &str,
+    ) -> Vec<UsageWindow> {
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return Vec::new();
+        };
+        let now = elapsed.as_secs();
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let window = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        if state.pruned_window != Some(window) {
+            state
+                .windows
+                .retain(|(_, _, _, start), _| start.saturating_add(USAGE_RETENTION_SECS) > now);
+            state.pruned_window = Some(window);
+        }
+        let from = (
+            account.to_owned(),
+            repository.to_owned(),
+            digest.to_owned(),
+            0,
+        );
+        let through = (
+            account.to_owned(),
+            repository.to_owned(),
+            digest.to_owned(),
+            u64::MAX,
+        );
+        state
+            .windows
+            .range(from..=through)
+            .filter(|((_, _, _, start), _)| start.saturating_add(USAGE_RETENTION_SECS) > now)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
 }
 
 const BYTES_PER_GIB: u128 = 1 << 30;
@@ -368,6 +539,31 @@ pub fn advise(tiers: &[TierConfig], facts: Facts) -> Option<Advice> {
     // reads in the answer, no new key in its JSON.
     let mut advice = advise_measured(tiers, facts, None)?;
     advice.read_facts.clear();
+    Some(advice)
+}
+
+pub(crate) fn advise_observed(
+    tiers: &[TierConfig],
+    facts: Facts,
+    windows: &[UsageWindow],
+) -> Option<Advice> {
+    let mut advice = advise(tiers, facts)?;
+    if !windows.is_empty() {
+        let starts = windows
+            .iter()
+            .fold(0u64, |sum, window| sum.saturating_add(window.started));
+        let last = windows.iter().filter_map(|window| window.last_access).max();
+        advice.read_facts.push(Citation {
+            fact: "observed_stream_starts",
+            value: Some(starts),
+            rule: "partial; local process and authorized repository".to_owned(),
+        });
+        advice.read_facts.push(Citation {
+            fact: "observed_last_access_unix_secs",
+            value: last,
+            rule: "HEAD or server stream start; not client receipt".to_owned(),
+        });
+    }
     Some(advice)
 }
 
@@ -727,6 +923,87 @@ mod tests {
     use super::*;
 
     const DAY: u64 = 86_400;
+
+    #[test]
+    fn observed_usage_is_partitioned_and_the_advisor_cites_only_measured_facts() {
+        let usage = UsageObservations::default();
+        usage.update("a", "repo", "one", |entry| entry.started += 1);
+        usage.mark_access("a", "repo", "one");
+        usage.update("b", "repo", "one", |entry| entry.started += 3);
+        usage.update("a", "repo", "two", |entry| entry.started += 5);
+        usage.update("a", "other-repo", "one", |entry| entry.started += 7);
+        assert_eq!(usage.snapshot("a", "other-repo", "one")[0].started, 7);
+        let windows = usage.snapshot("a", "repo", "one");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].started, 1);
+        assert!(usage.snapshot("c", "repo", "one").is_empty());
+        let advice = advise_observed(&ladder(), facts(100, Some(DAY), 1), &windows).unwrap();
+        assert!(
+            advice
+                .read_facts
+                .iter()
+                .any(|c| c.fact == "observed_stream_starts" && c.value == Some(1))
+        );
+        assert!(
+            advice
+                .read_facts
+                .iter()
+                .any(|c| c.fact == "observed_last_access_unix_secs" && c.value.is_some())
+        );
+        assert!(advice.missing_facts.contains(&"access_frequency"));
+        assert!(
+            advise_observed(&ladder(), facts(100, Some(DAY), 1), &[])
+                .unwrap()
+                .read_facts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn old_usage_is_not_returned_even_when_no_new_update_runs() {
+        let usage = UsageObservations::default();
+        usage.state.lock().unwrap().windows.insert(
+            ("a".into(), "repo".into(), "d".into(), 0),
+            UsageWindow::default(),
+        );
+        assert!(usage.snapshot("a", "repo", "d").is_empty());
+    }
+
+    #[test]
+    fn usage_capacity_drops_new_keys_but_preserves_existing_keys() {
+        let usage = UsageObservations::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let window = now / USAGE_WINDOW_SECS * USAGE_WINDOW_SECS;
+        {
+            let mut state = usage.state.lock().unwrap();
+            for i in 0..USAGE_MAX_WINDOWS {
+                state.windows.insert(
+                    ("a".into(), "repo".into(), i.to_string(), window),
+                    UsageWindow::default(),
+                );
+            }
+        }
+        usage.update("a", "repo", "new", |entry| entry.started += 1);
+        usage.update("a", "repo", "0", |entry| entry.started += 1);
+        let state = usage.state.lock().unwrap();
+        assert_eq!(state.windows.len(), USAGE_MAX_WINDOWS);
+        assert!(
+            !state
+                .windows
+                .contains_key(&("a".into(), "repo".into(), "new".into(), window))
+        );
+        assert_eq!(
+            state
+                .windows
+                .get(&("a".into(), "repo".into(), "0".into(), window))
+                .unwrap()
+                .started,
+            1
+        );
+    }
 
     fn tier(name: &str, cost: u64, age: u64, size: u64, refs: Option<u32>) -> TierConfig {
         TierConfig {

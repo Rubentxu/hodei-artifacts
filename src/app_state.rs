@@ -201,6 +201,8 @@ pub struct AppState {
     /// The read-only tiering advisor: the validated ladder and its bounds
     /// (HSP-326). Without it `GET /api/v1/storage/tiering/advice` answers 501.
     pub(crate) tiering: Option<Arc<crate::tiering::TieringAdvisor>>,
+    /// Process-local, bounded observations shared by serving and advice.
+    pub(crate) usage: Arc<crate::tiering::UsageObservations>,
     /// The verifier of trust passports, with the roots the operator pinned
     /// (HSP-321). Without it `POST /api/v1/passports/verify` answers 501.
     pub(crate) passport_verifier: Option<Arc<crate::passport_verify::PassportVerifier>>,
@@ -449,6 +451,7 @@ impl AppState {
             migrator: None,
             relocator: None,
             tiering: None,
+            usage: Arc::new(crate::tiering::UsageObservations::default()),
             passport_verifier: None,
             mirror_metadata: None,
             trust_ledger: None,
@@ -551,6 +554,7 @@ impl AppState {
             migrator: None,
             relocator: None,
             tiering: None,
+            usage: Arc::new(crate::tiering::UsageObservations::default()),
             passport_verifier: None,
             mirror_metadata: None,
             trust_ledger: None,

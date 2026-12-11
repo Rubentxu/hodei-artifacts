@@ -902,6 +902,10 @@ impl BlobReadSession for SelfHealingSession {
         self.inner.the_info()
     }
 
+    fn read_origin(&self) -> crate::blob::ReadOrigin {
+        crate::blob::ReadOrigin::HotCache
+    }
+
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
         match self.inner.next_chunk().await {
             Ok(Some(chunk)) => {
@@ -939,6 +943,27 @@ impl BlobReadSession for SelfHealingSession {
 
     async fn close(&mut self) -> Result<(), BlobError> {
         self.inner.close().await
+    }
+}
+
+struct CacheMissSession(Box<dyn BlobReadSession>);
+
+#[async_trait::async_trait]
+impl BlobReadSession for CacheMissSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.0.the_info()
+    }
+    fn read_origin(&self) -> crate::blob::ReadOrigin {
+        crate::blob::ReadOrigin::Underlying
+    }
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        self.0.next_chunk().await
+    }
+    fn bytes_read(&self) -> u64 {
+        self.0.bytes_read()
+    }
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.0.close().await
     }
 }
 
@@ -1000,6 +1025,10 @@ impl PullThroughSession {
 impl BlobReadSession for PullThroughSession {
     fn the_info(&self) -> &ReadSessionInfo {
         self.inner.the_info()
+    }
+
+    fn read_origin(&self) -> crate::blob::ReadOrigin {
+        self.inner.read_origin()
     }
 
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
@@ -1590,7 +1619,9 @@ impl BlobStore for HotBlobCache {
                 }
             }
         }
-        let inner = self.inner.open_read(digest, request).await?;
+        let inner: Box<dyn BlobReadSession> = Box::new(CacheMissSession(
+            self.inner.open_read(digest, request).await?,
+        ));
         let whole = request.range.is_none();
         if whole && Self::the_digest_is_admissible(digest) {
             let size = inner.the_info().total_length;
@@ -1693,6 +1724,39 @@ impl BlobStore for HotBlobCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_origin_reports_the_actual_cache_hit_and_miss() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(source, HotCacheConfig::over(root.path().to_path_buf()))
+            .expect("cache");
+        let mut cold = cache
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("cold session");
+        assert_eq!(cold.read_origin(), crate::blob::ReadOrigin::Underlying);
+        while cold.next_chunk().await.expect("cold read").is_some() {}
+        drop(cold);
+        let hot = cache
+            .open_read(&digest, ReadRequest::the_range(2, 3))
+            .await
+            .expect("hot session");
+        assert_eq!(hot.read_origin(), crate::blob::ReadOrigin::HotCache);
+    }
+
+    #[test]
+    fn origin_tracker_preserves_mixed_and_unknown_origins() {
+        let tracker = crate::blob::ReadOriginTracker::default();
+        assert_eq!(tracker.origin(), crate::blob::ReadOrigin::Unknown);
+        tracker.observe(crate::blob::ReadOrigin::HotCache);
+        tracker.observe(crate::blob::ReadOrigin::Underlying);
+        assert_eq!(tracker.origin(), crate::blob::ReadOrigin::Mixed);
+        tracker.observe(crate::blob::ReadOrigin::Unknown);
+        assert_eq!(tracker.origin(), crate::blob::ReadOrigin::Unknown);
+    }
 
     #[tokio::test]
     async fn cached_range_session_keeps_verified_whole_entry() {

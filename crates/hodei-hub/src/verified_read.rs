@@ -1078,10 +1078,23 @@ impl VerifiedReader {
         digest: &ContentDigest,
         expected_length: Option<u64>,
     ) -> Result<VerifiedContent, VerifiedReadError> {
+        self.the_whole_observed(digest, expected_length)
+            .await
+            .map(|(content, _)| content)
+    }
+
+    /// Verifies content and reports the native session's observed origin.
+    /// A source with its own verification contract reports unknown.
+    pub async fn the_whole_observed(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+    ) -> Result<(VerifiedContent, crate::blob::ReadOrigin), VerifiedReadError> {
         if let Some(source) = self.store.the_verified_source() {
             return source
                 .the_verified_content(digest, expected_length, &self.the_route())
-                .await;
+                .await
+                .map(|content| (content, crate::blob::ReadOrigin::Unknown));
         }
         let declared = self.the_declared_length(digest, expected_length).await?;
         if declared <= self.small_limit {
@@ -1153,7 +1166,7 @@ impl VerifiedReader {
         &self,
         digest: &ContentDigest,
         declared: u64,
-    ) -> Result<VerifiedContent, VerifiedReadError> {
+    ) -> Result<(VerifiedContent, crate::blob::ReadOrigin), VerifiedReadError> {
         let route = self.the_route();
         let reservation = TheReservation::of_the_buffer(declared, &route).await?;
         // The verdicts of the session -- existence, expected length --
@@ -1172,7 +1185,10 @@ impl VerifiedReader {
             Ok(session) => session,
             Err(error) => return Err(VerifiedReadError::Store(error)),
         };
-        the_buffered_content(session, digest, declared, &route, reservation).await
+        let origin = session.read_origin();
+        the_buffered_content(session, digest, declared, &route, reservation)
+            .await
+            .map(|content| (content, origin))
     }
 
     /// The large route: private spool under the budget, one streaming
@@ -1186,7 +1202,7 @@ impl VerifiedReader {
         &self,
         digest: &ContentDigest,
         declared: u64,
-    ) -> Result<VerifiedContent, VerifiedReadError> {
+    ) -> Result<(VerifiedContent, crate::blob::ReadOrigin), VerifiedReadError> {
         let route = self.the_route();
         let reservation = TheReservation::of_the_spool(declared, &route).await?;
         // The verdicts of the session -- existence, expected length --
@@ -1205,7 +1221,10 @@ impl VerifiedReader {
             Ok(session) => session,
             Err(error) => return Err(VerifiedReadError::Store(error)),
         };
-        the_spooled_content(session, digest, declared, &route, reservation).await
+        let origin = session.read_origin();
+        the_spooled_content(session, digest, declared, &route, reservation)
+            .await
+            .map(|content| (content, origin))
     }
 }
 
