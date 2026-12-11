@@ -304,6 +304,56 @@ describe('Route authentication guard', () => {
 });
 
 describe('Published browser router', () => {
+  it('keeps real repository detail breadcrumbs and logout inside the published prefix', async () => {
+    act(() => useAuthStore.getState().login(authenticatedUser, 'token-router'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    );
+    try {
+      await act(async () => {
+        await router.navigate('/repositories/repo-1');
+      });
+      // This legacy page still uses its production OpenAPI adapter's canned data.
+      // The page, its breadcrumb anchors and its adapter are not replaced here.
+      expect(
+        await screen.findByRole('heading', { name: 'example-repo' })
+      ).toBeInTheDocument();
+      const home = screen.getByRole('link', { name: 'Home' });
+      const repositories = screen
+        .getAllByRole('link', { name: 'Repositories' })
+        .find(link => link.closest('nav') === home.closest('nav'))!;
+      expect(
+        new URL(home.getAttribute('href')!, window.location.href).pathname
+      ).toMatch(/^\/portal\/tools\/?$/);
+      expect(
+        new URL(repositories.getAttribute('href')!, window.location.href)
+          .pathname
+      ).toBe('/portal/tools/repositories');
+      await userEvent.click(repositories);
+      expect(
+        await screen.findByTestId('registry-repositories-page')
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/repositories');
+      await userEvent.click(
+        screen.getAllByRole('button', { name: 'Logout' })[0]
+      );
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/login');
+    } finally {
+      view.unmount();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
   it('keeps an expired session redirect and reauthentication return under the runtime prefix', async () => {
     const errors = vi.spyOn(console, 'error');
     let policyRequests = 0;
