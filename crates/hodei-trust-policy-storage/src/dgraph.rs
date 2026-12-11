@@ -1343,23 +1343,42 @@ impl TrustLedger for DgraphTrustStore {
                     "the grant receipt does not match this scope and decision",
                 ));
             }
-            // A committed operation is replayed, never activated a second time.
-            // Confirm every requested row still exists, including revoked rows:
-            // replay must not silently enlarge a previously committed grant set.
+            // Replay confirms the exact immutable activation inputs. Revocation
+            // is later history: ignore it for attribution, never clear it on disk.
+            let response = query_json(&self.client, &format!(
+                "{{ q(func: eq(hodei.trust.grant.decision_id, {}), first: {}) @filter(eq(hodei.trust.grant.account, {}) AND eq(hodei.trust.grant.repository, {})) {{ {GRANT_FIELDS} }} }}",
+                dql_string(&first.decision_id), grants.len().saturating_add(1),
+                dql_string(&fence.account), dql_string(&fence.repository)
+            )).await?;
+            let rows = response.get("q").and_then(Value::as_array).ok_or_else(|| {
+                CatalogError::unavailable("the committed grant rows did not answer")
+            })?;
+            if rows.len() != grants.len() {
+                return Err(CatalogError::unavailable(
+                    "the replay does not name the exact committed grant set",
+                ));
+            }
             for grant in grants {
-                let response = query_json(&self.client, &format!(
-                    "{{ q(func: eq(hodei.trust.grant.key, {})) {{ uid hodei.trust.grant.key }} }}",
-                    dql_string(&grant_key(grant))
-                )).await?;
-                let rows = response.get("q").and_then(Value::as_array).ok_or_else(|| {
-                    CatalogError::unavailable("the committed grant row did not answer")
-                })?;
-                if rows.len() != 1
-                    || text_of(&rows[0], "hodei.trust.grant.key").as_deref()
-                        != Some(grant_key(grant).as_str())
-                {
+                let key = grant_key(grant);
+                let row = rows
+                    .iter()
+                    .find(|row| {
+                        text_of(row, "hodei.trust.grant.key").as_deref() == Some(key.as_str())
+                    })
+                    .ok_or_else(|| {
+                        CatalogError::unavailable("the replay names an uncommitted grant row")
+                    })?;
+                let mut recorded = grant_of(row)?;
+                let mut requested = grant.clone();
+                recorded.revoked_at = None;
+                recorded.revoked_by = None;
+                recorded.revoke_reason = None;
+                requested.revoked_at = None;
+                requested.revoked_by = None;
+                requested.revoke_reason = None;
+                if grant_nquads(&recorded, "_:row") != grant_nquads(&requested, "_:row") {
                     return Err(CatalogError::unavailable(
-                        "the grant operation did not commit this requested row",
+                        "the replay activation inputs differ from the committed grant",
                     ));
                 }
             }
@@ -3102,6 +3121,15 @@ mod publication_tests {
                 .await
                 .is_err(),
             "a replay cannot report an additional uncommitted row as applied"
+        );
+        let mut changed_inputs = grant.clone();
+        changed_inputs.policy_version = Some("another-policy-version".into());
+        assert!(
+            store
+                .grant_fenced(std::slice::from_ref(&changed_inputs), &stable)
+                .await
+                .is_err(),
+            "a matching key alone does not confirm different activation inputs"
         );
         store
             .invalidate_snapshot(&account, "publication", &digest, "cancelled", now)
