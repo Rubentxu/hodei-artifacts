@@ -32,6 +32,17 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// A producer-declared composition, scoped by references in its document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryComposition {
+    /// Aggregate value exactly as declared, not a verification verdict.
+    pub aggregate: String,
+    /// Component references whose structural composition is described.
+    pub assemblies: Vec<String>,
+    /// Component references whose dependency relationships are described.
+    pub dependencies: Vec<String>,
+}
+
 /// The format a document of inventory was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

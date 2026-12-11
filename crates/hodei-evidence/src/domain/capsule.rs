@@ -212,6 +212,9 @@ pub struct EvidenceLink {
     pub source: SourceRef,
     /// When Hodei learned about it.
     pub observed_at: DateTime<Utc>,
+    /// Producer-declared inventory scope, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_scope: Option<crate::domain::evidence::InventoryScope>,
 }
 
 impl EvidenceLink {
@@ -225,6 +228,7 @@ impl EvidenceLink {
             normalizer_version: evidence.normalization().version.clone(),
             source: evidence.source().clone(),
             observed_at: evidence.observed_at(),
+            inventory_scope: evidence.inventory_scope().cloned(),
         }
     }
 }

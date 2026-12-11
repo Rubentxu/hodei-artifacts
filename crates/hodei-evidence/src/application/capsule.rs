@@ -188,10 +188,10 @@ impl CapsuleAssembler {
         let age = now.signed_duration_since(oldest);
         let old = age > self.freshness.maximum_age;
 
-        let state = if does_not_hold {
+        let state = if name == DimensionName::InventoryCompleteness {
+            inventory_coverage(&links)
+        } else if does_not_hold {
             DimensionState::Invalid
-        } else if name == DimensionName::InventoryCompleteness {
-            DimensionState::Unknown
         } else if old {
             DimensionState::Stale
         } else if holds {
@@ -216,9 +216,8 @@ impl CapsuleAssembler {
                 humandays(self.freshness.maximum_age)
             )),
             DimensionState::Unverified => Some("the evidence was not checked".to_string()),
-            DimensionState::Partial => {
-                Some("the inventory is there and it does not name every component".to_string())
-            }
+            DimensionState::Partial => Some("the producer declares incomplete structural coverage for the inventory subject; verification is reported on each evidence link".to_string()),
+            DimensionState::Complete if name == DimensionName::InventoryCompleteness => Some("the producer declares complete structural coverage for the inventory subject; this does not establish dependency coverage or verification".to_string()),
             DimensionState::Unknown => {
                 Some("the evidence does not settle the question".to_string())
             }
@@ -232,6 +231,38 @@ impl CapsuleAssembler {
             reason,
         }
     }
+}
+
+fn inventory_coverage(links: &[EvidenceLink]) -> DimensionState {
+    let mut result = None;
+    for link in links {
+        let Some(scope) = &link.inventory_scope else {
+            return DimensionState::Unknown;
+        };
+        let mut found = None;
+        for composition in &scope.compositions {
+            if !composition.assemblies.contains(&scope.subject_reference) {
+                continue;
+            }
+            let state = match composition.aggregate.as_str() {
+                "complete" => DimensionState::Unknown,
+                "incomplete" => DimensionState::Partial,
+                _ => DimensionState::Unknown,
+            };
+            if found.is_some_and(|previous| previous != state) {
+                return DimensionState::Unknown;
+            }
+            found = Some(state);
+        }
+        let Some(found) = found else {
+            return DimensionState::Unknown;
+        };
+        if result.is_some_and(|previous| previous != found) {
+            return DimensionState::Unknown;
+        }
+        result = Some(found);
+    }
+    result.unwrap_or(DimensionState::Unknown)
 }
 
 /// The dimensions that M2 covers.
@@ -320,6 +351,14 @@ pub fn hash_of_inputs(profile: &TrustProfile, evidence: &[EvidenceRecord]) -> Co
             bytes.extend_from_slice(link.normalizer_version.as_bytes());
             bytes.push(b'|');
             bytes.extend_from_slice(link.source.external_id.as_deref().unwrap_or("").as_bytes());
+            if let Some(scope) = &link.inventory_scope {
+                bytes.push(b'|');
+                bytes.extend_from_slice(
+                    serde_json::to_string(scope)
+                        .expect("inventory scope serializes")
+                        .as_bytes(),
+                );
+            }
             bytes.push(b'\n');
         }
     }

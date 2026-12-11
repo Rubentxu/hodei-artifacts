@@ -167,19 +167,7 @@ pub fn read_cyclonedx_17(document: &str) -> Result<Sbom, InventoryError> {
     })
 }
 
-/// A declared CycloneDX composition, scoped by the references in the document.
-///
-/// This is a producer assertion, not a verification or a global completeness
-/// verdict. The two reference lists describe distinct kinds of coverage.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct InventoryComposition {
-    /// The aggregate value exactly as declared by the producer.
-    pub aggregate: String,
-    /// Components whose structural composition is described.
-    pub assemblies: Vec<String>,
-    /// Components whose dependency relationships are described.
-    pub dependencies: Vec<String>,
-}
+pub use crate::domain::standards::sbom::InventoryComposition;
 
 /// Reads the declared compositions of a CycloneDX inventory.
 ///

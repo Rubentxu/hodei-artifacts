@@ -495,6 +495,73 @@ fn verified_inventory_does_not_imply_complete_coverage() {
     );
 }
 
+#[test]
+fn verified_partial_inventory_reports_its_declared_scope() {
+    use hodei_evidence::domain::evidence::InventoryScope;
+    use hodei_evidence::standards::inventory::{read_cyclonedx_17, read_cyclonedx_compositions};
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"compositions":[{"aggregate":"incomplete","assemblies":["root"]},{"aggregate":"complete","dependencies":["root"]}]}"#;
+    let inventory = read_cyclonedx_17(document).unwrap();
+    let scope = InventoryScope {
+        subject_reference: inventory.subject.unwrap().reference,
+        compositions: read_cyclonedx_compositions(document).unwrap(),
+    };
+    let record = EvidenceRecord::builder(EvidenceId::new("partial"), subject())
+        .evidence_type(EvidenceType::Sbom)
+        .content(ContentRef::by_digest(inventory.source_digest))
+        .verification(EvidenceVerification::verified("signature"))
+        .inventory_scope(scope)
+        .observed_at(moment(0))
+        .recorded_at(moment(0))
+        .build();
+    let capsule = assembler().assemble(&subject(), &[record], moment(0));
+    let dimension = capsule
+        .profile
+        .dimension(&DimensionName::InventoryCompleteness)
+        .unwrap();
+    assert_eq!(dimension.state, DimensionState::Partial);
+    assert_eq!(
+        dimension.evidence[0].verification.status,
+        hodei_evidence::domain::evidence::VerificationStatus::Verified
+    );
+    assert_eq!(
+        dimension.evidence[0]
+            .inventory_scope
+            .as_ref()
+            .unwrap()
+            .compositions[1]
+            .dependencies,
+        ["root"]
+    );
+    assert!(dimension.reason.as_ref().unwrap().contains("structural"));
+    let encoded = serde_json::to_string(&capsule).unwrap();
+    assert_eq!(
+        serde_json::from_str::<TrustCapsule>(&encoded).unwrap(),
+        capsule
+    );
+}
+
+#[test]
+fn legacy_evidence_json_keeps_unknown_coverage() {
+    let original = complete_evidence()
+        .into_iter()
+        .find(|r| r.evidence_type() == &EvidenceType::Sbom)
+        .unwrap();
+    let json = serde_json::to_value(&original).unwrap();
+    assert!(json.get("inventory_scope").is_none());
+    let restored: EvidenceRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(restored, original);
+    assert_eq!(restored.inventory_scope(), None);
+    let capsule = assembler().assemble(&subject(), &[restored], moment(0));
+    assert_eq!(
+        capsule
+            .profile
+            .dimension(&DimensionName::InventoryCompleteness)
+            .unwrap()
+            .state,
+        DimensionState::Unknown
+    );
+}
+
 /// The capsule is a value that can be sent and received whole.
 #[test]
 fn the_capsule_travels_whole() {

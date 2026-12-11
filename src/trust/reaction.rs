@@ -549,6 +549,111 @@ pub struct VulnerabilityReactor {
     limits: InvestigationConfig,
     /// The read side of the outbox, when the store has one (HSP-323).
     status: Option<Arc<dyn IntentStatusSource>>,
+    inventory_writer: Option<InventoryWriter>,
+}
+
+struct InventoryWriter {
+    records: Arc<dyn hodei_evidence::ports::EvidenceStore>,
+    blobs: Arc<dyn hodei_hub::BlobStore>,
+}
+
+impl InventoryWriter {
+    async fn persist(
+        &self,
+        tenant: &Hrn,
+        subject: &Hrn,
+        document: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), ReactorError> {
+        use hodei_evidence::domain::evidence::{
+            EvidenceRecord, EvidenceType, EvidenceVerification, InventoryScope, Normalization,
+            Producer, SourceRef,
+        };
+        use hodei_evidence::standards::inventory::{
+            CYCLONEDX_NORMALIZER_VERSION, read_cyclonedx_compositions,
+        };
+        let inventory = read_cyclonedx_17(document)
+            .map_err(|error| ReactorError::BadRequest(error.to_string()))?;
+        let subject_reference = inventory
+            .subject
+            .ok_or_else(|| ReactorError::BadRequest("inventory has no subject".into()))?
+            .reference;
+        let scope = InventoryScope {
+            subject_reference,
+            compositions: read_cyclonedx_compositions(document)
+                .map_err(|error| ReactorError::BadRequest(error.to_string()))?,
+        };
+        let digest = ContentDigest::of_bytes(document.as_bytes());
+        let key = serde_json::to_vec(&(
+            tenant.to_string(),
+            subject.to_string(),
+            digest.to_string(),
+            CYCLONEDX_NORMALIZER_VERSION,
+        ))
+        .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        let id = EvidenceId::new(format!(
+            "inventory-reading-{}",
+            ContentDigest::of_bytes(&key).value
+        ));
+        let matches = |record: &EvidenceRecord| {
+            record.tenant_hrn() == tenant
+                && record.subject_refs() == [subject.clone()]
+                && record.content().digest == digest
+                && record.evidence_type() == &EvidenceType::Sbom
+                && record.inventory_scope() == Some(&scope)
+                && record.producer() == &Producer::new("service", "advisory-inventory")
+                && record.source().external_id.as_deref() == Some(id.as_str())
+                && record.verification() == &EvidenceVerification::unverified()
+                && record.normalization().normalizer == "cyclonedx"
+                && record.normalization().version == CYCLONEDX_NORMALIZER_VERSION
+        };
+        let stored_digest = self
+            .blobs
+            .put(document.as_bytes())
+            .await
+            .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        if stored_digest != digest {
+            return Err(ReactorError::Unavailable(
+                "inventory content digest mismatch".into(),
+            ));
+        }
+        if let Some(record) = self
+            .records
+            .get(&id)
+            .await
+            .map_err(|error| ReactorError::Unavailable(error.to_string()))?
+        {
+            return if matches(&record) {
+                Ok(())
+            } else {
+                Err(ReactorError::Unavailable(
+                    "inventory reading identity conflict".into(),
+                ))
+            };
+        }
+        let record = EvidenceRecord::builder(id.clone(), tenant.clone())
+            .subjects(vec![subject.clone()])
+            .evidence_type(EvidenceType::Sbom)
+            .producer(Producer::new("service", "advisory-inventory"))
+            .source(SourceRef::by_external_id(id.to_string()))
+            .content(hodei_evidence::ContentRef::by_digest(digest.clone()))
+            .observed_at(at)
+            .recorded_at(at)
+            .verification(EvidenceVerification::unverified())
+            .normalization(Normalization::new(
+                "cyclonedx",
+                CYCLONEDX_NORMALIZER_VERSION,
+            ))
+            .inventory_scope(scope.clone())
+            .build();
+        match self.records.put(record).await {
+            Ok(_) => Ok(()),
+            Err(error) => match self.records.get(&id).await {
+                Ok(Some(record)) if matches(&record) => Ok(()),
+                _ => Err(ReactorError::Unavailable(error.to_string())),
+            },
+        }
+    }
 }
 
 /// Everything the cycle touches, as ports.
@@ -752,7 +857,18 @@ impl VulnerabilityReactor {
             ledger,
             limits,
             status: None,
+            inventory_writer: None,
         }
+    }
+
+    /// Enables durable inventory evidence through the existing stores.
+    pub(crate) fn with_inventory_writer(
+        mut self,
+        records: Arc<dyn hodei_evidence::ports::EvidenceStore>,
+        blobs: Arc<dyn hodei_hub::BlobStore>,
+    ) -> Self {
+        self.inventory_writer = Some(InventoryWriter { records, blobs });
+        self
     }
 
     /// Gives the cycle the read side of its outbox.
@@ -919,6 +1035,9 @@ impl VulnerabilityReactor {
             Some(document) => {
                 let inventory = read_cyclonedx_17(document)
                     .map_err(|error| ReactorError::BadRequest(error.to_string()))?;
+                if let Some(writer) = &self.inventory_writer {
+                    writer.persist(&tenant, &subject, document, at).await?;
+                }
                 project(
                     &tenant,
                     &subject,
