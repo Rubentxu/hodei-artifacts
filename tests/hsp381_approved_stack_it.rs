@@ -341,8 +341,15 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
     // The generated evidence goes to the target directory, not to the
     // repository: the evidence that ships is the curated one, and this
     // is the raw material to write it.
-    let evidence_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-    fs::create_dir_all(&evidence_path).expect("the target directory");
+    // A fresh persistent directory prevents two test processes from overwriting
+    // each other's evidence, even outside the pipeline.
+    let evidence_root = support::the_uat_root();
+    fs::create_dir_all(&evidence_root).expect("the evidence root");
+    let evidence_path = tempfile::Builder::new()
+        .prefix("hsp381-")
+        .tempdir_in(&evidence_root)
+        .expect("the evidence directory")
+        .keep();
     fs::write(evidence_path.join("hsp381-approved-stack.txt"), evidence)
         .expect("the evidence is written");
 
@@ -534,7 +541,10 @@ fn publish_the_npm_package(deployment: &Deployment, port: u16, token: &str) -> S
         .output()
         .expect("npm runs");
     if !published.status.success() {
-        std::fs::write("/tmp/hsp381-service.log", deployment.the_log()).ok();
+        eprintln!(
+            "service log on npm publish failure:\n{}",
+            deployment.the_log()
+        );
     }
     assert!(
         published.status.success(),
@@ -1527,14 +1537,27 @@ fn sha256_of(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// A private process-owned directory for request and response bodies.
+fn scratch() -> &'static Path {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            tempfile::Builder::new()
+                .prefix("hsp381-")
+                .tempdir()
+                .expect("private scratch directory")
+        })
+        .path()
+}
+
 /// A file with a body, in the temporary directory of the process.
 fn write_body(body: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("hsp381-body-{}", sha256_of(body.as_bytes())));
+    let path = scratch().join(format!("hsp381-body-{}", sha256_of(body.as_bytes())));
     fs::write(&path, body).expect("the body is written");
     path
 }
 
 /// The file where a body is written.
 fn body_file(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hsp381-{name}.json"))
+    scratch().join(format!("hsp381-{name}.json"))
 }
