@@ -30,6 +30,15 @@
 //! client sends its API key as `Authorization: Token <key>`, and the hub
 //! verifies the key **as a bearer credential** of the principal. The
 //! scoping by account is the one of the hub, not one of the format.
+//!
+//! Publication is synchronous. Its opaque task token is the existing SHA-256
+//! content identity, not a separately scheduled job. Completion is reconstructed
+//! from one matching Galaxy asset and its immutable version in the authorized
+//! repository; the timestamp is the version's publication time. Missing or
+//! withdrawn assets and arbitrary legacy UUIDs cannot attest completion, and
+//! incomplete or ambiguous lookups are refused. Graph production wires catalog
+//! search; custom compositions without it can still publish, but polling reports
+//! the native unavailable error rather than inventing a completion.
 
 use axum::{
     body::Body,
@@ -446,15 +455,117 @@ async fn read_member(
             }
             Ok(response)
         }
-        Route::ImportTask(task) => Ok(json_response(
-            StatusCode::OK,
-            &galaxy::import_task_document(&task, Utc::now()),
-            correlation,
-        )),
+        Route::ImportTask(task) => {
+            let published_at = the_publication_time(state, context, repository, &task).await?;
+            Ok(json_response(
+                StatusCode::OK,
+                &galaxy::import_task_document(&task, published_at),
+                correlation,
+            ))
+        }
         Route::Publish => {
             Err(RawApiError::MethodNotAllowed("this galaxy operation is not supported").into())
         }
     }
+}
+
+// Two results distinguish a unique publication from an ambiguous digest without
+// walking the repository. A partial page never establishes uniqueness.
+const RECEIPT_LOOKUP_LIMIT: usize = 2;
+
+fn the_receipt_coordinates(hit: &hodei_catalog::search::SearchHit) -> Option<PackageCoordinates> {
+    if hit.format != RepositoryFormat::Galaxy {
+        return None;
+    }
+    let (namespace, name) = hit.package_name.split_once('.')?;
+    if !galaxy::valid_namespace_name(namespace)
+        || !galaxy::valid_namespace_name(name)
+        || !galaxy::valid_version(&hit.package_version)
+    {
+        return None;
+    }
+    let reference = CollectionRef {
+        namespace: namespace.into(),
+        name: name.into(),
+    };
+    (hit.asset_path == reference.asset_path(&hit.package_version)).then(|| PackageCoordinates {
+        package_name: hit.package_name.clone(),
+        package_version: hit.package_version.clone(),
+    })
+}
+
+/// Looks up publication evidence only inside the already authorized repository.
+async fn the_publication_time(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    task: &str,
+) -> Result<chrono::DateTime<Utc>, Failure> {
+    if !galaxy::valid_sha256(task) {
+        return Err(RawApiError::NotFound.into());
+    }
+    let digest = ContentDigest::sha256(task.to_ascii_lowercase());
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let query = hodei_catalog::search::SearchQuery::new()
+        .with_repository(&repository.repo_key)
+        .with_digest(digest.clone())
+        .with_limit(RECEIPT_LOOKUP_LIMIT);
+    let page = search
+        .search(account, std::slice::from_ref(repository), &query)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    if page.more
+        || page.offset != 0
+        || page.limit != RECEIPT_LOOKUP_LIMIT
+        || page.results.len() > RECEIPT_LOOKUP_LIMIT
+        || page.total.is_some_and(|total| total != page.results.len())
+    {
+        return Err(RawApiError::Conflict("the publication receipt lookup is incomplete").into());
+    }
+    let mut candidates = page.results.into_iter().filter_map(|hit| {
+        if hit.repository != repository.repo_key || hit.digest != digest {
+            return None;
+        }
+        the_receipt_coordinates(&hit).map(|coordinates| (hit, coordinates))
+    });
+    let Some((hit, coordinates)) = candidates.next() else {
+        return Err(RawApiError::NotFound.into());
+    };
+    if candidates.next().is_some() {
+        return Err(RawApiError::Conflict("the publication receipt is ambiguous").into());
+    }
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    // Search is a locator, not the publication evidence. Re-read the current
+    // pointer and immutable version so a stale index cannot complete a receipt.
+    let asset = reader
+        .asset(account, &repository.repo_key, &hit.asset_path)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let version = reader
+        .version(account, &repository.repo_key, &coordinates)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    if asset.account != account
+        || version.account != account
+        || asset.repository != repository.repo_key
+        || version.repository != repository.repo_key
+        || asset.asset_path != hit.asset_path
+        || asset.coordinates != coordinates
+        || version.coordinates != coordinates
+        || asset.digest != digest
+        || version.digest != digest
+        || asset.size_bytes != version.size_bytes
+    {
+        return Err(RawApiError::NotFound.into());
+    }
+    Ok(version.published_at)
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,9 +1647,9 @@ fn artifact_response(status: StatusCode, body: Vec<u8>, etag: &str, correlation:
 /// when the bytes are the ones the form declared and the artifact is a
 /// collection this release can read.
 ///
-/// The import runs synchronously: by the time the client reads the task
-/// it gets, the collection is already in the catalog, and the task
-/// document says completed.
+/// The import runs synchronously. A successful commit returns its existing
+/// content digest as the opaque task; polling separately checks the publication
+/// records, and cannot reconstruct arbitrary task UUIDs returned in the past.
 async fn publish(
     state: &AppState,
     context: &VerifiedContext,
@@ -1624,17 +1735,11 @@ async fn publish(
         .publish(context.account().as_str(), publication)
         .await
     {
-        Ok(_) => {
-            // The task is informational for this release — the import
-            // already happened — but it is the task the client will ask
-            // for, so it is one the grammar can name back.
-            let task = uuid::Uuid::new_v4().simple().to_string();
-            Ok(json_response(
-                StatusCode::OK,
-                &galaxy::publish_document(&task),
-                correlation,
-            ))
-        }
+        Ok(outcome) => Ok(json_response(
+            StatusCode::OK,
+            &galaxy::publish_document(&outcome.asset.digest.value),
+            correlation,
+        )),
         Err(CatalogError::Conflict { .. }) => Err(Failure::the_failure(
             StatusCode::CONFLICT,
             "conflict",
