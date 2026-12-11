@@ -613,7 +613,10 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
     let out_not_run = gate_in_fixture(&script, dir_not_run.path())
         .env_remove("HODEI_GRAPH_IT_ENDPOINT")
         .env("HODEI_LAB_RUN_ID", "run-a")
-        .env("HODEI_LAB_MANIFEST_PATH", "/tmp/hodei-run-a.manifest")
+        .env(
+            "HODEI_LAB_MANIFEST_PATH",
+            dir_not_run.path().join("run-a.manifest"),
+        )
         .output()
         .expect("dgraph-it-gate runs");
     assert!(out_not_run.status.success());
@@ -622,14 +625,20 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
             .expect("status file written");
     assert!(status_not_run.starts_with("NOT_RUN: HODEI_GRAPH_IT_ENDPOINT is not set."));
     assert!(status_not_run.contains("HODEI_LAB_RUN_ID=run-a\n"));
-    assert!(status_not_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-a.manifest\n"));
+    assert!(status_not_run.contains(&format!(
+        "HODEI_LAB_MANIFEST_PATH={}\n",
+        dir_not_run.path().join("run-a.manifest").display()
+    )));
 
     // RUN case: HODEI_GRAPH_IT_ENDPOINT set
     let dir_run = tempfile::tempdir().expect("temp dir");
     let out_run = gate_in_fixture(&script, dir_run.path())
         .env("HODEI_GRAPH_IT_ENDPOINT", "127.0.0.1:9080")
         .env("HODEI_LAB_RUN_ID", "run-ab")
-        .env("HODEI_LAB_MANIFEST_PATH", "/tmp/hodei-run-ab.manifest")
+        .env(
+            "HODEI_LAB_MANIFEST_PATH",
+            dir_run.path().join("run-ab.manifest"),
+        )
         .output()
         .expect("dgraph-it-gate runs");
     assert!(out_run.status.success());
@@ -638,7 +647,10 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
     assert!(status_run.starts_with("RUN: the *_it targets run against 127.0.0.1:9080"));
     assert!(!status_run.contains("NOT_RUN:"));
     assert!(status_run.contains("HODEI_LAB_RUN_ID=run-ab\n"));
-    assert!(status_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-ab.manifest\n"));
+    assert!(status_run.contains(&format!(
+        "HODEI_LAB_MANIFEST_PATH={}\n",
+        dir_run.path().join("run-ab.manifest").display()
+    )));
 
     // With a provided root identity but no manifest dir, the gate creates and
     // exports an exclusive per-root manifest directory outside target/uat.
