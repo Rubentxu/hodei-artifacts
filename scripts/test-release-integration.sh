@@ -17,14 +17,38 @@
 # has already run and its result was printed). A missing tool is never a
 # silent pass.
 #
-# Usage: scripts/test-release-integration.sh
+# Usage: scripts/test-release-integration.sh [--stage a|all]
+# Stage a checks only the real debug archive and retains its private evidence.
+# It does not initialize container storage or install the application.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-WORK="$(mktemp -d)"
+STAGE=all
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != "--stage" ]; then
+    printf 'usage: %s [--stage a|all]\n' "$0" >&2
+    exit 2
+  fi
+  STAGE="$2"
+fi
+case "$STAGE" in
+  a|all) ;;
+  *) printf 'error: unknown stage: %s\n' "$STAGE" >&2; exit 2 ;;
+esac
+
+if [ "$STAGE" = a ]; then
+  EVIDENCE_ROOT="${HODEI_RELEASE_TEST_EVIDENCE_ROOT:-$ROOT/target/uat/release-integration}"
+  mkdir -p "$EVIDENCE_ROOT"
+  WORK="$(mktemp -d "$EVIDENCE_ROOT/run.XXXXXXXXXX")"
+  printf 'stage A evidence: %s\n' "$WORK"
+else
+  WORK="$(mktemp -d)"
+fi
+# Container storage and its existing cleanup belong only to the full workflow.
+if [ "$STAGE" = all ]; then
 # HSP-314: la etapa B construye la imagen en un almacen de podman propio de
 # esta corrida (PODMAN_ROOT/RUNROOT dentro de $WORK), para no retaguear
 # `:latest` del almacen compartido (/var/tmp/podman-root). Para reutilizar
@@ -42,6 +66,7 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+fi
 OUT="$WORK/dist"
 mkdir -p "$OUT"
 
@@ -107,6 +132,87 @@ while IFS= read -r path; do
     || fail "binstall bin-dir path not found in the real tarball: $path"
 done < <(printf '%s\n' "$EXPANDED" | sed -n 's/^BIN_DIR=//p')
 ok "binstall bin-dir paths exist inside the real tarball"
+
+( cd "$OUT" && sha256sum --check "$REAL_NAME.sha256" ) \
+  || fail "the real archive checksum does not match"
+ok "real archive checksum matches its sidecar"
+
+BUILD_TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -I - "$ROOT" "$OUT/$REAL_NAME" "$WORK" "$BUILD_TARGET_DIR/debug/hodei-artifacts-api" <<'PY'
+import datetime, hashlib, json, pathlib, subprocess, sys, tarfile
+root, archive_path, evidence, binary = map(pathlib.Path, sys.argv[1:])
+
+def digest_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def contains_bytes(path, expected):
+    tail = b''
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            data = tail + chunk
+            if expected in data:
+                return True
+            tail = data[-(len(expected) - 1):]
+    return False
+
+with tarfile.open(archive_path, 'r:gz') as archive:
+    names = archive.getnames()
+    prefix = archive_path.name.removesuffix('.tar.gz')
+    def member(relative):
+        name = prefix + '/' + relative
+        assert names.count(name) == 1, 'missing or duplicated archive member: ' + relative
+        result = archive.getmember(name)
+        assert result.isfile(), 'archive member is not a regular file: ' + relative
+        return result
+    def member_bytes(relative):
+        return archive.extractfile(member(relative)).read()
+
+    packed_binary = member('bin/hodei-artifacts-api')
+    assert packed_binary.mode & 0o111, 'the packaged API must be executable'
+    expected_binary_hash = digest_file(binary)
+    actual_binary_hash = hashlib.sha256()
+    with archive.extractfile(packed_binary) as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            actual_binary_hash.update(chunk)
+    assert actual_binary_hash.hexdigest() == expected_binary_hash, 'packaged binary SHA mismatch'
+    changelog = (root / 'CHANGELOG.md').read_bytes()
+    assert member_bytes('CHANGELOG.md') == changelog, 'packaged changelog bytes differ from source'
+    print('archive controls complete: checksum, executable binary SHA and changelog bytes', flush=True)
+
+    snapshot = (root / 'docs/openapi/served.json').read_bytes()
+    packed_snapshot = member_bytes('docs/openapi/served.json')
+    assert packed_snapshot == snapshot, 'packaged OpenAPI snapshot bytes/SHA mismatch'
+    document = json.loads(packed_snapshot)
+    assert contains_bytes(binary, snapshot), 'the built binary does not contain the packaged snapshot bytes'
+    unpublished = changelog.decode().split('## [No publicado]', 1)[1].split('\n## [', 1)[0]
+    assert unpublished.strip() and 'Nada todavía.' not in unpublished, 'the unpublished changelog needs real editorial content'
+    dep_info = binary.with_suffix('.d')
+    assert dep_info.is_file(), 'the real build must retain binary dep-info'
+    observation = {
+        'observed_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'packager_source_revision_observed': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
+        'binary_path': str(binary), 'binary_sha256': expected_binary_hash,
+        'binary_dep_info_sha256': digest_file(dep_info),
+        'archive_sha256': digest_file(archive_path),
+        'snapshot_sha256': hashlib.sha256(snapshot).hexdigest(),
+        'changelog_sha256': hashlib.sha256(changelog).hexdigest(),
+        'openapi_dialect': document['openapi'], 'contract_version': document['info']['version'],
+        'scope': 'real debug archive layout, not an optimized release asset or runtime service test',
+        'binding_limit': 'observed source revision is not a claim that a Fresh binary was recompiled; dep-info is not full transitive input closure',
+    }
+    (evidence / 'bundle-observation.json').write_text(json.dumps(observation, indent=2) + '\n')
+    print('archive contract checks passed: explicit snapshot, binary embedded bytes and editorial changelog', flush=True)
+PY
+ok "real debug archive carries the exact served snapshot and editorial changelog"
+
+if [ "$STAGE" = a ]; then
+  printf 'stage A passed (%s checks): real debug archive layout only; stages B/C NOT_RUN\n' "$PASS"
+  exit 0
+fi
 
 # --- Stage B: real package-oci.sh + install.sh --------------------------------
 
