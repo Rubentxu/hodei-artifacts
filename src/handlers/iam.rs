@@ -268,7 +268,7 @@ fn account_policy_hrn(account: &str, policy_id: &str) -> kernel::Hrn {
     responses(
         (status = 200, description = "Policy created successfully", body = CreatePolicyResponse),
         (status = 400, description = "Invalid policy content"),
-        (status = 409, description = "Policy already exists"),
+        (status = 409, description = "La política ya existe.", body = IamErrorBody, content_type = "application/json"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -812,6 +812,15 @@ pub async fn evaluate_iam_policies(
 // ERROR HANDLING
 // ============================================================================
 
+/// The JSON payload serialized by IAM handler errors.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct IamErrorBody {
+    /// The existing error message supplied by the handler.
+    pub error: String,
+    /// The numeric HTTP status of the response carrying this body.
+    pub status: u16,
+}
+
 /// IAM API Error type for handler responses
 #[derive(Debug)]
 pub enum IamApiError {
@@ -834,10 +843,10 @@ impl IntoResponse for IamApiError {
             IamApiError::InternalServerError(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
 
-        let body = Json(serde_json::json!({
-            "error": message,
-            "status": status.as_u16(),
-        }));
+        let body = Json(IamErrorBody {
+            error: message,
+            status: status.as_u16(),
+        });
 
         (status, body).into_response()
     }
