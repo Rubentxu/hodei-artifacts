@@ -2327,9 +2327,15 @@ where
     B: Send + 'static,
     T: Send + 'static,
 {
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        let produced = work(&buffer);
-        (produced, buffer, lease)
+        tracing::dispatcher::with_default(&dispatch, || {
+            span.in_scope(|| {
+                let produced = work(&buffer);
+                (produced, buffer, lease)
+            })
+        })
     })
     .await
 }
