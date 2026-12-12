@@ -541,6 +541,72 @@ async fn a_completed_plan_redelivery_recovers_only_its_persisted_intent() {
     assert_eq!(outbox.receipt_of(&the_identity()), Some(Receipt::Applied));
 }
 
+#[tokio::test]
+async fn a_lost_ack_recovers_without_reexecuting_the_persisted_effect() {
+    for commit_before_error in [false, true] {
+        let outbox = Arc::new(LostAck { inner: InMemoryIntentOutbox::empty(), receipts: AtomicUsize::new(0), commit_before_error });
+        let store = Arc::new(InMemoryExecutionStore::empty());
+        let executor = SpyExecutor::with(Answer::Applied);
+        let now = Utc::now();
+        let mut runtime = ReactiveRuntime::new(store.clone(), Budget::default()).with_tenant("acme");
+        runtime.with_outbox(outbox.clone());
+        runtime.register_planned(Arc::new(OneIntentPlanning), executor.clone());
+        let first = runtime.dispatch_planned(the_event(), now).await.unwrap();
+        assert!(first.applied.is_empty());
+        drop(runtime);
+        let mut restored = ReactiveRuntime::new(store, Budget::default()).with_tenant("acme");
+        restored.with_outbox(outbox.clone());
+        restored.register_planned(Arc::new(OneIntentPlanning), executor.clone());
+        restored.resume(now + Duration::seconds(61)).await.unwrap();
+        let duplicate = restored.dispatch_planned(the_event(), now + Duration::seconds(62)).await.unwrap();
+        assert_eq!(duplicate.suppressed.len(), 1);
+        assert_eq!(executor.touches(), 1, "recovering an ACK must not replay its persisted effect");
+        assert_eq!(outbox.inner.receipt_of(&the_identity()), Some(Receipt::Applied));
+    }
+}
+
+struct CountingPlanner(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl PlanningBehavior for CountingPlanner {
+    fn name(&self) -> &str { "one_intent" }
+    fn subscription(&self) -> Subscription { OneIntentPlanning.subscription() }
+    fn guard(&self, event: &Event) -> GuardOutcome { OneIntentPlanning.guard(event) }
+    async fn plan(&self, event: &Event, scope: &ReadScope) -> Result<Plan, hodei_reactive::behavior::BehaviorError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        OneIntentPlanning.plan(event, scope).await
+    }
+}
+
+#[tokio::test]
+async fn duplicate_recovery_does_not_replan_drain_another_queue_or_take_a_live_claim() {
+    let outbox = Arc::new(InMemoryIntentOutbox::empty());
+    let store = Arc::new(InMemoryExecutionStore::empty());
+    let planned = Arc::new(AtomicUsize::new(0));
+    let executor = SpyExecutor::with(Answer::FailsOnce);
+    let mut runtime = ReactiveRuntime::new(store, Budget::default()).with_tenant("acme");
+    runtime.with_outbox(outbox.clone());
+    runtime.register_planned(Arc::new(CountingPlanner(planned.clone())), executor.clone());
+    let now = Utc::now();
+    runtime.dispatch_planned(the_event(), now).await.unwrap();
+    let other_event = Event::new("unrelated", EventKind::VulnerabilityAccepted, serde_json::json!({}), now);
+    let other = OneIntentPlanning.plan(&other_event, &ReadScope { tenant: "acme".into(), origin: hodei_reactive::intent::EventOrigin::new(other_event.id.clone(), vec![other_event.id.clone()]), at: now }).await.unwrap().intents.remove(0);
+    outbox.put_pending(&other).await.unwrap();
+    outbox.claim(&the_identity(), "another-worker", now + Duration::seconds(120), now).await.unwrap().unwrap();
+    let live = runtime.dispatch_planned(the_event(), now + Duration::seconds(1)).await.unwrap();
+    assert!(live.applied.is_empty() && live.suppressed.is_empty());
+    assert_eq!(executor.touches(), 1);
+    outbox.record_receipt(&the_identity(), &Receipt::Unknown { reason: "uncertain effect".into() }).await.unwrap();
+    let unknown = runtime.dispatch_planned(the_event(), now + Duration::seconds(2)).await.unwrap();
+    assert!(unknown.applied.is_empty() && unknown.suppressed.is_empty());
+    assert_eq!(executor.touches(), 1);
+    outbox.reconcile(&the_identity()).await.unwrap();
+    assert_eq!(runtime.dispatch_planned(the_event(), now + Duration::seconds(3)).await.unwrap().applied.len(), 1);
+    assert_eq!(outbox.state_of(&other.identity).as_deref(), Some("pending"));
+    assert_eq!(planned.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.touches(), 2);
+}
+
 /// The decision requester that counts what it touches.
 #[derive(Default)]
 struct SpyDecisions {

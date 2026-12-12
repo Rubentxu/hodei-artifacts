@@ -2474,12 +2474,16 @@ fn point_intent_status(identity: &str, response: &Value) -> Result<Option<Intent
     Ok(Some(IntentStatus { intent, state, attempts: generation_of(node)?, receipt }))
 }
 
+async fn read_point_intent_status(client: &(impl hodei_graph_client::GraphQueryPort + ?Sized), identity: &str) -> Result<Option<IntentStatus>, String> {
+    let query = format!("{{ q(func: eq(hodei.intent.key, {key})) {{ {INTENT_FIELDS} hodei.intent.key hodei.intent.tenant hodei.intent.kind hodei.intent.receipt }} }}", key = dql_string(identity));
+    let response = client.execute_dql(&query).await.map_err(|error| error.to_string())?;
+    point_intent_status(identity, &response.json)
+}
+
 #[async_trait]
 impl IntentOutbox for DgraphIntentStore {
     async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
-        let query = format!("{{ q(func: eq(hodei.intent.key, {key})) {{ {INTENT_FIELDS} hodei.intent.key hodei.intent.tenant hodei.intent.kind hodei.intent.receipt }} }}", key = dql_string(identity));
-        let response = query_json(&self.client, &query).await.map_err(|error| error.to_string())?;
-        point_intent_status(identity, &response)
+        read_point_intent_status(self.client.as_ref(), identity).await
     }
 
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
@@ -2511,6 +2515,71 @@ impl IntentOutbox for DgraphIntentStore {
 
     async fn reconcile(&self, identity: &str) -> Result<(), String> {
         self.reconcile_unknown(identity).await.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod intent_status_tests {
+    use super::*;
+    use hodei_graph_client::{GraphQueryPort, DqlResponse};
+    use hodei_reactive::intent::{InMemoryIntentOutbox, IntentOrigin};
+    use hodei_reactive::events::{Event, EventKind};
+
+    struct RecordingQuery {
+        response: Value,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl GraphQueryPort for RecordingQuery {
+        async fn execute_dql(&self, query: &str) -> Result<DqlResponse, GraphClientError> {
+            self.queries.lock().unwrap().push(query.into());
+            Ok(DqlResponse { json: self.response.clone() })
+        }
+    }
+    fn intent() -> Intent {
+        let event = Event::new("status-event", EventKind::EvidenceAccepted, serde_json::json!({}), Utc::now());
+        Intent::new(IntentOrigin::of("status", &event, std::slice::from_ref(&event.id)), "tenant", "effect", "key", event.id.clone(), serde_json::json!({"value":1}))
+    }
+    fn node(intent: &Intent, state: &str, receipt: Option<Receipt>) -> Value {
+        let mut node = serde_json::json!({
+            "uid":"0x1", "hodei.intent.key": intent.identity, "hodei.intent.tenant": intent.tenant,
+            "hodei.intent.kind":intent.kind, "hodei.intent.idempotency":intent.idempotency_key,
+            "hodei.intent.payload":serde_json::to_string(intent).unwrap(),
+            "hodei.intent.state":state, "hodei.intent.lease_generation":1,
+        });
+        if let Some(receipt) = receipt { node["hodei.intent.receipt"] = serde_json::json!(serde_json::to_string(&receipt).unwrap()); }
+        node
+    }
+    #[tokio::test]
+    async fn native_point_query_and_memory_agree_on_the_persisted_dto_and_receipt() {
+        let intent = intent();
+        let memory = InMemoryIntentOutbox::empty();
+        memory.put_pending(&intent).await.unwrap();
+        memory.claim(&intent.identity, "worker", Utc::now()+chrono::Duration::minutes(1), Utc::now()).await.unwrap().unwrap();
+        memory.record_receipt(&intent.identity, &Receipt::Applied).await.unwrap();
+        let query = RecordingQuery { response: serde_json::json!({"q":[node(&intent,"applied",Some(Receipt::Applied))]}), queries: Default::default() };
+        let mut actual = read_point_intent_status(&query, &intent.identity).await.unwrap().unwrap();
+        actual.attempts = 0;
+        assert_eq!(Some(actual), memory.status(&intent.identity).await.unwrap());
+        let queries = query.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].contains(&dql_string(&intent.identity)));
+        assert!(queries[0].contains("hodei.intent.receipt"));
+        assert!(!queries[0].contains("schema") && !queries[0].contains("mutation"));
+    }
+    #[test]
+    fn corrupt_missing_duplicated_or_cross_bound_rows_are_not_terminal_success() {
+        let intent = intent();
+        let row = node(&intent,"applied",Some(Receipt::Applied));
+        assert!(point_intent_status(&intent.identity, &serde_json::json!({"q":[row.clone(),row.clone()]})).is_err());
+        for field in ["hodei.intent.payload", "hodei.intent.receipt", "hodei.intent.key", "hodei.intent.tenant", "hodei.intent.idempotency"] {
+            let mut damaged = row.clone(); damaged.as_object_mut().unwrap().remove(field);
+            assert!(point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err(), "missing {field}");
+        }
+        let mut damaged = row.clone(); damaged["hodei.intent.receipt"] = serde_json::json!("not-json");
+        assert!(point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err());
+        assert_eq!(point_intent_status(&intent.identity, &serde_json::json!({"q":[]})).unwrap(), None);
+        assert!(point_intent_status(&intent.identity, &serde_json::json!({})).is_err());
     }
 }
 

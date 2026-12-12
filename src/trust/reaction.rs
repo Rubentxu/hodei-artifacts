@@ -246,12 +246,16 @@ impl RenewalExecutor {
             || decision.request.subject != operation.subject || decision.request.requested_at != operation.at {
             return Err("the decision does not answer the captured renewal request".into());
         }
-        if !decision.advanced() {
-            for target in &operation.targets {
-                self.ledger.revoke_decision_for_account(&target.account, &target.previous_decision_id, "reactor", "renewal refused", operation.at)
+        if decision.outcome == hodei_trust_policy::decision::Outcome::Deny {
+            let groups: BTreeSet<_> = operation.targets.iter().map(|target| (&target.account, &target.repository, &target.previous_decision_id)).collect();
+            for (account, repository, original_decision) in groups {
+                self.ledger.revoke_decision(account, repository, original_decision, "reactor", "renewal refused", operation.at)
                     .await.map_err(|error| error.to_string())?;
             }
             return Ok(());
+        }
+        if !decision.advanced() {
+            return Err("the renewal decision is indeterminate; explicit reconciliation is required".into());
         }
         // Retry uses the persisted observation, never a new now or latest decision.
         let until = self.plane.validity_of(&decision, operation.at);
@@ -1580,6 +1584,9 @@ mod renewal_tests {
         rows: Mutex<Vec<GrantSweepRow>>,
         context_reads: AtomicUsize,
         critical: AtomicBool,
+        grant_committed_error: AtomicBool,
+        grant_calls: AtomicUsize,
+        revoke_error: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1608,14 +1615,20 @@ mod renewal_tests {
     #[async_trait::async_trait]
     impl TrustLedger for Fixture {
         async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            self.grant_calls.fetch_add(1, Ordering::SeqCst);
             let mut rows = self.grants.lock().unwrap();
             for grant in grants {
                 if !rows.iter().any(|row| row.account == grant.account && row.repository == grant.repository && row.digest == grant.digest && row.decision_id == grant.decision_id) { rows.push(grant.clone()); }
             }
+            if self.grant_committed_error.swap(false, Ordering::SeqCst) { return Err(CatalogError::Unavailable { detail: "grant committed but response was lost".into() }); }
             Ok(())
         }
-        async fn revoke_decision(&self, account: &str, _repository: &str, decision: &str, actor: &str, reason: &str, at: DateTime<Utc>) -> Result<u64, CatalogError> {
-            self.revoke_decision_for_account(account, decision, actor, reason, at).await
+        async fn revoke_decision(&self, account: &str, repository: &str, decision: &str, _actor: &str, _reason: &str, at: DateTime<Utc>) -> Result<u64, CatalogError> {
+            if self.revoke_error.swap(false, Ordering::SeqCst) { return Err(CatalogError::Unavailable { detail: "revocation interrupted".into() }); }
+            let mut rows = self.grants.lock().unwrap();
+            let mut count = 0;
+            for row in rows.iter_mut().filter(|row| row.account == account && row.repository == repository && row.decision_id == decision && row.revoked_at.is_none()) { row.revoked_at = Some(at); count += 1; }
+            Ok(count)
         }
         async fn revoke_decision_for_account(&self, account: &str, decision: &str, _actor: &str, _reason: &str, at: DateTime<Utc>) -> Result<u64, CatalogError> {
             let mut rows = self.grants.lock().unwrap();
@@ -1679,6 +1692,10 @@ mod renewal_tests {
     struct ControlledOutbox {
         inner: InMemoryIntentOutbox,
         fail_claim: AtomicBool,
+        ack_error: AtomicUsize,
+    }
+    fn controlled(fail_claim: bool, ack_error: usize) -> Arc<ControlledOutbox> {
+        Arc::new(ControlledOutbox { inner: InMemoryIntentOutbox::empty(), fail_claim: AtomicBool::new(fail_claim), ack_error: AtomicUsize::new(ack_error) })
     }
     #[async_trait::async_trait]
     impl IntentOutbox for ControlledOutbox {
@@ -1688,7 +1705,13 @@ mod renewal_tests {
             if self.fail_claim.load(Ordering::SeqCst) { return Err("claim unavailable".into()); }
             self.inner.claim(identity, owner, until, now).await
         }
-        async fn record_receipt(&self, identity: &str, receipt: &Receipt) -> Result<(), String> { self.inner.record_receipt(identity, receipt).await }
+        async fn record_receipt(&self, identity: &str, receipt: &Receipt) -> Result<(), String> {
+            match self.ack_error.swap(0, Ordering::SeqCst) {
+                1 => Err("ack failed before commit".into()),
+                2 => { self.inner.record_receipt(identity, receipt).await?; Err("ack failed after commit".into()) },
+                _ => self.inner.record_receipt(identity, receipt).await,
+            }
+        }
         async fn recover_pending(&self, now: DateTime<Utc>) -> Result<Vec<Intent>, String> { self.inner.recover_pending(now).await }
         async fn reconcile(&self, identity: &str) -> Result<(), String> { self.inner.reconcile(identity).await }
     }
@@ -1712,6 +1735,209 @@ mod renewal_tests {
         assert!(outcome.promoted());
     }
 
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-12T02:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn a_pending_renewal_uses_the_current_real_context_after_runtime_reconstruction() {
+        let now = now();
+        let fixture = Arc::new(Fixture::default());
+        let plane = plane(fixture.clone(), now);
+        persist_ungranted_decision(fixture.clone(), &plane, "D1", now - chrono::Duration::seconds(10)).await;
+        fixture.context_reads.store(0, Ordering::SeqCst);
+        fixture.rows.lock().unwrap().push(expired_row(now));
+        let outbox = controlled(true, 0);
+        let execution = Arc::new(InMemoryExecutionStore::empty());
+        let first = reactor(fixture.clone(), plane.clone(), outbox.clone(), execution.clone());
+        assert!(first.sweep_stale_grants(now).await.is_err());
+        fixture.critical.store(true, Ordering::SeqCst);
+        outbox.fail_claim.store(false, Ordering::SeqCst);
+        drop(first);
+        let restored = reactor(fixture.clone(), plane, outbox.clone(), execution);
+        let report = restored.resume(now + chrono::Duration::seconds(1)).await.unwrap();
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 1);
+        assert!(fixture.grants.lock().unwrap().is_empty());
+        let rows = fixture.decisions.lock().unwrap();
+        let decision = rows.iter().find(|row| row.id.as_str() != "D1").unwrap();
+        assert!(!decision.advanced());
+        assert_eq!(decision.context.risk.critical_reachable, 1);
+        assert_eq!(decision.correlation_id(), "D0", "the predecessor is the original captured decision, not an unrelated latest one");
+        assert_eq!(outbox.inner.states()[0].1, "applied");
+    }
+
+    #[tokio::test]
+    async fn a_committed_grant_recovers_with_original_targets_decision_and_horizon() {
+        let now = now();
+        let fixture = Arc::new(Fixture::default());
+        fixture.rows.lock().unwrap().push(expired_row(now));
+        fixture.grant_committed_error.store(true, Ordering::SeqCst);
+        let plane = plane(fixture.clone(), now);
+        let outbox = controlled(false, 0);
+        let execution = Arc::new(InMemoryExecutionStore::empty());
+        let first = reactor(fixture.clone(), plane.clone(), outbox.clone(), execution.clone());
+        assert!(first.sweep_stale_grants(now).await.is_err());
+        let original = fixture.grants.lock().unwrap()[0].clone();
+        let saved = fixture.get(&hodei_trust_policy::promotion::DecisionId::new(&original.decision_id)).await.unwrap().unwrap();
+        assert_eq!(outbox.inner.states()[0].1, "pending");
+        persist_ungranted_decision(fixture.clone(), &plane, "later-unrelated", now + chrono::Duration::seconds(1)).await;
+        let context_reads = fixture.context_reads.load(Ordering::SeqCst);
+        let mut unrelated = expired_row(now);
+        unrelated.repository = "another-repository".into();
+        unrelated.digest = "1".repeat(64);
+        fixture.rows.lock().unwrap().push(unrelated);
+        drop(first);
+        let restored = reactor(fixture.clone(), plane, outbox.clone(), execution);
+        let report = restored.resume(now + chrono::Duration::minutes(2)).await.unwrap();
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), context_reads, "an immutable decision is recovered, not recomputed");
+        assert_eq!(*fixture.grants.lock().unwrap(), vec![original.clone()], "retry neither widens targets nor extends the horizon");
+        assert_eq!(fixture.get(&saved.id).await.unwrap(), Some(saved));
+        assert_eq!(fixture.grant_calls.load(Ordering::SeqCst), 2, "the idempotent ledger recovers a response lost after commit");
+        assert!(restored.resume(now + chrono::Duration::minutes(3)).await.unwrap().applied.is_empty());
+    }
+
+    #[tokio::test]
+    async fn renewal_ack_failure_before_or_after_commit_never_claims_completion() {
+        for mode in [1, 2] {
+            let now = now();
+            let fixture = Arc::new(Fixture::default());
+            fixture.rows.lock().unwrap().push(expired_row(now));
+            let plane = plane(fixture.clone(), now);
+            let outbox = controlled(false, mode);
+            let execution = Arc::new(InMemoryExecutionStore::empty());
+            let first = reactor(fixture.clone(), plane.clone(), outbox.clone(), execution.clone());
+            assert!(first.sweep_stale_grants(now).await.is_err());
+            let grant = fixture.grants.lock().unwrap()[0].clone();
+            let identity = outbox.inner.states()[0].0.clone();
+            let intent = outbox.inner.status(&identity).await.unwrap().unwrap().intent;
+            drop(first);
+            let restored = reactor(fixture.clone(), plane, outbox.clone(), execution);
+            restored.resume(now + chrono::Duration::seconds(61)).await.unwrap();
+            let event = Event::new(intent.origin.event.event_id.clone(), EventKind::ExceptionExpired, serde_json::json!({"subject":"not-the-original-input"}), now);
+            let duplicate = restored.runtime.dispatch_planned(event, now + chrono::Duration::seconds(62)).await.unwrap();
+            assert_eq!(duplicate.suppressed.len(), 1);
+            assert!(duplicate.applied.is_empty());
+            assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.grant_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(*fixture.grants.lock().unwrap(), vec![grant]);
+            assert_eq!(outbox.inner.receipt_of(&identity), Some(Receipt::Applied));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_renewal_is_preserved_for_reconciliation_without_pausing_other_legacy_decisions() {
+        let now = now();
+        let fixture = Arc::new(Fixture::default());
+        let plane = plane(fixture.clone(), now);
+        let outbox = controlled(false, 0);
+        let execution = Arc::new(InMemoryExecutionStore::empty());
+        let reactor = reactor(fixture.clone(), plane, outbox.clone(), execution);
+        let event = Event::new("legacy-renewal", EventKind::ExceptionExpired, serde_json::json!({}), now);
+        let legacy = Intent::new(IntentOrigin::of("grant_expiry", &event, std::slice::from_ref(&event.id)), COMPOSITION_MARK, "decision_reevaluation", "legacy-renewal", event.id.clone(), serde_json::json!({"subject":SUBJECT,"reason":ReasonCode::ExceptionExpired,"at":now}));
+        outbox.put_pending(&legacy).await.unwrap();
+        let report = reactor.resume(now).await.unwrap();
+        assert!(report.applied.is_empty());
+        let saved = outbox.inner.status(&legacy.identity).await.unwrap().unwrap();
+        assert_eq!(saved.intent, legacy);
+        assert_eq!(saved.state, "failed");
+        assert!(matches!(saved.receipt, Some(Receipt::Failed { retryable: false, ref reason }) if reason.contains("reconciliation")));
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 0);
+        let mut other = legacy.clone();
+        other.origin.behavior = "vulnerability_impact".into();
+        other.identity = Intent::new(other.origin.clone(), other.tenant.clone(), other.kind.clone(), "other-legacy", event.id.clone(), other.payload.clone()).identity;
+        other.idempotency_key = "other-legacy".into();
+        outbox.put_pending(&other).await.unwrap();
+        assert_eq!(reactor.resume(now).await.unwrap().applied.len(), 1);
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_later_legitimate_pass_has_a_distinct_id_and_historical_ids_remain_readable() {
+        let now = now();
+        let fixture = Arc::new(Fixture::default());
+        let plane = plane(fixture.clone(), now);
+        persist_ungranted_decision(fixture.clone(), &plane, "historical-id", now - chrono::Duration::seconds(10)).await;
+        fixture.rows.lock().unwrap().push(expired_row(now));
+        let reactor = reactor(fixture.clone(), plane, controlled(false, 0), Arc::new(InMemoryExecutionStore::empty()));
+        assert_eq!(reactor.sweep_stale_grants(now).await.unwrap().regenerated, 1);
+        let first = fixture.grants.lock().unwrap()[0].clone();
+        let mut next = expired_row(now);
+        next.decision_id = first.decision_id.clone();
+        next.valid_until = first.valid_until;
+        *fixture.rows.lock().unwrap() = vec![next];
+        let later = first.valid_until.unwrap() + chrono::Duration::seconds(1);
+        assert_eq!(reactor.sweep_stale_grants(later).await.unwrap().regenerated, 1);
+        let grants = fixture.grants.lock().unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_ne!(grants[0].decision_id, grants[1].decision_id);
+        drop(grants);
+        assert!(fixture.get(&DecisionId::new("historical-id")).await.unwrap().is_some());
+        assert!(fixture.get(&DecisionId::new(first.decision_id)).await.unwrap().is_some());
+    }
+
+    fn seeded_grant(account: &str, repository: &str, decision_id: &str, digest_digit: &str, at: DateTime<Utc>) -> TrustGrant {
+        TrustGrant { account: account.into(), repository: repository.into(), digest: ContentDigest { algorithm: hodei_evidence::DigestAlgorithm::Sha256, value: digest_digit.repeat(64) }, decision_id: decision_id.into(), actor: "fixture".into(), granted_at: at, revoked_at: None, revoked_by: None, revoke_reason: None, subject: Some(SUBJECT.into()), policy_version: Some("1.0.0".into()), capsule_hash: None, risk_version: Some(7), valid_until: Some(at + chrono::Duration::minutes(10)) }
+    }
+
+    #[tokio::test]
+    async fn recovered_deny_revokes_original_decision_repository_groups_not_later_decisions_or_other_owners() {
+        let now = now();
+        let fixture = Arc::new(Fixture::default());
+        fixture.critical.store(true, Ordering::SeqCst);
+        fixture.revoke_error.store(true, Ordering::SeqCst);
+        fixture.rows.lock().unwrap().push(expired_row(now));
+        *fixture.grants.lock().unwrap() = vec![
+            seeded_grant("acme", "releases", "D0", "0", now-chrono::Duration::minutes(11)),
+            seeded_grant("acme", "releases", "D0", "1", now-chrono::Duration::minutes(11)),
+            seeded_grant("acme", "other", "D0", "3", now),
+            seeded_grant("other-account", "releases", "D0", "4", now),
+        ];
+        let plane = plane(fixture.clone(), now);
+        let outbox = controlled(false, 0);
+        let execution = Arc::new(InMemoryExecutionStore::empty());
+        let first = reactor(fixture.clone(), plane.clone(), outbox.clone(), execution.clone());
+        assert!(first.sweep_stale_grants(now).await.is_err());
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 1);
+        fixture.grants.lock().unwrap().push(seeded_grant("acme", "releases", "D2", "2", now+chrono::Duration::seconds(1)));
+        fixture.critical.store(false, Ordering::SeqCst);
+        drop(first);
+        let restored = reactor(fixture.clone(), plane, outbox, execution);
+        assert_eq!(restored.resume(now+chrono::Duration::seconds(2)).await.unwrap().applied.len(), 1);
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 1, "a persisted denial finishes its original revocation without reevaluating");
+        let rows = fixture.grants.lock().unwrap();
+        assert!(rows[0].revoked_at.is_some());
+        assert!(rows[1].revoked_at.is_some(), "the existing port revokes the whole D0/repository group, including an uncaptured digest");
+        assert!(rows[2..].iter().all(|row| row.revoked_at.is_none()), "another repository, account and later decision are not the original revocation group");
+    }
+
+    #[tokio::test]
+    async fn a_private_json_correlation_is_rejected_without_overwriting_or_adopting_the_existing_decision() {
+        let now = now();
+        let fixture = Arc::new(Fixture::default());
+        let plane = plane(fixture.clone(), now);
+        persist_ungranted_decision(fixture.clone(), &plane, "historical", now).await;
+        fixture.rows.lock().unwrap().push(expired_row(now));
+        let outbox = controlled(true, 0);
+        let reactor = reactor(fixture.clone(), plane, outbox.clone(), Arc::new(InMemoryExecutionStore::empty()));
+        assert!(reactor.sweep_stale_grants(now).await.is_err());
+        let identity = outbox.inner.states()[0].0.clone();
+        let mut foreign = fixture.get(&DecisionId::new("historical")).await.unwrap().unwrap();
+        foreign.id = PromotionDecisionRequester::decision_id_for_intent(&identity);
+        foreign.request.correlation_id = serde_json::json!({"version":2,"identity":identity,"request":"private-container"}).to_string();
+        fixture.put(&foreign).await.unwrap();
+        fixture.context_reads.store(0, Ordering::SeqCst);
+        outbox.fail_claim.store(false, Ordering::SeqCst);
+        let report = reactor.resume(now + chrono::Duration::seconds(1)).await.unwrap();
+        assert!(report.applied.is_empty() && report.suppressed.is_empty());
+        assert!(report.executions.iter().any(|record| record.is_failure()));
+        assert!(fixture.grants.lock().unwrap().is_empty());
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.get(&foreign.id).await.unwrap(), Some(foreign));
+        assert_eq!(outbox.inner.states()[0].1, "pending");
+    }
+
     #[tokio::test]
     async fn a_failed_current_claim_never_renews_from_an_unrelated_latest_decision() {
         let now = DateTime::parse_from_rfc3339("2026-12-12T02:00:00Z").unwrap().with_timezone(&Utc);
@@ -1720,7 +1946,7 @@ mod renewal_tests {
         persist_ungranted_decision(fixture.clone(), &plane, "D1", now - chrono::Duration::seconds(10)).await;
         fixture.context_reads.store(0, Ordering::SeqCst);
         fixture.rows.lock().unwrap().push(expired_row(now));
-        let outbox = Arc::new(ControlledOutbox { inner: InMemoryIntentOutbox::empty(), fail_claim: AtomicBool::new(true) });
+        let outbox = controlled(true, 0);
         let reactor = reactor(fixture.clone(), plane, outbox.clone(), Arc::new(InMemoryExecutionStore::empty()));
         let result = reactor.sweep_stale_grants(now).await;
         assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 0);

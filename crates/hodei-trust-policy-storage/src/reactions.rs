@@ -94,7 +94,7 @@ impl PromotionDecisionRequester {
         self
     }
 
-    async fn validate_intent_request(&self, identity: &str, request: &Reevaluation) -> Result<(), String> {
+    async fn validate_intent_request(&self, identity: &str, request: &Reevaluation) -> Result<String, String> {
         use hodei_reactive::intent::Intent;
         let (tenant, source) = self.intents.as_ref().ok_or_else(|| "intent-bound reevaluation needs the persisted intent outbox".to_string())?;
         let status = source.status(identity).await?.ok_or_else(|| "the native intent is absent".to_string())?;
@@ -114,7 +114,11 @@ impl PromotionDecisionRequester {
             || original != *request || intent.payload.get("advisories").is_some() {
             return Err("the reevaluation does not match the original persisted renewal intent".into());
         }
-        Ok(())
+        let predecessor = intent.payload.get("targets").and_then(serde_json::Value::as_array)
+            .and_then(|targets| targets.first()).and_then(|target| target.get("previous_decision_id"))
+            .and_then(serde_json::Value::as_str).filter(|id| !id.is_empty())
+            .ok_or_else(|| "the native renewal has no original predecessor".to_string())?;
+        Ok(predecessor.to_string())
     }
 
     /// The account of a subject.
@@ -134,7 +138,7 @@ impl PromotionDecisionRequester {
 impl DecisionRequester for PromotionDecisionRequester {
     async fn request_reevaluation_for_intent(&self, identity: &str, request: Reevaluation) -> Result<String, String> {
         if identity.is_empty() { return Err("the native intent identity is empty".into()); }
-        self.validate_intent_request(identity, &request).await?;
+        let original_predecessor = self.validate_intent_request(identity, &request).await?;
         let account = Self::the_account_of(&request.subject)?;
         // Hex is injective over the complete native identity and stays within
         // the string key vocabulary. The prefix is disjoint from legacy IDs.
@@ -147,9 +151,7 @@ impl DecisionRequester for PromotionDecisionRequester {
                 if context.subject.hrn != request.subject {
                     return Err("the context does not belong to the requested subject".into());
                 }
-                let previous = self.store.list_for_subject(&account, &request.subject).await.map_err(|error| error.to_string())?;
-                let correlation = previous.first().map(|decision| decision.id.as_str().to_string())
-                    .unwrap_or_else(|| format!("reevaluation:{}", request.subject));
+                let correlation = original_predecessor.clone();
                 let promotion = PromotionRequest::new(correlation, self.principal.clone(), account.clone(), request.subject.clone(), self.distribution.clone(), request.at);
                 let outcome = self.service.request_promotion(id.clone(), promotion, AuthorizationResult::Permit, context, &self.policy_id).await.map_err(|error| error.to_string())?;
                 if matches!(outcome, hodei_trust_policy::promotion::PromotionOutcome::Failed(hodei_trust_policy::promotion::PromotionFailure::NoTarget)) {
@@ -163,26 +165,14 @@ impl DecisionRequester for PromotionDecisionRequester {
             || decision.request.account != account || decision.request.principal != self.principal
             || decision.request.distribution != self.distribution || decision.request.requested_at != request.at
             || decision.context.subject.hrn != request.subject || decision.context.assembled_at != request.at
-            || decision.trust.policy_id != self.policy_id {
+            || decision.trust.policy_id != self.policy_id || decision.correlation_id() != original_predecessor
+            || decision.authorization != AuthorizationResult::Permit || decision.decided_at != request.at {
             return Err("the immutable decision does not answer the original intent request".into());
         }
-        // A persisted denial may have crashed before revocation. Its saved
-        // correlation, not today's latest decision, identifies that work.
+        // Revocation belongs to the renewal executor and its original captured
+        // decision/repository groups; the requester never revokes account-wide.
         if decision.outcome.advances() && !decision.applied {
             return Err("the persisted intent decision has no promotion target".into());
-        }
-        if !decision.advanced() {
-            if let Some(previous) = self.store.get(&DecisionId::new(decision.correlation_id())).await.map_err(|error| error.to_string())? {
-                if previous.request.account != account || previous.request.subject != request.subject {
-                    return Err("the persisted predecessor belongs to another request".into());
-                }
-                if previous.applied {
-                    let ledger = self.ledger.as_ref().ok_or_else(|| "the denied intent decision has no revocation ledger".to_string())?;
-                    ledger.revoke_decision_for_account(&account, previous.id.as_str(), &self.principal,
-                        &format!("reevaluation:{}", request.reason_label()), decision.request.requested_at)
-                        .await.map_err(|error| error.to_string())?;
-                }
-            }
         }
         Ok(id.as_str().to_string())
     }
