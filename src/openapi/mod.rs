@@ -36,7 +36,7 @@ use utoipa::OpenApi;
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
         (name = "catalog-repositories", description = "Account-scoped catalog repository discovery"),
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
-        (name = "account-usage", description = "Authenticated observations of the caller's own account"),
+        (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
     ),

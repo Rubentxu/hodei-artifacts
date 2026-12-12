@@ -170,13 +170,13 @@ pub struct AccountSessionUsage {
     get,
     path = "/api/v1/account/usage",
     tag = "account-usage",
-    summary = "Read the caller's account usage",
-    description = "Requires a verified Bearer credential, not a Cedar permission or an account parameter. Reads configured limits and selects the top-level counters from the configured authority, or the local shaping ledger when absent. Session counters remain process-local. The durable flags report provider presence, not independently verified physical durability or billing guarantees. Reads are sequential, not an atomic snapshot. Unconfigured limits are emitted as null; an account without activity returns zero observations.",
+    summary = "Consultar el uso de la cuenta del solicitante",
+    description = "Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los contadores superiores de la autoridad configurada o, si no existe, del registro local de regulación de carga. Los contadores de sesión siguen siendo locales al proceso. Los indicadores durable reflejan la presencia de un proveedor, no una verificación independiente de durabilidad física ni garantías de facturación. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.",
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "The verified caller's account observations and configured limits.", body = AccountUsage, content_type = "application/json"),
-        (status = 401, description = "Missing or invalid credential. The plain-text body contains JSON with error unauthenticated and message unauthorized.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer challenge"))),
-        (status = 503, description = "The authentication provider or quota authority could not answer. The plain-text body contains JSON with error unavailable and message the usage is not available.", body = String, content_type = "text/plain; charset=utf-8")
+        (status = 200, description = "Observaciones de la cuenta del solicitante verificado y límites configurados.", body = AccountUsage, content_type = "application/json"),
+        (status = 401, description = "Credencial ausente o inválida. El cuerpo de texto plano contiene JSON con error unauthenticated y message unauthorized.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío de autenticación Bearer"))),
+        (status = 503, description = "El proveedor de autenticación o la autoridad de cuotas no pudo responder. El cuerpo de texto plano contiene JSON con error unavailable y message the usage is not available.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
 pub async fn get_usage(
