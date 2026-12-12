@@ -564,6 +564,42 @@ fn s8_the_version_of_the_normalizer_is_part_of_the_facts() {
     );
 }
 
+fn inventory_document(dependencies: serde_json::Value) -> String {
+    serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.7",
+        "metadata": {"component": {"bom-ref": "app", "name": "app", "type": "application"}},
+        "components": [{"bom-ref": "lib", "name": "lib", "type": "library"}],
+        "dependencies": dependencies
+    })
+    .to_string()
+}
+
+#[test]
+fn native_inventory_preserves_an_explicit_empty_declaration() {
+    let document = inventory_document(serde_json::json!([{"ref": "app", "dependsOn": []}]));
+    let inventory = read_cyclonedx_17(&document).expect("the document is read");
+    let declaration = inventory
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.reference == "app")
+        .map(|dependency| dependency.depends_on.as_slice());
+    assert_eq!(declaration, Some([].as_slice()));
+}
+
+#[test]
+fn native_inventory_keeps_the_legacy_first_nonempty_dependency_list() {
+    for declarations in [
+        serde_json::json!([{"ref": "app", "dependsOn": []}, {"ref": "app", "dependsOn": ["lib"]}]),
+        serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": []}]),
+        serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": ["other"]}]),
+    ] {
+        let inventory = read_cyclonedx_17(&inventory_document(declarations)).expect("the document is read");
+        assert_eq!(inventory.dependencies_of("app"), vec!["lib".to_string()]);
+        assert_eq!(inventory.transitive_dependencies("app"), vec!["lib".to_string()]);
+    }
+}
+
 /// The pre-authentication encoding is the one DSSE defines.
 ///
 /// The test spells it out so that a change in the encoding cannot pass
