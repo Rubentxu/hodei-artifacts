@@ -734,6 +734,24 @@ fn citation_request(payload: serde_json::Value) -> Request<Body> {
     request
 }
 
+fn graph_support_nodes(
+    tenant: &Hrn,
+    ids: &[&str],
+    now: chrono::DateTime<chrono::Utc>,
+) -> hodei_evidence::domain::graph::GraphChangeSet {
+    ids.iter().fold(
+        hodei_evidence::domain::graph::GraphChangeSet::empty(),
+        |changes, id| {
+            changes.with_node(GraphNode::new(
+                hodei_evidence::application::projector::evidence_hrn(tenant, &EvidenceId::new(*id)),
+                tenant.clone(),
+                NodeKind::Evidence,
+                now,
+            ))
+        },
+    )
+}
+
 #[tokio::test]
 async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_privacy() {
     use hodei_evidence::domain::graph::GraphChangeSet;
@@ -800,46 +818,54 @@ async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_pri
     stores
         .graph
         .apply(
-            GraphChangeSet::empty()
-                .with_node(GraphNode::new(subject(), tenant(), NodeKind::Artifact, now))
-                .with_node(GraphNode::new(
-                    other.clone(),
-                    tenant(),
-                    NodeKind::Artifact,
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::Contains,
-                    subject(),
-                    subject(),
-                    tenant(),
-                    EvidenceId::new("visible-document"),
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::DependsOn,
-                    subject(),
-                    subject(),
-                    tenant(),
-                    EvidenceId::new("visible-document"),
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::Contains,
-                    subject(),
-                    other.clone(),
-                    tenant(),
-                    EvidenceId::new("restricted-relationship"),
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::DependsOn,
-                    subject(),
-                    subject(),
-                    tenant(),
-                    EvidenceId::new("relation-without-document"),
-                    now,
-                )),
+            graph_support_nodes(
+                &tenant(),
+                &[
+                    "visible-document",
+                    "restricted-relationship",
+                    "relation-without-document",
+                ],
+                now,
+            )
+            .with_node(GraphNode::new(subject(), tenant(), NodeKind::Artifact, now))
+            .with_node(GraphNode::new(
+                other.clone(),
+                tenant(),
+                NodeKind::Artifact,
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::Contains,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("visible-document"),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::DependsOn,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("visible-document"),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::Contains,
+                subject(),
+                other.clone(),
+                tenant(),
+                EvidenceId::new("restricted-relationship"),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::DependsOn,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("relation-without-document"),
+                now,
+            )),
         )
         .await
         .unwrap();
@@ -1012,37 +1038,44 @@ async fn seed_console_citation() {
         .unwrap();
     graph
         .apply(
-            GraphChangeSet::empty()
-                .with_node(GraphNode::new(
-                    subject.clone(),
-                    tenant.clone(),
-                    NodeKind::Artifact,
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::Contains,
-                    subject.clone(),
-                    subject.clone(),
-                    tenant.clone(),
-                    id.clone(),
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::DependsOn,
-                    subject.clone(),
-                    subject.clone(),
-                    tenant.clone(),
-                    id.clone(),
-                    now,
-                ))
-                .with_relation(GraphRelation::new(
-                    RelationType::DescribedBy,
-                    subject.clone(),
-                    subject.clone(),
-                    tenant,
-                    EvidenceId::new("console-relation-without-document"),
-                    now,
-                )),
+            graph_support_nodes(
+                &tenant,
+                &[
+                    "console-citation-document",
+                    "console-relation-without-document",
+                ],
+                now,
+            )
+            .with_node(GraphNode::new(
+                subject.clone(),
+                tenant.clone(),
+                NodeKind::Artifact,
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::Contains,
+                subject.clone(),
+                subject.clone(),
+                tenant.clone(),
+                id.clone(),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::DependsOn,
+                subject.clone(),
+                subject.clone(),
+                tenant.clone(),
+                id.clone(),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::DescribedBy,
+                subject.clone(),
+                subject.clone(),
+                tenant,
+                EvidenceId::new("console-relation-without-document"),
+                now,
+            )),
         )
         .await
         .unwrap();
