@@ -268,7 +268,7 @@ fn account_policy_hrn(account: &str, policy_id: &str) -> kernel::Hrn {
     responses(
         (status = 200, description = "Policy created successfully", body = CreatePolicyResponse),
         (status = 400, description = "Invalid policy content"),
-        (status = 409, description = "Policy already exists"),
+        (status = 409, description = "La política ya existe.", body = IamErrorBody, content_type = "application/json"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -812,6 +812,15 @@ pub async fn evaluate_iam_policies(
 // ERROR HANDLING
 // ============================================================================
 
+/// The JSON payload serialized by IAM handler errors.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct IamErrorBody {
+    /// The existing error message supplied by the handler.
+    pub error: String,
+    /// The numeric HTTP status of the response carrying this body.
+    pub status: u16,
+}
+
 /// IAM API Error type for handler responses
 #[derive(Debug)]
 pub enum IamApiError {
@@ -834,10 +843,10 @@ impl IntoResponse for IamApiError {
             IamApiError::InternalServerError(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
 
-        let body = Json(serde_json::json!({
-            "error": message,
-            "status": status.as_u16(),
-        }));
+        let body = Json(IamErrorBody {
+            error: message,
+            status: status.as_u16(),
+        });
 
         (status, body).into_response()
     }
@@ -889,6 +898,59 @@ mod tests {
 
         assert_eq!(query.limit, default_limit());
         assert_eq!(query.offset, usize::try_from(offset_beyond_u32).unwrap());
+    }
+
+    #[tokio::test]
+    async fn iam_error_variants_preserve_status_headers_and_body_bytes() {
+        use axum::{body::to_bytes, http::header};
+
+        let cases: [(IamApiError, StatusCode, &[u8]); 6] = [
+            (
+                IamApiError::BadRequest("invalid \"quoted\"\ninput".into()),
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid \"quoted\"\ninput","status":400}"#,
+            ),
+            (
+                IamApiError::Unauthorized("expired".into()),
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"expired","status":401}"#,
+            ),
+            (
+                IamApiError::Forbidden("denied".into()),
+                StatusCode::FORBIDDEN,
+                br#"{"error":"denied","status":403}"#,
+            ),
+            (
+                IamApiError::NotFound("missing".into()),
+                StatusCode::NOT_FOUND,
+                br#"{"error":"missing","status":404}"#,
+            ),
+            (
+                IamApiError::Conflict("already exists".into()),
+                StatusCode::CONFLICT,
+                br#"{"error":"already exists","status":409}"#,
+            ),
+            (
+                IamApiError::InternalServerError("unavailable".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                br#"{"error":"unavailable","status":500}"#,
+            ),
+        ];
+        for (error, expected_status, expected_bytes) in cases {
+            let response = error.into_response();
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(
+                response.headers().len(),
+                1,
+                "the serializer adds no challenge or other headers"
+            );
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+            let bytes = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("readable error body");
+            assert_eq!(bytes.as_ref(), expected_bytes);
+        }
     }
 
     #[test]

@@ -1344,11 +1344,12 @@ async fn g25_the_iam_evaluation_does_not_consult_a_policy_attached_to_another_pr
 }
 
 mod iam_conflict_preview {
-    use super::{ContractAuthenticator, VALID_POLICY, contract_admin_authorizer, request};
+    use super::{ContractAuthenticator, VALID_POLICY, contract_admin_authorizer};
     use async_trait::async_trait;
     use axum::{
         Router,
-        http::{Method, StatusCode},
+        body::{Body, to_bytes},
+        http::{HeaderMap, Method, Request, StatusCode, header},
     };
     use hodei_artifacts_api::{
         AppConfig, app_state::AppState, composition_root::CompositionRoot, router::build_router,
@@ -1378,8 +1379,9 @@ mod iam_conflict_preview {
         Hrn,
         domain::policy::{HodeiPolicy, HodeiPolicySet, PolicyId},
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
 
     const SCHEMA_ID: &str = "contract-iam-schema";
     const UNUSED_OPERATION: &str = "operation outside the memory fixture's scope";
@@ -1531,6 +1533,35 @@ mod iam_conflict_preview {
         build_router(state, &config)
     }
 
+    /// Captures the actual media, headers and bytes without tolerating invalid JSON.
+    async fn strict_request(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>, Value) {
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", "Bearer contract-admin");
+        let request = match body {
+            Some(value) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(value.to_string()))
+                .expect("request"),
+            None => builder.body(Body::empty()).expect("request"),
+        };
+        let response = app.clone().oneshot(request).await.expect("HTTP response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("readable body")
+            .to_vec();
+        let value = serde_json::from_slice(&bytes).expect("the actual response must be JSON");
+        (status, headers, bytes, value)
+    }
+
     #[tokio::test]
     async fn duplicate_policy_http_statuses_are_declared_in_served_preview() {
         let storage = Arc::new(MemoryIamStorage::default());
@@ -1540,9 +1571,10 @@ mod iam_conflict_preview {
             "policy_id": "contract-duplicate-policy",
             "policy_content": VALID_POLICY,
         });
-        let (created_status, created) =
-            request(&app, Method::POST, path, Some(payload.clone())).await;
+        let (created_status, created_headers, _created_bytes, created) =
+            strict_request(&app, Method::POST, path, Some(payload.clone())).await;
         assert_eq!(created_status, StatusCode::OK, "create: {created}");
+        assert_eq!(created_headers[header::CONTENT_TYPE], "application/json");
         assert_eq!(
             created["hrn"],
             "hrn:hodei:iam::acme:Policy/contract-duplicate-policy"
@@ -1554,21 +1586,43 @@ mod iam_conflict_preview {
             assert_eq!(writes[0].policy_id, "acme~contract-duplicate-policy");
             serde_json::to_value(&writes[0]).unwrap()
         };
-        let (duplicate_status, duplicate) = request(&app, Method::POST, path, Some(payload)).await;
+        let (duplicate_status, duplicate_headers, duplicate_bytes, duplicate) =
+            strict_request(&app, Method::POST, path, Some(payload)).await;
         assert_eq!(
             duplicate_status,
             StatusCode::CONFLICT,
             "duplicate: {duplicate}"
         );
-        assert!(duplicate["error"].is_string(), "JSON error: {duplicate}");
+        assert_eq!(duplicate_headers[header::CONTENT_TYPE], "application/json");
+        assert!(duplicate_headers.get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(
+            duplicate,
+            json!({
+                "error": "Policy already exists: acme~contract-duplicate-policy",
+                "status": 409,
+            })
+        );
+        assert_eq!(
+            duplicate_bytes.as_slice(),
+            br#"{"error":"Policy already exists: acme~contract-duplicate-policy","status":409}"#
+        );
+
         {
             let writes = storage.writes.lock().unwrap();
             assert_eq!(writes.len(), 1, "a conflict must not add another write");
             assert_eq!(serde_json::to_value(&writes[0]).unwrap(), retained_write);
         }
-        let (document_status, document) =
-            request(&app, Method::GET, "/api-docs/openapi.json", None).await;
+        println!(
+            "HTTP controls complete: create200, duplicate409 JSON media/body/bytes, no challenge, one retained write"
+        );
+        let (document_status, document_headers, document_bytes, document) =
+            strict_request(&app, Method::GET, "/api-docs/openapi.json", None).await;
         assert_eq!(document_status, StatusCode::OK, "served preview");
+        assert_eq!(document_headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            document_bytes,
+            hodei_artifacts_api::openapi::SERVED_DOCUMENT
+        );
         let responses = document["paths"][path]["post"]["responses"]
             .as_object()
             .expect("POST responses");
@@ -1578,6 +1632,35 @@ mod iam_conflict_preview {
                 responses.contains_key(&key),
                 "observed HTTP {key} missing from served preview"
             );
+        }
+        let content = responses["409"]["content"]
+            .as_object()
+            .expect("409 JSON body/media are absent after passing HTTP controls");
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["application/json"]
+        );
+        let schema_reference = content["application/json"]["schema"]["$ref"]
+            .as_str()
+            .expect("409 must reference the actual serialized IAM error DTO");
+        assert!(schema_reference.starts_with("#/"));
+        let schema = document
+            .pointer(&schema_reference[1..])
+            .expect("resolvable error schema");
+        assert_eq!(schema["type"], "object");
+        let properties = schema["properties"]
+            .as_object()
+            .expect("error object properties");
+        assert_eq!(properties.len(), 2);
+        assert_eq!(properties["error"]["type"], "string");
+        assert_eq!(properties["status"]["type"], "integer");
+        assert_eq!(properties["status"]["minimum"], 0);
+        let required = schema["required"]
+            .as_array()
+            .expect("both fields are emitted");
+        assert_eq!(required.len(), 2);
+        for field in ["error", "status"] {
+            assert!(required.iter().any(|name| name.as_str() == Some(field)));
         }
     }
 }

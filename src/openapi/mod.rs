@@ -125,6 +125,7 @@ use utoipa::OpenApi;
             crate::handlers::policies::EvaluatePoliciesResponse,
 
             // IAM policy management schemas
+            crate::handlers::iam::IamErrorBody,
             crate::handlers::iam::CreatePolicyRequest,
             crate::handlers::iam::CreatePolicyResponse,
             crate::handlers::iam::GetPolicyRequest,
