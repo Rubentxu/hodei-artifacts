@@ -1575,7 +1575,7 @@ mod renewal_tests {
     impl RiskFactsReader for Fixture {
         async fn risk_facts(&self, _tenant: &Hrn, _subject: &Hrn) -> Result<SubjectFacts, RiskFactsError> {
             let critical = u32::from(self.critical.load(Ordering::SeqCst));
-            Ok(SubjectFacts { critical_known: critical, critical_reachable: critical, advisories_reaching: critical as usize, version: 7, established: true })
+            Ok(SubjectFacts { critical_known: critical, critical_reachable: critical, advisories_reaching: critical, version: 7, established: true })
         }
     }
     #[async_trait::async_trait]
