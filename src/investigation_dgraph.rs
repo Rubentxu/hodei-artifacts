@@ -182,6 +182,9 @@ impl InvestigationPort for DgraphInvestigation {
                 "Current relationship support is unknown: this document does not establish that it still supports the conclusion.".into(),
             ],
         };
+        if request.observed_digest.is_none() {
+            view.limits.push("The original document revision is unknown: no evidence digest was supplied; this is a current authorized document read, not the original snapshot.".into());
+        }
         if let Some(record) = &record {
             let digest = record.content().digest.to_string();
             if request

@@ -798,6 +798,7 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
     let foreign = Hrn::from_string("hrn:hodei:artifacts:eu-west-1:other:artifact/private").unwrap();
     for (id, owner, subjects) in [
         ("visible-document", tenant(), vec![subject()]),
+        ("missing-content", tenant(), vec![subject()]),
         ("unrelated-document", tenant(), vec![other.clone()]),
         ("foreign-document", foreign.clone(), vec![foreign.clone()]),
     ] {
@@ -808,7 +809,11 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
                     .subjects(subjects)
                     .evidence_type(EvidenceType::Sbom)
                     .producer(Producer::new("connector", "accepted-scanner").with_version("2.0"))
-                    .content(ContentRef::by_digest(digest.clone()))
+                    .content(ContentRef::by_digest(if id == "missing-content" {
+                        hodei_evidence::ContentDigest::of_bytes(b"not stored in CAS")
+                    } else {
+                        digest.clone()
+                    }))
                     .build(),
             )
             .await
@@ -939,6 +944,19 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
     );
     assert_eq!(view["provenance"]["producer_version"], "2.0");
     let before = blobs.reads.load(Ordering::SeqCst);
+    let response = app
+        .clone()
+        .oneshot(citation_request(
+            serde_json::json!({"subject":subject().to_string(),"evidence_id":"missing-content"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let missing_content = the_json(response).await;
+    assert_eq!(missing_content["content_state"], "missing");
+    assert_eq!(missing_content["text"], serde_json::Value::Null);
+    assert_eq!(missing_content["support_state"], "unknown");
+    assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
     for extra in [
         serde_json::json!({"observed_digest":"sha256:changed"}),
         serde_json::json!({"observed_graph_cursor":999999}),
