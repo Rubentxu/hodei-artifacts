@@ -2392,8 +2392,28 @@ mod renewal_tests {
             .unwrap();
         assert_eq!(
             decision.outcome,
-            hodei_trust_policy::decision::Outcome::Deny
+            hodei_trust_policy::decision::Outcome::Indeterminate
         );
+        assert!(!decision.applied && !decision.advanced());
+        assert!(
+            decision
+                .trust
+                .reasons
+                .contains(&hodei_trust_policy::reasons::ReasonCode::EvidenceMissing)
+        );
+        let requirement = decision
+            .trust
+            .requirements
+            .iter()
+            .find(|requirement| requirement.requirement == "dimension:inventory_completeness")
+            .unwrap();
+        assert!(!requirement.satisfied);
+        assert_eq!(
+            requirement.reason,
+            Some(hodei_trust_policy::reasons::ReasonCode::EvidenceMissing)
+        );
+        assert!(fixture.grants.lock().unwrap().is_empty());
+        assert_eq!(fixture.grant_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             decision
                 .context
