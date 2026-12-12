@@ -302,7 +302,7 @@ fn c3_the_four_states_of_no_evidence_are_different() {
         DimensionState::Invalid
     );
 
-    // Contradictory: the evidence says more than one thing.
+    // Mixed verification outcomes do not establish a content contradiction.
     let contradictory = assembler().assemble(
         &subject(),
         &[
@@ -331,7 +331,7 @@ fn c3_the_four_states_of_no_evidence_are_different() {
             .dimension(&DimensionName::Integrity)
             .expect("the dimension is there")
             .state,
-        DimensionState::Contradictory
+        DimensionState::Unknown
     );
 }
 
@@ -443,7 +443,7 @@ fn c5_the_contradicting_claims_stay_visible() {
         .profile
         .dimension(&DimensionName::Integrity)
         .expect("the dimension is there");
-    assert_eq!(dimension.state, DimensionState::Contradictory);
+    assert_eq!(dimension.state, DimensionState::Unknown);
     assert_eq!(
         dimension.evidence.len(),
         2,
@@ -524,6 +524,143 @@ fn capsule_uncertainty_mixed_verification_is_not_a_content_contradiction() {
         let reason = dimension.reason.as_deref().unwrap();
         assert!(reason.contains("verification") && reason.contains("content"));
         assert!(!dimension.is_satisfied());
+    }
+}
+
+#[test]
+fn capsule_uncertainty_coverage_is_independent_of_verification_and_freshness() {
+    let missing = assembler().assemble(&subject(), &[], moment(0));
+    assert_eq!(
+        missing
+            .profile
+            .dimension(&DimensionName::InventoryCompleteness)
+            .unwrap()
+            .state,
+        DimensionState::Missing
+    );
+    for verification in [
+        EvidenceVerification::verified("schema"),
+        EvidenceVerification::unverified(),
+        EvidenceVerification::invalid("schema"),
+    ] {
+        let record = evidence(
+            "sbom",
+            EvidenceType::Sbom,
+            verification,
+            "cyclonedx",
+            "1.0.0",
+            moment(0),
+        );
+        for (now, freshness) in [
+            (moment(0), DimensionState::Fresh),
+            (moment(60 * 24 * 60 * 60), DimensionState::Stale),
+        ] {
+            let capsule = assembler().assemble(&subject(), std::slice::from_ref(&record), now);
+            let inventory = capsule
+                .profile
+                .dimension(&DimensionName::InventoryCompleteness)
+                .unwrap();
+            assert_eq!(inventory.state, DimensionState::Unknown);
+            assert_eq!(inventory.evidence, vec![EvidenceLink::of(&record)]);
+            assert_eq!(
+                capsule
+                    .profile
+                    .dimension(&DimensionName::EvidenceFreshness)
+                    .unwrap()
+                    .state,
+                freshness
+            );
+        }
+    }
+}
+
+#[test]
+fn capsule_uncertainty_preserves_verified_integrity_and_deterministic_links() {
+    let records = vec![
+        evidence(
+            "sbom-verified",
+            EvidenceType::Sbom,
+            EvidenceVerification::verified("schema"),
+            "cyclonedx",
+            "2.0.0",
+            moment(0),
+        ),
+        evidence(
+            "sbom-invalid",
+            EvidenceType::Sbom,
+            EvidenceVerification::invalid("schema"),
+            "other",
+            "1.0.0",
+            moment(0),
+        ),
+        evidence(
+            "integrity",
+            EvidenceType::ArtifactIntegrity,
+            EvidenceVerification::verified("digest"),
+            "digest",
+            "1.0.0",
+            moment(0),
+        ),
+    ];
+    let first = assembler().assemble(&subject(), &records, moment(0));
+    let mut reversed = records.clone();
+    reversed.reverse();
+    let second = assembler().assemble(&subject(), &reversed, moment(3600));
+    assert_eq!(first.profile, second.profile);
+    assert_eq!(first.content_hash, second.content_hash);
+    assert_eq!(
+        first
+            .profile
+            .dimension(&DimensionName::Integrity)
+            .unwrap()
+            .state,
+        DimensionState::Verified
+    );
+    let inventory = first
+        .profile
+        .dimension(&DimensionName::InventoryCompleteness)
+        .unwrap();
+    assert_eq!(inventory.state, DimensionState::Unknown);
+    assert_eq!(inventory.evidence.len(), 2);
+    assert_eq!(inventory.evidence[0], EvidenceLink::of(&records[1]));
+    assert_eq!(inventory.evidence[1], EvidenceLink::of(&records[0]));
+}
+
+#[test]
+fn capsule_uncertainty_versions_the_hash_and_keeps_legacy_json_readable() {
+    let capsule = assembler().assemble(&subject(), &[], moment(0));
+    assert_eq!(capsule.version, "2.0.0");
+    assert_eq!(
+        capsule.content_hash,
+        ContentDigest::sha256("e2b2d23ed493819212222cfdd702e99511bdd7750268841df0ab03b8d699a248")
+    );
+    // These are the version-one empty-profile hash inputs, not a new reading.
+    let legacy_hash =
+        ContentDigest::sha256("95de3f51460064f1812ad3e0040595afe08d8b0b2d280afedbce7f3556f9ed9b");
+    let mut legacy_json = serde_json::to_value(&capsule).unwrap();
+    legacy_json["version"] = serde_json::json!("1.0.0");
+    legacy_json["content_hash"] = serde_json::to_value(&legacy_hash).unwrap();
+    let legacy: TrustCapsule = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert_eq!(legacy.version, "1.0.0");
+    assert_eq!(legacy.content_hash, legacy_hash);
+    assert_ne!(legacy.content_hash, capsule.content_hash);
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_json);
+    for state in [
+        DimensionState::Verified,
+        DimensionState::Unverified,
+        DimensionState::Invalid,
+        DimensionState::Contradictory,
+        DimensionState::Stale,
+        DimensionState::Fresh,
+        DimensionState::Missing,
+        DimensionState::Unknown,
+        DimensionState::Complete,
+        DimensionState::Partial,
+        DimensionState::NotApplicable,
+    ] {
+        let restored: DimensionState =
+            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        assert_eq!(restored, state);
     }
 }
 
