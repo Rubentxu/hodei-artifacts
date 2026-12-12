@@ -613,6 +613,163 @@ mod snapshot_pull_tests {
         assert_snapshot_contract(&document, &body);
     }
 
+    fn process_instance_id(body: &Value) -> uuid::Uuid {
+        let text = body["process_instance_id"]
+            .as_str()
+            .expect("the authorized snapshot must expose process_instance_id");
+        let id = uuid::Uuid::parse_str(text).expect("the process identity must be a UUID");
+        assert_eq!(id.as_bytes()[6] & 0xf0, 0x40, "UUID version must be four");
+        assert_eq!(
+            id.as_bytes()[8] & 0xc0,
+            0x80,
+            "UUID variant must be RFC 4122"
+        );
+        id
+    }
+
+    async fn process_instance_sample() -> Value {
+        let token = token();
+        assert_eq!(
+            request(state(Some(EXACT)), false, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(state(Some(EXACT)), true, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(state(Some(OTHER)), true, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let first = state(Some(EXACT));
+        let (status, before) = request(first.clone(), true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, again) = request(first, true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, recomposed) = request(state(Some(EXACT)), true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["scope"], "process");
+        assert_eq!(before["observation_epoch"], again["observation_epoch"]);
+        assert_ne!(before["observation_epoch"], recomposed["observation_epoch"]);
+        assert_eq!(before["epoch_semantics"], "state_composition");
+        assert_eq!(before["counter_lifetime"], "retained_source_instance");
+        let id = process_instance_id(&before);
+        assert_eq!(id, process_instance_id(&again));
+        assert_eq!(id, process_instance_id(&recomposed));
+        json!({"process_instance_id": id})
+    }
+
+    const PROCESS_PROBE_MARKER: &str = "PROCESS_INSTANCE_PROBE=";
+
+    #[tokio::test]
+    async fn process_instance_probe() {
+        let sample = process_instance_sample().await;
+        println!("{PROCESS_PROBE_MARKER}{sample}");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn process_probe_from_new_execution() -> Value {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "handlers::metrics::snapshot_pull_tests::process_instance_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RUST_BACKTRACE", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the same test binary as a new process");
+        // The unreaped child owns this PID until wait completes; opening its
+        // pidfd now fences a later timeout signal against PID reuse.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id().unwrap(), 0) };
+        assert!(
+            fd >= 0,
+            "open child pidfd: {}",
+            std::io::Error::last_os_error()
+        );
+        // A successful pidfd_open returns a new descriptor owned by this scope.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
+                Ok(status) => status.expect("reap the probe child"),
+                Err(_) => {
+                    // The signal targets the retained kernel handle, never a raw PID.
+                    let signaled = unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            pidfd.as_raw_fd(),
+                            libc::SIGTERM,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        )
+                    };
+                    assert_eq!(signaled, 0, "signal the owned probe through its pidfd");
+                    let status = child.wait().await.expect("reap the timed-out probe");
+                    panic!("the process probe exceeded its deadline: {status}");
+                }
+            };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(16384)
+            .read_to_string(&mut stdout)
+            .await
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .take(16384)
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(
+            status.success(),
+            "probe failed: {status}\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "the child must execute exactly one non-ignored case: {stdout}"
+        );
+        let samples: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| {
+                line.split_once(PROCESS_PROBE_MARKER)
+                    .map(|(_, sample)| sample)
+            })
+            .collect();
+        assert_eq!(samples.len(), 1, "one structured probe result: {stdout}");
+        let sample: Value = serde_json::from_str(samples[0]).expect("the child's JSON result");
+        process_instance_id(&sample);
+        eprintln!("new execution probe: {sample}; native result: 1 passed, 0 failed, 0 ignored");
+        sample
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn process_identity_survives_recomposition_and_changes_between_executions() {
+        let parent = process_instance_sample().await;
+        let first = process_probe_from_new_execution().await;
+        let second = process_probe_from_new_execution().await;
+        assert_ne!(
+            process_instance_id(&first),
+            process_instance_id(&second),
+            "separate executions must not share a process identity"
+        );
+        assert_ne!(process_instance_id(&parent), process_instance_id(&first));
+        assert_ne!(process_instance_id(&parent), process_instance_id(&second));
+    }
+
     struct UnusedLedger;
 
     #[async_trait]
@@ -794,6 +951,7 @@ mod snapshot_pull_tests {
                 "epoch_semantics",
                 "ledger",
                 "observation_epoch",
+                "process_instance_id",
                 "proxy",
                 "s3",
                 "scope"
