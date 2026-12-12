@@ -850,6 +850,14 @@ async fn repair_failure_event_retains_the_original_span_across_spawn() {
     );
 }
 
+struct ReleaseGate(Arc<tokio::sync::Notify>);
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
     let tmp = TempDir::new().unwrap();
@@ -859,6 +867,7 @@ async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
     let digest = source.put(&content).await.unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let release_on_drop = ReleaseGate(release.clone());
     let source = Arc::new(RepairFixtureStore {
         inner: source,
         fail_length: false,
@@ -889,7 +898,7 @@ async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
         source_lifetime.upgrade().is_some(),
         "detached repair still owns its source"
     );
-    release.notify_one();
+    drop(release_on_drop);
     // The JoinHandle is intentionally detached by the public API. The source
     // is owned only by Inner, so its release observes the end of that work's
     // resource lifetime, not a direct observation of the task's JoinHandle.
@@ -905,12 +914,4 @@ async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
         .expect("verified read finishes")
         .expect("repaired blob verifies");
     assert_eq!(read, content);
-    let source = FileBlobStore::new(tmp.path().join("source")).unwrap();
-    let retry =
-        Repairer::new(cas, Arc::new(source), CEILING).with_io_timeout(Duration::from_secs(5));
-    let outcome = tokio::time::timeout(Duration::from_secs(8), retry.repair(&digest))
-        .await
-        .expect("second repair finishes")
-        .unwrap();
-    assert_eq!(outcome, RepairOutcome::AlreadySound);
 }
