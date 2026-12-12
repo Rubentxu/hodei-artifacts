@@ -228,13 +228,7 @@ export interface PackageView {
 }
 
 /** The answer of a promotion. */
-export interface PromotionResult {
-  promoted: boolean;
-  decision_id: string;
-  digest: string;
-  granted: string[];
-  risk_version?: number;
-}
+export type PromotionResult = components['schemas']['PromoteResponse'];
 
 /** The answer of a revocation. */
 export type RevokeResult = components['schemas']['RevokeResponse'];
