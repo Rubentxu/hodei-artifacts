@@ -19,13 +19,18 @@
 import { http, HttpResponse } from 'msw';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
 
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
+import type { paths } from '@/shared/types/api-contract.generated';
 
+import { capabilities } from '../../api/consoleApi';
 import type { Capabilities, ModeCapability } from '../../api/types';
 import { CapabilityExplorer } from '../../components/CapabilityExplorer';
+
+type CanonicalCapabilitiesResponse =
+  paths['/api/v1/capabilities']['get']['responses'][200]['content']['application/json'];
 
 const DECLARED_FORMATS = [
   'raw',
@@ -429,6 +434,9 @@ describe('CapabilityExplorer', () => {
   });
 
   it('shows the complete matrix of every cell the API declares', async () => {
+    expectTypeOf<Awaited<ReturnType<typeof capabilities>>>().toEqualTypeOf<CanonicalCapabilitiesResponse>();
+    expectTypeOf<Capabilities>().toEqualTypeOf<CanonicalCapabilitiesResponse>();
+
     renderExplorer();
 
     expect(await screen.findByRole('table')).toBeInTheDocument();
