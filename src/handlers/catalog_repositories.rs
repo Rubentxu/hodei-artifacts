@@ -138,20 +138,31 @@ pub struct RepositoryList {
     pub repositories: Vec<RepositorySummary>,
 }
 
-/// The body of a creation.
-#[derive(Debug, Deserialize)]
+/// JSON input for creating a catalog repository in the verified account.
+///
+/// Format, modality and deployment availability are discovered through
+/// `GET /api/v1/capabilities`; the existing runtime validators decide whether
+/// their combination and settings can be used. Unknown fields are ignored.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateRepositoryBody {
-    /// The name of the repository inside the account.
+    /// Name inside the account. Whitespace is trimmed before validation; the
+    /// result must contain 1 to 128 bytes of ASCII letters, digits, `-` or `_`.
     pub name: String,
-    /// The format of the content it will hold.
+    /// Serialized format name understood by this release; discover supported
+    /// combinations through `GET /api/v1/capabilities`.
+    #[schema(value_type = String)]
     pub format: RepositoryFormat,
-    /// How it will behave.
+    /// Serialized modality name, validated against the selected format.
+    #[schema(value_type = String)]
     pub mode: RepositoryMode,
-    /// The region of the repository.
+    /// Optional region, defaulting to `eu` when omitted or null. The resulting
+    /// canonical repository HRN must be readable by this release.
     #[serde(default)]
     pub region: Option<String>,
-    /// The settings of the modality: the upstream of a proxy, the members
-    /// of a group, the channel of a repository.
+    /// Optional JSON value. Omission or null uses the default configuration;
+    /// any other value must be an object at runtime. Proxy upstream, group
+    /// members, channel and format-specific settings use the existing runtime
+    /// validators. The open JSON schema does not replace those checks.
     #[serde(default)]
     pub settings: Option<Value>,
 }
@@ -208,9 +219,34 @@ pub async fn list_repositories(
 
 /// `POST /api/v1/catalog/repositories`
 ///
-/// The body says the format and the modality, and the settings that the
-/// modality needs. A format that does not serve the modality is a bad
-/// request: the release would not serve what was declared.
+/// Creates a repository through the catalog writer after authentication,
+/// validation and Cedar authorization. The account and audit actor come from
+/// the verified context, not the body. Declaring tags, admission or a freeze
+/// additionally requires the corresponding management action.
+///
+/// Returns the accepted repository summary as JSON with 201 and no Location
+/// header. Errors contain JSON text served as plain text. Authentication runs
+/// before body parsing; denied and indeterminate Cedar decisions both yield 403.
+#[utoipa::path(
+    post,
+    path = "/api/v1/catalog/repositories",
+    operation_id = "create_catalog_repository",
+    tag = "catalog-repositories",
+    summary = "Create a catalog repository",
+    description = "Requires a verified Bearer principal and Cedar CreateRepository on the proposed repository. The account and audit actor come from the verified context. Declaring tags, admission or freeze settings also requires ManageRepositoryTags, ManageRepositoryAdmission or ManageRepositoryFreeze respectively; CreateRepository does not imply these permissions. The body is manually decoded as JSON after authentication, independently of Content-Type; unknown fields are ignored. Names are trimmed before validation. Format/modality combinations, region and settings are validated at runtime using the existing rules; discover supported combinations and deployment availability through GET /api/v1/capabilities. This operation is distinct from the ephemeral registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+    security(("bearer_auth" = [])),
+    request_body(content = CreateRepositoryBody, content_type = "application/json", description = "JSON repository input, parsed after authentication regardless of Content-Type; body limit is 1 MiB. Settings retain an open JSON schema and are validated by the existing modality and format rules at runtime."),
+    responses(
+        (status = 201, description = "The catalog writer accepted the repository; its summary is returned without a Location header.", body = RepositorySummary, content_type = "application/json"),
+        (status = 400, description = "Unreadable or oversized body, malformed JSON, invalid field types, name, region, settings or incompatible format/modality; or the catalog adapter rejected its request.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Missing or invalid credential. Authentication precedes body reading and validation.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar denied creation or a required settings-management action, or returned an indeterminate decision.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "The catalog writer reported a conflict.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Stored catalog data could not be read, or an internal catalog or authorization failure occurred.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "A required deployment capability for the selected format/modality or trusted channel is not configured.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "The catalog writer is missing or unavailable, the catalog could not answer, or the authentication provider is unavailable.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn create_repository(
     State(state): State<AppState>,
     headers: HeaderMap,

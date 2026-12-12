@@ -46,6 +46,7 @@ use utoipa::OpenApi;
         crate::handlers::health::readiness,
 
         crate::handlers::catalog_repositories::list_repositories,
+        crate::handlers::catalog_repositories::create_repository,
         crate::handlers::capabilities::get_capabilities,
         crate::handlers::metrics::snapshot,
         crate::handlers::repositories::get_repository,
@@ -81,6 +82,7 @@ use utoipa::OpenApi;
 
             crate::handlers::catalog_repositories::RepositoryList,
             crate::handlers::catalog_repositories::RepositorySummary,
+            crate::handlers::catalog_repositories::CreateRepositoryBody,
 
             crate::handlers::capabilities::Capabilities,
             crate::handlers::capabilities::FormatCapability,
