@@ -179,10 +179,10 @@ verificación compartida con DST2-14 queda documentada aquí.
   `hodei-hub` decide por encima de la tienda no incrementan este contador:
   aquí se cuenta la ruta de lectura de la tienda, que es donde el coste del
   *object store* se gasta.
-- **Serie temporal**: los contadores son acumulados del proceso. El pulso y
-  el snapshot son lecturas de un instante; las derivadas (tendencias,
-  percentiles) corresponden a quien los consuma periódicamente, no a este
-  contrato.
+- **Serie temporal**: los contadores son acumulados del proceso. Los
+  percentiles no se obtienen de contadores acumulados ni de sumas y medias.
+  Las tendencias requieren lecturas periódicas y un alcance comparable; este
+  contrato no publica percentiles.
 - **Rendimiento**: nada aquí certifica *throughput* ni latencia externa; los
   contadores son hechos, y los límites, declaraciones.
 
@@ -261,6 +261,11 @@ Los nombres de backend son el vocabulario cerrado `proxy_plane` y
   cada límite presente lleva `status: "declared"` y `value`. El spool
   declarado ilimitado conserva su límite declarado `0` y una disponibilidad
   `not_measured`: no existe un permiso finito que leer.
+- `budget.admission_histograms` publica dos operaciones cerradas, `validation`
+  y `maintenance`, desde el recorder compartido de ese mismo `UploadBudget`.
+  Son latencias de **admisión exitosa** de permisos, no de validación,
+  mantenimiento, transferencia, disco, red o backend completos. El detalle y
+  los estados de pérdida se describen abajo.
 - `s3` y `ledger` dicen `not_measured`. Los snapshots S3 existen, pero no
   son accesibles desde el puerto `BlobStore` borrado de tipo que esta
   composición retiene; el ledger medido tampoco está compuesto aquí.
@@ -300,9 +305,64 @@ una línea base cero ni una señal de reset.
 
 `consistency: "approximate_non_transactional"` describe la lectura: los
 contadores atómicos y los semáforos se leen por separado, sin una
-transacción conjunta. No hay sumas temporales, histogramas, p95/p99,
-latencias certificadas ni agregación entre réplicas. Este pull no sustituye
-el diagnóstico `Display` existente ni la correlación HTTP y de auditoría.
+transacción conjunta. Cada histograma legible conserva count, sum y buckets
+de las mismas muestras, pero no hay transacción entre operaciones, gauges
+y fuentes. No hay p95/p99, latencias certificadas ni agregación entre réplicas.
+Este pull no sustituye el diagnóstico `Display` existente ni la correlación
+HTTP y de auditoría.
+
+### Histogramas acotados de admisión exitosa
+
+Los métodos públicos `UploadBudget::acquire_validation` y
+`UploadBudget::acquire_maintenance` toman un `Instant` al comenzar su ejecución
+y registran la duración únicamente cuando devuelven un permiso con éxito.
+La espera en cola está incluida; el uso posterior del permiso no lo está.
+Rechazos por tamaño, saturación, timeouts y futuros cancelados **no añaden
+muestras**. Se conserva el orden de adquisición, la liberación de permisos y
+el resultado de admisión. El fallback aislado `acquire` no se instrumenta de
+nuevo: no hay doble conteo por recorrerlo.
+
+El recorder vive en un `Arc` del propio presupuesto y se conserva al clonarlo.
+El pulso y el endpoint leen esa misma instancia. Una nueva construcción de
+presupuesto, incluida `with_payload_limit`, crea otra fuente; una recomposición
+de `AppState` que retenga un clone no reinicia la anterior. La época de
+composición y la identidad de proceso mantienen su significado, no pasan a
+ser etiquetas del histograma ni garantías de reset.
+
+Cada operación legible lleva `status: "measured"`, `count`, `sum_ns`,
+`buckets` y `complete`. Los buckets son acumulativos e inclusivos. La constante
+`ADMISSION_BUCKET_UPPER_BOUNDS_NS` es la autoridad de sus ocho límites finitos:
+1 µs, 10 µs, 100 µs, 1 ms, 10 ms, 100 ms, 1 s y 10 s. Es una escala convencional
+por décadas para diagnóstico, **no un SLO medido ni una promesa de rendimiento**.
+El noveno bucket tiene `upper_bound_ns: null`, representación JSON explícita de
+`+Inf`, y su `count` coincide con el count del histograma. Los otros límites se
+expresan en nanosegundos enteros. No se serializa Infinity ni NaN.
+
+La actualización usa `try_lock`, sin espera ni lock durante `await`, con un
+número fijo de buckets. Si hay contención, poison o un valor que no cabe en la
+aritmética de duración/count/sum/buckets, la admisión conserva su resultado.
+Una muestra que no cabe se omite entera, sin wrap, clamp ni actualización
+parcial. `complete: false` es una señal persistente de **al menos una muestra
+omitida**; no cuantifica cuántas. Los valores conservados son entonces un
+subconjunto, nunca prueba de que una carga nula o una distribución completa
+hayan sido observadas. Si el recorder no puede leerse por contención o poison,
+la operación lleva `status: "not_measured"`, sin contadores fabricados.
+
+La memoria y la cardinalidad son fijas: dos operaciones y nueve buckets por
+operación, sin cuentas, actores, URLs, digests o identificadores de ejecución.
+`sum_ns/count` no proporciona percentiles. Tampoco estos histogramas acreditan
+la latencia de transferencias o de todos los backends, durabilidad o una
+campaña de rendimiento. Los enteros del JSON requieren consumidores que
+preserven su precisión; el tipo TypeScript `number` generado no promete
+precisión arbitraria para acumulados grandes.
+
+El oráculo HTTP usa JWT/Cedar y el router existentes, adquiere permisos públicos
+sobre clones del mismo presupuesto, fuerza `Pending` con permisos retenidos y
+los libera explícitamente, sin sleeps ni servidor nuevo. El Snapshot posterior
+ve un incremento por cada operación y otra composición observa el mismo
+recorder. Los tests locales comprueban límites exactos y adyacentes, suma,
+bucket infinito, contención, poison, límites numéricos, ramas conjuntas,
+rechazos y cancelaciones sin cambiar las decisiones de admisión.
 
 Las pruebas focales viven en `src/handlers/metrics.rs`: router productivo,
 JWT y Cedar reales sobre puertos de almacenamiento en memoria, admisión y

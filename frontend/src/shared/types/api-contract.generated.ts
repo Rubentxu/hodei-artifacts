@@ -739,6 +739,41 @@ export interface components {
              */
             retry_after_secs: number;
         };
+        AdmissionBucket: {
+            /** Format: int64 */
+            count: number;
+            /**
+             * Format: int64
+             * @description Inclusive nanosecond bound; explicit null represents positive infinity.
+             */
+            upper_bound_ns: number | null;
+        };
+        AdmissionHistogramReading: {
+            /** @description Inclusive cumulative buckets, ending with the infinite bucket. */
+            buckets: components["schemas"]["AdmissionBucket"][];
+            /** @description False after at least one sample was omitted; the counts are then partial. */
+            complete: boolean;
+            /**
+             * Format: int64
+             * @description Retained successful admissions; refused or cancelled attempts are excluded.
+             */
+            count: number;
+            /** @enum {string} */
+            status: "measured";
+            /**
+             * Format: int64
+             * @description Sum of their admission latencies in nanoseconds, not a percentile.
+             */
+            sum_ns: number;
+        } | {
+            /** @enum {string} */
+            status: "not_measured";
+        };
+        /** @description The two successful-admission operations, not transfer or upstream durations. */
+        AdmissionHistograms: {
+            maintenance: components["schemas"]["AdmissionHistogramReading"];
+            validation: components["schemas"]["AdmissionHistogramReading"];
+        };
         /** @description Attribute value DTO for context */
         AttributeValueDto: {
             /** @enum {string} */
@@ -799,6 +834,7 @@ export interface components {
         /** @enum {string} */
         BudgetMode: "joint" | "isolated";
         BudgetSnapshot: {
+            admission_histograms: components["schemas"]["AdmissionHistograms"];
             backend: components["schemas"]["Backend"];
             declared: components["schemas"]["BudgetDeclared"];
             measured: components["schemas"]["BudgetMeasured"];
