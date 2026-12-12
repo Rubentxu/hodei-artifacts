@@ -1128,15 +1128,9 @@ mod snapshot_pull_tests {
             responses["401"]["headers"]["WWW-Authenticate"]["schema"]["type"],
             "string"
         );
-        assert_eq!(
-            document["paths"]
-                .as_object()
-                .unwrap()
-                .values()
-                .map(|path| path.as_object().unwrap().len())
-                .sum::<usize>(),
-            23
-        );
+        let canonical: Value =
+            serde_json::from_slice(&crate::openapi::export_api_doc().unwrap()).unwrap();
+        assert_eq!(document["paths"], canonical["paths"]);
     }
 
     async fn served_metrics_document() -> Value {
