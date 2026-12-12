@@ -40,6 +40,16 @@ class TestCostHistoryTests(unittest.TestCase):
         self.assertIn('openapi::tests', source)
         self.assertIn('router::openapi_tests', source)
 
+    def test_openapi_preview_gate_has_no_modular_authority(self):
+        source = (SCRIPT_PATH.parent / 'check-openapi.sh').read_text()
+        # The preview gate must not make its result depend on the legacy source
+        # or bundle; those files remain historical reference material.
+        self.assertNotIn('lint_document "$SRC"', source)
+        self.assertNotIn('node "$CLI" bundle', source)
+        self.assertNotIn('cmp -s "$BUNDLED"', source)
+        self.assertIn('lint_document "$SERVED"', source)
+        self.assertIn('cmp -s "$SERVED"', source)
+
     def test_openapi_gate_refuses_wrong_installed_tool_without_cargo(self):
         script = SCRIPT_PATH.parent / 'check-openapi.sh'
         with tempfile.TemporaryDirectory() as tmp:
