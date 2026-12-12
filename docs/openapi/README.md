@@ -13,8 +13,9 @@ y digest.
 El alcance actual es **16 operaciones documentadas**, incluida
 `GET /api/v1/repositories` con página o repositorio por HRN. Es un catálogo
 **parcial e inestable**, versión de contrato `0.1.0-preview.1`, separado del
-dialecto OpenAPI 3.1 y de la versión del binario. Las 58 operaciones V1 ausentes
-siguen siendo una brecha: este perfil no acredita la API completa ni estabilidad.
+dialecto OpenAPI 3.1 y de la versión del binario. El resto de operaciones V1 no
+queda acreditado por este perfil: no se afirma cobertura exhaustiva de la API
+ni estabilidad, ni se presenta un nuevo recuento de rutas accesibles.
 
 Las formas y parámetros se describen desde los tipos y el parser reales. En
 repositorios, las respuestas 200 son JSON; los errores actuales son `String`
