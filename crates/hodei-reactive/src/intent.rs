@@ -238,6 +238,12 @@ pub trait IntentOutbox: Send + Sync {
     /// once.
     async fn put_pending(&self, intent: &Intent) -> Result<(), String>;
 
+    /// Reads one persisted intent and its receipt without claiming it.
+    /// Unsupported stores return an error, never a false absence.
+    async fn status(&self, _identity: &str) -> Result<Option<IntentStatus>, String> {
+        Err("point intent status is unsupported by this outbox".to_string())
+    }
+
     /// Tries to take an intent from `pending` (or from an expired lease)
     /// to `claimed`. One worker wins, and the loser knows it lost.
     async fn claim(
@@ -317,6 +323,7 @@ pub struct InMemoryIntentOutbox {
 /// The row of an intent in the memory outbox.
 #[derive(Debug, Clone)]
 struct OutboxRow {
+    generation: u64,
     state: String,
     lease_owner: Option<String>,
     lease_until: Option<DateTime<Utc>>,
@@ -365,11 +372,25 @@ impl InMemoryIntentOutbox {
 
 #[async_trait::async_trait]
 impl IntentOutbox for InMemoryIntentOutbox {
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| "the outbox is poisoned".to_string())?;
+        Ok(inner.get(identity).map(|row| IntentStatus {
+            intent: row.intent.clone(),
+            state: row.state.clone(),
+            attempts: row.generation,
+            receipt: row.receipt.clone(),
+        }))
+    }
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("the outbox is not poisoned");
         inner
             .entry(intent.identity.clone())
             .or_insert_with(|| OutboxRow {
+                generation: 0,
                 state: "pending".to_string(),
                 lease_owner: None,
                 lease_until: None,
@@ -396,6 +417,10 @@ impl IntentOutbox for InMemoryIntentOutbox {
         if !claimable {
             return Ok(None);
         }
+        row.generation = row
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| "the claim generation overflowed".to_string())?;
         row.state = "claimed".to_string();
         row.lease_owner = Some(lease_owner.to_string());
         row.lease_until = Some(lease_until);

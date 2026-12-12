@@ -45,12 +45,24 @@ pub struct PromotionDecisionRequester {
     /// adapter can record the truth but not enforce it, and it says so
     /// instead of pretending.
     ledger: Option<Arc<dyn TrustLedger>>,
+    intents: Option<(String, Arc<dyn hodei_reactive::intent::IntentOutbox>)>,
     policy_id: String,
     distribution: String,
     principal: String,
 }
 
 impl PromotionDecisionRequester {
+    /// Derives the new decision key injectively from a persisted native intent
+    /// identity, in a namespace disjoint from every legacy reevaluation key.
+    pub fn decision_id_for_intent(identity: &str) -> DecisionId {
+        let encoded: String = identity
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        DecisionId::new(format!("dec-intent-v2-{encoded}"))
+    }
+
     /// The adapter with everything it needs to decide.
     pub fn new(
         service: Arc<PromotionService>,
@@ -65,6 +77,7 @@ impl PromotionDecisionRequester {
             store,
             contexts,
             ledger: None,
+            intents: None,
             policy_id: policy_id.into(),
             distribution: distribution.into(),
             principal: principal.into(),
@@ -76,6 +89,87 @@ impl PromotionDecisionRequester {
     pub fn with_ledger(mut self, ledger: Arc<dyn TrustLedger>) -> Self {
         self.ledger = Some(ledger);
         self
+    }
+
+    /// Supplies the existing outbox as the authority of intent-bound requests.
+    /// No request metadata is stored in public correlation fields.
+    pub fn with_intent_outbox(
+        mut self,
+        tenant: impl Into<String>,
+        intents: Arc<dyn hodei_reactive::intent::IntentOutbox>,
+    ) -> Self {
+        self.intents = Some((tenant.into(), intents));
+        self
+    }
+
+    async fn validate_intent_request(
+        &self,
+        identity: &str,
+        request: &Reevaluation,
+    ) -> Result<String, String> {
+        use hodei_reactive::intent::Intent;
+        let (tenant, source) = self.intents.as_ref().ok_or_else(|| {
+            "intent-bound reevaluation needs the persisted intent outbox".to_string()
+        })?;
+        let status = source
+            .status(identity)
+            .await?
+            .ok_or_else(|| "the native intent is absent".to_string())?;
+        let intent = status.intent;
+        let rebuilt = Intent::new(
+            intent.origin.clone(),
+            intent.tenant.clone(),
+            intent.kind.clone(),
+            intent.idempotency_key.clone(),
+            intent.input_version.clone(),
+            intent.payload.clone(),
+        );
+        let field = |name| {
+            intent
+                .payload
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("the native renewal has no {name}"))
+        };
+        let original = Reevaluation {
+            subject: serde_json::from_value(field("subject")?)
+                .map_err(|error| error.to_string())?,
+            reason: serde_json::from_value(field("reason")?).map_err(|error| error.to_string())?,
+            at: serde_json::from_value(field("at")?).map_err(|error| error.to_string())?,
+            advisories: Vec::new(),
+        };
+        if identity != intent.identity
+            || rebuilt.identity != identity
+            || intent.tenant != *tenant
+            || status.state != "claimed"
+            || intent.input_version != intent.origin.event.event_id
+            || !matches!(
+                intent.origin.behavior.as_str(),
+                "grant_expiry" | "policy_drift"
+            )
+            || intent.kind != "concession_renewal_v2"
+            || intent
+                .payload
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                != Some(2)
+            || original != *request
+            || intent.payload.get("advisories").is_some()
+        {
+            return Err(
+                "the reevaluation does not match the original persisted renewal intent".into(),
+            );
+        }
+        let predecessor = intent
+            .payload
+            .get("targets")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|targets| targets.first())
+            .and_then(|target| target.get("previous_decision_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "the native renewal has no original predecessor".to_string())?;
+        Ok(predecessor.to_string())
     }
 
     /// The account of a subject.
@@ -93,6 +187,98 @@ impl PromotionDecisionRequester {
 
 #[async_trait]
 impl DecisionRequester for PromotionDecisionRequester {
+    async fn request_reevaluation_for_intent(
+        &self,
+        identity: &str,
+        request: Reevaluation,
+    ) -> Result<String, String> {
+        if identity.is_empty() {
+            return Err("the native intent identity is empty".into());
+        }
+        let original_predecessor = self.validate_intent_request(identity, &request).await?;
+        let account = Self::the_account_of(&request.subject)?;
+        // Hex is injective over the complete native identity and stays within
+        // the string key vocabulary. The prefix is disjoint from legacy IDs.
+        let id = Self::decision_id_for_intent(identity);
+        let existing = self
+            .store
+            .get(&id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let decision = match existing {
+            Some(decision) => decision,
+            None => {
+                let context = self
+                    .contexts
+                    .context_of(
+                        &request.subject,
+                        request.advisories.len() as u32,
+                        request.at,
+                    )
+                    .await?;
+                if context.subject.hrn != request.subject {
+                    return Err("the context does not belong to the requested subject".into());
+                }
+                let correlation = original_predecessor.clone();
+                let promotion = PromotionRequest::new(
+                    correlation,
+                    self.principal.clone(),
+                    account.clone(),
+                    request.subject.clone(),
+                    self.distribution.clone(),
+                    request.at,
+                );
+                let outcome = self
+                    .service
+                    .request_promotion(
+                        id.clone(),
+                        promotion,
+                        AuthorizationResult::Permit,
+                        context,
+                        &self.policy_id,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if matches!(
+                    outcome,
+                    hodei_trust_policy::promotion::PromotionOutcome::Failed(
+                        hodei_trust_policy::promotion::PromotionFailure::NoTarget
+                    )
+                ) {
+                    return Err("the intent reevaluation has no promotion target".into());
+                }
+                self.store
+                    .get(&id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "the intent decision was not persisted".to_string())?
+            }
+        };
+        if decision.id != id
+            || decision.request.subject != request.subject
+            || decision.request.account != account
+            || decision.request.principal != self.principal
+            || decision.request.distribution != self.distribution
+            || decision.request.requested_at != request.at
+            || decision.context.subject.hrn != request.subject
+            || decision.context.assembled_at != request.at
+            || decision.trust.policy_id != self.policy_id
+            || decision.correlation_id() != original_predecessor
+            || decision.authorization != AuthorizationResult::Permit
+            || decision.decided_at != request.at
+        {
+            return Err(
+                "the immutable decision does not answer the original intent request".into(),
+            );
+        }
+        // Revocation belongs to the renewal executor and its original captured
+        // decision/repository groups; the requester never revokes account-wide.
+        if decision.outcome.advances() && !decision.applied {
+            return Err("the persisted intent decision has no promotion target".into());
+        }
+        Ok(id.as_str().to_string())
+    }
+
     async fn request_reevaluation(&self, request: Reevaluation) -> Result<String, String> {
         let account = Self::the_account_of(&request.subject)?;
 
