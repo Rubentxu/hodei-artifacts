@@ -19,9 +19,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_authz::VerifiedContext;
 use hodei_evidence::domain::delta::RelationDeltaLedger;
-use hodei_evidence::ports::{ContentStore, EvidenceStore};
 use hodei_evidence::ports::graph::GraphQuery;
-use hodei_investigator::scope::EvidenceReadAuthorizer;
+use hodei_evidence::ports::{ContentStore, EvidenceStore};
 use hodei_evidence_storage::{
     DgraphDeltaLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
 };
@@ -31,6 +30,7 @@ use hodei_investigator::freshness::Freshness;
 use hodei_investigator::guard::CapabilityGuard;
 use hodei_investigator::investigator::{Investigation, InvestigationError};
 use hodei_investigator::read_set::ReadSet;
+use hodei_investigator::scope::EvidenceReadAuthorizer;
 use hodei_investigator::scope::RetrievalScope;
 use hodei_investigator_storage::DgraphEvidenceRetriever;
 use hodei_investigator_storage::freshness::LedgerFreshness;
@@ -39,8 +39,8 @@ use crate::app_state::AppState;
 use crate::authorization::AuthorizeResourceUseCase;
 use crate::config::{AppConfig, InvestigationConfig};
 use crate::investigation::{
-    CasContentStore, CedarReadAuthorizer, CitationProvenance, CitationRelation,
-    CitationRequest, CitationSources, CitationView, InvestigationPort,
+    CasContentStore, CedarReadAuthorizer, CitationProvenance, CitationRelation, CitationRequest,
+    CitationSources, CitationView, InvestigationPort,
 };
 
 /// The investigation over the Dgraph stores of the profile.
@@ -95,7 +95,10 @@ impl DgraphInvestigation {
                     return ("unavailable".into(), None);
                 }
                 match String::from_utf8(bytes) {
-                    Ok(text) => ("loaded".into(), Some(hodei_investigator::redact::redact(&text))),
+                    Ok(text) => (
+                        "loaded".into(),
+                        Some(hodei_investigator::redact::redact(&text)),
+                    ),
                     Err(_) => ("undecodable".into(), None),
                 }
             }
@@ -130,29 +133,48 @@ impl InvestigationPort for DgraphInvestigation {
         if scope.crosses_accounts() || tenant.account_id() != scope.subject.account_id() {
             return Ok(None);
         }
-        authorizer.can_read(&scope.actor, &scope.subject).await.map_err(|_| {
-            InvestigationError::NotAuthorized {
-                actor: scope.actor.to_string(), resource: scope.subject.to_string(),
-            }
-        })?;
-        let unavailable = |_: String| InvestigationError::NoAnswer("citation stores unavailable".into());
+        authorizer
+            .can_read(&scope.actor, &scope.subject)
+            .await
+            .map_err(|_| InvestigationError::NotAuthorized {
+                actor: scope.actor.to_string(),
+                resource: scope.subject.to_string(),
+            })?;
+        let unavailable =
+            |_: String| InvestigationError::NoAnswer("citation stores unavailable".into());
         let cursor = self.deltas.version_of(&tenant).await.map_err(unavailable)?;
-        if request.observed_graph_cursor.is_some_and(|observed| observed != cursor) {
-            return Err(InvestigationError::Stale("the citation graph revision changed; investigate again".into()));
+        if request
+            .observed_graph_cursor
+            .is_some_and(|observed| observed != cursor)
+        {
+            return Err(InvestigationError::Stale(
+                "the citation graph revision changed; investigate again".into(),
+            ));
         }
         // Query through the account-scoped port, never a global opaque-id lookup.
-        let records = self.evidence.evidence_of_subject(scope.subject.account_id(), &scope.subject)
-            .await.map_err(|_| unavailable(String::new()))?;
+        let records = self
+            .evidence
+            .evidence_of_subject(scope.subject.account_id(), &scope.subject)
+            .await
+            .map_err(|_| unavailable(String::new()))?;
         let record = records.into_iter().find(|record| {
             record.id().as_str() == request.evidence_id
                 && record.tenant_hrn().account_id() == scope.subject.account_id()
                 && record.subject_refs().contains(&scope.subject)
-                && record.subject_refs().iter().all(|subject| subject.account_id() == scope.subject.account_id())
+                && record
+                    .subject_refs()
+                    .iter()
+                    .all(|subject| subject.account_id() == scope.subject.account_id())
         });
-        let mut candidates = GraphQuery::relations_from(self.graph.as_ref(), &tenant, &scope.subject)
-            .await.map_err(|_| unavailable(String::new()))?;
-        candidates.extend(GraphQuery::relations_to(self.graph.as_ref(), &tenant, &scope.subject)
-            .await.map_err(|_| unavailable(String::new()))?);
+        let mut candidates =
+            GraphQuery::relations_from(self.graph.as_ref(), &tenant, &scope.subject)
+                .await
+                .map_err(|_| unavailable(String::new()))?;
+        candidates.extend(
+            GraphQuery::relations_to(self.graph.as_ref(), &tenant, &scope.subject)
+                .await
+                .map_err(|_| unavailable(String::new()))?,
+        );
         candidates.sort_by_key(|relation| format!("{:?}", relation.identity()));
         candidates.dedup_by(|left, right| left.identity() == right.identity());
         let mut relations = Vec::new();
@@ -162,17 +184,28 @@ impl InvestigationPort for DgraphInvestigation {
                 || (relation.from != scope.subject && relation.to != scope.subject)
                 || relation.from.account_id() != scope.subject.account_id()
                 || relation.to.account_id() != scope.subject.account_id()
-            { continue; }
+            {
+                continue;
+            }
             // Every endpoint is reauthorized before it contributes metadata or counts.
-            if authorizer.can_read(&scope.actor, &relation.from).await.is_err()
-                || authorizer.can_read(&scope.actor, &relation.to).await.is_err()
-            { continue; }
+            if authorizer
+                .can_read(&scope.actor, &relation.from)
+                .await
+                .is_err()
+                || authorizer
+                    .can_read(&scope.actor, &relation.to)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
             if relations.len() >= self.limits.max_relations {
                 omitted_relations = true;
                 continue;
             }
             relations.push(CitationRelation {
-                from: relation.from.to_string(), relation: relation.relation.as_str().to_string(),
+                from: relation.from.to_string(),
+                relation: relation.relation.as_str().to_string(),
                 to: relation.to.to_string(),
             });
         }
@@ -193,19 +226,30 @@ impl InvestigationPort for DgraphInvestigation {
             ],
         };
         if omitted_relations {
-            view.limits.push("Additional authorized relationships were omitted by the deployment budget.".into());
+            view.limits.push(
+                "Additional authorized relationships were omitted by the deployment budget.".into(),
+            );
         }
         if let Some(record) = &record {
             let digest = record.content().digest.to_string();
-            if request.observed_digest.as_ref().is_some_and(|observed| observed != &digest) {
-                return Err(InvestigationError::Stale("the citation content revision changed; investigate again".into()));
+            if request
+                .observed_digest
+                .as_ref()
+                .is_some_and(|observed| observed != &digest)
+            {
+                return Err(InvestigationError::Stale(
+                    "the citation content revision changed; investigate again".into(),
+                ));
             }
             let redact = hodei_investigator::redact::redact;
             view.provenance = Some(CitationProvenance {
                 evidence_type: record.evidence_type().to_string(),
-                producer_kind: redact(&record.producer().kind), producer_id: redact(&record.producer().id),
-                producer_version: record.producer().version.as_deref().map(redact), digest,
-                observed_at: record.observed_at().to_rfc3339(), recorded_at: record.recorded_at().to_rfc3339(),
+                producer_kind: redact(&record.producer().kind),
+                producer_id: redact(&record.producer().id),
+                producer_version: record.producer().version.as_deref().map(redact),
+                digest,
+                observed_at: record.observed_at().to_rfc3339(),
+                recorded_at: record.recorded_at().to_rfc3339(),
                 verification: record.verification().status.to_string(),
                 external_id: record.source().external_id.as_deref().map(redact),
                 uri: record.source().uri.as_deref().map(redact),
@@ -215,22 +259,36 @@ impl InvestigationPort for DgraphInvestigation {
             view.text = text;
         } else {
             if request.observed_digest.is_some() {
-                return Err(InvestigationError::Stale("the citation document is no longer available; investigate again".into()));
+                return Err(InvestigationError::Stale(
+                    "the citation document is no longer available; investigate again".into(),
+                ));
             }
             view.limits.push("No evidence document is available; graph relationships alone do not establish document support.".into());
         }
         let after = self.deltas.version_of(&tenant).await.map_err(unavailable)?;
         if cursor != after {
-            return Err(InvestigationError::Stale("the citation graph changed while being read".into()));
+            return Err(InvestigationError::Stale(
+                "the citation graph changed while being read".into(),
+            ));
         }
-        let current = self.evidence.evidence_of_subject(scope.subject.account_id(), &scope.subject)
-            .await.map_err(|_| unavailable(String::new()))?;
-        let current = current.into_iter().find(|candidate| candidate.id().as_str() == request.evidence_id
-            && candidate.tenant_hrn().account_id() == scope.subject.account_id()
-            && candidate.subject_refs().contains(&scope.subject)
-            && candidate.subject_refs().iter().all(|subject| subject.account_id() == scope.subject.account_id()));
+        let current = self
+            .evidence
+            .evidence_of_subject(scope.subject.account_id(), &scope.subject)
+            .await
+            .map_err(|_| unavailable(String::new()))?;
+        let current = current.into_iter().find(|candidate| {
+            candidate.id().as_str() == request.evidence_id
+                && candidate.tenant_hrn().account_id() == scope.subject.account_id()
+                && candidate.subject_refs().contains(&scope.subject)
+                && candidate
+                    .subject_refs()
+                    .iter()
+                    .all(|subject| subject.account_id() == scope.subject.account_id())
+        });
         if current != record {
-            return Err(InvestigationError::Stale("the citation record changed while being read".into()));
+            return Err(InvestigationError::Stale(
+                "the citation record changed while being read".into(),
+            ));
         }
         Ok(Some(view))
     }

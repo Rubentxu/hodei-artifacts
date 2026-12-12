@@ -140,7 +140,9 @@ pub trait InvestigationPort: Send + Sync {
         _scope: &RetrievalScope,
         _request: &CitationRequest,
     ) -> Result<Option<CitationView>, InvestigationError> {
-        Err(InvestigationError::NoAnswer("citation reader unavailable".to_string()))
+        Err(InvestigationError::NoAnswer(
+            "citation reader unavailable".to_string(),
+        ))
     }
 
     /// Investigates a subject for a verified principal.

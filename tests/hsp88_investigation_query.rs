@@ -665,6 +665,395 @@ fn request(token: Option<&str>, payload: &str) -> Request<Body> {
         .expect("a request")
 }
 
+/// Counts real CAS reads while delegating storage and integrity to the file adapter.
+struct ObservedBlobStore {
+    inner: Arc<FileBlobStore>,
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl BlobStore for ObservedBlobStore {
+    async fn put(
+        &self,
+        bytes: &[u8],
+    ) -> Result<hodei_evidence::ContentDigest, hodei_hub::blob::BlobError> {
+        self.inner.put(bytes).await
+    }
+    async fn get(
+        &self,
+        digest: &hodei_evidence::ContentDigest,
+    ) -> Result<Vec<u8>, hodei_hub::blob::BlobError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(digest).await
+    }
+    async fn exists(
+        &self,
+        digest: &hodei_evidence::ContentDigest,
+    ) -> Result<bool, hodei_hub::blob::BlobError> {
+        self.inner.exists(digest).await
+    }
+    async fn begin(
+        &self,
+    ) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, hodei_hub::blob::BlobError> {
+        self.inner.begin().await
+    }
+    async fn get_with(
+        &self,
+        digest: &hodei_evidence::ContentDigest,
+        policy: hodei_hub::blob::ReadPolicy,
+    ) -> Result<Vec<u8>, hodei_hub::blob::BlobError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_with(digest, policy).await
+    }
+    async fn length(
+        &self,
+        digest: &hodei_evidence::ContentDigest,
+    ) -> Result<u64, hodei_hub::blob::BlobError> {
+        self.inner.length(digest).await
+    }
+    async fn read_range(
+        &self,
+        digest: &hodei_evidence::ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, hodei_hub::blob::BlobError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_range(digest, offset, length).await
+    }
+    async fn verify(
+        &self,
+        digest: &hodei_evidence::ContentDigest,
+    ) -> Result<(), hodei_hub::blob::BlobError> {
+        self.inner.verify(digest).await
+    }
+}
+
+fn citation_request(payload: serde_json::Value) -> Request<Body> {
+    let mut request = request(Some("alice"), &payload.to_string());
+    *request.uri_mut() = "/api/v1/investigations/citations".parse().unwrap();
+    request
+}
+
+#[tokio::test]
+async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_privacy() {
+    use hodei_evidence::domain::graph::GraphChangeSet;
+    use hodei_evidence::ports::graph::GraphWriter;
+    let directory = Workdir::new();
+    let mut config = AppConfig::default();
+    config.security.investigation_api_enabled = true;
+    directory.apply(&mut config);
+    let state = bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    .unwrap();
+    let policy = format!(
+        r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"Investigate", resource == Artifacts::Artifact::"{}");"#,
+        subject()
+    );
+    let authorizer = Arc::new(SharedAuthorizer::new(Arc::new(
+        CedarAuthorizer::from_policies_unchecked(
+            &policy,
+            Entities::empty(),
+            Arc::new(HrnCedarMapper),
+        )
+        .unwrap(),
+    )));
+    let state = state.with_authorization(authorizer).with_repository_auth(
+        Arc::new(TestAuthenticator),
+        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
+    );
+    let stores = stores_of(&directory).await;
+    let blobs = Arc::new(ObservedBlobStore {
+        inner: stores.blobs.clone(),
+        reads: AtomicUsize::new(0),
+    });
+    let content = "Recorded sbom content; Bearer secret-value-that-must-not-leak";
+    let digest = blobs.put(content.as_bytes()).await.unwrap();
+    let other =
+        Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:artifact/denied-neighbor").unwrap();
+    let foreign = Hrn::from_string("hrn:hodei:artifacts:eu-west-1:other:artifact/private").unwrap();
+    for (id, owner, subjects) in [
+        ("visible-document", tenant(), vec![subject()]),
+        ("unrelated-document", tenant(), vec![other.clone()]),
+        ("foreign-document", foreign.clone(), vec![foreign.clone()]),
+    ] {
+        stores
+            .evidence
+            .put(
+                EvidenceRecord::builder(EvidenceId::new(id), owner)
+                    .subjects(subjects)
+                    .evidence_type(EvidenceType::Sbom)
+                    .producer(Producer::new("connector", "accepted-scanner").with_version("2.0"))
+                    .content(ContentRef::by_digest(digest.clone()))
+                    .build(),
+            )
+            .await
+            .unwrap();
+    }
+    let now = chrono::Utc::now();
+    stores
+        .graph
+        .apply(
+            GraphChangeSet::empty()
+                .with_node(GraphNode::new(subject(), tenant(), NodeKind::Artifact, now))
+                .with_node(GraphNode::new(
+                    other.clone(),
+                    tenant(),
+                    NodeKind::Artifact,
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::Contains,
+                    subject(),
+                    subject(),
+                    tenant(),
+                    EvidenceId::new("visible-document"),
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::DependsOn,
+                    subject(),
+                    subject(),
+                    tenant(),
+                    EvidenceId::new("visible-document"),
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::Contains,
+                    subject(),
+                    other.clone(),
+                    tenant(),
+                    EvidenceId::new("restricted-relationship"),
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::DependsOn,
+                    subject(),
+                    subject(),
+                    tenant(),
+                    EvidenceId::new("relation-without-document"),
+                    now,
+                )),
+        )
+        .await
+        .unwrap();
+    let state = state
+        .clone()
+        .with_investigation(Arc::new(DgraphInvestigation::new(
+            stores.evidence.clone(),
+            Arc::new(CasContentStore::new(blobs.clone())),
+            stores.graph.clone(),
+            stores.ledger.clone(),
+            state.authorize_resource.clone(),
+            config.investigation.clone(),
+        )));
+    let app = build_router(state.clone(), &config);
+    let mut absence = None;
+    for id in [
+        "not-present",
+        "foreign-document",
+        "unrelated-document",
+        "restricted-relationship",
+    ] {
+        let before = blobs.reads.load(Ordering::SeqCst);
+        let response = app.clone().oneshot(citation_request(serde_json::json!({"subject":subject().to_string(),"evidence_id":id,"read_set":{"generations":[["graph",0]],"stamps":[{"kind":"evidence","resource":id,"verified_by":digest.to_string()}]}}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = the_json(response).await;
+        if let Some(previous) = &absence {
+            assert_eq!(previous, &body);
+        }
+        absence = Some(body);
+        assert_eq!(
+            before,
+            blobs.reads.load(Ordering::SeqCst),
+            "foreign/missing/denied references must not read CAS"
+        );
+    }
+    let response = app.clone().oneshot(citation_request(serde_json::json!({"subject":subject().to_string(),"evidence_id":"visible-document","observed_digest":digest.to_string()}))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = the_json(response).await;
+    assert_eq!(view["content_state"], "loaded");
+    assert!(
+        !view["text"]
+            .as_str()
+            .unwrap()
+            .contains("secret-value-that-must-not-leak")
+    );
+    assert_eq!(
+        view["relations"].as_array().unwrap().len(),
+        2,
+        "shared evidence ids retain all distinct authorized relations"
+    );
+    assert_eq!(view["sources"]["feed_revision"], serde_json::Value::Null);
+    assert_eq!(
+        view["sources"]["collector_revision"],
+        serde_json::Value::Null
+    );
+    assert_eq!(view["provenance"]["producer_version"], "2.0");
+    let before = blobs.reads.load(Ordering::SeqCst);
+    for extra in [
+        serde_json::json!({"observed_digest":"sha256:changed"}),
+        serde_json::json!({"observed_graph_cursor":999999}),
+    ] {
+        let mut payload =
+            serde_json::json!({"subject":subject().to_string(),"evidence_id":"visible-document"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response = app
+            .clone()
+            .oneshot(citation_request(payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
+    }
+    let response = app.clone().oneshot(citation_request(serde_json::json!({"subject":subject().to_string(),"evidence_id":"relation-without-document"}))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = the_json(response).await;
+    assert_eq!(view["text"], serde_json::Value::Null);
+    assert_eq!(view["provenance"], serde_json::Value::Null);
+    assert_eq!(view["content_state"], "missing");
+    let revoked = build_router(
+        state.with_authorization(cedar_without_investigation()),
+        &config,
+    );
+    let response = revoked
+        .oneshot(citation_request(
+            serde_json::json!({"subject":subject().to_string(),"evidence_id":"visible-document"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        before,
+        blobs.reads.load(Ordering::SeqCst),
+        "revoked authorization must be rechecked before CAS"
+    );
+}
+
+/// Seeds only the namespace/CAS explicitly owned by the real console fixture.
+#[tokio::test]
+#[ignore = "fixture-only seeding; invoked explicitly with a private namespace manifest"]
+async fn seed_console_citation() {
+    use hodei_evidence::domain::graph::GraphChangeSet;
+    use hodei_evidence::ports::graph::GraphWriter;
+    use hodei_graph_client::{GraphClient, GraphClientConfig};
+    let path = std::env::var("HODEI_CITATION_SEED_FILE")
+        .expect("explicit private fixture manifest required");
+    let seed: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let endpoint = seed["endpoint"].as_str().unwrap();
+    assert_eq!(endpoint, std::env::var("HODEI_GRAPH_IT_ENDPOINT").unwrap());
+    let namespace = seed["namespace"].as_u64().unwrap();
+    assert!(namespace > 0, "never seed the galaxy namespace");
+    let subject = Hrn::from_string(seed["subject"].as_str().unwrap()).unwrap();
+    assert_eq!(subject.account_id(), ACCOUNT);
+    let cas = std::path::PathBuf::from(seed["cas_path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    let target = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        cas.starts_with(target),
+        "fixture CAS must remain in this worktree target"
+    );
+    let config = format!(
+        "endpoint={}\nnamespace={}\n[tls]\nenabled=false\n[credentials]\nuserid=\"groot\"\npassword={}\n",
+        serde_json::to_string(endpoint).unwrap(),
+        namespace,
+        serde_json::to_string(seed["password"].as_str().unwrap()).unwrap()
+    );
+    let mut client = GraphClient::connect(GraphClientConfig::from_toml_str(&config).unwrap())
+        .await
+        .unwrap();
+    client
+        .login()
+        .await
+        .expect("the fixture namespace authenticates through the product client");
+    let client = Arc::new(client);
+    let evidence = hodei_evidence_storage::DgraphEvidenceStore::open(client.clone())
+        .await
+        .expect("the product schema guard accepts the current fixture schema");
+    let graph = hodei_evidence_storage::DgraphGraphStore::new(client);
+    let blobs = FileBlobStore::new(&cas).unwrap();
+    let content = "Console citation: recorded SBOM content from the accepted fixture producer.";
+    let digest = blobs.put(content.as_bytes()).await.unwrap();
+    let tenant = hodei_artifacts_api::config::InvestigationConfig::default()
+        .the_graph_tenant(&subject)
+        .unwrap();
+    let id = EvidenceId::new("console-citation-document");
+    let now = chrono::Utc::now();
+    evidence
+        .put(
+            EvidenceRecord::builder(id.clone(), tenant.clone())
+                .subjects(vec![subject.clone()])
+                .evidence_type(EvidenceType::Sbom)
+                .producer(
+                    Producer::new("connector", "console-fixture-producer").with_version("1.0"),
+                )
+                .source(SourceRef::by_external_id("console-fixture-observation"))
+                .content(ContentRef::by_digest(digest.clone()))
+                .observed_at(now)
+                .recorded_at(now)
+                .verification(EvidenceVerification::unverified())
+                .build(),
+        )
+        .await
+        .unwrap();
+    graph
+        .apply(
+            GraphChangeSet::empty()
+                .with_node(GraphNode::new(
+                    subject.clone(),
+                    tenant.clone(),
+                    NodeKind::Artifact,
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::Contains,
+                    subject.clone(),
+                    subject.clone(),
+                    tenant.clone(),
+                    id.clone(),
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::DependsOn,
+                    subject.clone(),
+                    subject.clone(),
+                    tenant.clone(),
+                    id.clone(),
+                    now,
+                ))
+                .with_relation(GraphRelation::new(
+                    RelationType::DescribedBy,
+                    subject.clone(),
+                    subject.clone(),
+                    tenant,
+                    EvidenceId::new("console-relation-without-document"),
+                    now,
+                )),
+        )
+        .await
+        .unwrap();
+    let receipt = serde_json::json!({"status":"PASS","namespace":namespace,"subject":subject.to_string(),"evidence_id":id.to_string(),"digest":digest.to_string(),"schema_guard":"AcceptCurrent","content_store":"FileBlobStore","evidence_store":"DgraphEvidenceStore","graph_store":"DgraphGraphStore","documents":1,"relations":3});
+    std::fs::write(
+        seed["receipt_path"].as_str().unwrap(),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+}
+
 /// The response body, as JSON.
 async fn the_json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(
@@ -680,29 +1069,71 @@ async fn the_json(response: axum::response::Response) -> serde_json::Value {
 async fn citation_requests_revalidate_identity_account_and_investigation_permission() {
     let investigation = Arc::new(CountingInvestigation::new());
     let (allowed, _allowed_directory) = app_with(cedar(), Some(investigation.clone()), true).await;
-    let (denied, _denied_directory) =
-        app_with(cedar_without_investigation(), Some(investigation.clone()), true).await;
-    let (disabled, _disabled_directory) = app_with(cedar(), Some(investigation.clone()), false).await;
+    let (denied, _denied_directory) = app_with(
+        cedar_without_investigation(),
+        Some(investigation.clone()),
+        true,
+    )
+    .await;
+    let (disabled, _disabled_directory) =
+        app_with(cedar(), Some(investigation.clone()), false).await;
     for (app, token, resource, expected) in [
-        (&allowed, None, subject().to_string(), StatusCode::UNAUTHORIZED),
-        (&allowed, Some("invalid"), subject().to_string(), StatusCode::UNAUTHORIZED),
-        (&allowed, Some("carol"), subject().to_string(), StatusCode::NOT_FOUND),
-        (&denied, Some("alice"), subject().to_string(), StatusCode::FORBIDDEN),
-        (&disabled, Some("alice"), subject().to_string(), StatusCode::NOT_FOUND),
+        (
+            &allowed,
+            None,
+            subject().to_string(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &allowed,
+            Some("invalid"),
+            subject().to_string(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &allowed,
+            Some("carol"),
+            subject().to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            &denied,
+            Some("alice"),
+            subject().to_string(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &disabled,
+            Some("alice"),
+            subject().to_string(),
+            StatusCode::NOT_FOUND,
+        ),
     ] {
-        let mut request = request(token, &serde_json::json!({
-            "subject": resource,
-            "evidence_id": "opaque-evidence-id"
-        }).to_string());
+        let mut request = request(
+            token,
+            &serde_json::json!({
+                "subject": resource,
+                "evidence_id": "opaque-evidence-id"
+            })
+            .to_string(),
+        );
         *request.uri_mut() = "/api/v1/investigations/citations".parse().unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected);
         let response_text = String::from_utf8(
-            axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap().to_vec()
-        ).unwrap();
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
         assert!(!response_text.contains("opaque-evidence-id"));
     }
-    assert_eq!(investigation.calls(), 0, "rejected citations must not retrieve content");
+    assert_eq!(
+        investigation.calls(),
+        0,
+        "rejected citations must not retrieve content"
+    );
 }
 
 /// The authorized query returns the investigator's report.

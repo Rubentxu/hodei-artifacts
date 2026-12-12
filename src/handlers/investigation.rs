@@ -292,11 +292,17 @@ pub async fn resolve_citation(
     let (context, subject) = the_authorized_subject(&state, &headers, &request.subject).await?;
     const MAX_CITATION_ID_BYTES: usize = 4096;
     if request.evidence_id.is_empty() || request.evidence_id.len() > MAX_CITATION_ID_BYTES {
-        return Err(InvestigationApiError::BadRequest("invalid citation identifier length".into()));
+        return Err(InvestigationApiError::BadRequest(
+            "invalid citation identifier length".into(),
+        ));
     }
     let scope = RetrievalScope::new(the_actor(&context)?, subject);
-    state.investigation.as_ref().ok_or(InvestigationApiError::Unavailable)?
-        .resolve_citation(&context, &scope, &request).await
+    state
+        .investigation
+        .as_ref()
+        .ok_or(InvestigationApiError::Unavailable)?
+        .resolve_citation(&context, &scope, &request)
+        .await
         .map_err(the_investigation_error)?
         .map(Json)
         .ok_or(InvestigationApiError::NotFound)
