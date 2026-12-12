@@ -284,10 +284,30 @@ mod snapshot_pull_tests {
         enabled: bool,
         credential: Option<&str>,
     ) -> (StatusCode, Value) {
+        let (status, headers, body) = response(state, enabled, credential, "/api/v1/metrics").await;
+        let expected_media = if status == StatusCode::OK {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        assert_eq!(headers["content-type"], expected_media);
+        if status == StatusCode::UNAUTHORIZED {
+            assert_eq!(headers["www-authenticate"], "Bearer");
+            assert_eq!(body, "unauthorized");
+        }
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    async fn response(
+        state: crate::AppState,
+        enabled: bool,
+        credential: Option<&str>,
+        uri: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
         let mut config = crate::AppConfig::default();
         config.security.admin_api_enabled = enabled;
         let app = crate::router::build_router(state, &config);
-        let mut request = Request::builder().uri("/api/v1/metrics");
+        let mut request = Request::builder().uri(uri);
         if let Some(credential) = credential {
             request = request.header("authorization", format!("Bearer {credential}"));
         }
@@ -296,13 +316,16 @@ mod snapshot_pull_tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        let headers = response.headers().clone();
+        let limit = if uri == crate::openapi::DOCUMENT_URL {
+            1024 * 1024
+        } else {
+            65536
+        };
+        let bytes = axum::body::to_bytes(response.into_body(), limit)
             .await
             .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
+        (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
     }
     use hodei_iam::features::{
         create_policy::{
@@ -765,5 +788,122 @@ mod snapshot_pull_tests {
             .await
             .1;
         assert_ne!(before["observation_epoch"], other["observation_epoch"]);
+
+        // Read the public document only after the runtime admission assertions.
+        let (status, headers, document) = response(
+            self::state(Some(EXACT)),
+            true,
+            None,
+            crate::openapi::DOCUMENT_URL,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "application/json");
+        let document: Value = serde_json::from_str(&document).unwrap();
+        let operation = &document["paths"]["/api/v1/metrics"]["get"];
+        assert!(
+            operation.is_object(),
+            "served contract is missing GET metrics"
+        );
+        assert!(operation.get("requestBody").is_none());
+        assert!(
+            operation
+                .get("parameters")
+                .is_none_or(|value| value.as_array().unwrap().is_empty())
+        );
+        assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+        let responses = &operation["responses"];
+        let mut statuses: Vec<_> = responses
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        statuses.sort_unstable();
+        assert_eq!(statuses, ["200", "401", "403", "500"]);
+        let schema = &responses["200"]["content"]["application/json"]["schema"];
+        assert_wire_schema(&document, schema, &before);
+        for status in ["401", "403", "500"] {
+            assert_eq!(
+                responses[status]["content"]["text/plain"]["schema"]["type"],
+                "string"
+            );
+        }
+        assert_eq!(
+            responses["401"]["headers"]["WWW-Authenticate"]["schema"]["type"],
+            "string"
+        );
+        assert_eq!(
+            document["paths"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|path| path.as_object().unwrap().len())
+                .sum::<usize>(),
+            18
+        );
+    }
+
+    fn assert_wire_schema(document: &Value, schema: &Value, value: &Value) {
+        assert!(
+            wire_matches(document, schema, value),
+            "wire value does not match derived schema: {value}"
+        );
+    }
+
+    fn wire_matches(document: &Value, schema: &Value, value: &Value) -> bool {
+        if let Some(reference) = schema["$ref"].as_str() {
+            return wire_matches(
+                document,
+                document
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap(),
+                value,
+            );
+        }
+        for keyword in ["oneOf", "anyOf"] {
+            if let Some(variants) = schema[keyword].as_array() {
+                let matches = variants
+                    .iter()
+                    .filter(|variant| wire_matches(document, variant, value))
+                    .count();
+                return if keyword == "oneOf" {
+                    matches == 1
+                } else {
+                    matches > 0
+                };
+            }
+        }
+        if let Some(variants) = schema["allOf"].as_array() {
+            return variants
+                .iter()
+                .all(|variant| wire_matches(document, variant, value));
+        }
+        if let Some(options) = schema["enum"].as_array() {
+            if !options.contains(value) {
+                return false;
+            }
+        }
+        match schema["type"].as_str() {
+            Some("object") => value.as_object().is_some_and(|object| {
+                schema["required"].as_array().is_none_or(|required| {
+                    required
+                        .iter()
+                        .all(|key| object.contains_key(key.as_str().unwrap()))
+                }) && schema["properties"].as_object().is_none_or(|properties| {
+                    properties.iter().all(|(key, child)| {
+                        object
+                            .get(key)
+                            .is_none_or(|value| wire_matches(document, child, value))
+                    })
+                })
+            }),
+            Some("string") => value.is_string(),
+            Some("integer") => value.as_u64().is_some() || value.as_i64().is_some(),
+            Some("number") => value.is_number(),
+            Some("boolean") => value.is_boolean(),
+            None => true,
+            Some(_) => false,
+        }
     }
 }
