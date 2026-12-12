@@ -304,12 +304,23 @@ struct RepositoriesQuery {
     hrn: Option<String>,
     /// Page size for list reads only. Ignored when hrn is present, even if not
     /// numeric. Duplicate values are rejected.
-    #[param(value_type = Option<usize>, minimum = 1, maximum = 100, default = json!(DEFAULT_LIMIT))]
+    #[param(schema_with = repository_page_size_schema)]
     limit: Option<String>,
     /// Number of permitted repositories to skip for list reads only. Ignored
     /// when hrn is present, even if not numeric. Duplicate values are rejected.
     #[param(value_type = Option<usize>, minimum = 0, default = 0)]
     offset: Option<String>,
+}
+
+fn repository_page_size_schema() -> utoipa::openapi::schema::Object {
+    // The derive attribute accepts numeric literals, not the parser's constants.
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::Type::Integer)
+        .minimum(Some(1_usize))
+        .maximum(Some(MAX_LIMIT))
+        .default(Some(serde_json::json!(DEFAULT_LIMIT)))
+        .description(Some("Page size for list reads only. Ignored when hrn is present, even if not numeric. Duplicate values are rejected."))
+        .build()
 }
 
 /// The query, as the caller writes it.

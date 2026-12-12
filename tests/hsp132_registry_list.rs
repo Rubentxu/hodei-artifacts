@@ -328,6 +328,24 @@ async fn get_with_media(
     (status, content_type, body)
 }
 
+/// A reader that exposes the existing unavailable-storage error path.
+struct UnavailableReader;
+
+#[async_trait]
+impl RepositoryReader for UnavailableReader {
+    async fn find_by_hrn(
+        &self,
+        _account: &str,
+        _hrn: &Hrn,
+    ) -> Result<Option<RepositoryView>, RepositoryReadError> {
+        Err(RepositoryReadError::Unavailable)
+    }
+
+    async fn list(&self, _account: &str) -> Result<Vec<RepositoryView>, RepositoryReadError> {
+        Err(RepositoryReadError::Unavailable)
+    }
+}
+
 /// A reader whose row cannot be read as a canonical name.
 struct CorruptReader;
 
@@ -869,4 +887,40 @@ async fn the_contract_and_the_code_say_the_same_thing() {
     let offset = &parameters.iter().find(|p| p["name"] == "offset").unwrap()["schema"];
     assert_eq!(offset["minimum"], 0);
     assert_eq!(offset["default"], body["offset"]);
+
+    let denied = app_with(cedar_one(), the_reader()).await;
+    let unavailable = app_with(cedar_everything(), Arc::new(UnavailableReader)).await;
+    for (app, query, expected, class) in [
+        (
+            &denied,
+            "hrn=hrn%3Ahodei%3Aartifacts%3Aeu%3Aacme%3Arepository%2Fsnapshots",
+            StatusCode::FORBIDDEN,
+            "permission",
+        ),
+        (
+            &unavailable,
+            "",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+    ] {
+        let (status, media, failure) = get_with_media(app, Some("alice"), query).await;
+        assert_eq!(status, expected);
+        assert_eq!(media, "text/plain; charset=utf-8");
+        assert_eq!(
+            operation["responses"][status.as_str()]["content"]["text/plain"]["schema"]["type"],
+            "string"
+        );
+        assert_eq!(failure["error"], class);
+        assert!(failure["message"].is_string());
+        assert_eq!(
+            failure
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            required
+        );
+    }
 }
