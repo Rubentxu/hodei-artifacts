@@ -621,6 +621,10 @@ mod http_correlation_tests {
 
     #[async_trait::async_trait]
     impl hodei_hub::BlobStore for NoMigrationData {
+        fn reclaimer(&self) -> Option<&dyn hodei_hub::reclaim::BlobReclaim> {
+            Some(self)
+        }
+
         async fn put(
             &self,
             _: &[u8],
@@ -685,6 +689,23 @@ mod http_correlation_tests {
             _: &hodei_evidence::ContentDigest,
         ) -> Result<(), hodei_hub::BlobError> {
             panic!("no migration data may be verified")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_hub::reclaim::BlobReclaim for NoMigrationData {
+        async fn list_blobs(
+            &self,
+        ) -> Result<Vec<hodei_hub::reclaim::StoredBlob>, hodei_hub::BlobError> {
+            panic!("no content may be listed")
+        }
+
+        async fn delete_if_older_than(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: Duration,
+        ) -> Result<hodei_hub::reclaim::Reclaimed, hodei_hub::BlobError> {
+            panic!("no content may be reclaimed")
         }
     }
 
@@ -1110,7 +1131,7 @@ mod http_correlation_tests {
                 let store = Arc::new(NoMigrationData);
                 let gc = crate::gc::GcService::new(
                     ledger.clone(),
-                    state.content_store.clone().unwrap(),
+                    store.clone(),
                     Duration::from_secs(60),
                 )
                 .unwrap();
