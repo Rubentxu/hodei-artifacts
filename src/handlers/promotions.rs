@@ -100,21 +100,40 @@ impl IntoResponse for PromotionApiError {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Repository, asset path and canonical digest selected for promotion.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PromoteRequestBody {
+    /// Repository in the verified caller's account.
     pub repository: String,
+    /// Existing asset path inside the repository.
     pub path: String,
+    /// Canonical lowercase `sha256:<hex>` digest matching the asset.
     pub digest: String,
 }
 
-#[derive(Debug, Serialize)]
+/// The decision and digests granted to the trusted channel.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PromoteResponse {
     pub promoted: bool,
     pub decision_id: String,
     pub digest: String,
     pub granted: Vec<String>,
     /// The version of the risk feed the decision was measured against.
+    pub risk_version: u64,
+}
+
+/// Documentation-only schema for the JSON object constructed by the refusal branch.
+///
+/// This is not a runtime response DTO: the existing handler continues to build
+/// the 422 body with `serde_json::json!`. The HTTP contract test compares it.
+#[derive(utoipa::ToSchema)]
+pub struct PromotionRefusalContract {
+    /// Always false in the existing refusal response.
+    pub promoted: bool,
+    /// Debug-formatted reasons from the stored decision, possibly empty.
+    pub reasons: Vec<String>,
+    /// Version of the risk facts used by the request.
     pub risk_version: u64,
 }
 
@@ -191,7 +210,28 @@ fn catalog_error(error: &CatalogError) -> PromotionApiError {
     }
 }
 
-/// `POST /api/v1/promotions`
+/// Request promotion of a repository asset to the trusted channel.
+#[utoipa::path(
+    post,
+    path = "/api/v1/promotions",
+    tag = "promotions",
+    summary = "Promover un asset al canal de confianza",
+    description = "Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos, incluyendo los digests cubiertos cuando se trata de un manifiesto. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.",
+    security(("bearer_auth" = [])),
+    request_body(content = PromoteRequestBody, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Decisión y digests concedidos al canal de confianza.", body = PromoteResponse, content_type = "application/json"),
+        (status = 400, description = "Cuerpo, campos o digest inválidos.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; se responde antes de leer el cuerpo.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar deniega o no puede determinar el permiso. Puede persistirse la decisión denegada; no se concede el grant.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "Repositorio no encontrado en la cuenta verificada o asset ausente cuando Cedar permite la promoción.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El digest del asset cambió o la política activa cambió antes de conceder.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "La política de confianza rechazó la promoción; el objeto JSON tiene promoted false, reasons y risk_version. Se describe el objeto construido por el handler, no un DTO runtime.", body = PromotionRefusalContract, content_type = "application/json"),
+        (status = 500, description = "El catálogo almacenado está corrupto.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Faltan componentes requeridos o no hay destino para la promoción.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Proveedor de autenticación, catálogo, evidencia, decisiones o ledger no disponible.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn promote(
     State(state): State<AppState>,
     headers: HeaderMap,
