@@ -623,6 +623,95 @@ mod snapshot_pull_tests {
         assert_snapshot_contract(&document, &body);
     }
 
+    #[tokio::test]
+    async fn successful_public_admissions_publish_histograms_from_the_same_budget() {
+        use crate::upload_budget::{UploadBudget, UploadBudgetLimits};
+        use std::{future::Future, task::Poll, time::Duration};
+
+        let budget = UploadBudget::new(UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 1024,
+            max_in_flight_bytes: 1024,
+            max_concurrent_uploads: 1,
+            acquire_timeout: Duration::from_secs(30),
+            retry_after_secs: 1,
+        });
+        let state = state(Some(EXACT)).with_upload_budget(budget.clone());
+        let credential = token();
+        let (status, before) = request(state.clone(), true, Some(&credential)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The existing isolated fallback uses the same slot and byte pool.
+        // Poll while its real permit is held, then release it; no timer or sleep
+        // stands in for actual queueing and admission.
+        let blocker = budget.acquire(1024).await.unwrap();
+        let validation_budget = budget.clone();
+        let mut validation = Box::pin(validation_budget.acquire_validation(8));
+        std::future::poll_fn(|cx| {
+            assert!(matches!(validation.as_mut().poll(cx), Poll::Pending));
+            Poll::Ready(())
+        })
+        .await;
+        drop(blocker);
+        let validation_lease = validation.await.expect("real validation admission succeeds");
+        drop(validation_lease);
+
+        let blocker = budget.acquire(1024).await.unwrap();
+        let maintenance_budget = budget.clone();
+        let mut maintenance = Box::pin(maintenance_budget.acquire_maintenance(8));
+        std::future::poll_fn(|cx| {
+            assert!(matches!(maintenance.as_mut().poll(cx), Poll::Pending));
+            Poll::Ready(())
+        })
+        .await;
+        drop(blocker);
+        let maintenance_lease = maintenance.await.expect("real maintenance admission succeeds");
+        drop(maintenance_lease);
+        let (status, after) = request(state.clone(), true, Some(&credential)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["process_instance_id"], after["process_instance_id"]);
+        assert_eq!(before["observation_epoch"], after["observation_epoch"]);
+        assert_eq!(before["budget"]["measured"], after["budget"]["measured"]);
+        eprintln!("both queued public admissions succeeded through budget clones; HTTP snapshots read the retained state");
+
+        // Inspect the new wire fields only AFTER both public operations succeed.
+        let before_histograms = before["budget"]["admission_histograms"]
+            .as_object()
+            .expect("the HTTP budget snapshot must expose admission histograms");
+        let after_histograms = after["budget"]["admission_histograms"].as_object().unwrap();
+        let mut names: Vec<_> = after_histograms.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["maintenance", "validation"]);
+        for operation in ["validation", "maintenance"] {
+            let before = &before_histograms[operation];
+            let after = &after_histograms[operation];
+            assert_eq!(before["status"], "measured");
+            assert_eq!(after["status"], "measured");
+            assert_eq!(before["count"], 0);
+            assert_eq!(after["count"].as_u64().unwrap(), before["count"].as_u64().unwrap() + 1);
+            assert!(after["sum_ns"].as_u64().is_some());
+            assert_eq!(after["complete"], true);
+            let buckets = after["buckets"].as_array().unwrap();
+            assert!(!buckets.is_empty());
+            let mut previous = 0;
+            for bucket in buckets {
+                let count = bucket["count"].as_u64().unwrap();
+                assert!(count >= previous && count <= 1);
+                previous = count;
+            }
+            assert_eq!(buckets.last().unwrap()["upper_bound_ns"], Value::Null);
+            assert_eq!(previous, 1, "the infinite bucket counts the actual admission");
+        }
+        let recomposed = self::state(Some(EXACT)).with_upload_budget(budget);
+        let other = request(recomposed, true, Some(&credential)).await.1;
+        assert_ne!(other["observation_epoch"], after["observation_epoch"]);
+        assert_eq!(other["budget"]["admission_histograms"], after["budget"]["admission_histograms"]);
+        let document = served_metrics_document().await;
+        for sample in [&before, &after, &other] {
+            assert_snapshot_contract(&document, sample);
+        }
+    }
+
     fn process_instance_id(body: &Value) -> uuid::Uuid {
         let text = body["process_instance_id"]
             .as_str()
