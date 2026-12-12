@@ -5,8 +5,33 @@ use serde::Serialize;
 
 use crate::{app_state::AppState, upload_budget::BudgetPulse};
 
-/// Reads the retained local sources after the administrative router's gate.
-/// The result is a closed JSON projection, not a transactional measurement.
+/// Reads process-local data-plane observations.
+///
+/// Disabled by default. Requires the administrative API opt-in, a configured
+/// authenticator and authorizer, a verified Bearer JWT, and a Cedar
+/// `AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.
+/// This is a process-wide observation, not a tenant-isolated view.
+///
+/// The epoch identifies application-state composition, not counter creation:
+/// retained source instances can keep their counters across recomposition.
+/// Reads are approximate and non-transactional, with no global aggregation,
+/// persistence or atomic snapshot guarantee. An unconfigured proxy has neither
+/// backend nor counters. Budget measurements are separate from configuration
+/// declarations; an unlimited spool is not measured, not zero available bytes.
+/// S3 and ledger are explicitly not measured, never fabricated zero counters.
+#[utoipa::path(
+    get,
+    path = "/api/v1/metrics",
+    operation_id = "get_metrics",
+    tag = "metrics",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Approximate process-local readings of retained sources; configuration declarations are not measurements.", body = Snapshot, content_type = "application/json"),
+        (status = 401, description = "Missing or invalid Bearer credential. Plain-text body: unauthorized.", body = String, content_type = "text/plain", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Administrative API disabled, authentication/authorization wiring absent, or exact Cedar permission denied. Plain-text explanation.", body = String, content_type = "text/plain"),
+        (status = 500, description = "Administrative authorization gate failed. Plain-text body: authorization unavailable.", body = String, content_type = "text/plain")
+    )
+)]
 pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
     Json(Snapshot {
         scope: Scope::Process,
@@ -28,57 +53,63 @@ pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
 }
 
 /// The closed projection of the sources retained by this application state.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub(crate) struct Snapshot {
+    /// Process scope, not a tenant view or a deployment aggregate.
     scope: Scope,
+    /// Identifies state composition; retained sources can outlive this epoch.
     observation_epoch: uuid::Uuid,
     epoch_semantics: EpochSemantics,
     counter_lifetime: CounterLifetime,
     consistency: Consistency,
+    /// No counters or backend are returned when the source is not configured.
     proxy: ProxySnapshot,
+    /// Available gauges and configuration declarations occupy separate objects.
     budget: BudgetSnapshot,
+    /// S3 telemetry is not measured by this endpoint.
     s3: Unmeasured,
+    /// Ledger telemetry is not measured by this endpoint.
     ledger: Unmeasured,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum Scope {
     Process,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum EpochSemantics {
     StateComposition,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum CounterLifetime {
     RetainedSourceInstance,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum Consistency {
     ApproximateNonTransactional,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum Backend {
     ProxyPlane,
     UploadAdmission,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Unmeasured {
     NotMeasured,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ProxySnapshot {
     NotConfigured,
@@ -88,7 +119,7 @@ enum ProxySnapshot {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct ProxyCounters {
     hits: u64,
     misses: u64,
@@ -123,7 +154,8 @@ impl From<crate::proxy::cache::MetricsSnapshot> for ProxyCounters {
     }
 }
 
-#[derive(Serialize)]
+/// A gauge's availability; absence never implies a measured zero.
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Reading<T> {
     Measured { value: T },
@@ -140,7 +172,8 @@ impl<T> Reading<T> {
     }
 }
 
-#[derive(Serialize)]
+/// A configuration declaration, not a measured gauge or a durability promise.
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Declaration<T> {
     Declared { value: T },
@@ -157,14 +190,14 @@ impl<T> Declaration<T> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum BudgetMode {
     Joint,
     Isolated,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum Profile {
     Lean,
@@ -185,7 +218,7 @@ impl Profile {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct BudgetSnapshot {
     backend: Backend,
     mode: BudgetMode,
@@ -193,7 +226,7 @@ struct BudgetSnapshot {
     declared: BudgetDeclared,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct BudgetMeasured {
     available_pool_bytes: usize,
     available_upload_slots: usize,
@@ -206,7 +239,7 @@ struct BudgetMeasured {
     recorded_verdicts: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct BudgetDeclared {
     profile: Declaration<Profile>,
     per_replica_bytes: Declaration<usize>,
@@ -294,6 +327,16 @@ mod snapshot_pull_tests {
         if status == StatusCode::UNAUTHORIZED {
             assert_eq!(headers["www-authenticate"], "Bearer");
             assert_eq!(body, "unauthorized");
+        }
+        if status == StatusCode::FORBIDDEN {
+            assert!(
+                [
+                    "administrative API disabled",
+                    "administrative API requires authentication",
+                    "administrative permission denied",
+                ]
+                .contains(&body.as_str())
+            );
         }
         (status, serde_json::from_str(&body).unwrap_or(Value::Null))
     }
@@ -566,6 +609,8 @@ mod snapshot_pull_tests {
             body["budget"]["declared"]["deployment_ceiling_bytes"]["status"],
             "not_configured"
         );
+        let document = served_metrics_document().await;
+        assert_snapshot_contract(&document, &body);
     }
 
     struct UnusedLedger;
@@ -671,6 +716,35 @@ mod snapshot_pull_tests {
         let other = request(recomposed, true, Some(&token)).await.1;
         assert_ne!(other["observation_epoch"], after["observation_epoch"]);
         assert_eq!(other["proxy"]["counters"]["offline_misses"], 1);
+        let document = served_metrics_document().await;
+        for sample in [&before, &after, &other] {
+            assert_snapshot_contract(&document, sample);
+        }
+
+        // Pure counterprobes: the same configured wire sample must reject a
+        // document with its variant removed or its discriminator corrupted.
+        let schema = snapshot_schema(&document);
+        let snapshot = resolve_schema(&document, schema);
+        let proxy_reference = snapshot["properties"]["proxy"]["$ref"].as_str().unwrap();
+        let proxy_pointer = proxy_reference.strip_prefix('#').unwrap();
+        let mut missing_variant = document.clone();
+        let variants = missing_variant.pointer_mut(proxy_pointer).unwrap()["oneOf"]
+            .as_array_mut()
+            .unwrap();
+        let original_count = variants.len();
+        variants.retain(|variant| variant["properties"]["status"]["enum"] != json!(["configured"]));
+        assert_eq!(variants.len() + 1, original_count);
+        assert!(!wire_matches(&missing_variant, schema, &after));
+        let mut wrong_tag = document.clone();
+        let configured = wrong_tag.pointer_mut(proxy_pointer).unwrap()["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|variant| variant["properties"]["status"]["enum"] == json!(["configured"]))
+            .unwrap();
+        configured["properties"]["status"]["enum"] = json!(["not_configured"]);
+        assert!(!wire_matches(&wrong_tag, schema, &after));
+        assert!(!wire_matches(&document, &json!({"type": "object"}), &after));
     }
 
     #[tokio::test]
@@ -752,6 +826,8 @@ mod snapshot_pull_tests {
             body["budget"]["measured"]["available_spool_bytes"],
             json!({"status": "not_measured"})
         );
+        let document = served_metrics_document().await;
+        assert_snapshot_contract(&document, &body);
     }
 
     #[tokio::test]
@@ -790,16 +866,7 @@ mod snapshot_pull_tests {
         assert_ne!(before["observation_epoch"], other["observation_epoch"]);
 
         // Read the public document only after the runtime admission assertions.
-        let (status, headers, document) = response(
-            self::state(Some(EXACT)),
-            true,
-            None,
-            crate::openapi::DOCUMENT_URL,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers["content-type"], "application/json");
-        let document: Value = serde_json::from_str(&document).unwrap();
+        let document = served_metrics_document().await;
         let operation = &document["paths"]["/api/v1/metrics"]["get"];
         assert!(
             operation.is_object(),
@@ -822,7 +889,9 @@ mod snapshot_pull_tests {
         statuses.sort_unstable();
         assert_eq!(statuses, ["200", "401", "403", "500"]);
         let schema = &responses["200"]["content"]["application/json"]["schema"];
-        assert_wire_schema(&document, schema, &before);
+        for sample in [&before, &during, &after, &other] {
+            assert_wire_schema(&document, schema, sample);
+        }
         for status in ["401", "403", "500"] {
             assert_eq!(
                 responses[status]["content"]["text/plain"]["schema"]["type"],
@@ -844,6 +913,32 @@ mod snapshot_pull_tests {
         );
     }
 
+    async fn served_metrics_document() -> Value {
+        let (status, headers, document) =
+            response(state(Some(EXACT)), true, None, crate::openapi::DOCUMENT_URL).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "application/json");
+        serde_json::from_str(&document).unwrap()
+    }
+
+    fn snapshot_schema(document: &Value) -> &Value {
+        &document["paths"]["/api/v1/metrics"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]
+    }
+
+    fn resolve_schema<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
+        match schema["$ref"].as_str() {
+            Some(reference) => document
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap(),
+            None => schema,
+        }
+    }
+
+    fn assert_snapshot_contract(document: &Value, value: &Value) {
+        assert_wire_schema(document, snapshot_schema(document), value);
+    }
+
     fn assert_wire_schema(document: &Value, schema: &Value, value: &Value) {
         assert!(
             wire_matches(document, schema, value),
@@ -852,32 +947,16 @@ mod snapshot_pull_tests {
     }
 
     fn wire_matches(document: &Value, schema: &Value, value: &Value) -> bool {
-        if let Some(reference) = schema["$ref"].as_str() {
-            return wire_matches(
-                document,
-                document
-                    .pointer(reference.strip_prefix('#').unwrap())
-                    .unwrap(),
-                value,
-            );
+        // This checks the derived metrics projection only, not arbitrary JSON Schema.
+        if schema.get("$ref").is_some() {
+            return wire_matches(document, resolve_schema(document, schema), value);
         }
-        for keyword in ["oneOf", "anyOf"] {
-            if let Some(variants) = schema[keyword].as_array() {
-                let matches = variants
-                    .iter()
-                    .filter(|variant| wire_matches(document, variant, value))
-                    .count();
-                return if keyword == "oneOf" {
-                    matches == 1
-                } else {
-                    matches > 0
-                };
-            }
-        }
-        if let Some(variants) = schema["allOf"].as_array() {
+        if let Some(variants) = schema["oneOf"].as_array() {
             return variants
                 .iter()
-                .all(|variant| wire_matches(document, variant, value));
+                .filter(|variant| wire_matches(document, variant, value))
+                .count()
+                == 1;
         }
         if let Some(options) = schema["enum"].as_array() {
             if !options.contains(value) {
@@ -886,24 +965,31 @@ mod snapshot_pull_tests {
         }
         match schema["type"].as_str() {
             Some("object") => value.as_object().is_some_and(|object| {
-                schema["required"].as_array().is_none_or(|required| {
-                    required
-                        .iter()
-                        .all(|key| object.contains_key(key.as_str().unwrap()))
-                }) && schema["properties"].as_object().is_none_or(|properties| {
-                    properties.iter().all(|(key, child)| {
-                        object
+                let (Some(required), Some(properties)) = (
+                    schema["required"].as_array(),
+                    schema["properties"].as_object(),
+                ) else {
+                    return false;
+                };
+                required
+                    .iter()
+                    .all(|key| object.contains_key(key.as_str().unwrap()))
+                    && object.iter().all(|(key, value)| {
+                        properties
                             .get(key)
-                            .is_none_or(|value| wire_matches(document, child, value))
+                            .is_some_and(|child| wire_matches(document, child, value))
                     })
-                })
             }),
             Some("string") => value.is_string(),
-            Some("integer") => value.as_u64().is_some() || value.as_i64().is_some(),
-            Some("number") => value.is_number(),
-            Some("boolean") => value.is_boolean(),
-            None => true,
-            Some(_) => false,
+            Some("integer") => value.as_u64().is_some_and(|number| {
+                schema["minimum"]
+                    .as_u64()
+                    .is_none_or(|minimum| number >= minimum)
+                    && schema["maximum"]
+                        .as_u64()
+                        .is_none_or(|maximum| number <= maximum)
+            }),
+            _ => false,
         }
     }
 }
