@@ -420,7 +420,7 @@ export interface paths {
         put?: never;
         /**
          * Promover un asset al canal de confianza
-         * @description Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos, incluyendo los digests cubiertos cuando se trata de un manifiesto. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.
+         * @description Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Se describe contenido application/json, pero el parser no valida Content-Type y también acepta JSON enviado como text/plain. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos de los digests efectivamente identificados y concedidos; la cobertura de un manifiesto puede ser parcial por límites o lecturas fallidas. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.
          */
         post: operations["promote"];
         delete?: never;
@@ -2596,7 +2596,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Decisión y digests concedidos al canal de confianza. */
+            /** @description Decisión y digests efectivamente identificados y concedidos; la cobertura puede ser parcial. */
             200: {
                 headers: {
                     [name: string]: unknown;
