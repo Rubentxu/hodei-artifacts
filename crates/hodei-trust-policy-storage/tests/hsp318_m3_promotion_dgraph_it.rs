@@ -274,7 +274,11 @@ async fn current_store() -> (Arc<GraphClient>, Arc<DgraphDecisionStore>) {
     let mut client = GraphClient::connect(config).await.expect("lab connection");
     client.login().await.expect("lab ACL login");
     let client = Arc::new(client);
-    let store = Arc::new(DgraphDecisionStore::open_current(client.clone()).await.expect("current schema only"));
+    let store = Arc::new(
+        DgraphDecisionStore::open_current(client.clone())
+            .await
+            .expect("current schema only"),
+    );
     (client, store)
 }
 
@@ -283,7 +287,11 @@ async fn decision_row(client: &GraphClient, id: &DecisionId) -> serde_json::Valu
         "{{ q(func: eq(hodei.trust.decision.key, {}), first: 2) {{ uid dgraph.type hodei.trust.decision.key hodei.trust.decision.account hodei.trust.decision.subject hodei.trust.decision.correlation_id hodei.trust.decision.outcome hodei.trust.decision.distribution hodei.trust.decision.decided_at hodei.trust.decision.payload }} }}",
         hodei_graph_client::schema::dql_string(id.as_str()),
     )).await.expect("decision row read");
-    let rows = response.json.get("q").and_then(serde_json::Value::as_array).expect("decision rows");
+    let rows = response
+        .json
+        .get("q")
+        .and_then(serde_json::Value::as_array)
+        .expect("decision rows");
     assert_eq!(rows.len(), 1, "exactly one immutable row");
     rows[0].clone()
 }
@@ -304,22 +312,36 @@ async fn immutable_decision_confirmation_lab_oracle() {
     let id = DecisionId::new(format!("{scope}-decision"));
     let at: chrono::DateTime<Utc> = "2026-12-12T00:00:00Z".parse().unwrap();
     let context = TrustContext::builder(&complete_capsule(&scope))
-        .with_risk(established_risk()).assembled_at(at).build();
+        .with_risk(established_risk())
+        .assembled_at(at)
+        .build();
     let mut request = request(&scope, "immutable");
     request.requested_at = at;
     let policy = production_policy();
-    assert_eq!(evaluate(&context, &policy).outcome, Outcome::Allow, "positive trust control");
+    assert_eq!(
+        evaluate(&context, &policy).outcome,
+        Outcome::Allow,
+        "positive trust control"
+    );
     let (client, store) = current_store().await;
     assert!(store.get(&id).await.unwrap().is_none(), "fresh decision id");
     let policies = Arc::new(PolicyRegistry::empty());
     policies.activate(policy, "fixture", "existing policy fixture", at);
     let targets = Arc::new(StaticPromotionTargets::new(vec![PromotionTarget {
-        distribution: "production".into(), account: scope.clone(),
+        distribution: "production".into(),
+        account: scope.clone(),
     }]));
     let service = PromotionService::new(store.clone(), targets, policies);
-    let denied = service.request_promotion(
-        id.clone(), request.clone(), AuthorizationResult::Deny, context.clone(), "production",
-    ).await.expect("the first decision is persisted");
+    let denied = service
+        .request_promotion(
+            id.clone(),
+            request.clone(),
+            AuthorizationResult::Deny,
+            context.clone(),
+            "production",
+        )
+        .await
+        .expect("the first decision is persisted");
     assert_eq!(denied, PromotionOutcome::Failed(PromotionFailure::Refused));
     let original = store.get(&id).await.unwrap().unwrap();
     assert_eq!(original.outcome, Outcome::Deny);
@@ -327,22 +349,40 @@ async fn immutable_decision_confirmation_lab_oracle() {
     assert!(!original.applied);
     let original_row = decision_row(client.as_ref(), &id).await;
 
-    store.put(&original).await.expect("identical DTO is idempotent");
+    store
+        .put(&original)
+        .await
+        .expect("identical DTO is idempotent");
     assert_eq!(decision_row(client.as_ref(), &id).await, original_row);
     let mut conflicting = original.clone();
     conflicting.request.principal = "another-principal".into();
-    assert!(matches!(store.put(&conflicting).await, Err(DecisionStoreError::Unavailable(_))));
+    assert!(matches!(
+        store.put(&conflicting).await,
+        Err(DecisionStoreError::Unavailable(_))
+    ));
     assert_eq!(store.get(&id).await.unwrap(), Some(original.clone()));
     assert_eq!(decision_row(client.as_ref(), &id).await, original_row);
 
-    let collision = service.request_promotion(
-        id.clone(), request, AuthorizationResult::Permit, context, "production",
-    ).await;
-    assert!(matches!(collision, Err(DecisionStoreError::Unavailable(_))), "a new outcome must not acknowledge the old decision: {collision:?}");
+    let collision = service
+        .request_promotion(
+            id.clone(),
+            request,
+            AuthorizationResult::Permit,
+            context,
+            "production",
+        )
+        .await;
+    assert!(
+        matches!(collision, Err(DecisionStoreError::Unavailable(_))),
+        "a new outcome must not acknowledge the old decision: {collision:?}"
+    );
     assert_eq!(decision_row(client.as_ref(), &id).await, original_row);
     let (reopened_client, reopened) = current_store().await;
     assert_eq!(reopened.get(&id).await.unwrap(), Some(original));
-    assert_eq!(decision_row(reopened_client.as_ref(), &id).await, original_row);
+    assert_eq!(
+        decision_row(reopened_client.as_ref(), &id).await,
+        original_row
+    );
     eprintln!("ORACLE identical=PASS different=REJECT service_collision=REJECT reopened=A decision_rows=1 uid={}", original_row["uid"].as_str().unwrap());
 }
 

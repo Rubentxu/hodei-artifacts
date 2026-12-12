@@ -1286,6 +1286,20 @@ impl DgraphDecisionStore {
         Ok(Self { client })
     }
 
+    fn decision_from_rows(
+        id: &DecisionId,
+        nodes: &[Value],
+    ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+        match nodes.len() {
+            0 => Ok(None),
+            1 => Self::decision_of(&nodes[0]).map(Some).map_err(Into::into),
+            n => Err(DecisionStoreError::Unavailable(format!(
+                "{n} decision nodes carry the key '{}'",
+                id.as_str()
+            ))),
+        }
+    }
+
     /// The decision a stored node names, or corruption when the payload
     /// does not parse: a decision that cannot be rebuilt is not kept
     /// quiet, it is reported.
@@ -1343,16 +1357,21 @@ fn confirm_persisted_decision(
 mod decision_confirmation_tests {
     use super::*;
     use hodei_evidence::domain::capsule::{TrustCapsule, TrustProfile};
-    use hodei_trust_policy::{AuthorizationResult, PromotionGate, PromotionRequest, TrustContext, TrustPolicy};
+    use hodei_trust_policy::{
+        AuthorizationResult, PromotionGate, PromotionRequest, TrustContext, TrustPolicy,
+    };
 
     fn decision() -> PromotionDecision {
         let at = Utc::now();
-        let subject = kernel::Hrn::from_string(
-            "hrn:hodei:artifacts:eu-west-1:acme:Artifact/web-1.0.0",
-        ).unwrap();
+        let subject =
+            kernel::Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:Artifact/web-1.0.0")
+                .unwrap();
         let capsule = TrustCapsule {
             subject: subject.clone(),
-            profile: TrustProfile { subject, dimensions: Vec::new() },
+            profile: TrustProfile {
+                subject,
+                dimensions: Vec::new(),
+            },
             version: "1.0.0".into(),
             content_hash: ContentDigest::of_bytes(b"decision-confirmation"),
             assembled_at: at,
@@ -1363,7 +1382,14 @@ mod decision_confirmation_tests {
         let result = gate.evaluate(authorization.clone(), &context);
         PromotionDecision {
             id: DecisionId::new("immutable-decision"),
-            request: PromotionRequest::new("correlation", "principal", "acme", context.subject.hrn.clone(), "production", at),
+            request: PromotionRequest::new(
+                "correlation",
+                "principal",
+                "acme",
+                context.subject.hrn.clone(),
+                "production",
+                at,
+            ),
             outcome: result.outcome,
             decided_by: result.decided_by,
             authorization,
@@ -1378,8 +1404,11 @@ mod decision_confirmation_tests {
     #[test]
     fn identical_dto_is_confirmed_independently_of_json_formatting() {
         let expected = decision();
-        let decoded = serde_json::from_str(&serde_json::to_string_pretty(&expected).unwrap()).unwrap();
-        assert_eq!(confirm_persisted_decision(&expected, Ok(Some(decoded))), Ok(()));
+        let row = serde_json::json!({
+            "hodei.trust.decision.payload": serde_json::to_string_pretty(&expected).unwrap(),
+        });
+        let decoded = DgraphDecisionStore::decision_from_rows(&expected.id, &[row]);
+        assert_eq!(confirm_persisted_decision(&expected, decoded), Ok(()));
     }
 
     #[test]
@@ -1402,7 +1431,11 @@ mod decision_confirmation_tests {
     #[test]
     fn missing_confirmation_is_not_success_or_a_rollback_claim() {
         let expected = decision();
-        let error = confirm_persisted_decision(&expected, Ok(None)).unwrap_err();
+        let error = confirm_persisted_decision(
+            &expected,
+            DgraphDecisionStore::decision_from_rows(&expected.id, &[]),
+        )
+        .unwrap_err();
         assert!(matches!(error, DecisionStoreError::Unavailable(_)));
         assert!(error.to_string().contains("may have committed"));
     }
@@ -1411,12 +1444,25 @@ mod decision_confirmation_tests {
     fn unreadable_confirmation_and_read_errors_are_propagated() {
         let expected = decision();
         let read_error = DecisionStoreError::Unavailable("read failed".into());
-        assert_eq!(confirm_persisted_decision(&expected, Err(read_error.clone())), Err(read_error));
+        assert_eq!(
+            confirm_persisted_decision(&expected, Err(read_error.clone())),
+            Err(read_error)
+        );
         let corrupt: DecisionStoreError = DgraphDecisionStore::decision_of(
             &serde_json::json!({"hodei.trust.decision.payload": "not-json"}),
-        ).unwrap_err().into();
+        )
+        .unwrap_err()
+        .into();
         assert!(matches!(
             confirm_persisted_decision(&expected, Err(corrupt)),
+            Err(DecisionStoreError::Unavailable(_))
+        ));
+        let row = serde_json::json!({
+            "hodei.trust.decision.payload": serde_json::to_string(&expected).unwrap(),
+        });
+        let duplicate = DgraphDecisionStore::decision_from_rows(&expected.id, &[row.clone(), row]);
+        assert!(matches!(
+            confirm_persisted_decision(&expected, duplicate),
             Err(DecisionStoreError::Unavailable(_))
         ));
     }
@@ -1426,15 +1472,27 @@ mod decision_confirmation_tests {
         let predicates = decision_predicates();
         assert_eq!(predicates.predicates().len(), 8);
         for spec in predicates.predicates() {
-            assert!(TRUST_SCHEMA_DQL.lines().any(|line| line == spec.declaration));
+            assert!(TRUST_SCHEMA_DQL
+                .lines()
+                .any(|line| line == spec.declaration));
             assert!(!spec.expected_list && !spec.expected_reverse);
-            assert_eq!(spec.expected_type, if spec.name.ends_with(".decided_at") { "datetime" } else { "string" });
+            assert_eq!(
+                spec.expected_type,
+                if spec.name.ends_with(".decided_at") {
+                    "datetime"
+                } else {
+                    "string"
+                }
+            );
             assert_eq!(spec.expected_upsert, spec.name.ends_with(".key"));
-            assert_eq!(spec.expected_index, match spec.name {
-                "hodei.trust.decision.payload" => None,
-                "hodei.trust.decision.decided_at" => Some("year"),
-                _ => Some("exact"),
-            });
+            assert_eq!(
+                spec.expected_index,
+                match spec.name {
+                    "hodei.trust.decision.payload" => None,
+                    "hodei.trust.decision.decided_at" => Some("year"),
+                    _ => Some("exact"),
+                }
+            );
         }
     }
 }
@@ -1494,14 +1552,7 @@ impl DecisionStore for DgraphDecisionStore {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        match nodes.len() {
-            0 => Ok(None),
-            1 => Self::decision_of(&nodes[0]).map(Some).map_err(Into::into),
-            n => Err(DecisionStoreError::Unavailable(format!(
-                "{n} decision nodes carry the key '{}'",
-                id.as_str()
-            ))),
-        }
+        Self::decision_from_rows(id, &nodes)
     }
 
     async fn list_for_subject(
