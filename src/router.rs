@@ -850,9 +850,9 @@ mod http_correlation_tests {
     }
 
     #[derive(Clone, Default)]
-    struct TieringFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
+    struct ReferenceFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
 
-    impl<S> Layer<S> for TieringFailureScopes
+    impl<S> Layer<S> for ReferenceFailureScopes
     where
         S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
     {
@@ -874,13 +874,18 @@ mod http_correlation_tests {
         }
 
         fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
-            let mut message =
-                MessageVisitor(false, "the tiering advice could not read the references");
+            let expected = match event.metadata().target() {
+                "hodei_artifacts_api::handlers::storage_tiering" => {
+                    "the tiering advice could not read the references"
+                }
+                "hodei_artifacts_api::handlers::storage_relocation" => {
+                    "the relocation could not read the references"
+                }
+                _ => return,
+            };
+            let mut message = MessageVisitor(false, expected);
             event.record(&mut message);
-            if event.metadata().target() == "hodei_artifacts_api::handlers::storage_tiering"
-                && *event.metadata().level() == Level::ERROR
-                && message.0
-            {
+            if *event.metadata().level() == Level::ERROR && message.0 {
                 let correlations = context
                     .event_scope(event)
                     .into_iter()
@@ -934,8 +939,8 @@ mod http_correlation_tests {
         );
         let router = build_router(harness.state.clone(), &AppConfig::default());
         let spans = SpanCorrelations::default();
-        let request_failures = TieringFailureScopes::default();
-        let outer_failures = TieringFailureScopes::default();
+        let request_failures = ReferenceFailureScopes::default();
+        let outer_failures = ReferenceFailureScopes::default();
         let outer = tracing_subscriber::registry().with(outer_failures.clone());
         let request_subscriber = tracing_subscriber::registry()
             .with(spans.clone())
@@ -997,6 +1002,188 @@ mod http_correlation_tests {
             request.as_slice(),
             [vec!["generated-0".to_owned()]],
             "the error must retain both the request dispatcher and HTTP span"
+        );
+    }
+
+    #[derive(Default)]
+    struct NoRelocationJournal(AtomicUsize);
+
+    impl NoRelocationJournal {
+        fn accessed(&self) -> ! {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("the reference failure must precede location journal access")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::LocationJournal for NoRelocationJournal {
+        async fn location_of(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<Option<hodei_catalog::LocationEntry>, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn acquire_location(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: &str,
+            _: Duration,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<hodei_catalog::LocationLease, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn advance_location(
+            &self,
+            _: &hodei_catalog::LocationLease,
+            _: hodei_catalog::Phase,
+            _: hodei_catalog::Phase,
+        ) -> Result<hodei_catalog::LocationEntry, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn release_location(
+            &self,
+            _: &hodei_catalog::LocationLease,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn digest_owners(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<Vec<(String, String)>, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn destination_of(&self) -> Result<Option<String>, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn bind_destination(
+            &self,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn has_live_placements(&self) -> Result<bool, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relocation_reference_failure_retains_request_dispatcher_and_http_span_across_spawn() {
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+        let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
+        let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+        let ledger = Arc::new(FailingReferenceLedger(AtomicUsize::new(0), true));
+        let journal = Arc::new(NoRelocationJournal::default());
+        let sink = Arc::new(InMemoryAuditSink::new());
+        // StaticAuth, PermitAll and the in-memory catalog are harness doubles.
+        // The reference page fails before either blob store or the journal is used.
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "relocation-origin",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                let store = Arc::new(NoMigrationData);
+                let gc = crate::gc::GcService::new(
+                    ledger.clone(),
+                    store.clone(),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+                let relocator = crate::recovery::Relocator::new(
+                    store.clone(),
+                    store.clone(),
+                    journal.clone(),
+                    ledger.clone(),
+                    1024,
+                );
+                state
+                    .with_content_store(store)
+                    .with_gc(Arc::new(gc))
+                    .with_relocator(Arc::new(relocator))
+                    .with_identity(identity)
+                    .with_audit_sink(sink.clone())
+            },
+        );
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        let router = build_router(harness.state.clone(), &config);
+        let spans = SpanCorrelations::default();
+        let request_failures = ReferenceFailureScopes::default();
+        let outer_failures = ReferenceFailureScopes::default();
+        let outer = tracing_subscriber::registry().with(outer_failures.clone());
+        let request_subscriber = tracing_subscriber::registry()
+            .with(spans.clone())
+            .with(request_failures.clone());
+        // Distinct dispatchers distinguish losing context from missing capture.
+        let _outer = tracing::subscriber::set_default(outer);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/storage/relocate")
+                    .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-request-id", "invalid request id")
+                    .header("x-account-id", "untrusted-account")
+                    .header("x-actor", "untrusted-actor")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "repository": "relocation-origin",
+                            "operation": "switch",
+                            "digests": [format!("sha256:{}", "a".repeat(64))],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .with_subscriber(request_subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ledger.0.load(Ordering::SeqCst), 1, "one root_page failure");
+        assert_eq!(journal.0.load(Ordering::SeqCst), 0, "no journal access");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "the surface is not available"
+        );
+        assert_eq!(*spans.0.lock().unwrap(), ["generated-0"]);
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+        assert_eq!(events[0].correlation_id(), "generated-0");
+        assert_eq!(events[0].result, AuditResult::Failed);
+        assert_ne!(events[0].event_id, events[0].correlation_id());
+        assert_eq!(ids.0.load(Ordering::SeqCst), events.len() + 1);
+        let request = request_failures.0.lock().unwrap();
+        let outer = outer_failures.0.lock().unwrap();
+        assert_eq!(
+            request.len() + outer.len(),
+            1,
+            "capture the production error"
+        );
+        eprintln!("relocation error: request_scopes={request:?}, outer_scopes={outer:?}");
+        assert_eq!(
+            request.as_slice(),
+            [vec!["generated-0".to_owned()]],
+            "the error must retain both the request dispatcher and HTTP span"
+        );
+        assert!(
+            outer.is_empty(),
+            "the error belongs to the request dispatcher"
         );
     }
 
