@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod snapshot_pull_tests {
+    use async_trait::async_trait;
     use axum::{body::Body, http::{Request, StatusCode}};
     use serde_json::{Value, json};
     use tower::ServiceExt;
