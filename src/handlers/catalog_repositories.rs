@@ -116,20 +116,23 @@ impl IntoResponse for CatalogRepositoryError {
 }
 
 /// What the console sees of a repository.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct RepositorySummary {
     /// The name of the repository inside the account.
     pub name: String,
     /// The format of the content it holds.
+    #[schema(value_type = String)]
     pub format: RepositoryFormat,
     /// How it behaves.
+    #[schema(value_type = String)]
     pub mode: RepositoryMode,
     /// The channel it is served on.
+    #[schema(value_type = String)]
     pub channel: ServeChannel,
 }
 
 /// The repositories of the account.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct RepositoryList {
     /// The repositories the principal may read.
     pub repositories: Vec<RepositorySummary>,
@@ -156,6 +159,22 @@ pub struct CreateRepositoryBody {
 /// `GET /api/v1/catalog/repositories`
 ///
 /// The repositories of the account that the principal may read.
+#[utoipa::path(
+    get,
+    path = "/api/v1/catalog/repositories",
+    tag = "catalog-repositories",
+    summary = "List readable catalog repositories",
+    description = "Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. This durable catalog listing is distinct from the ephemeral repository registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "The repositories the principal may read, possibly empty.", body = RepositoryList, content_type = "application/json"),
+        (status = 400, description = "The catalog adapter rejected its request. This operation declares no query parameters.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Missing or invalid credential.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 409, description = "The catalog adapter reported a conflict.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Catalog data could not be read, an internal catalog failure occurred, or Cedar could not decide.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "The catalog search dependency is missing or unavailable, or the authentication provider is unavailable.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn list_repositories(
     State(state): State<AppState>,
     headers: HeaderMap,

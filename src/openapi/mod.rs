@@ -34,6 +34,7 @@ use utoipa::OpenApi;
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
+        (name = "catalog-repositories", description = "Account-scoped durable catalog repository discovery"),
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
@@ -44,6 +45,7 @@ use utoipa::OpenApi;
         crate::handlers::health::liveness,
         crate::handlers::health::readiness,
 
+        crate::handlers::catalog_repositories::list_repositories,
         crate::handlers::capabilities::get_capabilities,
         crate::handlers::metrics::snapshot,
         crate::handlers::repositories::get_repository,
@@ -76,6 +78,9 @@ use utoipa::OpenApi;
             crate::handlers::health::LivenessResponse,
             crate::handlers::health::ReadinessResponse,
             crate::handlers::health::DependencyStatus,
+
+            crate::handlers::catalog_repositories::RepositoryList,
+            crate::handlers::catalog_repositories::RepositorySummary,
 
             crate::handlers::capabilities::Capabilities,
             crate::handlers::capabilities::FormatCapability,
