@@ -38,7 +38,7 @@ const createDeferred = <T>() => {
 const makeHttpError = (
   config: InternalAxiosRequestConfig,
   status: number,
-  data: Record<string, unknown>
+  data: unknown
 ): AxiosError =>
   new AxiosError(
     `Request failed with status code ${status}`,
@@ -247,6 +247,171 @@ describe('shared api client session isolation & error handling', () => {
     expect(window.location.pathname).not.toBe('/unauthorized');
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
     expect(useAuthStore.getState().user?.id).toBe('principal-b');
+  });
+
+  it.each([
+    [400, 'UNKNOWN_ERROR'],
+    [401, 'UNAUTHORIZED'],
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+    [409, 'UNKNOWN_ERROR'],
+    [429, 'RATE_LIMITED'],
+    [500, 'SERVER_ERROR'],
+  ] as const)(
+    'preserves a legacy IAM error string for HTTP %i',
+    async (status, code) => {
+      await expect(
+        apiService.post(
+          '/iam/policies',
+          {},
+          {
+            adapter: config =>
+              Promise.reject(
+                makeHttpError(config, status, {
+                  error: 'Policy content cannot be empty',
+                  status,
+                })
+              ),
+          }
+        )
+      ).rejects.toEqual({
+        status,
+        code,
+        message: 'Policy content cannot be empty',
+      });
+      expect(redirectSpy).not.toHaveBeenCalled();
+    }
+  );
+
+  it('preserves an empty current message instead of replacing it with a legacy error', async () => {
+    await expect(
+      apiService.post(
+        '/iam/policies',
+        {},
+        {
+          adapter: config =>
+            Promise.reject(
+              makeHttpError(config, 400, {
+                message: '',
+                error: 'Policy content cannot be empty',
+              })
+            ),
+        }
+      )
+    ).rejects.toMatchObject({
+      status: 400,
+      message: '',
+      code: 'UNKNOWN_ERROR',
+    });
+  });
+
+  it('logs out and clears cached data on an authenticated legacy 401', async () => {
+    useAuthStore.getState().login(principalA, 'token-a');
+    cacheHelpers.setData(['policies'], { items: ['private-policy'] });
+    const error = await apiService
+      .get('/iam/policies', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(config, 401, {
+              error: 'Insufficient permissions',
+              status: 401,
+            })
+          ),
+      })
+      .catch(error => error);
+
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(cacheHelpers.getData(['policies'])).toBeUndefined();
+    expect(redirectSpy).toHaveBeenCalledTimes(1);
+    expect(redirectSpy).toHaveBeenCalledWith('/login');
+    expect(error).toMatchObject({
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Insufficient permissions',
+    });
+  });
+
+  it('keeps the HTTP status when the legacy body declares a different status', async () => {
+    await expect(
+      apiService.post(
+        '/iam/policies',
+        {},
+        {
+          adapter: config =>
+            Promise.reject(
+              makeHttpError(config, 400, {
+                error: 'Policy content cannot be empty',
+                status: 200,
+              })
+            ),
+        }
+      )
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'UNKNOWN_ERROR',
+      message: 'Policy content cannot be empty',
+    });
+  });
+
+  it('prefers the current message and preserves machine code, details and HTTP status', async () => {
+    const details = { field: 'policy_content' };
+    await expect(
+      apiService.post(
+        '/iam/policies',
+        {},
+        {
+          adapter: config =>
+            Promise.reject(
+              makeHttpError(config, 400, {
+                message: 'Current validation message',
+                error: 'VALIDATION_FAILED',
+                code: 'INVALID_POLICY',
+                details,
+                status: 200,
+              })
+            ),
+        }
+      )
+    ).rejects.toEqual({
+      status: 400,
+      code: 'INVALID_POLICY',
+      message: 'Current validation message',
+      details,
+    });
+  });
+
+  it.each([
+    { body: { error: { message: 'Nested error is not the IAM contract' } } },
+    { body: { error: ['Not an IAM string'] } },
+    { body: null },
+    { body: ['Not a response object'] },
+    { body: '<html><body>Proxy failure</body></html>' },
+  ])(
+    'uses the fallback for an unrecognized error body %j',
+    async ({ body }) => {
+      await expect(
+        apiService.get('/iam/policies', {
+          adapter: config => Promise.reject(makeHttpError(config, 400, body)),
+        })
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'UNKNOWN_ERROR',
+        message: 'An unexpected error occurred.',
+      });
+    }
+  );
+
+  it('preserves caller cancellation without normalizing it into an HTTP error', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const error = await apiService
+      .get('/iam/policies', {
+        signal: controller.signal,
+      })
+      .catch(error => error);
+    expect(axios.isCancel(error)).toBe(true);
+    expect(redirectSpy).not.toHaveBeenCalled();
   });
 
   it('rejects HTTP 404 and 500 with structured ApiError without navigating to non-existent routes', async () => {

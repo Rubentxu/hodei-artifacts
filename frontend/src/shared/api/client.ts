@@ -166,6 +166,13 @@ apiClient.interceptors.response.use(
     }
 
     const { status, data } = error.response;
+    const legacyMessage =
+      data !== null &&
+      typeof data === 'object' &&
+      !Array.isArray(data) &&
+      typeof data.error === 'string'
+        ? data.error
+        : undefined;
 
     // Handle specific HTTP status codes
     switch (status) {
@@ -185,7 +192,7 @@ apiClient.interceptors.response.use(
 
         const unauthorizedError: ApiError = {
           status: 401,
-          message: data?.message ?? 'Authentication required.',
+          message: data?.message ?? legacyMessage ?? 'Authentication required.',
           code: data?.code ?? 'UNAUTHORIZED',
           details: data?.details,
         };
@@ -198,6 +205,7 @@ apiClient.interceptors.response.use(
           status: 403,
           message:
             data?.message ??
+            legacyMessage ??
             'You do not have permission to perform this action.',
           code: data?.code ?? 'FORBIDDEN',
           details: data?.details,
@@ -208,7 +216,10 @@ apiClient.interceptors.response.use(
       case 404: {
         const notFoundError: ApiError = {
           status: 404,
-          message: data?.message ?? 'The requested resource was not found.',
+          message:
+            data?.message ??
+            legacyMessage ??
+            'The requested resource was not found.',
           code: data?.code ?? 'NOT_FOUND',
           details: data?.details,
         };
@@ -219,7 +230,9 @@ apiClient.interceptors.response.use(
         const rateLimitError: ApiError = {
           status: 429,
           message:
-            data?.message ?? 'Too many requests. Please try again later.',
+            data?.message ??
+            legacyMessage ??
+            'Too many requests. Please try again later.',
           code: 'RATE_LIMITED',
           details: data?.details,
         };
@@ -232,6 +245,7 @@ apiClient.interceptors.response.use(
             status,
             message:
               data?.message ??
+              legacyMessage ??
               'A server error occurred. Please try again later.',
             code: data?.code ?? 'SERVER_ERROR',
             details: data?.details,
@@ -241,7 +255,8 @@ apiClient.interceptors.response.use(
 
         const genericError: ApiError = {
           status,
-          message: data?.message ?? 'An unexpected error occurred.',
+          message:
+            data?.message ?? legacyMessage ?? 'An unexpected error occurred.',
           code: data?.code ?? 'UNKNOWN_ERROR',
           details: data?.details,
         };
