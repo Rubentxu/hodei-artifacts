@@ -40,7 +40,7 @@ use crate::client::GraphClient;
 use crate::error::GraphClientError;
 use crate::idempotency::{OPERATION_TYPE, OperationId, OperationRecord};
 use crate::port::{GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction};
-use crate::schema::{SchemaBootError, ensure_ready};
+use crate::schema::{SchemaBootError, ensure_current, ensure_ready};
 
 /// The type tag of guard nodes in the graph.
 pub const GUARD_TYPE: &str = "HodeiGuard";
@@ -382,6 +382,17 @@ impl GuardStore {
         Ok(Self { client, boot })
     }
 
+    /// Opens only on an already-current schema, without schema or metadata writes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing, older, newer or foreign metadata, invalid live predicates,
+    /// and any query failure. Unlike [`Self::open`], it never bootstraps or upgrades.
+    pub async fn open_current(client: Arc<GraphClient>) -> Result<Self, GuardError> {
+        let boot = ensure_current(client.as_ref()).await?;
+        Ok(Self { client, boot })
+    }
+
     /// The schema boot report this store validated at open.
     pub fn boot_report(&self) -> &crate::schema::SchemaBootReport {
         &self.boot
@@ -450,14 +461,7 @@ impl GuardStore {
             // the demand says (the demand would apply a NEW effect,
             // and this operation is not new).
             if let Some(record) = existing {
-                return Ok(GuardedOutcome {
-                    scope: key,
-                    operation_id: operation.as_str().to_owned(),
-                    guard_revision: current,
-                    replayed: true,
-                    recorded_result: crate::idempotency::replayed_result(Some(&record))
-                        .unwrap_or_default(),
-                });
+                return replay_outcome(&key, &record, current);
             }
             // The CAS demand is decided here (typed rejection with the
             // current revision); the advance itself revalidates inside
@@ -484,14 +488,9 @@ impl GuardStore {
                         // The marker existed inside the transaction:
                         // ANOTHER transaction committed this very
                         // operation — the once-only contract replayed.
+                        verify_operation_scope(&key, &record)?;
                         let revision = self.guard_revision(scope).await?;
-                        return Ok(GuardedOutcome {
-                            scope: key,
-                            operation_id: operation.as_str().to_owned(),
-                            guard_revision: revision,
-                            replayed: true,
-                            recorded_result: record.result,
-                        });
+                        return replay_outcome(&key, &record, revision);
                     }
                     // No marker in the transaction snapshot: the block
                     // applied only if the in-transaction guard state
@@ -525,6 +524,7 @@ impl GuardStore {
                                 .to_owned(),
                         }
                     })?;
+                    verify_operation_scope(&key, &record)?;
                     // The state after the commit decides the answer.
                     let revision = self.guard_revision(scope).await?;
                     return Ok(GuardedOutcome {
@@ -639,6 +639,34 @@ impl GuardStore {
         crate::idempotency::parse_operation(&response.json, "q", operation.as_str())
             .map_err(GuardError::from)
     }
+}
+
+fn verify_operation_scope(key: &str, record: &OperationRecord) -> Result<(), GuardError> {
+    if record.scope != key {
+        return Err(GuardError::CorruptState {
+            scope: key.to_owned(),
+            detail: format!(
+                "the committed operation '{}' belongs to scope '{}'",
+                record.operation_id, record.scope
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn replay_outcome(
+    key: &str,
+    record: &OperationRecord,
+    revision: u64,
+) -> Result<GuardedOutcome, GuardError> {
+    verify_operation_scope(key, record)?;
+    Ok(GuardedOutcome {
+        scope: record.scope.clone(),
+        operation_id: record.operation_id.clone(),
+        guard_revision: revision,
+        replayed: true,
+        recorded_result: record.result.clone(),
+    })
 }
 
 /// The guarded write: find the guard node by the scope's conflict key,
@@ -793,6 +821,161 @@ fn guard_block_applied(
 mod tests {
     use super::*;
     use crate::identity::Tenant;
+
+    #[test]
+    fn replay_uses_the_durable_scope_and_result() {
+        let requested = guard_key(&scope("subject"));
+        let record = OperationRecord {
+            operation_id: "op-1".into(),
+            scope: requested.clone(),
+            result: "committed-answer".into(),
+            committed_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let outcome = replay_outcome(&requested, &record, 7).expect("same scope replays");
+        assert_eq!(outcome.scope, record.scope);
+        assert_eq!(outcome.operation_id, record.operation_id);
+        assert_eq!(outcome.recorded_result, record.result);
+        assert_eq!(outcome.guard_revision, 7);
+        assert!(outcome.replayed);
+    }
+
+    #[test]
+    fn replay_rejects_a_durable_foreign_scope() {
+        let requested = guard_key(&scope("subject"));
+        for foreign in [
+            "tag|tenant-b|subject",
+            "reference|tenant-a|subject",
+            "tag|tenant-a|other",
+            "",
+        ] {
+            let record = OperationRecord {
+                operation_id: "op-1".into(),
+                scope: foreign.into(),
+                result: "committed-answer".into(),
+                committed_at: "2026-01-01T00:00:00Z".into(),
+            };
+            assert!(matches!(
+                replay_outcome(&requested, &record, 0),
+                Err(GuardError::CorruptState { scope, .. }) if scope == requested
+            ));
+        }
+    }
+
+    async fn current_lab_store() -> Arc<GuardStore> {
+        let endpoint = std::env::var("HODEI_GRAPH_IT_ENDPOINT").expect("explicit lab endpoint");
+        let user = std::env::var("HODEI_GRAPH_IT_USER").expect("explicit lab ACL user");
+        let password = std::env::var("HODEI_GRAPH_IT_PASSWORD").expect("explicit lab ACL password");
+        let config = crate::GraphClientConfig::from_toml_str(&format!(
+            "endpoint = {}\n[tls]\nenabled = false\nca_cert_path = \"\"\n[credentials]\nuserid = {}\npassword = {}\n",
+            crate::schema::dql_string(&endpoint),
+            crate::schema::dql_string(&user),
+            crate::schema::dql_string(&password),
+        ))
+        .unwrap_or_else(|_| panic!("the lab configuration is invalid"));
+        let mut client = GraphClient::connect(config).await.expect("lab connection");
+        client.login().await.expect("lab ACL login");
+        Arc::new(GuardStore::open_current(Arc::new(client)).await.expect("current schema only"))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an explicitly admitted existing lab; read-only"]
+    async fn current_schema_lab_readiness() {
+        let store = current_lab_store().await;
+        let report = store.boot_report();
+        assert_eq!(report.decision, crate::schema::BootDecision::AcceptCurrent);
+        assert!(!report.applied);
+        assert_eq!(report.verified_predicates, crate::schema::hodei_schema().predicates().len());
+        eprintln!("READINESS AcceptCurrent predicates={} schema_writes=0", report.verified_predicates);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires explicit fixture admission; at most two guards and one operation"]
+    async fn current_guard_scope_replay_lab_oracle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Mutex, mpsc};
+
+        let left = current_lab_store().await;
+        let right = current_lab_store().await;
+        let fixture = std::env::var("HODEI_GRAPH_IT_GUARD_FIXTURE").expect("explicit fixture id");
+        let tenant = Tenant::new(
+            &std::env::var("HODEI_GRAPH_IT_GUARD_TENANT").expect("existing guard tenant"),
+        ).expect("valid guard tenant");
+        let a = GuardScope::new(GuardKind::Tag, &tenant, &format!("{fixture}/a")).unwrap();
+        let b = GuardScope::new(GuardKind::Tag, &tenant, &format!("{fixture}/b")).unwrap();
+        let operation = OperationId::new(&format!("{fixture}-once")).unwrap();
+        assert_eq!(left.guard_revision(&a).await.unwrap(), 0);
+        assert_eq!(right.guard_revision(&b).await.unwrap(), 0);
+        assert!(left.find_operation(&operation).await.unwrap().is_none());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let pending = {
+            let left = left.clone();
+            let a = a.clone();
+            let operation = operation.clone();
+            let callbacks = callbacks.clone();
+            tokio::spawn(async move {
+                left.execute_guarded_composite(
+                    &a,
+                    &operation,
+                    RevisionDemand::At(0),
+                    GuardedEffect {
+                        set_nquads: "_:guard <hodei.guard.revision> \"99\" .\n".into(),
+                        recorded_result: "loser".into(),
+                        ..Default::default()
+                    },
+                    &move |_| {
+                        assert_eq!(callbacks.fetch_add(1, Ordering::SeqCst), 0);
+                        entered_tx.send(()).unwrap();
+                        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20))
+                            .expect("winner releases the already-read attempt");
+                        Vec::new()
+                    },
+                ).await
+            })
+        };
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(Duration::from_secs(20))
+                .expect("the losing attempt reached composition after an empty precheck")
+        }).await.unwrap();
+        let effect = GuardedEffect {
+            recorded_result: "winner".into(),
+            ..Default::default()
+        };
+        let winner = right.execute_guarded(&b, &operation, RevisionDemand::At(0), effect.clone())
+            .await.expect("one commit in the other scope");
+        assert!(!winner.replayed);
+        release_tx.send(()).unwrap();
+        let late = pending.await.unwrap().expect_err("late foreign-scope replay is refused");
+        assert!(matches!(late, GuardError::CorruptState { scope, .. } if scope == guard_key(&a)));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(left.guard_revision(&a).await.unwrap(), 0);
+        assert_eq!(right.guard_revision(&b).await.unwrap(), 1);
+
+        let unexpected = AtomicUsize::new(0);
+        let early = left.execute_guarded_composite(
+            &a, &operation, RevisionDemand::At(0), GuardedEffect::default(),
+            &|_| { unexpected.fetch_add(1, Ordering::SeqCst); Vec::new() },
+        ).await.expect_err("early foreign-scope replay is refused");
+        assert!(matches!(early, GuardError::CorruptState { scope, .. } if scope == guard_key(&a)));
+        let replay = right.execute_guarded_composite(
+            &b, &operation, RevisionDemand::At(0), effect,
+            &|_| { unexpected.fetch_add(1, Ordering::SeqCst); Vec::new() },
+        ).await.expect("same-scope exact replay");
+        assert!(replay.replayed);
+        assert_eq!(replay.scope, winner.scope);
+        assert_eq!(replay.recorded_result, winner.recorded_result);
+        assert_eq!(replay.guard_revision, winner.guard_revision);
+        assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+        assert_eq!(left.guard_revision(&a).await.unwrap(), 0);
+        assert_eq!(right.guard_revision(&b).await.unwrap(), 1);
+        let record = right.find_operation(&operation).await.unwrap().unwrap();
+        assert_eq!(record.scope, guard_key(&b));
+        assert_eq!(record.result, "winner");
+        eprintln!("ORACLE early=REJECT late=REJECT same_scope=REPLAY callbacks=1 scope_a_revision=0 scope_b_revision=1 operations=1");
+    }
 
     fn tenant() -> Tenant {
         Tenant::new("tenant-a").expect("valid tenant")
