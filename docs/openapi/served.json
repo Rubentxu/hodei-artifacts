@@ -2940,7 +2940,7 @@
     },
     "/api/v1/investigations/citations": {
       "post": {
-        "description": "This is a new authorized read, not a dereference of a browser URL or a grant\nderived from a read-set. Missing and inaccessible identifiers are indistinguishable.",
+        "description": "This is a new authorized read, not a dereference of a browser URL or a grant\nderived from a read-set. Missing and inaccessible identifiers are indistinguishable.\nJSON extraction precedes the handler's identity gates: malformed JSON, unsupported\nmedia types, incompatible shapes and bodies above the default 2 MiB limit are\nrejected without entering the handler or reading evidence.",
         "operationId": "resolve_citation",
         "requestBody": {
           "content": {
@@ -2964,7 +2964,7 @@
             "description": "Authorized bounded citation view"
           },
           "400": {
-            "description": "Invalid canonical subject or citation request"
+            "description": "Invalid canonical subject or citation request; malformed JSON or body buffering failure is rejected before the handler"
           },
           "401": {
             "description": "Verified credential required"
@@ -2977,6 +2977,15 @@
           },
           "409": {
             "description": "Observed revision changed; investigate again"
+          },
+          "413": {
+            "description": "JSON body exceeds the default 2 MiB limit; rejected before the handler"
+          },
+          "415": {
+            "description": "Missing or unsupported JSON content type; rejected before the handler"
+          },
+          "422": {
+            "description": "JSON cannot deserialize as a citation request; rejected before the handler"
           },
           "503": {
             "description": "Citation reader or required stores unavailable"
