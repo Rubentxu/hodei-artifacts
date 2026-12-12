@@ -2316,19 +2316,53 @@ mod renewal_tests {
             TrustPolicy::new(
                 "inventory",
                 "1.0.0",
-                vec![Requirement::denying(RequirementKind::Dimension {
-                    dimension: DimensionName::InventoryCompleteness,
-                    accepts: vec![DimensionState::Complete],
-                })],
+                vec![
+                    Requirement::denying(RequirementKind::RiskEstablished),
+                    Requirement::denying(RequirementKind::Dimension {
+                        dimension: DimensionName::InventoryCompleteness,
+                        accepts: vec![DimensionState::Complete],
+                    }),
+                ],
             ),
             "fixture",
             "explicit completeness required",
+            now(),
+        );
+        registry.activate(
+            TrustPolicy::new(
+                "control",
+                "1.0.0",
+                vec![Requirement::denying(RequirementKind::RiskEstablished)],
+            ),
+            "fixture",
+            "same policy without completeness requirement",
             now(),
         );
         let service = PromotionService::new(
             fixture.clone(),
             Arc::new(TrustedChannelTargets),
             Arc::new(registry),
+        );
+        let control = service
+            .request_promotion(
+                DecisionId::new("control-decision"),
+                PromotionRequest::new(
+                    "inventory-check",
+                    "reader",
+                    "acme",
+                    SUBJECT,
+                    TRUSTED_DISTRIBUTION,
+                    now(),
+                ),
+                hodei_trust_policy::gate::AuthorizationResult::Permit,
+                context.clone(),
+                "control",
+            )
+            .await
+            .unwrap();
+        assert!(
+            control.promoted(),
+            "the same context satisfies all other promotion preconditions"
         );
         let outcome = service
             .request_promotion(
