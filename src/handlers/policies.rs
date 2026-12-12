@@ -632,7 +632,7 @@ mod tests {
         axum::Router,
         crate::upload_budget::test_support::UploadTestHarness,
     ) {
-        use hodei_policies::evaluate_policies::use_case::EvaluatePoliciesUseCase;
+        use hodei_policies::evaluate_policies::EvaluatePoliciesUseCase;
         let storage = Arc::new(SchemaSpy {
             content: None,
             unavailable: false,
@@ -745,10 +745,10 @@ mod tests {
             _: EvaluatePoliciesCommand<'_>,
         ) -> Result<
             hodei_policies::evaluate_policies::dto::EvaluationDecision,
-            hodei_policies::evaluate_policies::error::EvaluatePoliciesError,
+            hodei_policies::evaluate_policies::EvaluatePoliciesError,
         > {
             Err(
-                hodei_policies::evaluate_policies::error::EvaluatePoliciesError::PolicyLoadError(
+                hodei_policies::evaluate_policies::EvaluatePoliciesError::PolicyLoadError(
                     "injected internal snapshot failure".into(),
                 ),
             )
@@ -756,7 +756,7 @@ mod tests {
 
         async fn clear_cache(
             &self,
-        ) -> Result<(), hodei_policies::evaluate_policies::error::EvaluatePoliciesError> {
+        ) -> Result<(), hodei_policies::evaluate_policies::EvaluatePoliciesError> {
             panic!("evaluation must not clear the cache")
         }
     }
