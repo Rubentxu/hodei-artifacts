@@ -2462,6 +2462,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn aborted_caller_leaves_worker_and_lease_alive_until_worker_finishes() {
+        #[derive(Debug)]
         struct ObservedBuffer(Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for ObservedBuffer {
             fn drop(&mut self) {
