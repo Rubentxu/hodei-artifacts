@@ -661,8 +661,40 @@ mod snapshot_pull_tests {
 
     const PROCESS_PROBE_MARKER: &str = "PROCESS_INSTANCE_PROBE=";
 
+    struct ProbeDeadline {
+        done: Option<std::sync::mpsc::Sender<()>>,
+        watcher: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ProbeDeadline {
+        fn drop(&mut self) {
+            drop(self.done.take());
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn process_instance_probe() {
+        let _deadline = if std::env::var_os("HODEI_PROCESS_INSTANCE_PROBE_CHILD").is_some() {
+            let (done, completion) = std::sync::mpsc::channel::<()>();
+            let watcher = std::thread::spawn(move || {
+                if matches!(
+                    completion.recv_timeout(std::time::Duration::from_secs(10)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    eprintln!("the child process probe exceeded its self-watchdog deadline");
+                    std::process::exit(124);
+                }
+            });
+            Some(ProbeDeadline {
+                done: Some(done),
+                watcher: Some(watcher),
+            })
+        } else {
+            None
+        };
         let sample = process_instance_sample().await;
         println!("{PROCESS_PROBE_MARKER}{sample}");
     }
@@ -681,6 +713,7 @@ mod snapshot_pull_tests {
                 "--test-threads=1",
             ])
             .env("RUST_BACKTRACE", "0")
+            .env("HODEI_PROCESS_INSTANCE_PROBE_CHILD", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -689,32 +722,54 @@ mod snapshot_pull_tests {
         // The unreaped child owns this PID until wait completes; opening its
         // pidfd now fences a later timeout signal against PID reuse.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id().unwrap(), 0) };
-        assert!(
-            fd >= 0,
-            "open child pidfd: {}",
-            std::io::Error::last_os_error()
-        );
+        let mut custody_error =
+            (fd < 0).then(|| format!("open child pidfd: {}", std::io::Error::last_os_error()));
         // A successful pidfd_open returns a new descriptor owned by this scope.
-        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
-                Ok(status) => status.expect("reap the probe child"),
-                Err(_) => {
-                    // The signal targets the retained kernel handle, never a raw PID.
-                    let signaled = unsafe {
-                        libc::syscall(
-                            libc::SYS_pidfd_send_signal,
-                            pidfd.as_raw_fd(),
-                            libc::SIGTERM,
-                            std::ptr::null::<libc::siginfo_t>(),
-                            0,
-                        )
-                    };
-                    assert_eq!(signaled, 0, "signal the owned probe through its pidfd");
-                    let status = child.wait().await.expect("reap the timed-out probe");
-                    panic!("the process probe exceeded its deadline: {status}");
+        let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let mut waited =
+            tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await;
+        if !matches!(waited, Ok(Ok(_))) {
+            custody_error.get_or_insert_with(|| "the child did not reach a reaped verdict".into());
+            if let Some(pidfd) = &pidfd {
+                // The signal targets the retained kernel handle, never a raw PID.
+                let signaled = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd.as_raw_fd(),
+                        libc::SIGTERM,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                if signaled != 0 {
+                    custody_error = Some(format!(
+                        "signal child pidfd: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
-            };
+            }
+            waited = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+        }
+        let status = match waited {
+            Ok(Ok(status)) => status,
+            _ => {
+                // An OS failure cannot honestly promise bounded reaping. Keep
+                // ownership alive for the native runner instead of orphaning it.
+                eprintln!(
+                    "UNKNOWN: probe not reaped after the post-signal deadline; retaining ownership"
+                );
+                loop {
+                    if let Ok(status) = child.wait().await {
+                        break status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        };
+        assert!(
+            custody_error.is_none(),
+            "probe infrastructure failed after reap: {custody_error:?}"
+        );
         let mut stdout = String::new();
         child
             .stdout
