@@ -933,7 +933,6 @@ mod tests {
                     &operation,
                     RevisionDemand::At(0),
                     GuardedEffect {
-                        set_nquads: "_:guard <hodei.guard.revision> \"99\" .\n".into(),
                         recorded_result: "loser".into(),
                         ..Default::default()
                     },
