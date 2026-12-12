@@ -1288,19 +1288,54 @@ pub fn the_app_with_option_and_sink(
     authorizer: Arc<dyn AuthorizerPort>,
     audit_sink: Option<Arc<dyn hodei_artifacts_api::audit::AuditSink>>,
 ) -> axum::Router {
+    the_app_with_search_and_sink(
+        plane,
+        catalog.clone(),
+        dir,
+        authorizer,
+        Some(catalog),
+        audit_sink,
+    )
+}
+
+/// Builds the in-process application with an explicitly selected search port.
+///
+/// The caller can share the catalog writer's rows with a format-specific search
+/// double, or omit search to exercise compositions without that optional port.
+/// No listener or upstream service is started by this constructor.
+pub fn the_app_with_search_option(
+    plane: Option<hodei_artifacts_api::mirror::MirrorPlane>,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    authorizer: Arc<dyn AuthorizerPort>,
+    search: Option<Arc<dyn CatalogSearch>>,
+) -> axum::Router {
+    the_app_with_search_and_sink(plane, catalog, dir, authorizer, search, None)
+}
+
+fn the_app_with_search_and_sink(
+    plane: Option<hodei_artifacts_api::mirror::MirrorPlane>,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    authorizer: Arc<dyn AuthorizerPort>,
+    search: Option<Arc<dyn CatalogSearch>>,
+    audit_sink: Option<Arc<dyn hodei_artifacts_api::audit::AuditSink>>,
+) -> axum::Router {
     let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
     let mut state = AppState::from_composition_root("test".to_string(), root)
         .with_authorization(authorizer)
         .with_authenticator(Arc::new(TestAuthenticator))
-        .with_catalog(catalog.clone(), catalog.clone())
-        .with_catalog_search(catalog)
+        .with_catalog(catalog.clone(), catalog)
         .with_content_store(store)
         .with_public_url(
             hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
                 .expect("the public address of the laboratory"),
         );
+    if let Some(search) = search {
+        state = state.with_catalog_search(search);
+    }
     if let Some(plane) = plane {
         state = state.with_mirror(Arc::new(plane));
     }
