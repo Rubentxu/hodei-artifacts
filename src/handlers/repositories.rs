@@ -124,11 +124,7 @@ enum RepositoryReadResponse {
     get,
     path = "/api/v1/repositories",
     tag = "repositories",
-    params(
-        ("hrn" = Option<String>, Query, description = "Canonical repository HRN parsed by the shared HRN type. When present, selects one repository and ignores pagination values. Duplicate recognized parameters are rejected; unknown parameters are ignored."),
-        ("limit" = Option<usize>, Query, minimum = 1, maximum = 100, default = json!(DEFAULT_LIMIT), description = "Page size for list reads only. Ignored when hrn is present, even if not numeric. Duplicate values are rejected."),
-        ("offset" = Option<usize>, Query, minimum = 0, default = 0, description = "Number of permitted repositories to skip for list reads only. Ignored when hrn is present. Duplicate values are rejected.")
-    ),
+    params(RepositoriesQuery),
     responses(
         (status = 200, description = "Account-scoped page after Cedar filtering, or one repository when hrn is present. The registry does not imply durable persistence.", body = inline(RepositoryReadResponse), content_type = "application/json"),
         (status = 400, description = "Invalid query, duplicate recognized parameter, malformed HRN, or invalid list pagination. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
@@ -299,13 +295,20 @@ fn the_permitted(
 }
 
 /// The query of the route.
-#[derive(Debug)]
+#[derive(Debug, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RepositoriesQuery {
-    /// The repository that is asked for, when the caller names one.
+    /// Canonical repository HRN parsed by the shared HRN type. When present,
+    /// selects one repository and ignores pagination values. Duplicate recognized
+    /// parameters are rejected; unknown parameters are ignored.
     hrn: Option<String>,
-    /// The size of the page, as it was written.
+    /// Page size for list reads only. Ignored when hrn is present, even if not
+    /// numeric. Duplicate values are rejected.
+    #[param(value_type = Option<usize>, minimum = 1, maximum = 100, default = json!(DEFAULT_LIMIT))]
     limit: Option<String>,
-    /// Where the page starts, as it was written.
+    /// Number of permitted repositories to skip for list reads only. Ignored
+    /// when hrn is present, even if not numeric. Duplicate values are rejected.
+    #[param(value_type = Option<usize>, minimum = 0, default = 0)]
     offset: Option<String>,
 }
 
