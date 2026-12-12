@@ -1483,6 +1483,182 @@ mod tests {
 }
 
 #[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use hodei_catalog::{CatalogError, TrustGrant};
+    use hodei_evidence::{EvidenceRecord, RelationDelta};
+    use hodei_evidence::ports::graph::GraphError;
+    use hodei_reactive::intent::{InMemoryIntentOutbox, Receipt};
+    use hodei_reactive::runtime::InMemoryExecutionStore;
+    use hodei_risk::case::BlastRadius;
+    use hodei_risk_storage::impact_view::ImpactSnapshot;
+    use hodei_risk_storage::subject_risk::{RiskFactsError, SubjectFacts};
+    use hodei_trust_policy::ports::DecisionStoreError;
+    use hodei_trust_policy::promotion::{DecisionId, PromotionDecision, PromotionRequest};
+    use hodei_trust_policy::registry::PolicyRegistry;
+    use hodei_trust_policy::policy::{TrustPolicy, Requirement, RequirementKind};
+
+    const SUBJECT: &str = "hrn:hodei:artifacts:eu:acme:artifact/releases/sha256-0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Immutable decisions and idempotent grants are port doubles, not durable storage.
+    #[derive(Default)]
+    struct Fixture {
+        decisions: Mutex<Vec<PromotionDecision>>,
+        grants: Mutex<Vec<TrustGrant>>,
+        rows: Mutex<Vec<GrantSweepRow>>,
+        context_reads: AtomicUsize,
+        critical: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DecisionStore for Fixture {
+        async fn put(&self, decision: &PromotionDecision) -> Result<(), DecisionStoreError> {
+            let mut rows = self.decisions.lock().unwrap();
+            if let Some(old) = rows.iter().find(|row| row.id == decision.id) {
+                return if old == decision { Ok(()) } else { Err(DecisionStoreError::Unavailable("immutable decision mismatch".into())) };
+            }
+            rows.push(decision.clone());
+            Ok(())
+        }
+        async fn get(&self, id: &DecisionId) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            Ok(self.decisions.lock().unwrap().iter().find(|row| &row.id == id).cloned())
+        }
+        async fn list_for_subject(&self, account: &str, subject: &str) -> Result<Vec<PromotionDecision>, DecisionStoreError> {
+            let mut rows: Vec<_> = self.decisions.lock().unwrap().iter().filter(|row| row.request.account == account && row.request.subject == subject).cloned().collect();
+            rows.sort_by_key(|row| std::cmp::Reverse(row.decided_at));
+            Ok(rows)
+        }
+        async fn find_by_correlation(&self, correlation: &str) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            Ok(self.decisions.lock().unwrap().iter().find(|row| row.correlation_id() == correlation).cloned())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrustLedger for Fixture {
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            let mut rows = self.grants.lock().unwrap();
+            for grant in grants {
+                if !rows.iter().any(|row| row.account == grant.account && row.repository == grant.repository && row.digest == grant.digest && row.decision_id == grant.decision_id) { rows.push(grant.clone()); }
+            }
+            Ok(())
+        }
+        async fn revoke_decision(&self, account: &str, _repository: &str, decision: &str, actor: &str, reason: &str, at: DateTime<Utc>) -> Result<u64, CatalogError> {
+            self.revoke_decision_for_account(account, decision, actor, reason, at).await
+        }
+        async fn revoke_decision_for_account(&self, account: &str, decision: &str, _actor: &str, _reason: &str, at: DateTime<Utc>) -> Result<u64, CatalogError> {
+            let mut rows = self.grants.lock().unwrap();
+            let mut count = 0;
+            for row in rows.iter_mut().filter(|row| row.account == account && row.decision_id == decision && row.revoked_at.is_none()) { row.revoked_at = Some(at); count += 1; }
+            Ok(count)
+        }
+        async fn revoke_digest(&self, _account: &str, _repository: &str, _digest: &ContentDigest, _actor: &str, _reason: &str, _at: DateTime<Utc>) -> Result<u64, CatalogError> { Ok(0) }
+        async fn active_grant(&self, account: &str, repository: &str, digest: &ContentDigest, at: DateTime<Utc>) -> Result<Option<TrustGrant>, CatalogError> {
+            Ok(self.grants.lock().unwrap().iter().find(|row| row.account == account && row.repository == repository && &row.digest == digest && row.is_active_at(at)).cloned())
+        }
+        async fn grants_of(&self, account: &str, repository: &str) -> Result<Vec<TrustGrant>, CatalogError> {
+            Ok(self.grants.lock().unwrap().iter().filter(|row| row.account == account && row.repository == repository).cloned().collect())
+        }
+    }
+    #[async_trait::async_trait]
+    impl GrantSweepSource for Fixture {
+        async fn unrevoked_grants(&self, limit: usize) -> Result<Vec<GrantSweepRow>, CatalogError> { Ok(self.rows.lock().unwrap().iter().take(limit).cloned().collect()) }
+    }
+    #[async_trait::async_trait]
+    impl EvidenceReader for Fixture {
+        async fn evidence_of_subject(&self, _account: &str, _subject: &Hrn) -> Result<Vec<EvidenceRecord>, crate::evidence::EvidenceStoreError> {
+            self.context_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+    #[async_trait::async_trait]
+    impl RiskFactsReader for Fixture {
+        async fn risk_facts(&self, _tenant: &Hrn, _subject: &Hrn) -> Result<SubjectFacts, RiskFactsError> {
+            let critical = u32::from(self.critical.load(Ordering::SeqCst));
+            Ok(SubjectFacts { critical_known: critical, critical_reachable: critical, advisories_reaching: critical as usize, version: 7, established: true })
+        }
+    }
+    #[async_trait::async_trait]
+    impl GraphWriter for Fixture {
+        async fn apply(&self, _changes: GraphChangeSet) -> Result<(), GraphError> { Err(GraphError::Unavailable("unused graph port".into())) }
+        async fn clear(&self) -> Result<(), GraphError> { Err(GraphError::Unavailable("unused graph port".into())) }
+    }
+    #[async_trait::async_trait]
+    impl BlastRadiusReader for Fixture {
+        async fn blast_radius_of(&self, _tenant: &Hrn, _vulnerability: &Hrn) -> Result<BlastRadius, hodei_risk_storage::RiskError> { Ok(BlastRadius::default()) }
+    }
+    #[async_trait::async_trait]
+    impl ImpactMaterializer for Fixture {
+        async fn rebuild_advisory(&self, _tenant: &Hrn, _advisory: &Hrn) -> Result<ImpactSnapshot, String> { Err("unused impact port".into()) }
+        async fn invalidated_by(&self, _delta: &RelationDelta) -> Result<Vec<Hrn>, String> { Ok(Vec::new()) }
+        async fn apply_delta(&self, _delta: &RelationDelta) -> Result<Vec<Hrn>, String> { Ok(Vec::new()) }
+    }
+    #[async_trait::async_trait]
+    impl RelationDeltaScan for Fixture {
+        async fn scan(&self, _quota: usize) -> Result<Vec<RelationDelta>, String> { Ok(Vec::new()) }
+        async fn reconciliation_position(&self) -> Result<(u64, String), String> { Ok((0, String::new())) }
+        async fn reconciliation_page(&self, _position: &str, _quota: usize) -> Result<(Vec<RelationDelta>, String), String> { Ok((Vec::new(), String::new())) }
+        async fn advance_reconciliation(&self, _revision: u64, _position: &str) -> Result<(), String> { Ok(()) }
+    }
+    #[async_trait::async_trait]
+    impl SecurityCaseSink for Fixture {
+        async fn open_or_update(&self, _advisory: &str, _impacted: &[ImpactedSubject], _now: DateTime<Utc>) -> Result<String, String> { Err("unused case port".into()) }
+    }
+
+    struct ControlledOutbox {
+        inner: InMemoryIntentOutbox,
+        fail_claim: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl IntentOutbox for ControlledOutbox {
+        async fn put_pending(&self, intent: &Intent) -> Result<(), String> { self.inner.put_pending(intent).await }
+        async fn claim(&self, identity: &str, owner: &str, until: DateTime<Utc>, now: DateTime<Utc>) -> Result<Option<Intent>, String> {
+            if self.fail_claim.load(Ordering::SeqCst) { return Err("claim unavailable".into()); }
+            self.inner.claim(identity, owner, until, now).await
+        }
+        async fn record_receipt(&self, identity: &str, receipt: &Receipt) -> Result<(), String> { self.inner.record_receipt(identity, receipt).await }
+        async fn recover_pending(&self, now: DateTime<Utc>) -> Result<Vec<Intent>, String> { self.inner.recover_pending(now).await }
+        async fn reconcile(&self, identity: &str) -> Result<(), String> { self.inner.reconcile(identity).await }
+    }
+
+    fn plane(fixture: Arc<Fixture>, now: DateTime<Utc>) -> Arc<TrustPlane> {
+        let registry = PolicyRegistry::empty();
+        registry.activate(TrustPolicy::new("renewal", "1.0.0", vec![Requirement::denying(RequirementKind::NoReachableCriticalVulnerability), Requirement::denying(RequirementKind::RiskEstablished)]), "fixture", "known risk", now);
+        Arc::new(TrustPlane::new(fixture, registry, "renewal", chrono::Duration::minutes(10)))
+    }
+    fn reactor(fixture: Arc<Fixture>, plane: Arc<TrustPlane>, outbox: Arc<ControlledOutbox>, execution: Arc<InMemoryExecutionStore>) -> VulnerabilityReactor {
+        VulnerabilityReactor::from_ports(ReactorPorts { graph: fixture.clone(), blast_radius: fixture.clone(), view: fixture.clone(), deltas: fixture.clone(), grants: fixture.clone(), execution, outbox, cases: fixture.clone(), decisions: fixture.clone(), plane, ledger: fixture.clone(), evidence: fixture.clone(), risk_facts: fixture, limits: InvestigationConfig::default() })
+    }
+    fn expired_row(now: DateTime<Utc>) -> GrantSweepRow {
+        GrantSweepRow { decision_id: "D0".into(), account: "acme".into(), repository: "releases".into(), digest_algorithm: "sha256".into(), digest: "0".repeat(64), subject: Some(SUBJECT.into()), policy_version: Some("1.0.0".into()), valid_until: Some(now - chrono::Duration::seconds(1)) }
+    }
+    async fn persist_ungranted_decision(fixture: Arc<Fixture>, plane: &TrustPlane, id: &str, now: DateTime<Utc>) {
+        let contexts = ContextFromEvidence::new(fixture.clone(), fixture.clone(), InvestigationConfig::default());
+        let context = contexts.context_of(SUBJECT, 0, now).await.unwrap();
+        let service = PromotionService::new(fixture, Arc::new(TrustedChannelTargets), plane.policies());
+        let outcome = service.request_promotion(DecisionId::new(id), PromotionRequest::new("D0", "reactor", "acme", SUBJECT, TRUSTED_DISTRIBUTION, now), hodei_trust_policy::gate::AuthorizationResult::Permit, context, "renewal").await.unwrap();
+        assert!(outcome.promoted());
+    }
+
+    #[tokio::test]
+    async fn a_failed_current_claim_never_renews_from_an_unrelated_latest_decision() {
+        let now = DateTime::parse_from_rfc3339("2026-12-12T02:00:00Z").unwrap().with_timezone(&Utc);
+        let fixture = Arc::new(Fixture::default());
+        let plane = plane(fixture.clone(), now);
+        persist_ungranted_decision(fixture.clone(), &plane, "D1", now - chrono::Duration::seconds(10)).await;
+        fixture.context_reads.store(0, Ordering::SeqCst);
+        fixture.rows.lock().unwrap().push(expired_row(now));
+        let outbox = Arc::new(ControlledOutbox { inner: InMemoryIntentOutbox::empty(), fail_claim: AtomicBool::new(true) });
+        let reactor = reactor(fixture.clone(), plane, outbox.clone(), Arc::new(InMemoryExecutionStore::empty()));
+        let result = reactor.sweep_stale_grants(now).await;
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 0);
+        assert!(outbox.inner.states().iter().any(|(_, state)| state == "pending"));
+        let grants = fixture.grants.lock().unwrap();
+        assert!(grants.is_empty(), "a failed reevaluation must not publish the older D1: {grants:?}; sweep={result:?}");
+    }
+}
+
+#[cfg(test)]
 mod port_tests {
     //! The cycle's ports, tested without any engine: what the adapters of
     //! the engines must also honour.

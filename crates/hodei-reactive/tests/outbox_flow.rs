@@ -466,6 +466,73 @@ impl SecurityCaseSink for SpyCases {
     }
 }
 
+/// A lost acknowledgement before or after its durable commit.
+struct LostAck {
+    inner: InMemoryIntentOutbox,
+    receipts: AtomicUsize,
+    commit_before_error: bool,
+}
+
+#[async_trait::async_trait]
+impl IntentOutbox for LostAck {
+    async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
+        self.inner.put_pending(intent).await
+    }
+
+    async fn claim(&self, identity: &str, owner: &str, until: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> Result<Option<Intent>, String> {
+        self.inner.claim(identity, owner, until, now).await
+    }
+
+    async fn record_receipt(&self, identity: &str, receipt: &Receipt) -> Result<(), String> {
+        if self.receipts.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.commit_before_error {
+                self.inner.record_receipt(identity, receipt).await?;
+            }
+            return Err("acknowledgement lost".to_string());
+        }
+        self.inner.record_receipt(identity, receipt).await
+    }
+
+    async fn recover_pending(&self, now: chrono::DateTime<Utc>) -> Result<Vec<Intent>, String> {
+        self.inner.recover_pending(now).await
+    }
+
+    async fn reconcile(&self, identity: &str) -> Result<(), String> {
+        self.inner.reconcile(identity).await
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_ack_is_not_an_applied_or_suppressed_effect() {
+    for commit_before_error in [false, true] {
+        let outbox = Arc::new(LostAck {
+            inner: InMemoryIntentOutbox::empty(),
+            receipts: AtomicUsize::new(0),
+            commit_before_error,
+        });
+        let executor = SpyExecutor::with(Answer::Applied);
+        let mut runtime = ReactiveRuntime::new(Arc::new(InMemoryExecutionStore::empty()), Budget::default()).with_tenant("acme");
+        runtime.with_outbox(outbox);
+        runtime.register_planned(Arc::new(OneIntentPlanning), executor);
+        let report = runtime.dispatch_planned(the_event(), Utc::now()).await.unwrap();
+        assert!(report.applied.is_empty(), "an error is not an acknowledged application");
+        assert!(report.suppressed.is_empty());
+        assert!(report.executions.iter().any(|record| matches!(record.outcome, hodei_reactive::execution::ExecutionOutcome::Failed { .. })));
+    }
+}
+
+#[tokio::test]
+async fn a_completed_plan_redelivery_recovers_only_its_persisted_intent() {
+    let (runtime, executor, outbox) = the_runtime(Answer::FailsOnce);
+    let now = Utc::now();
+    runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert_eq!(outbox.state_of(&the_identity()).as_deref(), Some("pending"));
+    let report = runtime.dispatch_planned(the_event(), now + Duration::seconds(1)).await.unwrap();
+    assert_eq!(report.applied.len(), 1, "Completed certifies the plan, not its effect");
+    assert_eq!(executor.touches(), 2);
+    assert_eq!(outbox.receipt_of(&the_identity()), Some(Receipt::Applied));
+}
+
 /// The decision requester that counts what it touches.
 #[derive(Default)]
 struct SpyDecisions {
