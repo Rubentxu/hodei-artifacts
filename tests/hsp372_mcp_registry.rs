@@ -3177,6 +3177,13 @@ fn capability_shape_matches(value: &Value, schema: &Value, document: &Value) -> 
             .iter()
             .any(|variant| capability_shape_matches(value, variant, document));
     }
+    if let Some(variants) = schema["oneOf"].as_array() {
+        return variants
+            .iter()
+            .filter(|variant| capability_shape_matches(value, variant, document))
+            .count()
+            == 1;
+    }
     let matches_type = |kind: &str| match kind {
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
@@ -3474,11 +3481,13 @@ fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
     let conformance = &schemas["ModeCapability"]["properties"]["conformance"];
     assert!(
         conformance["$ref"] == "#/components/schemas/CellConformance"
-            || conformance["anyOf"]
-                .as_array()
-                .is_some_and(|variants| variants
-                    .iter()
-                    .any(|variant| variant["$ref"] == "#/components/schemas/CellConformance"))
+            || ["anyOf", "oneOf"]
+                .into_iter()
+                .any(|keyword| conformance[keyword]
+                    .as_array()
+                    .is_some_and(|variants| variants
+                        .iter()
+                        .any(|variant| variant["$ref"] == "#/components/schemas/CellConformance")))
     );
     for (owner, fields) in [
         ("Capabilities", vec!["public_base_url"]),

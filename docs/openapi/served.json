@@ -300,6 +300,144 @@
         ],
         "type": "object"
       },
+      "Capabilities": {
+        "description": "What can be created and operated in this deployment.",
+        "properties": {
+          "declared_formats": {
+            "description": "Complete matrix over every format in the catalog vocabulary (including\ndeclared-only formats such as `helm` and `hf` with `declarable: false`,\n`served: false`, and `accreditation: \"not_supported\"`).",
+            "items": {
+              "$ref": "#/components/schemas/FormatCapability"
+            },
+            "type": "array"
+          },
+          "deployment": {
+            "$ref": "#/components/schemas/DeploymentCapabilities",
+            "description": "Deployment-level capabilities wired in this instance."
+          },
+          "formats": {
+            "description": "The formats that this deployment serves and allows creating, with their\ncurrently served modalities and operational details.",
+            "items": {
+              "$ref": "#/components/schemas/FormatCapability"
+            },
+            "type": "array"
+          },
+          "profiles": {
+            "description": "The profiles of the deployment: the capabilities that are not\nphysical formats.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileCapability"
+            },
+            "type": "array"
+          },
+          "public_base_url": {
+            "description": "The canonical public base URL declared by the deployment, when configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "formats",
+          "declared_formats",
+          "profiles",
+          "deployment"
+        ],
+        "type": "object"
+      },
+      "CaseConformance": {
+        "description": "The observed conformance verdict for one declared case.",
+        "properties": {
+          "case": {
+            "description": "The test function of the case.",
+            "type": "string"
+          },
+          "client": {
+            "description": "The client the case drives (`npm`, `mvn`, `curl`, ...).",
+            "type": "string"
+          },
+          "client_version": {
+            "description": "The client version the verifying (or recorded) run reported, when\nthe report carries one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modality": {
+            "description": "The modality the case exercises.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the case is not verified, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "route": {
+            "description": "The route the run exercised, when the report carries one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`verified` or `unverified`.",
+            "type": "string"
+          },
+          "suite": {
+            "description": "The suite that holds the case.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "case",
+          "client",
+          "modality",
+          "status"
+        ],
+        "type": "object"
+      },
+      "CellConformance": {
+        "description": "The observed conformance verdict for one `(format, mode)` cell.",
+        "properties": {
+          "cases": {
+            "description": "One entry per concrete case the cell declares.",
+            "items": {
+              "$ref": "#/components/schemas/CaseConformance"
+            },
+            "type": "array"
+          },
+          "deployment_commit": {
+            "description": "The build of this deployment the verification was asked about, when\nthe deployment declares one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why the cell is not verified, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`verified` or `unverified`.",
+            "type": "string"
+          },
+          "verified": {
+            "description": "Whether every declared case of the cell has a recorded `PASS` on\nexactly this deployment's build.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "verified",
+          "status",
+          "cases"
+        ],
+        "type": "object"
+      },
       "Consistency": {
         "enum": [
           "approximate_non_transactional"
@@ -626,6 +764,94 @@
         ],
         "type": "object"
       },
+      "DeploymentCapabilities": {
+        "description": "Deployment-level features that affect repository creation or user-facing workflows.",
+        "properties": {
+          "apt_snapshots": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether APT group snapshot persistence is wired (`apt_snapshot_store`)."
+          },
+          "catalog_search": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether catalog search is available (`catalog_search` wired)."
+          },
+          "investigations": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether artifact investigations are configured."
+          },
+          "mcp_mirror": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the mirror of the upstream MCP registry is wired: the\ndeployment declares an upstream to mirror, and it has the catalog\nand the content store to keep what it mirrors."
+          },
+          "mcp_registry": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the MCP descriptor registry is wired (`catalog_writer` +\n`catalog_reader` + `content_store`)."
+          },
+          "promotions": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether promotions and revocations are wired (`trust_plane` + `trust_ledger`)."
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether proxy repositories can fetch from upstreams (`proxy_plane` wired)."
+          },
+          "repository_creation": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether repositories can be created (`catalog_writer` wired)."
+          },
+          "rpm_snapshots": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether RPM proxy snapshot persistence is wired (`rpm_snapshot_store`)."
+          },
+          "signed_urls": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether short-lived signed URLs (`[signing]`) are configured (required for\nTerraform provider mirror archive downloads)."
+          },
+          "trusted_channel": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the trusted serving channel has a backing trust ledger."
+          },
+          "trusted_publishers": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether OIDC trusted publishers are configured."
+          }
+        },
+        "required": [
+          "repository_creation",
+          "catalog_search",
+          "proxy",
+          "apt_snapshots",
+          "rpm_snapshots",
+          "trusted_channel",
+          "promotions",
+          "signed_urls",
+          "trusted_publishers",
+          "investigations",
+          "mcp_registry",
+          "mcp_mirror"
+        ],
+        "type": "object"
+      },
+      "DeploymentFeatureCapability": {
+        "description": "Availability of one user-facing deployment capability.",
+        "properties": {
+          "available": {
+            "description": "Whether the underlying port/configuration is wired in this deployment.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why this capability is unavailable, when `available` is `false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "type": "object"
+      },
       "DeterminingPolicyDto": {
         "description": "Determining policy DTO",
         "properties": {
@@ -884,6 +1110,39 @@
         ],
         "type": "object"
       },
+      "FormatCapability": {
+        "description": "What a format admits.",
+        "properties": {
+          "experimental": {
+            "description": "Explicit flag indicating that this format is experimental in this\nrelease (omitted when false so stable formats stay compact).",
+            "type": "boolean"
+          },
+          "modes": {
+            "description": "The modalities that **this deployment** currently serves and allows\ncreating (preserved for backward compatibility with existing clients).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "The name of the format, the one that goes on the wire.",
+            "type": "string"
+          },
+          "operations": {
+            "description": "Detailed per-modality operational capabilities (dialect, declarable,\nserved, native-client accreditation, and deployment prerequisites).",
+            "items": {
+              "$ref": "#/components/schemas/ModeCapability"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "modes",
+          "operations"
+        ],
+        "type": "object"
+      },
       "GetPolicyRequest": {
         "description": "Request to get a policy by HRN",
         "properties": {
@@ -1101,6 +1360,80 @@
         ],
         "type": "string"
       },
+      "ModeCapability": {
+        "description": "Operational status of one `(format, mode)` cell in this deployment.\n\nSeparates four distinct facts so clients never confuse them:\n- `dialect`: the wire protocol spoken by this `(format, mode)`;\n- `declarable`: whether this release admits creating this `(format, mode)`;\n- `served`: whether **this deployment** currently serves it (intersection of\n  release support and wired deployment dependencies);\n- `accreditation` / `accredited_with_native_client`: whether conformance\n  evidence includes a real native client (`native_client`), protocol-only\n  suites (`protocol_only`), or is unsupported (`not_supported`).",
+        "properties": {
+          "accreditation": {
+            "description": "Conformance accreditation level (`native_client`, `protocol_only`, `not_supported`).",
+            "type": "string"
+          },
+          "accredited_with_native_client": {
+            "description": "Explicit flag indicating accreditation with a real native CLI client.",
+            "type": "boolean"
+          },
+          "conformance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CellConformance",
+                "description": "Whether the **observed** conformance evidence of this deployment\nverifies this cell's declared cases **on this deployment's own\nbuild**. Present only when the deployment declares what it knows\nabout execution results (a build commit and/or a conformance\nreport); a deployment that says nothing about execution omits the\nfield, and a result of another build, a `NOT_RUN`, or a failure\nnever appears as verification."
+              }
+            ]
+          },
+          "declarable": {
+            "description": "Whether this `(format, mode)` is declarable in this release.",
+            "type": "boolean"
+          },
+          "dialect": {
+            "description": "The protocol dialect spoken by this `(format, mode)` combination.",
+            "type": "string"
+          },
+          "experimental": {
+            "description": "Explicit flag indicating that this `(format, mode)` is experimental\n(omitted when false so stable entries stay compact).",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "The modality name (`hosted`, `proxy`, `group`).",
+            "type": "string"
+          },
+          "note": {
+            "description": "Additional operational note or limit from the catalog registry.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requires": {
+            "description": "Deployment capability keys required by this operation, when any.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "served": {
+            "description": "Whether this deployment currently serves this `(format, mode)`.",
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "description": "Explicit reason when a release-declarable modality cannot be served by\nthis deployment due to a missing dependency.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode",
+          "dialect",
+          "declarable",
+          "served",
+          "accreditation",
+          "accredited_with_native_client"
+        ],
+        "type": "object"
+      },
       "PageInfo": {
         "description": "Pagination information",
         "properties": {
@@ -1259,6 +1592,64 @@
         "required": [
           "hrn",
           "name"
+        ],
+        "type": "object"
+      },
+      "ProfileCapability": {
+        "description": "One **profile** of the deployment.\n\nA profile is a capability that is not a physical format: the\ndescriptor registry of MCP publishes documents about other formats and\nit is served apart from them. It is declared here, in its own list,\nso that a client that offers what can be created does not offer a\nrepository of a format that does not exist.",
+        "properties": {
+          "accreditation": {
+            "description": "Conformance accreditation level (`native_client`, `protocol_only`,\n`not_supported`).",
+            "type": "string"
+          },
+          "accredited_with_native_client": {
+            "description": "Explicit flag indicating accreditation with a real native CLI\nclient.",
+            "type": "boolean"
+          },
+          "dialect": {
+            "description": "The dialect the profile speaks.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "What the profile is.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of the profile.",
+            "type": "string"
+          },
+          "note": {
+            "description": "What the profile does and what it does not do.",
+            "type": "string"
+          },
+          "requires": {
+            "description": "Deployment capability keys the profile requires.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "served": {
+            "description": "Whether this deployment serves the profile.",
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "description": "Why the profile is not served, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "dialect",
+          "served",
+          "accreditation",
+          "accredited_with_native_client",
+          "requires",
+          "note"
         ],
         "type": "object"
       },
@@ -1765,7 +2156,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 18 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 19 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -1775,6 +2166,61 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/capabilities": {
+      "get": {
+        "description": "Requires a valid Bearer credential, not a Cedar permission. Describes release-declarable formats, deployment-served modes and profiles, and conformance accreditation separately. It does not grant the caller permission on any resource or establish tenant authorization.",
+        "operationId": "get_capabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            },
+            "description": "The deployment capability snapshot."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential. The plain-text body contains JSON with error unauthenticated and message unauthorized.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authentication provider unavailable. The plain-text body contains JSON with error unavailable and message the capabilities are not available."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Discover deployment capabilities",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
     "/api/v1/iam/evaluate": {
       "post": {
         "description": "The decision is made from the policies **persisted** in the store: the\nevaluation consults the policies attached to the principal it is deciding\nabout, and no other.",
@@ -2637,6 +3083,10 @@
     {
       "description": "Account-scoped repository registry reads and creation",
       "name": "repositories"
+    },
+    {
+      "description": "Authenticated deployment discovery, not resource authorization",
+      "name": "capabilities"
     },
     {
       "description": "Approximate process-local data-plane observations",
