@@ -450,9 +450,9 @@ pub struct Capabilities {
     /// The formats that this deployment serves and allows creating, with their
     /// currently served modalities and operational details.
     pub formats: Vec<FormatCapability>,
-    /// Complete matrix over every format in the catalog vocabulary (including
-    /// declared-only formats such as `helm` and `hf` with `declarable: false`,
-    /// `served: false`, and `accreditation: "not_supported"`).
+    /// Complete matrix over every format in the catalog vocabulary. Each
+    /// operation separately states release support, deployment availability,
+    /// and conformance accreditation.
     pub declared_formats: Vec<FormatCapability>,
     /// The profiles of the deployment: the capabilities that are not
     /// physical formats.
