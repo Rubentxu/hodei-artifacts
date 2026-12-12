@@ -438,6 +438,227 @@
         ],
         "type": "object"
       },
+      "CitationProvenance": {
+        "description": "Recorded document provenance, not a claim that its producer is trusted.",
+        "properties": {
+          "digest": {
+            "description": "The immutable content address.",
+            "type": "string"
+          },
+          "evidence_type": {
+            "description": "The accepted evidence type.",
+            "type": "string"
+          },
+          "external_id": {
+            "description": "The source reference, displayed as untrusted text only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "description": "When the source was observed.",
+            "type": "string"
+          },
+          "producer_id": {
+            "description": "The producer identity in the accepted record.",
+            "type": "string"
+          },
+          "producer_kind": {
+            "description": "The kind of recorded producer.",
+            "type": "string"
+          },
+          "producer_version": {
+            "description": "The producer software version, not a feed or collector revision.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recorded_at": {
+            "description": "When the record was accepted.",
+            "type": "string"
+          },
+          "uri": {
+            "description": "The source URI, not an authorized link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verification": {
+            "description": "The recorded verification status, not a new verification.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence_type",
+          "producer_kind",
+          "producer_id",
+          "digest",
+          "observed_at",
+          "recorded_at",
+          "verification"
+        ],
+        "type": "object"
+      },
+      "CitationRelation": {
+        "description": "One authorized relationship supported by the evidence identifier.",
+        "properties": {
+          "from": {
+            "description": "The authorized source HRN.",
+            "type": "string"
+          },
+          "relation": {
+            "description": "The recorded relationship type.",
+            "type": "string"
+          },
+          "to": {
+            "description": "The authorized target HRN.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "relation",
+          "to"
+        ],
+        "type": "object"
+      },
+      "CitationRequest": {
+        "description": "An opaque citation lookup, bound to a subject and optional observed revisions.",
+        "properties": {
+          "evidence_id": {
+            "description": "An evidence identifier, never interpreted as an artifact id or URL.",
+            "type": "string"
+          },
+          "observed_digest": {
+            "description": "The content digest observed in the report, when one was delivered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_graph_cursor": {
+            "description": "The graph cursor observed in the report; not a permission or freshness verdict.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "The canonical artifact HRN, authorized independently of the citation id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "evidence_id"
+        ],
+        "type": "object"
+      },
+      "CitationSources": {
+        "description": "Source observations kept separate from report read-set freshness.",
+        "properties": {
+          "collector_revision": {
+            "description": "The collector revision, absent when it is not recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "feed_revision": {
+            "description": "The feed revision, absent when there is no typed source contract.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "projection_cursor": {
+            "description": "The observed graph delta cursor, not a completeness or lag verdict.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "projection_lag": {
+            "description": "The projection lag, absent without a comparable upstream frontier.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CitationView": {
+        "description": "A newly authorized, bounded, redacted view of the available citation material.",
+        "properties": {
+          "content_state": {
+            "description": "`loaded`, `missing`, `undecodable`, `unavailable`, or `omitted_by_budget`.",
+            "type": "string"
+          },
+          "evidence_id": {
+            "description": "The opaque citation identity.",
+            "type": "string"
+          },
+          "limits": {
+            "description": "Limits of this read, including missing documents and bounded coverage.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "provenance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CitationProvenance",
+                "description": "Provenance only when a document belongs to the authorized subject/account."
+              }
+            ]
+          },
+          "relations": {
+            "description": "All authorized matching relationships within the declared budget.",
+            "items": {
+              "$ref": "#/components/schemas/CitationRelation"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "$ref": "#/components/schemas/CitationSources",
+            "description": "Explicit source observations and unknowns."
+          },
+          "subject": {
+            "description": "The authorized subject.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Available UTF-8 content after redaction; never executable HTML.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "subject",
+          "evidence_id",
+          "content_state",
+          "relations",
+          "sources",
+          "limits"
+        ],
+        "type": "object"
+      },
       "Consistency": {
         "enum": [
           "approximate_non_transactional"
@@ -2233,7 +2454,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 21 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 22 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -2733,6 +2954,61 @@
         "summary": "Handler to update an existing policy",
         "tags": [
           "iam"
+        ]
+      }
+    },
+    "/api/v1/investigations/citations": {
+      "post": {
+        "description": "This is a new authorized read, not a dereference of a browser URL or a grant\nderived from a read-set. Missing and inaccessible identifiers are indistinguishable.",
+        "operationId": "resolve_citation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CitationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CitationView"
+                }
+              }
+            },
+            "description": "Authorized bounded citation view"
+          },
+          "400": {
+            "description": "Invalid canonical subject or citation request"
+          },
+          "401": {
+            "description": "Verified credential required"
+          },
+          "403": {
+            "description": "Investigation permission denied or indeterminate"
+          },
+          "404": {
+            "description": "Missing, foreign or inaccessible evidence; also returned when surface disabled"
+          },
+          "409": {
+            "description": "Observed revision changed; investigate again"
+          },
+          "503": {
+            "description": "Citation reader or required stores unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Resolves an opaque citation through the same verified identity/account/Cedar gates.",
+        "tags": [
+          "investigations"
         ]
       }
     },
