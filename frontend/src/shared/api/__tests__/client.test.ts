@@ -257,7 +257,7 @@ describe('shared api client session isolation & error handling', () => {
     [409, 'UNKNOWN_ERROR'],
     [429, 'RATE_LIMITED'],
     [500, 'SERVER_ERROR'],
-  ])(
+  ] as const)(
     'preserves a legacy IAM error string for HTTP %i',
     async (status, code) => {
       await expect(
@@ -311,24 +311,27 @@ describe('shared api client session isolation & error handling', () => {
   });
 
   it.each([
-    { error: { message: 'Nested error is not the IAM contract' } },
-    { error: ['Not an IAM string'] },
-    { message: { nested: true }, error: ['Not an IAM string'] },
-    { message: ['Not a message'], error: null },
-    null,
-    ['Not a response object'],
-    '<html><body>Proxy failure</body></html>',
-  ])('uses the fallback for an unrecognized error body %j', async body => {
-    await expect(
-      apiService.get('/iam/policies', {
-        adapter: config => Promise.reject(makeHttpError(config, 400, body)),
-      })
-    ).rejects.toMatchObject({
-      status: 400,
-      code: 'UNKNOWN_ERROR',
-      message: 'An unexpected error occurred.',
-    });
-  });
+    { body: { error: { message: 'Nested error is not the IAM contract' } } },
+    { body: { error: ['Not an IAM string'] } },
+    { body: { message: { nested: true }, error: ['Not an IAM string'] } },
+    { body: { message: ['Not a message'], error: null } },
+    { body: null },
+    { body: ['Not a response object'] },
+    { body: '<html><body>Proxy failure</body></html>' },
+  ])(
+    'uses the fallback for an unrecognized error body %j',
+    async ({ body }) => {
+      await expect(
+        apiService.get('/iam/policies', {
+          adapter: config => Promise.reject(makeHttpError(config, 400, body)),
+        })
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'UNKNOWN_ERROR',
+        message: 'An unexpected error occurred.',
+      });
+    }
+  );
 
   it('preserves caller cancellation without normalizing it into an HTTP error', async () => {
     const controller = new AbortController();
