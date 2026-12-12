@@ -244,7 +244,7 @@ pub async fn evaluate_policies(
 
     // 3. Build the policy set; the inline policies are identified by their
     //    position, so the decision can point at the one that determined it.
-    let policy_set = build_policy_set(&request.policies);
+    let policy_set = build_policy_set(&request.policies)?;
 
     // 4. Build the entities of the request
     let principal = HrnEntity::new(principal_hrn);
@@ -325,17 +325,23 @@ impl HodeiEntity for HrnEntity {
 /// Build the policy set from the inline policies of the request
 ///
 /// The identifier of each policy is its position in the request, so the
-/// decision can name the policy that determined it.
-fn build_policy_set(policies: &[String]) -> HodeiPolicySet {
+/// decision can name the policy that determined it. Syntax is checked here
+/// because later snapshot failures can also come from internal entity errors.
+fn build_policy_set(policies: &[String]) -> Result<HodeiPolicySet, ApiError> {
     let policies = policies
         .iter()
         .enumerate()
         .map(|(index, content)| {
-            HodeiPolicy::new(PolicyId::new(format!("policy_{}", index)), content.clone())
+            let id = format!("policy_{index}");
+            cedar_policy::Policy::parse(Some(cedar_policy::PolicyId::new(id.clone())), content)
+                .map_err(|error| {
+                    ApiError::BadRequest(format!("Invalid inline policy {id}: {error}"))
+                })?;
+            Ok(HodeiPolicy::new(PolicyId::new(id), content.clone()))
         })
-        .collect();
+        .collect::<Result<Vec<_>, ApiError>>()?;
 
-    HodeiPolicySet::new(policies)
+    Ok(HodeiPolicySet::new(policies))
 }
 
 /// Parse the evaluation mode of the request
