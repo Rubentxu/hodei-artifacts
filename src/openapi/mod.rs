@@ -34,7 +34,7 @@ use utoipa::OpenApi;
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
-        (name = "catalog-repositories", description = "Account-scoped durable catalog repository discovery"),
+        (name = "catalog-repositories", description = "Account-scoped catalog repository discovery"),
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
         (name = "playground", description = "Policy playground for ad-hoc testing")

@@ -164,7 +164,7 @@ pub struct CreateRepositoryBody {
     path = "/api/v1/catalog/repositories",
     tag = "catalog-repositories",
     summary = "List readable catalog repositories",
-    description = "Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. This durable catalog listing is distinct from the ephemeral repository registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+    description = "Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. This catalog listing is distinct from the ephemeral repository registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "The repositories the principal may read, possibly empty.", body = RepositoryList, content_type = "application/json"),
