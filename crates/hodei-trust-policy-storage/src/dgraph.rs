@@ -2518,6 +2518,7 @@ async fn read_point_intent_status(
         .execute_dql(&query)
         .await
         .map_err(|error| error.to_string())?;
+    require_no_errors(&response.json).map_err(|error| error.to_string())?;
     point_intent_status(identity, &response.json)
 }
 
