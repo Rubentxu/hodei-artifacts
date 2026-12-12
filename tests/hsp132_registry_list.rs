@@ -32,7 +32,19 @@ use hodei_artifacts_api::repository::{
     InMemoryRepositoryReader, InMemoryRepositoryStore, RepositoryReadError, RepositoryReader,
     RepositoryView,
 };
-use hodei_artifacts_api::{AppConfig, BootstrapConfig, bootstrap, router::build_router};
+use hodei_artifacts_api::{
+    AppConfig, AppState, composition_root::CompositionRoot, router::build_router,
+};
+use hodei_iam::features::{
+    create_policy::{dto::{CreatePolicyCommand, CreatedPolicy}, error::CreatePolicyError, ports::CreatePolicyPort},
+    delete_policy::{error::DeletePolicyError, ports::DeletePolicyPort},
+    evaluate_iam_policies::ports::{PolicyFinderError, PolicyFinderPort},
+    get_policy::{dto::PolicyView, error::GetPolicyError, ports::PolicyReader},
+    list_policies::{dto::{ListPoliciesQuery, ListPoliciesResponse}, error::ListPoliciesError, ports::PolicyLister},
+    update_policy::{dto::{PolicyView as UpdatedPolicyView, UpdatePolicyCommand}, error::UpdatePolicyError, ports::UpdatePolicyPort},
+};
+use hodei_policies::build_schema::{error::BuildSchemaError, ports::SchemaStoragePort};
+use kernel::domain::policy::HodeiPolicySet;
 use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
@@ -41,9 +53,72 @@ use hodei_authz::{
 };
 use kernel::Hrn;
 use serde_json::Value;
-#[path = "support/graph_profile.rs"]
-mod graph_profile;
-use graph_profile::Workdir;
+// IAM is outside this router fixture's exercised surface. Every unused operation
+// fails explicitly rather than creating storage or contacting a graph service.
+struct UnusedIamStorage;
+const UNUSED_IAM: &str = "IAM operation outside the repository fixture's scope";
+
+#[async_trait]
+impl SchemaStoragePort for UnusedIamStorage {
+    async fn save_schema(&self, _: String, _: Option<String>) -> Result<String, BuildSchemaError> {
+        Err(BuildSchemaError::SchemaStorageError(UNUSED_IAM.into()))
+    }
+    async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+        Err(BuildSchemaError::SchemaStorageError(UNUSED_IAM.into()))
+    }
+    async fn get_schema_by_version(&self, _: &str) -> Result<Option<String>, BuildSchemaError> {
+        Err(BuildSchemaError::SchemaStorageError(UNUSED_IAM.into()))
+    }
+    async fn delete_schema(&self, _: &str) -> Result<bool, BuildSchemaError> {
+        Err(BuildSchemaError::SchemaStorageError(UNUSED_IAM.into()))
+    }
+    async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+        Err(BuildSchemaError::SchemaStorageError(UNUSED_IAM.into()))
+    }
+}
+
+#[async_trait]
+impl CreatePolicyPort for UnusedIamStorage {
+    async fn create(&self, _: CreatePolicyCommand) -> Result<CreatedPolicy, CreatePolicyError> {
+        Err(CreatePolicyError::StorageError(UNUSED_IAM.into()))
+    }
+}
+#[async_trait]
+impl PolicyReader for UnusedIamStorage {
+    async fn get_by_hrn(&self, _: &Hrn) -> Result<PolicyView, GetPolicyError> {
+        Err(GetPolicyError::RepositoryError(UNUSED_IAM.into()))
+    }
+}
+#[async_trait]
+impl PolicyLister for UnusedIamStorage {
+    async fn list(&self, _: ListPoliciesQuery) -> Result<ListPoliciesResponse, ListPoliciesError> {
+        Err(ListPoliciesError::RepositoryError(UNUSED_IAM.into()))
+    }
+}
+#[async_trait]
+impl UpdatePolicyPort for UnusedIamStorage {
+    async fn update(&self, _: UpdatePolicyCommand) -> Result<UpdatedPolicyView, UpdatePolicyError> {
+        Err(UpdatePolicyError::StorageError(UNUSED_IAM.into()))
+    }
+}
+#[async_trait]
+impl DeletePolicyPort for UnusedIamStorage {
+    async fn delete(&self, _: &str) -> Result<(), DeletePolicyError> {
+        Err(DeletePolicyError::StorageError(UNUSED_IAM.into()))
+    }
+}
+#[async_trait]
+impl PolicyFinderPort for UnusedIamStorage {
+    async fn get_effective_policies(&self, _: &Hrn) -> Result<HodeiPolicySet, PolicyFinderError> {
+        Err(PolicyFinderError::RepositoryError(UNUSED_IAM.into()))
+    }
+}
+
+fn repository_state(authorizer: Arc<dyn AuthorizerPort>) -> AppState {
+    let storage = Arc::new(UnusedIamStorage);
+    let root = CompositionRoot::production_with_authoritative_schema(storage.clone(), storage, None);
+    AppState::from_composition_root("test".into(), root).with_authorization(authorizer)
+}
 use tower::ServiceExt;
 
 struct TestAuthenticator;
@@ -171,53 +246,25 @@ fn cedar_create_and_read() -> Arc<dyn AuthorizerPort> {
 async fn app_with(
     authorizer: Arc<dyn AuthorizerPort>,
     reader: Arc<dyn RepositoryReader>,
-) -> (axum::Router, Workdir) {
-    let tmp = Workdir::new();
+) -> axum::Router {
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
-    tmp.apply(&mut config);
-
-    let state = bootstrap(
-        &config,
-        BootstrapConfig {
-            register_iam_schema: false,
-            schema_version: None,
-            validate_schemas: false,
-        },
-    )
-    .await
-    .expect("bootstrap");
-    let state = state
-        .with_authorization(authorizer)
+    let state = repository_state(authorizer)
         .with_repository_auth(Arc::new(TestAuthenticator), reader);
-    (build_router(state, &config), tmp)
+    build_router(state, &config)
 }
 
-/// The application over a store that reads and writes.
+/// The application over one shared, process-local reader/writer store.
 async fn app_with_store(
     authorizer: Arc<dyn AuthorizerPort>,
     store: Arc<InMemoryRepositoryStore>,
-) -> (axum::Router, Workdir) {
-    let tmp = Workdir::new();
+) -> axum::Router {
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
-    tmp.apply(&mut config);
-
-    let state = bootstrap(
-        &config,
-        BootstrapConfig {
-            register_iam_schema: false,
-            schema_version: None,
-            validate_schemas: false,
-        },
-    )
-    .await
-    .expect("bootstrap");
-    let state = state
-        .with_authorization(authorizer)
-        .with_repository_auth(Arc::new(TestAuthenticator), store.clone())
+    let state = repository_state(authorizer)
+        .with_authenticator(Arc::new(TestAuthenticator))
         .with_repository_store(store);
-    (build_router(state, &config), tmp)
+    build_router(state, &config)
 }
 
 async fn get(app: &axum::Router, token: Option<&str>, query: &str) -> (StatusCode, Value) {
@@ -236,10 +283,13 @@ async fn get(app: &axum::Router, token: Option<&str>, query: &str) -> (StatusCod
         .await
         .unwrap();
     let status = response.status();
+    let content_type = response.headers()["content-type"].to_str().unwrap().to_string();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    eprintln!("GET repositories query={query:?} status={status} content-type={content_type} body={}", String::from_utf8_lossy(&bytes));
+    assert_eq!(content_type, if status.is_success() { "application/json" } else { "text/plain; charset=utf-8" });
+    let body = serde_json::from_slice(&bytes).expect("the wire body contains JSON text");
     (status, body)
 }
 
@@ -317,7 +367,7 @@ impl RepositoryReader for ContradictingReader {
 /// cannot be read.
 #[tokio::test]
 async fn a_row_that_cannot_be_read_is_corruption_and_not_an_empty_list() {
-    let (app, _tmp) = app_with(cedar_everything(), Arc::new(CorruptReader)).await;
+    let app = app_with(cedar_everything(), Arc::new(CorruptReader)).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -329,7 +379,7 @@ async fn a_row_that_cannot_be_read_is_corruption_and_not_an_empty_list() {
 /// principal, and it is not counted.
 #[tokio::test]
 async fn a_row_of_another_account_is_not_shown_and_is_not_counted() {
-    let (app, _tmp) = app_with(cedar_everything(), Arc::new(ForeignAccountReader)).await;
+    let app = app_with(cedar_everything(), Arc::new(ForeignAccountReader)).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -345,7 +395,7 @@ async fn a_row_of_another_account_is_not_shown_and_is_not_counted() {
 /// is stored and cannot be read is reported.
 #[tokio::test]
 async fn a_row_that_contradicts_itself_is_corruption() {
-    let (app, _tmp) = app_with(cedar_everything(), Arc::new(ContradictingReader)).await;
+    let app = app_with(cedar_everything(), Arc::new(ContradictingReader)).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -357,7 +407,7 @@ async fn a_row_that_contradicts_itself_is_corruption() {
 /// page that is of no use to it.
 #[tokio::test]
 async fn the_read_by_hrn_ignores_the_page_parameters() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (status, body) = get(
         &app,
@@ -407,7 +457,7 @@ async fn post(app: &axum::Router, token: Option<&str>, body: &str) -> (StatusCod
 #[tokio::test]
 async fn a_created_repository_is_in_the_list() {
     let store = Arc::new(InMemoryRepositoryStore::empty());
-    let (app, _tmp) = app_with_store(cedar_create_and_read(), store).await;
+    let app = app_with_store(cedar_create_and_read(), store).await;
 
     let (status, _created) = post(&app, Some("alice"), r#"{"name":"releases"}"#).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -421,7 +471,7 @@ async fn a_created_repository_is_in_the_list() {
 
 #[tokio::test]
 async fn the_list_serves_the_repositories_of_the_account() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -434,7 +484,7 @@ async fn the_list_serves_the_repositories_of_the_account() {
 
 #[tokio::test]
 async fn the_list_does_not_name_the_repositories_of_another_account() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -448,7 +498,7 @@ async fn the_list_does_not_name_the_repositories_of_another_account() {
 
 #[tokio::test]
 async fn the_list_only_shows_what_cedar_permits_and_does_not_count_the_rest() {
-    let (app, _tmp) = app_with(cedar_one(), the_reader()).await;
+    let app = app_with(cedar_one(), the_reader()).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -462,7 +512,7 @@ async fn the_list_only_shows_what_cedar_permits_and_does_not_count_the_rest() {
 
 #[tokio::test]
 async fn the_page_is_the_one_that_was_asked_for() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (status, body) = get(&app, Some("alice"), "limit=2&offset=1").await;
 
@@ -475,7 +525,7 @@ async fn the_page_is_the_one_that_was_asked_for() {
 
 #[tokio::test]
 async fn a_page_outside_of_the_contract_is_a_bad_request() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     for query in [
         "limit=0",
@@ -496,7 +546,7 @@ async fn a_page_outside_of_the_contract_is_a_bad_request() {
 
 #[tokio::test]
 async fn a_decision_that_could_not_be_taken_is_not_an_empty_list() {
-    let (app, _tmp) = app_with(Arc::new(IndeterminateAuthorizer), the_reader()).await;
+    let app = app_with(Arc::new(IndeterminateAuthorizer), the_reader()).await;
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
@@ -506,7 +556,7 @@ async fn a_decision_that_could_not_be_taken_is_not_an_empty_list() {
 
 #[tokio::test]
 async fn the_list_needs_a_credential() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (status, body) = get(&app, None, "").await;
 
@@ -516,7 +566,7 @@ async fn the_list_needs_a_credential() {
 
 #[tokio::test]
 async fn the_read_by_hrn_still_answers_with_the_repository() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (status, body) = get(
         &app,
@@ -539,7 +589,7 @@ async fn the_read_by_hrn_still_answers_with_the_repository() {
 
 #[tokio::test]
 async fn a_repository_of_another_account_is_the_same_404_that_a_missing_one_is() {
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
 
     let (foreign_status, foreign_body) = get(
         &app,
@@ -580,7 +630,7 @@ fn the_properties(schema: &serde_yaml::Value) -> Vec<String> {
 #[tokio::test]
 async fn the_contract_and_the_code_say_the_same_thing() {
     let contract = the_contract();
-    let (app, _tmp) = app_with(cedar_everything(), the_reader()).await;
+    let app = app_with(cedar_everything(), the_reader()).await;
     let (status, body) = get(&app, Some("alice"), "").await;
     assert_eq!(status, StatusCode::OK);
 
