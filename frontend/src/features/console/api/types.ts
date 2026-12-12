@@ -7,7 +7,7 @@
  * nobody can reproduce.
  */
 
-import type { paths } from '@/shared/types/api-contract.generated';
+import type { components, paths } from '@/shared/types/api-contract.generated';
 
 /**
  * A repository format identifier on the wire.
@@ -54,16 +54,7 @@ export type AccreditationStatus =
  * The observed conformance verdict for one declared case, as the
  * deployment reports it (`conformance.cases[]` of a cell).
  */
-export interface CaseConformance {
-  suite: string;
-  case: string;
-  client: string;
-  modality: string;
-  status: string;
-  reason?: string;
-  client_version?: string;
-  route?: string;
-}
+export type CaseConformance = components['schemas']['CaseConformance'];
 
 /**
  * What the deployment knows about the observed conformance of one
@@ -73,40 +64,13 @@ export interface CaseConformance {
  * report omits the whole block: the absence of the field is the absence
  * of an observation, and it is never shown as a verification.
  */
-export interface CellConformance {
-  /** The build of this deployment the verification was asked about. */
-  deployment_commit?: string;
-  /** Whether every declared case has a recorded `PASS` on this build. */
-  verified: boolean;
-  status: string;
-  /** Why the cell is not verified, when it is not. */
-  reason?: string;
-  cases: CaseConformance[];
-}
+export type CellConformance = components['schemas']['CellConformance'];
 
 /** Operational details of one `(format, mode)` cell in this deployment. */
-export interface ModeCapability {
-  mode: string;
-  dialect: string;
-  declarable: boolean;
-  served: boolean;
-  accreditation: AccreditationStatus;
-  accredited_with_native_client: boolean;
-  experimental?: boolean;
-  requires?: string[];
-  unavailable_reason?: string;
-  note?: string;
-  /** Observed conformance of this cell, when the deployment reports one. */
-  conformance?: CellConformance;
-}
+export type ModeCapability = components['schemas']['ModeCapability'];
 
 /** What a format admits. */
-export interface FormatCapability {
-  name: RepositoryFormat;
-  experimental?: boolean;
-  modes: string[];
-  operations?: ModeCapability[];
-}
+export type FormatCapability = components['schemas']['FormatCapability'];
 
 /** Availability of one deployment-level feature or dependency. */
 export interface DeploymentFeatureCapability {
@@ -129,12 +93,8 @@ export interface DeploymentCapabilities {
 }
 
 /** What can be created and operated in this deployment. */
-export interface Capabilities {
-  formats: FormatCapability[];
-  declared_formats?: FormatCapability[];
-  deployment?: DeploymentCapabilities;
-  public_base_url?: string;
-}
+export type Capabilities =
+  paths['/api/v1/capabilities']['get']['responses'][200]['content']['application/json'];
 
 /** An asset found by the search. */
 export interface SearchHit {

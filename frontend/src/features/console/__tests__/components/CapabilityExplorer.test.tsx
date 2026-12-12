@@ -375,7 +375,7 @@ const operationOf = (
 const capabilitiesPayload = (
   degradedReasons: Record<string, string> = {},
   extraFormats: Array<{ name: string; operations: ModeCapability[] }> = []
-): Capabilities => {
+): CanonicalCapabilitiesResponse => {
   const declared = [...DECLARED_FORMATS, ...extraFormats.map(f => f.name)].map(
     name => {
       const extra = extraFormats.find(format => format.name === name);
@@ -401,8 +401,27 @@ const capabilitiesPayload = (
   return {
     formats,
     declared_formats: declared,
+    profiles: [
+      {
+        name: 'mcp-descriptor-registry',
+        kind: 'descriptor_registry',
+        dialect: 'mcp-registry-v0.1',
+        served: true,
+        accreditation: 'protocol_only',
+        accredited_with_native_client: false,
+        requires: ['catalog_writer', 'catalog_reader', 'content_store'],
+        note: 'the descriptors are published administratively under Cedar; the packages they point at are verified by digest, and the servers are never run; the group of the catalogs is a read-only view of this same dialect over the private registry and the mirror, and is not a repository format',
+      },
+    ],
     deployment: {
       repository_creation: { available: true },
+      catalog_search: { available: true },
+      trusted_channel: { available: true },
+      promotions: { available: true },
+      trusted_publishers: { available: true },
+      investigations: { available: true },
+      mcp_registry: { available: true },
+      mcp_mirror: { available: true },
       proxy: { available: true },
       apt_snapshots: { available: true },
       rpm_snapshots: { available: true },
@@ -554,6 +573,96 @@ describe('CapabilityExplorer', () => {
     );
     // A refused cell offers nothing the API would refuse back.
     expect(within(hfGroup).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('renders nullable details and unknown accreditation without claiming verification', async () => {
+    const nullableOperation: ModeCapability = {
+      mode: 'hosted',
+      dialect: 'future-http',
+      declarable: false,
+      served: false,
+      accreditation: 'not_supported',
+      accredited_with_native_client: false,
+      requires: [],
+      note: null,
+      unavailable_reason: null,
+      conformance: null,
+    };
+    const payload = capabilitiesPayload({}, [
+      {
+        name: 'future',
+        operations: [
+          nullableOperation,
+          {
+            ...nullableOperation,
+            mode: 'proxy',
+            declarable: true,
+            accreditation: 'protocol_only',
+            conformance: {
+              deployment_commit: null,
+              verified: false,
+              status: 'unverified',
+              reason: null,
+              cases: [
+                {
+                  suite: 'declared-suite',
+                  case: 'declared-only',
+                  client: 'http',
+                  modality: 'proxy',
+                  status: 'unverified',
+                  reason: null,
+                  client_version: null,
+                  route: null,
+                },
+              ],
+            },
+          },
+          {
+            ...nullableOperation,
+            mode: 'group',
+            declarable: true,
+            served: true,
+            accreditation: 'future_accreditation',
+            accredited_with_native_client: true,
+          },
+        ],
+      },
+    ]);
+    server.use(
+      http.get('/api/v1/capabilities', () => HttpResponse.json(payload))
+    );
+    renderExplorer();
+
+    const unsupported = await screen.findByTestId('capability-cell-future-hosted');
+    expect(
+      within(unsupported).getByText(
+        'this release does not declare this format and modality'
+      )
+    ).toBeInTheDocument();
+    expect(within(unsupported).queryByRole('button')).not.toBeInTheDocument();
+
+    const degraded = rowOf('future', 'proxy');
+    expect(
+      within(degraded).getByText(
+        'the deployment does not state why this operation is unavailable'
+      )
+    ).toBeInTheDocument();
+    expect(within(degraded).getByText('Unverified')).toBeInTheDocument();
+    expect(
+      within(degraded).queryByText('Verified (observed)')
+    ).not.toBeInTheDocument();
+
+    const unknown = rowOf('future', 'group');
+    expect(within(unknown).getByText('Not reported')).toBeInTheDocument();
+    expect(
+      within(unknown).queryByText('Native client accredited')
+    ).not.toBeInTheDocument();
+    expect(
+      within(unknown).getByText('No observation reported')
+    ).toBeInTheDocument();
+    expect(
+      within(unknown).queryByText('Verified (observed)')
+    ).not.toBeInTheDocument();
   });
 
   it('shows a degraded cell with its missing dependency and no creation offer', async () => {

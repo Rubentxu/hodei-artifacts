@@ -97,7 +97,7 @@ const stateReasonOf = (cell: CapabilityCell): string | null => {
     );
   }
   if (cell.state === 'unsupported') {
-    return cell.note !== undefined && cell.note.length > 0
+    return cell.note && cell.note.length > 0
       ? cell.note
       : 'this release does not declare this format and modality';
   }

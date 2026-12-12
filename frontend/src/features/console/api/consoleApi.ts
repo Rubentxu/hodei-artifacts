@@ -145,7 +145,9 @@ export const listRepositories = async (
 /** What can be created. */
 export const capabilities = async (
   signal?: AbortSignal
-): Promise<Capabilities> => {
+): Promise<
+  paths['/api/v1/capabilities']['get']['responses'][200]['content']['application/json']
+> => {
   const response = await client.get<Capabilities>('/capabilities', { signal });
   return response.data;
 };
