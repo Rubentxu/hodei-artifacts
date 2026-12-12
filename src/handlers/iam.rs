@@ -447,8 +447,8 @@ pub async fn get_policy(
     path = "/api/v1/iam/policies",
     tag = "iam",
     params(
-        ("limit" = Option<u32>, Query, description = "Maximum number of policies to return"),
-        ("offset" = Option<u32>, Query, description = "Number of policies to skip")
+        ("limit" = Option<usize>, Query, description = "Maximum number of policies to return"),
+        ("offset" = Option<usize>, Query, description = "Number of policies to skip")
     ),
     responses(
         (status = 200, description = "Policies listed successfully", body = ListPoliciesResponse),
