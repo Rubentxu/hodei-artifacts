@@ -525,10 +525,27 @@ mod http_correlation_tests {
     }
 
     #[derive(Default)]
-    struct FailingReferenceLedger(AtomicUsize);
+    struct FailingReferenceLedger(AtomicUsize, bool);
 
     #[async_trait::async_trait]
     impl hodei_catalog::ContentLedger for FailingReferenceLedger {
+        fn supports_fenced_pass(&self) -> bool {
+            self.1
+        }
+
+        async fn root_page(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<hodei_catalog::RootPage, hodei_catalog::CatalogError> {
+            assert!(self.1, "only the paged fixture may read root pages");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(hodei_catalog::CatalogError::unavailable(
+                "reference page unavailable",
+            ))
+        }
+
         async fn content_roots(
             &self,
         ) -> Result<Vec<hodei_catalog::ContentRoot>, hodei_catalog::CatalogError> {
@@ -673,12 +690,12 @@ mod http_correlation_tests {
     #[derive(Clone, Default)]
     struct MigrationFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
 
-    struct MessageVisitor(bool);
+    struct MessageVisitor(bool, &'static str);
 
     impl Visit for MessageVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
             if field.name() == "message" {
-                self.0 = format!("{value:?}") == "the migration could not read the references";
+                self.0 = format!("{value:?}") == self.1;
             }
         }
     }
@@ -705,7 +722,7 @@ mod http_correlation_tests {
         }
 
         fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
-            let mut message = MessageVisitor(false);
+            let mut message = MessageVisitor(false, "the migration could not read the references");
             event.record(&mut message);
             if event.metadata().target() == "hodei_artifacts_api::handlers::storage_migration"
                 && *event.metadata().level() == Level::ERROR
@@ -829,6 +846,157 @@ mod http_correlation_tests {
             failures[0],
             ["generated-0"],
             "the captured migration error must inherit the HTTP span across spawn"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct TieringFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
+
+    impl<S> Layer<S> for TieringFailureScopes
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            context: Context<'_, S>,
+        ) {
+            if attributes.metadata().name() == "http_request" {
+                let mut visitor = CorrelationVisitor(None);
+                attributes.record(&mut visitor);
+                context
+                    .span(id)
+                    .unwrap()
+                    .extensions_mut()
+                    .insert(visitor.0.unwrap());
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+            let mut message =
+                MessageVisitor(false, "the tiering advice could not read the references");
+            event.record(&mut message);
+            if event.metadata().target() == "hodei_artifacts_api::handlers::storage_tiering"
+                && *event.metadata().level() == Level::ERROR
+                && message.0
+            {
+                let correlations = context
+                    .event_scope(event)
+                    .into_iter()
+                    .flatten()
+                    .filter(|span| span.metadata().name() == "http_request")
+                    .map(|span| span.extensions().get::<String>().unwrap().clone())
+                    .collect();
+                self.0.lock().unwrap().push(correlations);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tiering_reference_failure_retains_request_dispatcher_and_http_span_across_spawn() {
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+        let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
+        let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+        let ledger = Arc::new(FailingReferenceLedger(AtomicUsize::new(0), true));
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let config: crate::tiering::TieringConfig = serde_json::from_value(serde_json::json!({
+            "tiers": [{"name": "hot", "monthly_cost_micro_per_gib": 1}],
+            "placement_enabled": false
+        }))
+        .unwrap();
+        let advisor = crate::tiering::TieringAdvisor::new(config).unwrap();
+        assert!(!advisor.placement_enabled());
+        assert!(advisor.config().usage_guard.is_none());
+        // StaticAuth and PermitAll are harness doubles, not JWT or Cedar validation.
+        // The paged ledger fails before blob facts or recommendations are read.
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "tiering-origin",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                let gc = crate::gc::GcService::new(
+                    ledger.clone(),
+                    state.content_store.clone().unwrap(),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+                state
+                    .with_content_store(Arc::new(NoMigrationData))
+                    .with_gc(Arc::new(gc))
+                    .with_tiering(Arc::new(advisor))
+                    .with_identity(identity)
+                    .with_audit_sink(sink.clone())
+            },
+        );
+        let router = build_router(harness.state.clone(), &AppConfig::default());
+        let spans = SpanCorrelations::default();
+        let request_failures = TieringFailureScopes::default();
+        let outer_failures = TieringFailureScopes::default();
+        let outer = tracing_subscriber::registry().with(outer_failures.clone());
+        let request_subscriber = tracing_subscriber::registry()
+            .with(spans.clone())
+            .with(request_failures.clone());
+        // Spawn drops a request-local dispatcher unless the task explicitly carries it.
+        // The outer dispatcher positively captures the uninstrumented baseline event.
+        let _outer = tracing::subscriber::set_default(outer);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/storage/tiering/advice?repository=tiering-origin")
+                    .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                    .header("x-request-id", "invalid request id")
+                    .header("x-account-id", "untrusted-account")
+                    .header("x-actor", "untrusted-actor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .with_subscriber(request_subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            1,
+            "one real root_page failure"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "E_TIERING_FAILED");
+        assert_eq!(body["message"], "the references could not be read");
+        assert_eq!(*spans.0.lock().unwrap(), ["generated-0"]);
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+        assert_eq!(events[0].correlation_id(), "generated-0");
+        assert_eq!(events[0].result, AuditResult::Failed);
+        assert_ne!(events[0].event_id, events[0].correlation_id());
+        assert_eq!(ids.0.load(Ordering::SeqCst), events.len() + 1);
+        let request = request_failures.0.lock().unwrap();
+        let outer = outer_failures.0.lock().unwrap();
+        assert_eq!(
+            request.len() + outer.len(),
+            1,
+            "positively capture the production error"
+        );
+        if request.is_empty() {
+            assert_eq!(
+                outer.as_slice(),
+                [Vec::<String>::new()],
+                "baseline loses HTTP scope"
+            );
+        }
+        eprintln!("tiering error: request_scopes={request:?}, outer_scopes={outer:?}");
+        assert_eq!(
+            request.as_slice(),
+            [vec!["generated-0".to_owned()]],
+            "the error must retain both the request dispatcher and HTTP span"
         );
     }
 
