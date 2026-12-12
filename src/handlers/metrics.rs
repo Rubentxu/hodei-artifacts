@@ -1135,7 +1135,7 @@ mod snapshot_pull_tests {
                 .values()
                 .map(|path| path.as_object().unwrap().len())
                 .sum::<usize>(),
-            18
+            23
         );
     }
 
