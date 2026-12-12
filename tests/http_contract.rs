@@ -1344,10 +1344,15 @@ async fn g25_the_iam_evaluation_does_not_consult_a_policy_attached_to_another_pr
 }
 
 mod iam_conflict_preview {
-    use super::{contract_admin_authorizer, request, ContractAuthenticator, VALID_POLICY};
+    use super::{ContractAuthenticator, VALID_POLICY, contract_admin_authorizer, request};
     use async_trait::async_trait;
-    use axum::{Router, http::{Method, StatusCode}};
-    use hodei_artifacts_api::{AppConfig, app_state::AppState, composition_root::CompositionRoot, router::build_router};
+    use axum::{
+        Router,
+        http::{Method, StatusCode},
+    };
+    use hodei_artifacts_api::{
+        AppConfig, app_state::AppState, composition_root::CompositionRoot, router::build_router,
+    };
     use hodei_iam::features::{
         create_policy::{
             dto::{CreatePolicyCommand, CreatedPolicy},
@@ -1527,9 +1532,13 @@ mod iam_conflict_preview {
             "policy_id": "contract-duplicate-policy",
             "policy_content": VALID_POLICY,
         });
-        let (created_status, created) = request(&app, Method::POST, path, Some(payload.clone())).await;
+        let (created_status, created) =
+            request(&app, Method::POST, path, Some(payload.clone())).await;
         assert_eq!(created_status, StatusCode::OK, "create: {created}");
-        assert_eq!(created["hrn"], "hrn:hodei:iam::acme:Policy/contract-duplicate-policy");
+        assert_eq!(
+            created["hrn"],
+            "hrn:hodei:iam::acme:Policy/contract-duplicate-policy"
+        );
         assert_eq!(created["content"], VALID_POLICY);
         let retained_write = {
             let writes = storage.writes.lock().unwrap();
@@ -1538,19 +1547,29 @@ mod iam_conflict_preview {
             serde_json::to_value(&writes[0]).unwrap()
         };
         let (duplicate_status, duplicate) = request(&app, Method::POST, path, Some(payload)).await;
-        assert_eq!(duplicate_status, StatusCode::CONFLICT, "duplicate: {duplicate}");
+        assert_eq!(
+            duplicate_status,
+            StatusCode::CONFLICT,
+            "duplicate: {duplicate}"
+        );
         assert!(duplicate["error"].is_string(), "JSON error: {duplicate}");
         {
             let writes = storage.writes.lock().unwrap();
             assert_eq!(writes.len(), 1, "a conflict must not add another write");
             assert_eq!(serde_json::to_value(&writes[0]).unwrap(), retained_write);
         }
-        let (document_status, document) = request(&app, Method::GET, "/api-docs/openapi.json", None).await;
+        let (document_status, document) =
+            request(&app, Method::GET, "/api-docs/openapi.json", None).await;
         assert_eq!(document_status, StatusCode::OK, "served preview");
-        let responses = document["paths"][path]["post"]["responses"].as_object().expect("POST responses");
+        let responses = document["paths"][path]["post"]["responses"]
+            .as_object()
+            .expect("POST responses");
         for observed_status in [created_status, duplicate_status] {
             let key = observed_status.as_u16().to_string();
-            assert!(responses.contains_key(&key), "observed HTTP {key} missing from served preview");
+            assert!(
+                responses.contains_key(&key),
+                "observed HTTP {key} missing from served preview"
+            );
         }
     }
 }
