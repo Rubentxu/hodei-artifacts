@@ -21,6 +21,7 @@ import { render } from '@/shared/test/test-utils';
 
 import { downloadAsset } from '../../api/consoleApi';
 import { PackageDetailView } from '../../components/PackageDetailView';
+import { InvestigationPanel } from '../../components/InvestigationPanel';
 
 /** The digest of the asset. */
 const theDigest = 'a'.repeat(64);
@@ -961,6 +962,43 @@ describe('PackageDetailView', () => {
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     }
   );
+
+  it('resolves opaque citations through the backend and separates source unknowns from freshness', async () => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    let citationRequest: unknown;
+    const hostileText = '<img src=x onerror=alert(1)> redacted evidence';
+    server.use(
+      http.post('/api/v1/investigations', () => HttpResponse.json({
+        schema_version: '1', subject, coverage: 'complete',
+        findings: [{ kind: 'evidence_backed_claim', statement: 'Recorded evidence', citations: ['opaque/id'], status: 'unverified', basis: 'Recorded' }],
+        read_set: { generations: [['graph', 7]], stamps: [{ kind: 'evidence', resource: 'opaque/id', verified_by: 'sha256:abc' }] },
+      })),
+      http.post('/api/v1/investigations/citations', async ({ request }) => {
+        citationRequest = await request.json();
+        return HttpResponse.json({
+          subject, evidence_id: 'opaque/id', content_state: 'loaded', text: hostileText,
+          relations: [], provenance: { evidence_type: 'sbom', producer_kind: 'scanner', producer_id: 'accepted-scanner', producer_version: '2', digest: 'sha256:abc', observed_at: '2026-12-12T00:00:00Z', recorded_at: '2026-12-12T00:00:00Z', verification: 'unverified', external_id: null, uri: 'javascript:alert(1)' },
+          sources: { feed_revision: null, collector_revision: null, projection_cursor: 7, projection_lag: null },
+          limits: ['Projection cursor is an observation, not lag, freshness or completeness.'],
+        });
+      })
+    );
+    const view = render(<InvestigationPanel subject={subject} />);
+    await user.click(screen.getByRole('button', { name: 'Investigate' }));
+    await user.click(await screen.findByRole('button', { name: 'Open evidence opaque/id' }));
+    expect(await screen.findByText(hostileText)).toBeInTheDocument();
+    expect(citationRequest).toEqual({ subject, evidence_id: 'opaque/id', observed_digest: 'sha256:abc', observed_graph_cursor: 7 });
+    const viewer = screen.getByRole('region', { name: 'Citation evidence' });
+    expect(within(viewer).getByText('scanner: accepted-scanner')).toBeInTheDocument();
+    expect(within(viewer).getAllByText('Unknown')).toHaveLength(4);
+    expect(within(viewer).queryByRole('link')).not.toBeInTheDocument();
+    expect(view.container.querySelector('img')).toBeNull();
+    expect(screen.getByText('Freshness: Unchecked')).toBeInTheDocument();
+    view.rerender(<InvestigationPanel subject={subject.replace('example', 'another')} />);
+    expect(screen.queryByRole('region', { name: 'Citation evidence' })).not.toBeInTheDocument();
+    expect(screen.queryByText(hostileText)).not.toBeInTheDocument();
+  });
 
   it('investigates the canonical subject from the Evidence tab', async () => {
     const user = userEvent.setup();

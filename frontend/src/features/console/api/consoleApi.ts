@@ -25,6 +25,8 @@ import { encodeAssetPath } from '../lib/packageReference';
 import type {
   AccountUsage,
   Capabilities,
+  CitationRequest,
+  CitationView,
   CreateRepositoryBody,
   DownloadAction,
   FreshnessRequest,
@@ -253,6 +255,17 @@ export const investigateFreshness = async (
   const response = await client.post<FreshnessResponse>(
     '/investigations/freshness',
     body
+  );
+  return response.data;
+};
+
+/** Revalidates access and resolves an opaque citation; no client-supplied URL is followed. */
+export const resolveCitation = async (
+  body: CitationRequest,
+  signal?: AbortSignal
+): Promise<CitationView> => {
+  const response = await client.post<CitationView>(
+    '/investigations/citations', body, { signal }
   );
   return response.data;
 };
