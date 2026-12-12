@@ -1255,6 +1255,26 @@ mod snapshot_pull_tests {
         );
     }
 
+    #[test]
+    fn wire_matcher_discriminates_histogram_value_families() {
+        let document = json!({"components":{"schemas":{"Counter":{"type":"integer","minimum":0}}}});
+        let cases = [
+            (json!({"type":"boolean"}), json!(true), json!("true")),
+            (json!({"type":"number","minimum":0}), json!(0.25), json!("0.25")),
+            (json!({"type":["integer","null"],"minimum":0}), Value::Null, json!(false)),
+            (json!({"type":["integer","null"],"minimum":0}), json!(12), json!(0.5)),
+            (json!({"type":"array","items":{"$ref":"#/components/schemas/Counter"}}), json!([0,2]), json!([0,"2"])),
+            (json!({"type":"array","items":{"type":["integer","null"]}}), json!([1,null]), json!([true])),
+        ];
+        for (schema, valid, wrong_type) in cases {
+            assert!(wire_matches(&document, &schema, &valid), "valid {valid} for {schema}");
+            assert!(!wire_matches(&document, &schema, &wrong_type), "wrong type {wrong_type} for {schema}");
+        }
+        assert!(!wire_matches(&document, &json!({"type":"array"}), &json!([1])));
+        assert!(!wire_matches(&document, &json!({"type":"number","minimum":0}), &json!(-1)));
+        assert!(!wire_matches(&document, &json!({"type":"unsupported"}), &json!(true)));
+    }
+
     fn wire_matches(document: &Value, schema: &Value, value: &Value) -> bool {
         // This checks the derived metrics projection only, not arbitrary JSON Schema.
         if schema.get("$ref").is_some() {
@@ -1266,6 +1286,16 @@ mod snapshot_pull_tests {
                 .filter(|variant| wire_matches(document, variant, value))
                 .count()
                 == 1;
+        }
+        if let Some(types) = schema["type"].as_array() {
+            return !types.is_empty() && types.iter().any(|kind| {
+                if !kind.is_string() {
+                    return false;
+                }
+                let mut branch = schema.clone();
+                branch["type"] = kind.clone();
+                wire_matches(document, &branch, value)
+            });
         }
         if let Some(options) = schema["enum"].as_array() {
             if !options.contains(value) {
@@ -1290,6 +1320,20 @@ mod snapshot_pull_tests {
                     })
             }),
             Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
+            Some("null") => value.is_null(),
+            Some("array") => schema.get("items").is_some_and(|items| {
+                value.as_array().is_some_and(|values| {
+                    schema["minItems"].as_u64().is_none_or(|minimum| values.len() as u64 >= minimum)
+                        && schema["maxItems"].as_u64().is_none_or(|maximum| values.len() as u64 <= maximum)
+                        && values.iter().all(|value| wire_matches(document, items, value))
+                })
+            }),
+            Some("number") => value.as_f64().is_some_and(|number| {
+                number.is_finite()
+                    && schema["minimum"].as_f64().is_none_or(|minimum| number >= minimum)
+                    && schema["maximum"].as_f64().is_none_or(|maximum| number <= maximum)
+            }),
             Some("integer") => value.as_u64().is_some_and(|number| {
                 schema["minimum"]
                     .as_u64()
