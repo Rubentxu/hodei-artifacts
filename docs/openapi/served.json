@@ -1194,7 +1194,6 @@
             "name": "limit",
             "required": false,
             "schema": {
-              "format": "int32",
               "minimum": 0,
               "type": "integer"
             }
@@ -1205,7 +1204,6 @@
             "name": "offset",
             "required": false,
             "schema": {
-              "format": "int32",
               "minimum": 0,
               "type": "integer"
             }
