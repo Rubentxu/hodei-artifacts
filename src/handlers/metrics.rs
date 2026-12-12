@@ -232,6 +232,63 @@ mod snapshot_pull_tests {
         assert_eq!(body["ledger"]["status"], "not_measured");
     }
 
+    struct UnusedLedger;
+
+    #[async_trait]
+    impl hodei_catalog::ProvenanceLedger for UnusedLedger {
+        async fn record(&self, _: &hodei_catalog::ProvenanceReceipt) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("offline absence must not record a receipt")
+        }
+
+        async fn receipts_of(&self, _: &str, _: &str, _: &str) -> Result<Vec<hodei_catalog::ProvenanceReceipt>, hodei_catalog::CatalogError> {
+            panic!("an absent asset has no receipts to read")
+        }
+    }
+
+    #[tokio::test]
+    async fn instrumented_offline_resolution_is_published_without_network_or_identity_labels() {
+        use hodei_catalog::{DigestScope, RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode};
+        let fetcher = crate::proxy::fetch::ProxyFetcher::new(
+            crate::proxy::egress::EgressPolicy::default(), crate::proxy::fetch::FetchLimits::default(), 4,
+        ).with_offline(true);
+        let plane = Arc::new(crate::proxy::ProxyPlane::new(fetcher, Arc::new(UnusedLedger)));
+        let catalog = Arc::new(crate::upload_budget::test_support::InMemoryCatalog::default());
+        let state = state(Some(EXACT)).with_proxy_plane(plane.clone())
+            .with_catalog(catalog.clone(), catalog)
+            .with_content_store(Arc::new(hodei_hub::blob::InMemoryBlobStore::empty()));
+        let repository = RepositoryDescriptor {
+            hrn: Hrn::from_string("hrn:hodei:artifacts:eu:acme:repository/private-repo").unwrap(),
+            account: "acme".into(), repo_key: "private-repo".into(), format: RepositoryFormat::Raw,
+            mode: RepositoryMode::Proxy,
+            config: RepositoryConfig { version: 1, digest_scope: DigestScope::Global,
+                config_settings: json!({"proxy": {"upstream": {"id": "private-upstream", "url": "https://private.invalid/releases/", "scopes": ["private/"]}}}) },
+            created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+        };
+        assert!(hodei_catalog::UpstreamConfig::of(&repository.config).unwrap().is_some());
+        let token = token();
+        let before = request(state.clone(), true, Some(&token)).await.1;
+        assert_eq!(before["proxy"]["status"], "configured");
+        assert_eq!(before["proxy"]["counters"]["offline_misses"], 0);
+        let result = crate::resolution::the_proxy_asset_as(&state, "acme", "private-actor", &repository,
+            "private/missing.bin", None, None, "private-correlation").await;
+        assert!(matches!(result, Err(crate::resolution::ResolutionError::Offline(_))));
+        let after = request(state.clone(), true, Some(&token)).await.1;
+        assert_eq!(plane.metrics.snapshot().offline_misses, 1);
+        assert_eq!(after["proxy"]["counters"]["offline_misses"], 1);
+        assert_eq!(after["proxy"]["counters"]["upstream_requests"], 0);
+        assert_eq!(after["observation_epoch"], before["observation_epoch"]);
+        assert_eq!(after["proxy"]["counters"].as_object().unwrap().len(), 12);
+        let encoded = after.to_string();
+        for private in ["acme", "private-repo", "private-upstream", "private.invalid", "private-actor", "private-correlation", "missing.bin", &token] {
+            assert!(!encoded.contains(private));
+        }
+        // A fresh composition can observe an existing plane; it must not reset its counters.
+        let recomposed = self::state(Some(EXACT)).with_proxy_plane(plane);
+        let other = request(recomposed, true, Some(&token)).await.1;
+        assert_ne!(other["observation_epoch"], after["observation_epoch"]);
+        assert_eq!(other["proxy"]["counters"]["offline_misses"], 1);
+    }
+
     #[tokio::test]
     async fn budget_reads_change_with_real_admission_and_restore_after_release() {
         let state = state(Some(EXACT));
