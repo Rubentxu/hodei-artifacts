@@ -1574,12 +1574,12 @@
             }
           },
           {
-            "description": "Page size for list reads only. Ignored when hrn is present, even if not\nnumeric. Duplicate values are rejected.",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 20,
+              "description": "Page size for list reads only. Ignored when hrn is present, even if not numeric. Duplicate values are rejected.",
               "maximum": 100,
               "minimum": 1,
               "type": "integer"
