@@ -29,7 +29,7 @@ use cedar_policy::Entities;
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::repository::{
     InMemoryRepositoryReader, InMemoryRepositoryStore, RepositoryReadError, RepositoryReader,
-    RepositoryView,
+    RepositoryView, RepositoryWriteError, RepositoryWriter,
 };
 use hodei_artifacts_api::{
     AppConfig, AppState, composition_root::CompositionRoot, router::build_router,
@@ -163,6 +163,21 @@ struct IndeterminateAuthorizer;
 impl AuthorizerPort for IndeterminateAuthorizer {
     fn authorize(&self, _request: &AuthorizationRequest) -> AuthorizationOutcome {
         AuthorizationOutcome::indeterminate(IndeterminateReason::EvaluationError)
+    }
+}
+
+/// A writer that exposes the existing unavailable-storage error path.
+struct UnavailableWriter;
+
+#[async_trait]
+impl RepositoryWriter for UnavailableWriter {
+    async fn create(
+        &self,
+        _: &str,
+        _: &Hrn,
+        _: RepositoryView,
+    ) -> Result<RepositoryView, RepositoryWriteError> {
+        Err(RepositoryWriteError::Unavailable)
     }
 }
 
@@ -565,6 +580,42 @@ async fn a_created_repository_is_in_the_list() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(failure["error"], "permission");
 
+    let indeterminate = app_with_store(
+        Arc::new(IndeterminateAuthorizer),
+        Arc::new(InMemoryRepositoryStore::empty()),
+    )
+    .await;
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = false;
+    let unavailable = build_router(
+        repository_state(cedar_create_and_read())
+            .with_authenticator(Arc::new(TestAuthenticator))
+            .with_repository_writer(Arc::new(UnavailableWriter)),
+        &config,
+    );
+    for (app, expected, class) in [
+        (
+            &indeterminate,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "indeterminate",
+        ),
+        (&unavailable, StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    ] {
+        let (status, failure) = post(app, Some("alice"), r#"{"name":"unwritten"}"#).await;
+        assert_eq!(status, expected);
+        assert_eq!(failure["error"], class);
+        assert!(failure["message"].is_string());
+        assert_eq!(
+            failure
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["error", "message"]
+        );
+    }
+
     let (status, body) = get(&app, Some("alice"), "").await;
 
     assert_eq!(status, StatusCode::OK);
@@ -765,39 +816,6 @@ fn the_properties(schema: &Value) -> Vec<String> {
 async fn the_contract_and_the_code_say_the_same_thing() {
     let app = app_with(cedar_everything(), the_reader()).await;
     let contract = the_contract(&app).await;
-    let creation = &contract["paths"]["/api/v1/repositories"]["post"];
-    assert!(
-        creation.is_object(),
-        "the served contract omits repository creation"
-    );
-    assert_eq!(creation["requestBody"]["required"], true);
-    assert_eq!(
-        creation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/CreateRepositoryRequest"
-    );
-    let request = &contract["components"]["schemas"]["CreateRepositoryRequest"];
-    assert_eq!(the_properties(request), ["description", "name", "region"]);
-    assert_eq!(request["required"], serde_json::json!(["name"]));
-    assert_eq!(request["additionalProperties"], false);
-    assert_eq!(
-        creation["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/RepositoryView"
-    );
-    assert!(creation["responses"]["201"]["headers"]["x-request-id"].is_object());
-    assert!(creation["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
-    for status in ["400", "401", "403", "409", "500", "503"] {
-        let content = creation["responses"][status]["content"]
-            .as_object()
-            .expect("POST error media");
-        assert_eq!(
-            content.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["text/plain"]
-        );
-        assert_eq!(content["text/plain"]["schema"]["type"], "string");
-    }
-    for status in ["404", "415", "422"] {
-        assert!(creation["responses"].get(status).is_none());
-    }
     let (status, page_media, body) = get_with_media(&app, Some("alice"), "").await;
     assert_eq!(status, StatusCode::OK);
 
@@ -1025,5 +1043,39 @@ async fn the_contract_and_the_code_say_the_same_thing() {
                 .collect::<Vec<_>>(),
             required
         );
+    }
+
+    let creation = &contract["paths"]["/api/v1/repositories"]["post"];
+    assert!(
+        creation.is_object(),
+        "the served contract omits repository creation"
+    );
+    assert_eq!(creation["requestBody"]["required"], true);
+    assert_eq!(
+        creation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/CreateRepositoryRequest"
+    );
+    let request = &contract["components"]["schemas"]["CreateRepositoryRequest"];
+    assert_eq!(the_properties(request), ["description", "name", "region"]);
+    assert_eq!(request["required"], serde_json::json!(["name"]));
+    assert_eq!(request["additionalProperties"], false);
+    assert_eq!(
+        creation["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RepositoryView"
+    );
+    assert!(creation["responses"]["201"]["headers"]["x-request-id"].is_object());
+    assert!(creation["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+    for status in ["400", "401", "403", "409", "500", "503"] {
+        let content = creation["responses"][status]["content"]
+            .as_object()
+            .expect("POST error media");
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["text/plain"]
+        );
+        assert_eq!(content["text/plain"]["schema"]["type"], "string");
+    }
+    for status in ["404", "415", "422"] {
+        assert!(creation["responses"].get(status).is_none());
     }
 }
