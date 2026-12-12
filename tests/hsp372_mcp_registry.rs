@@ -3164,6 +3164,34 @@ async fn the_profile_of_the_registry_is_declared_apart_from_the_formats() {
     );
 }
 
+/// Compare the concrete discovery DTO graph, not arbitrary JSON Schema dialects.
+fn capability_shape_matches(value: &Value, schema: &Value, document: &Value) -> bool {
+    if let Some(reference) = schema["$ref"].as_str() {
+        return reference.strip_prefix('#').and_then(|path| document.pointer(path))
+            .is_some_and(|target| capability_shape_matches(value, target, document));
+    }
+    if let Some(variants) = schema["anyOf"].as_array() {
+        return variants.iter().any(|variant| capability_shape_matches(value, variant, document));
+    }
+    let matches_type = |kind: &str| match kind {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.as_array().is_some_and(|items| items.iter().all(|item| capability_shape_matches(item, &schema["items"], document))),
+        "object" => value.as_object().is_some_and(|object| {
+            let Some(properties) = schema["properties"].as_object() else { return false; };
+            schema["required"].as_array().is_none_or(|required| required.iter().all(|name| name.as_str().is_some_and(|name| object.contains_key(name))))
+                && object.iter().all(|(name, value)| properties.get(name).is_some_and(|property| capability_shape_matches(value, property, document)))
+        }),
+        _ => false,
+    };
+    if let Some(kinds) = schema["type"].as_array() {
+        kinds.iter().any(|kind| kind.as_str().is_some_and(matches_type))
+    } else {
+        schema["type"].as_str().is_some_and(matches_type)
+    }
+}
+
 /// Capability discovery authenticates the caller but grants no resource permission.
 #[tokio::test]
 async fn capabilities_contract_matches_the_authenticated_discovery_surface() {
@@ -3234,6 +3262,10 @@ async fn capabilities_contract_matches_the_authenticated_discovery_surface() {
     let document: Value = serde_json::from_slice(&bytes).unwrap();
     let operation = &document["paths"]["/api/v1/capabilities"]["get"];
     assert!(operation.is_object(), "served contract omits the existing capabilities operation");
+    assert!(capability_shape_matches(&capabilities, &document["components"]["schemas"]["Capabilities"], &document));
+    let mut invalid = capabilities.clone();
+    invalid["profiles"][0]["served"] = json!("true");
+    assert!(!capability_shape_matches(&invalid, &document["components"]["schemas"]["Capabilities"], &document));
     assert_eq!(operation["operationId"], "get_capabilities");
     assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
     assert_eq!(operation["responses"].as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["200", "401", "503"]));
@@ -3310,6 +3342,16 @@ fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
     assert_eq!(serialized["cases"][0]["reason"], "not observed");
     assert!(serialized["cases"][0].get("client_version").is_none());
     assert!(serialized["cases"][0].get("route").is_none());
+    assert!(capability_shape_matches(&serialized, &schemas["CellConformance"], &document));
+    let verified = serde_json::to_value(CellConformance {
+        deployment_commit: Some("build".into()), verified: true, status: "verified", reason: None,
+        cases: vec![CaseConformance { suite: "suite", case: "case", client: "curl", modality: "hosted", status: "verified", reason: None, client_version: Some("1.0".into()), route: Some("/repository/raw/file".into()) }],
+    }).unwrap();
+    assert!(verified.get("reason").is_none());
+    assert!(verified["cases"][0].get("reason").is_none());
+    assert!(capability_shape_matches(&verified, &schemas["CellConformance"], &document));
+    assert!(!capability_shape_matches(&json!({}), &schemas["CellConformance"], &document));
+    assert!(!capability_shape_matches(&serialized, &json!({"type": "object"}), &document));
 }
 
 // ---------------------------------------------------------------------------
