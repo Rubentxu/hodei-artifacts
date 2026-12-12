@@ -212,3 +212,83 @@ sostenidos por tests deterministas, sin contenedores:
   aislado declarando lo que no acota, vocabulario cerrado.
 
 Los dos targets están registrados en la suite *fast* de `pipeline.kts`.
+
+## Pull administrativo local de snapshots
+
+`GET /api/v1/metrics` publica JSON en el **listener de la API existente**.
+No abre un puerto de métricas ni incorpora un exportador, un collector, un
+broker de observabilidad o un cliente de Grafana. El producto sigue
+requiriendo el perfil Graph para arrancar: «sin broker de observabilidad»
+no significa «sin Dgraph».
+
+La ruta está cerrada por defecto. Se abre con el opt-in existente
+`HODEI_SECURITY__ADMIN_API_ENABLED=true`, pero sigue requiriendo un Bearer
+JWT verificado y un permiso Cedar para
+`Admin::Action::"AccessAdminApi"` sobre el recurso concreto
+`Admin::AdminApi::"hrn:hodei:admin:global:<cuenta-verificada>:AdminApi/get-metrics"`.
+La cuenta del HRN delimita el permiso administrativo, **no los datos**:
+concederlo permite observar fuentes compartidas del proceso, incluidas las
+operaciones de otras cuentas. No debe concederse como si fuera un permiso
+de métricas de una cuenta. Un permiso para otra ruta no abre esta.
+
+### Cobertura y forma del JSON
+
+La proyección tiene campos cerrados: `scope`, `observation_epoch`,
+`epoch_semantics`, `counter_lifetime`, `consistency`, `proxy`, `budget`,
+`s3` y `ledger`. No serializa `AppState`, su configuración ni objetos de
+identidad. No devuelve cuentas, usuarios, digests, rutas de artefactos,
+URLs, credenciales, correlaciones ni etiquetas de cardinalidad ilimitada.
+Los nombres de backend son el vocabulario cerrado `proxy_plane` y
+`upload_admission`; no son URIs de configuración.
+
+- `scope: "process"`: son las fuentes retenidas por esta composición local,
+  no una suma del clúster ni todos los handlers HTTP.
+- `proxy.status: "configured"` incluye los doce contadores de
+  `ProxyMetrics::snapshot()` de la instancia `ProxyPlane` retenida por
+  `AppState`: `hits`, `misses`, `revalidated`, `refreshed`, `stale`,
+  `negative_hits`, `offline_hits`, `offline_misses`, `quarantined`,
+  `coalesced`, `upstream_requests` y `upstream_errors`. Un cero en una
+  fuente configurada es una lectura real. Sin plano, el estado es
+  `not_configured` y **no hay contadores**, en vez de ceros inventados.
+- `budget` procede de `UploadBudget::the_budget_pulse()`. `measured`
+  contiene disponibilidad del pool y de los slots de subida, el registro
+  de veredictos y las lecturas opcionales de las clases conjuntas y del
+  spool. `declared` contiene perfil, pool por réplica, réplicas, techo de
+  despliegue y límite de spool. `deployment_ceiling_bytes` es un límite
+  **declarado**, nunca consumo medido. El modo `isolated` no tiene clases
+  conjuntas: sus lecturas son `not_configured`, no cero. En modo `joint`,
+  cada lectura opcional disponible lleva `status: "measured"` y `value`;
+  cada límite presente lleva `status: "declared"` y `value`. El spool
+  declarado ilimitado conserva su límite declarado `0` y una disponibilidad
+  `not_measured`: no existe un permiso finito que leer.
+- `s3` y `ledger` dicen `not_measured`. Los snapshots S3 existen, pero no
+  son accesibles desde el puerto `BlobStore` borrado de tipo que esta
+  composición retiene; el ledger medido tampoco está compuesto aquí.
+  Esta ruta no presenta esos snapshots como conectados ni inventa ceros.
+
+### Época y precisión de la observación
+
+`observation_epoch` es metadato opaco creado al construir `AppState`.
+`epoch_semantics: "state_composition"` identifica esa composición y se
+conserva al clonarla. Una nueva construcción obtiene otra época aunque
+ocurra en el mismo proceso: **no acredita un reinicio del sistema
+operativo**. Los builders configuran esa composición antes de servirla;
+la época no es una etiqueta métrica ni un identificador de dominio.
+
+`counter_lifetime: "retained_source_instance"` advierte que los contadores
+pertenecen a las fuentes retenidas. Inyectar un `Arc<ProxyPlane>` que ya
+existía no lo reinicia: otra composición puede tener una época nueva y
+leer el mismo contador acumulado. La época no proporciona por sí sola
+una línea base cero ni una señal de reset.
+
+`consistency: "approximate_non_transactional"` describe la lectura: los
+contadores atómicos y los semáforos se leen por separado, sin una
+transacción conjunta. No hay sumas temporales, histogramas, p95/p99,
+latencias certificadas ni agregación entre réplicas. Este pull no sustituye
+el diagnóstico `Display` existente ni la correlación HTTP y de auditoría.
+
+Las pruebas focales viven en `src/handlers/metrics.rs`: router productivo,
+JWT y Cedar reales sobre puertos de almacenamiento en memoria, admisión y
+liberación del presupuesto, y resolución real de una ausencia de proxy en
+modo offline. Este último oráculo no conecta a un upstream ni prueba una
+transferencia remota, durabilidad o integración completa de S3/Dgraph.

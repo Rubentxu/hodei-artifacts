@@ -335,6 +335,9 @@ pub struct AppState {
     /// Per-request and global memory/concurrency budget for npm and PyPI
     /// package uploads (HSP-338).
     pub(crate) upload_budget: Arc<crate::upload_budget::UploadBudget>,
+    /// Identifies this state composition, not the OS process or a counter reset.
+    /// Clones retain it; injected source instances may predate this composition.
+    pub(crate) observation_epoch: uuid::Uuid,
     /// The clock and the identifier generator the security trail uses.
     ///
     /// They are seams: the production wiring reads the machine, and a test
@@ -414,6 +417,7 @@ impl AppState {
         let authorize_resource = Arc::new(AuthorizeResourceUseCase::new(authorization.clone()));
         Self {
             schema_version,
+            observation_epoch: uuid::Uuid::new_v4(),
             register_entity_type,
             register_action_type,
             build_schema,
@@ -518,6 +522,7 @@ impl AppState {
         let audit_sink = Arc::new(TracingAuditSink);
         Self {
             schema_version,
+            observation_epoch: uuid::Uuid::new_v4(),
             register_entity_type: root.policy_ports.register_entity_type,
             register_action_type: root.policy_ports.register_action_type,
             build_schema: root.policy_ports.build_schema,
