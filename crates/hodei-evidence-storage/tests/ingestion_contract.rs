@@ -399,7 +399,10 @@ fn native_request(fixture: &Fixture, dependencies: serde_json::Value) -> Ingesti
     let content = serde_json::to_vec(&serde_json::json!({
         "bomFormat": "CycloneDX", "specVersion": "1.7",
         "metadata": {"component": {"bom-ref": "app", "type": "application", "name": "app", "version": "1"}},
-        "components": [{"bom-ref": "lib", "type": "library", "name": "lib", "version": "2"}],
+        "components": [
+            {"bom-ref": "lib", "type": "library", "name": "lib", "version": "2"},
+            {"bom-ref": "leaf", "type": "library", "name": "leaf", "version": "3"}
+        ],
         "dependencies": dependencies
     })).unwrap();
     let normalized = read_cyclonedx_17(std::str::from_utf8(&content).unwrap()).unwrap();
@@ -415,6 +418,13 @@ fn native_request(fixture: &Fixture, dependencies: serde_json::Value) -> Ingesti
     request
 }
 
+fn native_cas_directory() -> tempfile::TempDir {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/uat/hsp468-native-material/cas");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(root).unwrap()
+}
+
 fn file_service(fixture: &Fixture, path: &std::path::Path) -> EvidenceIngestion {
     EvidenceIngestion::new(
         Arc::new(FileContent(Arc::new(FileBlobStore::new(path).unwrap()))),
@@ -427,12 +437,14 @@ fn file_service(fixture: &Fixture, path: &std::path::Path) -> EvidenceIngestion 
 #[tokio::test]
 async fn native_material_is_server_derived_despite_an_unsigned_client_locator() {
     let fixture = Fixture::new();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = native_cas_directory();
     let service = file_service(&fixture, dir.path());
     let mut request = native_request(
         &fixture,
         serde_json::json!([
-            {"ref": "app", "dependsOn": ["lib"]}, {"ref": "lib", "dependsOn": []}
+            {"ref": "app", "dependsOn": ["lib"]},
+            {"ref": "lib", "dependsOn": ["leaf"]},
+            {"ref": "leaf", "dependsOn": []}
         ]),
     );
     let canonical = request.envelope.canonical_bytes();
@@ -476,22 +488,35 @@ async fn native_material_is_server_derived_despite_an_unsigned_client_locator() 
         record.id().clone(),
         record.observed_at(),
     );
-    assert!(
-        projected
-            .relations
-            .iter()
-            .any(|relation| relation.relation == hodei_evidence::RelationType::Contains)
+    use hodei_evidence::RelationType;
+    use hodei_risk::projection::component_hrn;
+    let lib = component_hrn(
+        record.tenant_hrn(),
+        &recovered.component("lib").unwrap().name,
     );
-    assert!(
-        projected
-            .relations
-            .iter()
-            .any(|relation| relation.relation == hodei_evidence::RelationType::DependsOn)
+    let leaf = component_hrn(
+        record.tenant_hrn(),
+        &recovered.component("leaf").unwrap().name,
     );
-    assert!(
-        recovered
-            .dependencies
-            .iter()
-            .any(|row| row.reference == "lib" && row.depends_on.is_empty())
+    let actual: std::collections::BTreeSet<_> = projected
+        .relations
+        .iter()
+        .map(|relation| {
+            assert_eq!(&relation.evidence_id, record.id());
+            (
+                relation.relation.clone(),
+                relation.from.to_string(),
+                relation.to.to_string(),
+            )
+        })
+        .collect();
+    let expected = std::collections::BTreeSet::from([
+        (RelationType::Contains, subject.to_string(), lib.to_string()),
+        (RelationType::DependsOn, lib.to_string(), leaf.to_string()),
+    ]);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        recovered.dependency_declaration("leaf"),
+        Some([].as_slice())
     );
 }
