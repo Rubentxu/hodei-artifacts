@@ -832,21 +832,25 @@ async fn the_contract_and_the_code_say_the_same_thing() {
     assert_eq!(repository["properties"]["hrn"]["type"], "string");
     assert!(repository["properties"]["hrn"].get("pattern").is_none());
     assert_eq!(
-        the_properties(list),
+        the_properties(list)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
         body.as_object()
             .unwrap()
             .keys()
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<std::collections::BTreeSet<_>>()
     );
     assert_eq!(
-        the_properties(repository),
+        the_properties(repository)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
         body["items"][0]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<std::collections::BTreeSet<_>>()
     );
     let (status, hrn_media, direct) = get_with_media(
         &app,
@@ -858,13 +862,15 @@ async fn the_contract_and_the_code_say_the_same_thing() {
     assert_eq!(hrn_media, page_media);
     assert_eq!(direct, body["items"][1]);
     assert_eq!(
-        the_properties(repository),
+        the_properties(repository)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
         direct
             .as_object()
             .unwrap()
             .keys()
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<std::collections::BTreeSet<_>>()
     );
 
     let parameters = operation["parameters"].as_array().unwrap();
