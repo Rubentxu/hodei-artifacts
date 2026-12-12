@@ -825,6 +825,34 @@ async fn legacy_sbom_remains_unchanged_and_cannot_be_read_as_current_material() 
     assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn execution_receipt_build_metadata_keeps_its_legacy_profile_and_bytes() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request("1.0.0");
+    request.envelope.normalization = Normalization::new("hodei-execution-receipt", "1.0.0");
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    let outcome = fixture.service.ingest(request.clone()).await.unwrap();
+    assert!(matches!(outcome, IngestionOutcome::Accepted { .. }));
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.evidence_type(), &EvidenceType::BuildMetadata);
+    assert_eq!(record.normalization(), &request.envelope.normalization);
+    assert_eq!(
+        fixture.content.get(&record.content().digest).await.unwrap(),
+        Some(request.content)
+    );
+    assert!(fixture.service.read_sbom(record.id()).await.is_err());
+    assert_eq!(
+        fixture.evidence.get(record.id()).await.unwrap(),
+        Some(record)
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+}
+
 struct FaultyMaterialStore {
     inner: FileContent,
     raw_digest: ContentDigest,
@@ -834,6 +862,11 @@ struct FaultyMaterialStore {
 #[async_trait]
 impl ContentStore for FaultyMaterialStore {
     async fn put(&self, bytes: Vec<u8>) -> Result<ContentDigest, StoreError> {
+        if ContentDigest::of_bytes(&bytes) == self.raw_digest && self.failure == "raw-wrong-digest"
+        {
+            self.inner.put(bytes).await?;
+            return Ok(ContentDigest::of_bytes(b"not the returned raw digest"));
+        }
         if ContentDigest::of_bytes(&bytes) != self.raw_digest {
             match self.failure {
                 "put" => return Err(StoreError::Unavailable("material write failed".into())),
@@ -863,7 +896,14 @@ impl ContentStore for FaultyMaterialStore {
 
 #[tokio::test]
 async fn material_persistence_and_readback_failures_never_publish_acceptance() {
-    for failure in ["put", "wrong-digest", "missing", "corrupt", "unavailable"] {
+    for failure in [
+        "raw-wrong-digest",
+        "put",
+        "wrong-digest",
+        "missing",
+        "corrupt",
+        "unavailable",
+    ] {
         let fixture = Fixture::new();
         let dir = native_cas_directory();
         let request = native_request(&fixture, native_dependencies(true));

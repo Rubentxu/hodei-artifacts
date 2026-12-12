@@ -113,7 +113,8 @@ impl EvidenceIngestion {
 
         // 5. The content is preserved before the record exists: a claim
         //    without the bytes it claims cannot be checked later.
-        self.content_store
+        let stored_raw = self
+            .content_store
             .put(content.clone())
             .await
             .map_err(|error| IngestionError::Store(error.to_string()))?;
@@ -153,6 +154,11 @@ impl EvidenceIngestion {
         if envelope.evidence_type == EvidenceType::Sbom
             && envelope.normalization.major_version() != "1"
         {
+            if stored_raw != actual {
+                return Err(IngestionError::Contract(
+                    "the raw content store returned a different digest".into(),
+                ));
+            }
             let sbom = normalize_native_sbom(&content, &envelope.normalization)?;
             self.verified_content(&envelope.content_digest).await?;
             let material = serde_json::to_vec(&sbom)
