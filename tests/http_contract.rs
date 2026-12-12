@@ -1378,7 +1378,7 @@ mod iam_conflict_preview {
         Hrn,
         domain::policy::{HodeiPolicy, HodeiPolicySet, PolicyId},
     };
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     const SCHEMA_ID: &str = "contract-iam-schema";

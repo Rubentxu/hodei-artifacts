@@ -268,6 +268,7 @@ fn account_policy_hrn(account: &str, policy_id: &str) -> kernel::Hrn {
     responses(
         (status = 200, description = "Policy created successfully", body = CreatePolicyResponse),
         (status = 400, description = "Invalid policy content"),
+        (status = 409, description = "Policy already exists"),
         (status = 500, description = "Internal server error")
     )
 )]
