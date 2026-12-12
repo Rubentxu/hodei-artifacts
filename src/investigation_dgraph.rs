@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_authz::VerifiedContext;
 use hodei_evidence::domain::delta::RelationDeltaLedger;
-use hodei_evidence::ports::EvidenceStore;
+use hodei_evidence::ports::{ContentStore, EvidenceStore};
 use hodei_evidence_storage::{
     DgraphDeltaLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
 };
@@ -29,6 +29,7 @@ use hodei_investigator::freshness::Freshness;
 use hodei_investigator::guard::CapabilityGuard;
 use hodei_investigator::investigator::{Investigation, InvestigationError};
 use hodei_investigator::read_set::ReadSet;
+use hodei_investigator::scope::EvidenceReadAuthorizer;
 use hodei_investigator::scope::RetrievalScope;
 use hodei_investigator_storage::DgraphEvidenceRetriever;
 use hodei_investigator_storage::freshness::LedgerFreshness;
@@ -36,7 +37,10 @@ use hodei_investigator_storage::freshness::LedgerFreshness;
 use crate::app_state::AppState;
 use crate::authorization::AuthorizeResourceUseCase;
 use crate::config::{AppConfig, InvestigationConfig};
-use crate::investigation::{CasContentStore, CedarReadAuthorizer, InvestigationPort};
+use crate::investigation::{
+    CasContentStore, CedarReadAuthorizer, CitationProvenance, CitationRequest, CitationSources,
+    CitationSupportState, CitationView, InvestigationPort,
+};
 
 /// The investigation over the Dgraph stores of the profile.
 pub struct DgraphInvestigation {
@@ -68,6 +72,40 @@ impl DgraphInvestigation {
         }
     }
 
+    /// Reads only the selected document, after its subject/account membership is known.
+    async fn citation_content(
+        &self,
+        record: &hodei_evidence::domain::evidence::EvidenceRecord,
+        max_bytes: u64,
+    ) -> (String, Option<String>) {
+        let digest = &record.content().digest;
+        match self.content.size(digest).await {
+            Ok(Some(size)) if size > max_bytes => return ("omitted_by_budget".into(), None),
+            Ok(None) => return ("missing".into(), None),
+            Err(_) => return ("unavailable".into(), None),
+            Ok(Some(_)) => {}
+        }
+        match self.content.get(digest).await {
+            Ok(Some(bytes)) => {
+                if bytes.len() as u64 > max_bytes {
+                    return ("omitted_by_budget".into(), None);
+                }
+                if hodei_evidence::ContentDigest::of_bytes(&bytes) != *digest {
+                    return ("unavailable".into(), None);
+                }
+                match String::from_utf8(bytes) {
+                    Ok(text) => (
+                        "loaded".into(),
+                        Some(hodei_investigator::redact::redact(&text)),
+                    ),
+                    Err(_) => ("undecodable".into(), None),
+                }
+            }
+            Ok(None) => ("missing".into(), None),
+            Err(_) => ("unavailable".into(), None),
+        }
+    }
+
     /// The tenant of the graph for a subject, or the reason there is none.
     fn the_tenant(&self, subject: &kernel::Hrn) -> Result<kernel::Hrn, InvestigationError> {
         self.limits.the_graph_tenant(subject).ok_or_else(|| {
@@ -80,6 +118,133 @@ impl DgraphInvestigation {
 
 #[async_trait]
 impl InvestigationPort for DgraphInvestigation {
+    async fn resolve_citation(
+        &self,
+        context: &VerifiedContext,
+        scope: &RetrievalScope,
+        request: &CitationRequest,
+    ) -> Result<Option<CitationView>, InvestigationError> {
+        let tenant = self.the_tenant(&scope.subject)?;
+        let authorizer = CedarReadAuthorizer {
+            authorize_resource: self.authorize_resource.clone(),
+            context: context.clone(),
+        };
+        if scope.crosses_accounts() || tenant.account_id() != scope.subject.account_id() {
+            return Ok(None);
+        }
+        authorizer
+            .can_read(&scope.actor, &scope.subject)
+            .await
+            .map_err(|_| InvestigationError::NotAuthorized {
+                actor: scope.actor.to_string(),
+                resource: scope.subject.to_string(),
+            })?;
+        let unavailable =
+            |_: String| InvestigationError::NoAnswer("citation stores unavailable".into());
+        let cursor = self.deltas.version_of(&tenant).await.map_err(unavailable)?;
+        if request
+            .observed_graph_cursor
+            .is_some_and(|observed| observed != cursor)
+        {
+            return Err(InvestigationError::Stale(
+                "the citation graph revision changed; investigate again".into(),
+            ));
+        }
+        // Query through the account-scoped port, never a global opaque-id lookup.
+        let records = self
+            .evidence
+            .evidence_of_subject(scope.subject.account_id(), &scope.subject)
+            .await
+            .map_err(|_| unavailable(String::new()))?;
+        let record = records.into_iter().find(|record| {
+            record.id().as_str() == request.evidence_id
+                && record.tenant_hrn().account_id() == scope.subject.account_id()
+                && record.subject_refs().contains(&scope.subject)
+                && record
+                    .subject_refs()
+                    .iter()
+                    .all(|subject| subject.account_id() == scope.subject.account_id())
+        });
+        if record.is_none() {
+            return Ok(None);
+        }
+        let mut view = CitationView {
+            subject: scope.subject.to_string(), evidence_id: request.evidence_id.clone(),
+            content_state: "missing".into(), text: None, support_state: CitationSupportState::Unknown, provenance: None,
+            sources: CitationSources {
+                feed_revision: None, collector_revision: None, projection_cursor: Some(cursor), projection_lag: None,
+            },
+            limits: vec![
+                "Feed and collector revisions and projection lag are unknown: no typed source contract supplies them.".into(),
+                "The projection cursor is an observation, not read-set freshness, lag, CAS consistency or completeness.".into(),
+                "Content is untrusted third-party text, redacted and bounded by the deployment byte budget.".into(),
+                "Requirement links are unknown: this evidence contract exposes no accepted requirement mapping.".into(),
+                "Current relationship support is unknown: this document does not establish that it still supports the conclusion.".into(),
+            ],
+        };
+        if request.observed_digest.is_none() {
+            view.limits.push("The original document revision is unknown: no evidence digest was supplied; this is a current authorized document read, not the original snapshot.".into());
+        }
+        if let Some(record) = &record {
+            let digest = record.content().digest.to_string();
+            if request
+                .observed_digest
+                .as_ref()
+                .is_some_and(|observed| observed != &digest)
+            {
+                return Err(InvestigationError::Stale(
+                    "the citation content revision changed; investigate again".into(),
+                ));
+            }
+            let redact = hodei_investigator::redact::redact;
+            view.provenance = Some(CitationProvenance {
+                evidence_type: record.evidence_type().to_string(),
+                producer_kind: redact(&record.producer().kind),
+                producer_id: redact(&record.producer().id),
+                producer_version: record.producer().version.as_deref().map(redact),
+                digest,
+                observed_at: record.observed_at().to_rfc3339(),
+                recorded_at: record.recorded_at().to_rfc3339(),
+                verification: record.verification().status.to_string(),
+                external_id: record.source().external_id.as_deref().map(redact),
+                uri: record.source().uri.as_deref().map(redact),
+            });
+            let (state, text) = if self.limits.max_evidence == 0 {
+                ("omitted_by_budget".into(), None)
+            } else {
+                self.citation_content(record, self.limits.max_bytes).await
+            };
+            view.content_state = state;
+            view.text = text;
+        }
+        let after = self.deltas.version_of(&tenant).await.map_err(unavailable)?;
+        if cursor != after {
+            return Err(InvestigationError::Stale(
+                "the citation graph changed while being read".into(),
+            ));
+        }
+        let current = self
+            .evidence
+            .evidence_of_subject(scope.subject.account_id(), &scope.subject)
+            .await
+            .map_err(|_| unavailable(String::new()))?;
+        let current = current.into_iter().find(|candidate| {
+            candidate.id().as_str() == request.evidence_id
+                && candidate.tenant_hrn().account_id() == scope.subject.account_id()
+                && candidate.subject_refs().contains(&scope.subject)
+                && candidate
+                    .subject_refs()
+                    .iter()
+                    .all(|subject| subject.account_id() == scope.subject.account_id())
+        });
+        if current != record {
+            return Err(InvestigationError::Stale(
+                "the citation record changed while being read".into(),
+            ));
+        }
+        Ok(Some(view))
+    }
+
     async fn investigate(
         &self,
         investigation: &str,

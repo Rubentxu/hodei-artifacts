@@ -10,7 +10,7 @@
  * results.
  */
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 
 import { Badge } from '@/components/ui/Badge';
@@ -18,8 +18,12 @@ import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 
+import { useAuthStore } from '@/shared/stores/auth.store';
+import { resolveCitation } from '../api/consoleApi';
 import { failureOf } from '../api/errors';
 import type {
+  CitationRequest,
+  CitationView,
   FreshnessResponse,
   InvestigationCoverage,
   InvestigationFindingKind,
@@ -174,7 +178,73 @@ export interface InvestigationPanelProps {
   subject: string;
 }
 
+/** The viewer is remounted for each request and session, discarding late answers. */
+const CitationViewer = ({ request, close }: {
+  request: CitationRequest;
+  close: () => void;
+}) => {
+  const [view, setView] = useState<CitationView | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    setView(null);
+    setError(null);
+    const controller = new AbortController();
+    let active = true;
+    resolveCitation(request, controller.signal).then(
+      answer => { if (active) setView(answer); },
+      failure => { if (active) setError(failure); }
+    );
+    return () => { active = false; controller.abort(); };
+  }, [request]);
+
+  return (
+    <section aria-label="Citation evidence" aria-busy={!view && !error}
+      className="flex flex-col gap-3 rounded-md border border-gray-300 p-4">
+      <h3 className="font-medium">Citation evidence</h3>
+      <Button type="button" variant="outline" size="sm" onClick={close}>Close citation</Button>
+      {!view && !error && <p role="status">Loading authorized evidence…</p>}
+      {error !== null && <div role="alert">
+        <FailureNotice failure={failureOf(error)} />
+        <p>Evidence is unavailable or access was not granted. No foreign evidence is disclosed. If the revision changed, investigate again.</p>
+      </div>}
+      {view && <>
+        <p className="break-all font-mono">{view.evidence_id}</p>
+        <p role="status">Content: {view.content_state}</p>
+        {view.text !== null && <pre className="whitespace-pre-wrap break-words text-sm">{view.text}</pre>}
+        <h4 className="font-medium">Provenance</h4>
+        {view.provenance ? <dl className="break-all text-xs">
+          <dt>Evidence type</dt><dd>{view.provenance.evidence_type}</dd>
+          <dt>Producer</dt><dd>{view.provenance.producer_kind}: {view.provenance.producer_id}</dd>
+          <dt>Producer software version (not feed revision)</dt><dd>{view.provenance.producer_version ?? 'Unknown'}</dd>
+          <dt>Content digest</dt><dd>{view.provenance.digest}</dd>
+          <dt>Observed</dt><dd>{view.provenance.observed_at}</dd>
+          <dt>Recorded</dt><dd>{view.provenance.recorded_at}</dd>
+          <dt>Verification</dt><dd>{view.provenance.verification}</dd>
+          <dt>External reference</dt><dd>{view.provenance.external_id ?? 'Unknown'}</dd>
+          <dt>Source URI (not an authorized navigation link)</dt><dd>{view.provenance.uri ?? 'Unknown'}</dd>
+        </dl> : <p>No evidence document is available. Relations do not establish document support.</p>}
+        <h4 className="font-medium">Current relationship support: {view.support_state}</h4>
+        <p>Current relationship support is unavailable. This document does not establish that it still supports the conclusion.</p>
+        <h4 className="font-medium">Source and projection state (separate from read-set freshness)</h4>
+        <dl className="text-xs">
+          <dt>Feed revision</dt><dd>{view.sources.feed_revision ?? 'Unknown'}</dd>
+          <dt>Collector revision</dt><dd>{view.sources.collector_revision ?? 'Unknown'}</dd>
+          <dt>Observed projection cursor</dt><dd>{view.sources.projection_cursor ?? 'Unknown'}</dd>
+          <dt>Projection lag</dt><dd>{view.sources.projection_lag ?? 'Unknown'}</dd>
+        </dl>
+        <ul className="text-xs">{view.limits.map(limit => <li key={limit}>{limit}</li>)}</ul>
+      </>}
+    </section>
+  );
+};
+
 export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {
+  const sessionEpoch = useAuthStore(state => state.sessionEpoch);
+  return <ScopedInvestigationPanel key={`${sessionEpoch}:${subject}`} subject={subject} />;
+};
+
+const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
+  const [citation, setCitation] = useState<CitationRequest | null>(null);
   const [question, setQuestion] = useState('');
   const investigation = useInvestigate();
   const freshness = useInvestigateFreshness();
@@ -189,6 +259,7 @@ export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {
     event.preventDefault();
     if (!canInvestigate) return;
     freshness.reset();
+    setCitation(null);
     try {
       await investigation.mutateAsync(
         trimmedQuestion.length > 0
@@ -352,8 +423,17 @@ export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {
                       {finding.citations.length === 0 ? (
                         <span>none</span>
                       ) : (
-                        <span className="font-mono">
-                          {finding.citations.join(', ')}
+                        <span className="inline-flex flex-wrap gap-2">
+                          {finding.citations.map(id => <Button key={id} type="button" size="sm" variant="outline"
+                            onClick={() => setCitation({
+                              subject: report.subject,
+                              evidence_id: id,
+                              observed_digest: report.read_set.stamps.find(stamp =>
+                                stamp.kind === 'evidence' && stamp.resource === id)?.verified_by,
+                              observed_graph_cursor: report.read_set.generations.find(([source]) => source === 'graph')?.[1],
+                            })}>
+                            Open evidence {id}
+                          </Button>)}
                         </span>
                       )}
                     </div>
@@ -361,6 +441,7 @@ export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {
                 ))}
               </ul>
             )}
+            {citation && <CitationViewer key={`${citation.subject}:${citation.evidence_id}`} request={citation} close={() => setCitation(null)} />}
           </div>
         )}
       </CardContent>

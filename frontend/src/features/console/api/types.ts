@@ -358,6 +358,42 @@ export interface InvestigationReport {
   read_set: InvestigationReadSet;
 }
 
+/** A citation id is opaque; only the backend resolves it within a subject. */
+export interface CitationRequest {
+  subject: string;
+  evidence_id: string;
+  observed_digest?: string;
+  observed_graph_cursor?: number;
+}
+
+/** A bounded, redacted read of one citation at the time of the request. */
+export interface CitationView {
+  subject: string;
+  evidence_id: string;
+  content_state: 'loaded' | 'missing' | 'undecodable' | 'unavailable' | 'omitted_by_budget';
+  text: string | null;
+  support_state: 'unknown';
+  provenance: {
+    evidence_type: string;
+    producer_kind: string;
+    producer_id: string;
+    producer_version: string | null;
+    digest: string;
+    observed_at: string;
+    recorded_at: string;
+    verification: string;
+    external_id: string | null;
+    uri: string | null;
+  } | null;
+  sources: {
+    feed_revision: string | null;
+    collector_revision: string | null;
+    projection_cursor: number | null;
+    projection_lag: number | null;
+  };
+  limits: string[];
+}
+
 /** The verdict of an on-demand investigation freshness check. */
 export type InvestigationFreshnessStatus = 'current' | 'stale' | 'unknown';
 
