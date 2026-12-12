@@ -1908,14 +1908,16 @@ mod tests {
             let predicates: Vec<_> = hodei_schema()
                 .predicates()
                 .iter()
-                .map(|spec| serde_json::json!({
-                    "predicate": spec.name,
-                    "type": spec.expected_type,
-                    "tokenizer": spec.expected_index.into_iter().collect::<Vec<_>>(),
-                    "list": spec.expected_list,
-                    "reverse": spec.expected_reverse,
-                    "upsert": spec.expected_upsert,
-                }))
+                .map(|spec| {
+                    serde_json::json!({
+                        "predicate": spec.name,
+                        "type": spec.expected_type,
+                        "tokenizer": spec.expected_index.into_iter().collect::<Vec<_>>(),
+                        "list": spec.expected_list,
+                        "reverse": spec.expected_reverse,
+                        "upsert": spec.expected_upsert,
+                    })
+                })
                 .collect();
             Self {
                 metadata,
@@ -1957,7 +1959,10 @@ mod tests {
         assert_eq!(report.decision, BootDecision::AcceptCurrent);
         assert!(!report.applied);
         assert_eq!(report.stored_version, Some(hodei_schema().version()));
-        assert_eq!(report.verified_predicates, hodei_schema().predicates().len());
+        assert_eq!(
+            report.verified_predicates,
+            hodei_schema().predicates().len()
+        );
         assert_eq!(reader.reads.lock().unwrap().len(), 2);
     }
 
@@ -2003,7 +2008,14 @@ mod tests {
 
     #[tokio::test]
     async fn current_only_open_verifies_live_predicates_even_with_current_metadata() {
-        for field in ["predicate", "type", "tokenizer", "list", "reverse", "upsert"] {
+        for field in [
+            "predicate",
+            "type",
+            "tokenizer",
+            "list",
+            "reverse",
+            "upsert",
+        ] {
             let mut reader = CurrentSchemaReader::current();
             let predicate = &mut reader.predicates["schema"][0];
             predicate[field] = match field {
@@ -2012,7 +2024,10 @@ mod tests {
                 "tokenizer" => serde_json::json!([]),
                 _ => serde_json::json!(!predicate[field].as_bool().unwrap()),
             };
-            assert!(ensure_current(&reader).await.is_err(), "must verify {field}");
+            assert!(
+                ensure_current(&reader).await.is_err(),
+                "must verify {field}"
+            );
             assert_eq!(reader.reads.lock().unwrap().len(), 2);
         }
     }

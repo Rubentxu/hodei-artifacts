@@ -874,7 +874,11 @@ mod tests {
         .unwrap_or_else(|_| panic!("the lab configuration is invalid"));
         let mut client = GraphClient::connect(config).await.expect("lab connection");
         client.login().await.expect("lab ACL login");
-        Arc::new(GuardStore::open_current(Arc::new(client)).await.expect("current schema only"))
+        Arc::new(
+            GuardStore::open_current(Arc::new(client))
+                .await
+                .expect("current schema only"),
+        )
     }
 
     #[tokio::test]
@@ -884,8 +888,14 @@ mod tests {
         let report = store.boot_report();
         assert_eq!(report.decision, crate::schema::BootDecision::AcceptCurrent);
         assert!(!report.applied);
-        assert_eq!(report.verified_predicates, crate::schema::hodei_schema().predicates().len());
-        eprintln!("READINESS AcceptCurrent predicates={} schema_writes=0", report.verified_predicates);
+        assert_eq!(
+            report.verified_predicates,
+            crate::schema::hodei_schema().predicates().len()
+        );
+        eprintln!(
+            "READINESS AcceptCurrent predicates={} schema_writes=0",
+            report.verified_predicates
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -899,7 +909,8 @@ mod tests {
         let fixture = std::env::var("HODEI_GRAPH_IT_GUARD_FIXTURE").expect("explicit fixture id");
         let tenant = Tenant::new(
             &std::env::var("HODEI_GRAPH_IT_GUARD_TENANT").expect("existing guard tenant"),
-        ).expect("valid guard tenant");
+        )
+        .expect("valid guard tenant");
         let a = GuardScope::new(GuardKind::Tag, &tenant, &format!("{fixture}/a")).unwrap();
         let b = GuardScope::new(GuardKind::Tag, &tenant, &format!("{fixture}/b")).unwrap();
         let operation = OperationId::new(&format!("{fixture}-once")).unwrap();
@@ -929,41 +940,65 @@ mod tests {
                     &move |_| {
                         assert_eq!(callbacks.fetch_add(1, Ordering::SeqCst), 0);
                         entered_tx.send(()).unwrap();
-                        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20))
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(20))
                             .expect("winner releases the already-read attempt");
                         Vec::new()
                     },
-                ).await
+                )
+                .await
             })
         };
         tokio::task::spawn_blocking(move || {
-            entered_rx.recv_timeout(Duration::from_secs(20))
+            entered_rx
+                .recv_timeout(Duration::from_secs(20))
                 .expect("the losing attempt reached composition after an empty precheck")
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let effect = GuardedEffect {
             recorded_result: "winner".into(),
             ..Default::default()
         };
-        let winner = right.execute_guarded(&b, &operation, RevisionDemand::At(0), effect.clone())
-            .await.expect("one commit in the other scope");
+        let winner = right
+            .execute_guarded(&b, &operation, RevisionDemand::At(0), effect.clone())
+            .await
+            .expect("one commit in the other scope");
         assert!(!winner.replayed);
         release_tx.send(()).unwrap();
-        let late = pending.await.unwrap().expect_err("late foreign-scope replay is refused");
+        let late = pending
+            .await
+            .unwrap()
+            .expect_err("late foreign-scope replay is refused");
         assert!(matches!(late, GuardError::CorruptState { scope, .. } if scope == guard_key(&a)));
         assert_eq!(callbacks.load(Ordering::SeqCst), 1);
         assert_eq!(left.guard_revision(&a).await.unwrap(), 0);
         assert_eq!(right.guard_revision(&b).await.unwrap(), 1);
 
         let unexpected = AtomicUsize::new(0);
-        let early = left.execute_guarded_composite(
-            &a, &operation, RevisionDemand::At(0), GuardedEffect::default(),
-            &|_| { unexpected.fetch_add(1, Ordering::SeqCst); Vec::new() },
-        ).await.expect_err("early foreign-scope replay is refused");
+        let early = left
+            .execute_guarded_composite(
+                &a,
+                &operation,
+                RevisionDemand::At(0),
+                GuardedEffect::default(),
+                &|_| {
+                    unexpected.fetch_add(1, Ordering::SeqCst);
+                    Vec::new()
+                },
+            )
+            .await
+            .expect_err("early foreign-scope replay is refused");
         assert!(matches!(early, GuardError::CorruptState { scope, .. } if scope == guard_key(&a)));
-        let replay = right.execute_guarded_composite(
-            &b, &operation, RevisionDemand::At(0), effect,
-            &|_| { unexpected.fetch_add(1, Ordering::SeqCst); Vec::new() },
-        ).await.expect("same-scope exact replay");
+        let replay = right
+            .execute_guarded_composite(&b, &operation, RevisionDemand::At(0), effect, &|_| {
+                unexpected.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            })
+            .await
+            .expect("same-scope exact replay");
         assert!(replay.replayed);
         assert_eq!(replay.scope, winner.scope);
         assert_eq!(replay.recorded_result, winner.recorded_result);
@@ -974,7 +1009,9 @@ mod tests {
         let record = right.find_operation(&operation).await.unwrap().unwrap();
         assert_eq!(record.scope, guard_key(&b));
         assert_eq!(record.result, "winner");
-        eprintln!("ORACLE early=REJECT late=REJECT same_scope=REPLAY callbacks=1 scope_a_revision=0 scope_b_revision=1 operations=1");
+        eprintln!(
+            "ORACLE early=REJECT late=REJECT same_scope=REPLAY callbacks=1 scope_a_revision=0 scope_b_revision=1 operations=1"
+        );
     }
 
     fn tenant() -> Tenant {
