@@ -187,6 +187,26 @@ mod tests {
         ] {
             assert_eq!(derived[field], original[field], "changed {field}");
         }
+        let parameters = derived["paths"]["/api/v1/iam/policies"]["get"]["parameters"]
+            .as_array()
+            .expect("IAM policy list query parameters");
+        let properties = derived["components"]["schemas"]["ListPoliciesQueryParams"]["properties"]
+            .as_object()
+            .expect("runtime query DTO schema properties");
+        for name in ["limit", "offset"] {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == name && parameter["in"] == "query")
+                .expect("documented pagination parameter");
+            let property = properties.get(name).expect("runtime pagination property");
+            assert!(property["type"].is_string(), "missing DTO type for {name}");
+            for field in ["type", "format", "minimum"] {
+                assert_eq!(
+                    parameter["schema"][field], property[field],
+                    "pagination {name} {field} differs from the runtime DTO"
+                );
+            }
+        }
         let expected = [
             ("/health", "get"),
             ("/health/live", "get"),

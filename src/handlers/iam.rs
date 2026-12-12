@@ -447,8 +447,8 @@ pub async fn get_policy(
     path = "/api/v1/iam/policies",
     tag = "iam",
     params(
-        ("limit" = Option<u32>, Query, description = "Maximum number of policies to return"),
-        ("offset" = Option<u32>, Query, description = "Number of policies to skip")
+        ("limit" = Option<usize>, Query, description = "Maximum number of policies to return"),
+        ("offset" = Option<usize>, Query, description = "Number of policies to skip")
     ),
     responses(
         (status = 200, description = "Policies listed successfully", body = ListPoliciesResponse),
@@ -869,6 +869,25 @@ mod tests {
         let query: ListPoliciesQueryParams = serde_json::from_str("{}").unwrap();
         assert_eq!(query.limit, 50);
         assert_eq!(query.offset, 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn policy_list_query_extracts_offset_beyond_u32() {
+        use axum::extract::FromRequestParts;
+
+        let offset_beyond_u32 = u64::from(u32::MAX) + 1;
+        let request = axum::http::Request::builder()
+            .uri(format!("/api/v1/iam/policies?offset={offset_beyond_u32}"))
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = request.into_parts();
+        let Query(query) = Query::<ListPoliciesQueryParams>::from_request_parts(&mut parts, &())
+            .await
+            .expect("the runtime query extractor accepts a 64-bit offset");
+
+        assert_eq!(query.limit, default_limit());
+        assert_eq!(query.offset, usize::try_from(offset_beyond_u32).unwrap());
     }
 
     #[test]
