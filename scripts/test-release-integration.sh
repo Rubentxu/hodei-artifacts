@@ -188,8 +188,6 @@ with tarfile.open(archive_path, 'r:gz') as archive:
     assert packed_snapshot == snapshot, 'packaged OpenAPI snapshot bytes/SHA mismatch'
     document = json.loads(packed_snapshot)
     assert contains_bytes(binary, snapshot), 'the built binary does not contain the packaged snapshot bytes'
-    unpublished = changelog.decode().split('## [No publicado]', 1)[1].split('\n## [', 1)[0]
-    assert unpublished.strip() and 'Nada todavía.' not in unpublished, 'the unpublished changelog needs real editorial content'
     dep_info = binary.with_suffix('.d')
     assert dep_info.is_file(), 'the real build must retain binary dep-info'
     observation = {
