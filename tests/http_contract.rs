@@ -1420,7 +1420,15 @@ mod iam_conflict_preview {
             Ok(Some(
                 json!({
                     "format": "cedar-schema-fragments-v1",
-                    "fragments": [serde_json::from_str::<Value>(super::INLINE_SCHEMA_DECLARING_NAMESPACED_READ).unwrap()["fragments"][0].clone()]
+                    "fragments": [{
+                        "Iam": {
+                            "entityTypes": {"User": {"shape": {"type": "Record", "attributes": {}}}},
+                            "actions": {"read": {"appliesTo": {
+                                "principalTypes": ["Iam::User"],
+                                "resourceTypes": ["Iam::User"]
+                            }}}
+                        }
+                    }]
                 })
                 .to_string(),
             ))
