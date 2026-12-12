@@ -21,14 +21,23 @@
  */
 
 import type {
-  Capabilities,
   CellConformance,
   FormatCapability,
   ModeCapability,
   RepositoryMode,
 } from '../api/types';
 
-/** The accreditation a cell reports; `unknown` only for legacy payloads. */
+/** Only the fields this projection consumes; legacy inputs may omit operations. */
+type MatrixFormat = Pick<FormatCapability, 'name' | 'modes'> &
+  Partial<Pick<FormatCapability, 'operations'>>;
+
+/** A local projection input, not a replacement for the canonical HTTP response. */
+export interface CapabilityMatrixInput {
+  formats: MatrixFormat[];
+  declared_formats?: MatrixFormat[];
+}
+
+/** The accreditation a cell reports; unrecognized wire values remain unknown. */
 export type CellAccreditation =
   | 'native_client'
   | 'protocol_only'
@@ -53,9 +62,9 @@ export interface CapabilityCell {
   accreditation: CellAccreditation;
   accreditedWithNativeClient: boolean;
   requires: string[];
-  unavailableReason?: string;
-  note?: string;
-  conformance?: CellConformance;
+  unavailableReason?: string | null;
+  note?: string | null;
+  conformance?: CellConformance | null;
   state: CellState;
 }
 
@@ -98,8 +107,16 @@ export const cellStateOf = (operation: ModeCapability): CellState => {
   return 'degraded';
 };
 
-const accreditationOf = (operation: ModeCapability): CellAccreditation =>
-  operation.accreditation ?? 'unknown';
+const accreditationOf = (operation: ModeCapability): CellAccreditation => {
+  switch (operation.accreditation) {
+    case 'native_client':
+    case 'protocol_only':
+    case 'not_supported':
+      return operation.accreditation;
+    default:
+      return 'unknown';
+  }
+};
 
 /**
  * The modality as the wire names it. The vocabulary of the wire is
@@ -111,7 +128,7 @@ export const asRepositoryMode = (mode: string): RepositoryMode =>
   mode as RepositoryMode;
 
 const cellOf = (
-  format: FormatCapability,
+  format: MatrixFormat,
   operation: ModeCapability
 ): CapabilityCell => ({
   format: format.name,
@@ -134,7 +151,7 @@ const cellOf = (
  * of that payload, and the cell says exactly that and no more.
  */
 const legacyCellOf = (
-  format: FormatCapability,
+  format: MatrixFormat,
   mode: string
 ): CapabilityCell => ({
   format: format.name,
@@ -156,7 +173,7 @@ const legacyCellOf = (
  * the API said.
  */
 export const buildCapabilityMatrix = (
-  capabilities?: Capabilities | null
+  capabilities?: CapabilityMatrixInput | null
 ): CapabilityCell[] => {
   const source = capabilities?.declared_formats ?? capabilities?.formats ?? [];
   const cells: CapabilityCell[] = [];
