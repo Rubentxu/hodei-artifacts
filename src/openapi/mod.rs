@@ -49,6 +49,7 @@ use utoipa::OpenApi;
         crate::handlers::catalog_repositories::create_repository,
         crate::handlers::capabilities::get_capabilities,
         crate::handlers::metrics::snapshot,
+        crate::handlers::investigation::resolve_citation,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
 
@@ -74,6 +75,11 @@ use utoipa::OpenApi;
     ),
     components(
         schemas(
+            crate::investigation::CitationRequest,
+            crate::investigation::CitationView,
+            crate::investigation::CitationRelation,
+            crate::investigation::CitationProvenance,
+            crate::investigation::CitationSources,
             // Health schemas
             crate::handlers::health::HealthResponse,
             crate::handlers::health::LivenessResponse,

@@ -2093,6 +2093,10 @@ fn investigation_route(app_state: AppState, enabled: bool) -> axum::Router {
                 post(crate::handlers::investigation::investigate),
             )
             .route(
+                "/investigations/citations",
+                post(crate::handlers::investigation::resolve_citation),
+            )
+            .route(
                 "/investigations/freshness",
                 post(crate::handlers::investigation::freshness),
             )
