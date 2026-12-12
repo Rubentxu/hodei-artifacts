@@ -552,7 +552,7 @@ impl ReactiveRuntime {
                 now,
             )
             .await;
-        match claimed {
+        let intent = match claimed {
             Err(reason) => {
                 let record = ExecutionRecord::new(
                     format!("claim:{}", intent.identity),
@@ -582,8 +582,11 @@ impl ReactiveRuntime {
                 report.suppressed.push(intent.as_effect());
                 return;
             }
-            Ok(Some(_)) => {}
-        }
+            Ok(Some(intent)) => intent,
+        };
+        // The outbox owns the first persisted intent, not the current plan.
+        let origin = &intent.origin.event;
+        let intent = &intent;
 
         // The effect that already landed: the receipt says so, and the
         // intent closes WITHOUT touching again. This is what a claimed
@@ -945,5 +948,342 @@ pub fn behavior_outcome(record: &ExecutionRecord) -> Option<BehaviorOutcome> {
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod claimed_intent_tests {
+    use super::*;
+    use crate::behavior::{BehaviorError, GuardOutcome};
+    use crate::events::Subscription;
+    use crate::intent::{InMemoryIntentOutbox, IntentOrigin, Plan};
+    use std::sync::Mutex;
+
+    struct FixedPlanner(Intent);
+
+    #[async_trait::async_trait]
+    impl PlanningBehavior for FixedPlanner {
+        fn name(&self) -> &str {
+            "binding"
+        }
+
+        fn subscription(&self) -> Subscription {
+            Subscription::to(EventKind::EvidenceAccepted)
+        }
+
+        fn guard(&self, _event: &Event) -> GuardOutcome {
+            GuardOutcome::Pass
+        }
+
+        async fn plan(&self, _event: &Event, _scope: &ReadScope) -> Result<Plan, BehaviorError> {
+            Ok(Plan {
+                intents: vec![self.0.clone()],
+                events: Vec::new(),
+            })
+        }
+    }
+
+    struct RecordingExecutor {
+        intents: Mutex<Vec<Intent>>,
+        receipt: Receipt,
+    }
+
+    #[async_trait::async_trait]
+    impl IntentExecutor for RecordingExecutor {
+        async fn apply(&self, intent: &Intent) -> Receipt {
+            self.intents.lock().unwrap().push(intent.clone());
+            self.receipt.clone()
+        }
+    }
+
+    struct Fixture {
+        event: Event,
+        stored: Intent,
+        proposed: Intent,
+        outbox: Arc<InMemoryIntentOutbox>,
+        store: Arc<InMemoryExecutionStore>,
+        executor: Arc<RecordingExecutor>,
+        now: DateTime<Utc>,
+    }
+
+    impl Fixture {
+        async fn pending(same: bool, receipt: Receipt) -> Self {
+            let now = DateTime::parse_from_rfc3339("2026-12-12T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc);
+            let event = Event::new(
+                "binding-event",
+                EventKind::EvidenceAccepted,
+                serde_json::json!({}),
+                now,
+            );
+            let stored = Intent::new(
+                IntentOrigin::of(
+                    "binding",
+                    &event,
+                    &["stored-root".to_string(), event.id.clone()],
+                ),
+                "acme",
+                "stored-effect",
+                "binding-key",
+                "stored-version",
+                serde_json::json!({"subject": "stored-subject", "value": 1}),
+            );
+            let proposed = if same {
+                stored.clone()
+            } else {
+                Intent::new(
+                    IntentOrigin::of("binding", &event, std::slice::from_ref(&event.id)),
+                    "acme",
+                    "proposed-effect",
+                    "binding-key",
+                    "proposed-version",
+                    serde_json::json!({"subject": "proposed-subject", "value": 2}),
+                )
+            };
+            assert_eq!(stored.identity, proposed.identity);
+            assert_eq!(stored.idempotency_key, proposed.idempotency_key);
+            if !same {
+                assert_ne!(stored.payload, proposed.payload);
+                assert_ne!(stored.input_version, proposed.input_version);
+                assert_ne!(stored.origin, proposed.origin);
+            }
+            let outbox = Arc::new(InMemoryIntentOutbox::empty());
+            outbox.put_pending(&stored).await.unwrap();
+            outbox.put_pending(&proposed).await.unwrap();
+            assert_eq!(
+                outbox.recover_pending(now).await.unwrap(),
+                vec![stored.clone()]
+            );
+            assert_eq!(outbox.states().len(), 1);
+            let store = Arc::new(InMemoryExecutionStore::empty());
+            // A crash after saying the intent and before completing the plan
+            // permits replanning. An already completed plan would bypass it.
+            assert!(store.executions().await.is_empty());
+            Self {
+                event,
+                stored,
+                proposed,
+                outbox,
+                store,
+                executor: Arc::new(RecordingExecutor {
+                    intents: Mutex::new(Vec::new()),
+                    receipt,
+                }),
+                now,
+            }
+        }
+
+        async fn dispatch(&self, outbox: Arc<dyn IntentOutbox>) -> DispatchReport {
+            let mut runtime =
+                ReactiveRuntime::new(self.store.clone(), Budget::default()).with_tenant("acme");
+            runtime.with_outbox(outbox);
+            runtime.register_planned(
+                Arc::new(FixedPlanner(self.proposed.clone())),
+                self.executor.clone(),
+            );
+            runtime
+                .dispatch_planned(self.event.clone(), self.now)
+                .await
+                .unwrap()
+        }
+
+        fn assert_received_stored(&self) {
+            assert_eq!(
+                *self.executor.intents.lock().unwrap(),
+                vec![self.stored.clone()]
+            );
+        }
+
+        fn assert_applied_receipt(&self) {
+            assert_eq!(self.outbox.states().len(), 1);
+            assert_eq!(
+                self.outbox.state_of(&self.stored.identity).as_deref(),
+                Some("applied")
+            );
+            assert_eq!(
+                self.outbox.receipt_of(&self.stored.identity),
+                Some(Receipt::Applied)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_intent_binds_executor_report_and_store_after_replanning() {
+        let fixture = Fixture::pending(false, Receipt::Applied).await;
+        let report = fixture.dispatch(fixture.outbox.clone()).await;
+        fixture.assert_received_stored();
+        assert_eq!(report.applied, vec![fixture.stored.as_effect()]);
+        assert!(!report.applied.contains(&fixture.proposed.as_effect()));
+        assert!(report.suppressed.is_empty());
+        assert_eq!(
+            fixture.store.applied_effects().await,
+            vec![fixture.stored.as_effect()]
+        );
+        fixture.assert_applied_receipt();
+    }
+
+    #[tokio::test]
+    async fn identical_stored_and_proposed_intent_applies_once() {
+        let fixture = Fixture::pending(true, Receipt::Applied).await;
+        let report = fixture.dispatch(fixture.outbox.clone()).await;
+        fixture.assert_received_stored();
+        assert_eq!(report.applied, vec![fixture.stored.as_effect()]);
+        assert_eq!(
+            fixture.store.applied_effects().await,
+            vec![fixture.stored.as_effect()]
+        );
+        fixture.assert_applied_receipt();
+    }
+
+    #[tokio::test]
+    async fn stored_effect_is_suppressed_without_substituting_proposed_payload() {
+        let fixture = Fixture::pending(false, Receipt::Applied).await;
+        fixture
+            .store
+            .record_effect(fixture.stored.as_effect())
+            .await;
+        let report = fixture.dispatch(fixture.outbox.clone()).await;
+        assert!(fixture.executor.intents.lock().unwrap().is_empty());
+        assert!(report.applied.is_empty());
+        assert_eq!(report.suppressed, vec![fixture.stored.as_effect()]);
+        assert!(!report.suppressed.contains(&fixture.proposed.as_effect()));
+        assert_eq!(
+            fixture.store.applied_effects().await,
+            vec![fixture.stored.as_effect()]
+        );
+        fixture.assert_applied_receipt();
+    }
+
+    #[tokio::test]
+    async fn failed_application_uses_stored_origin_and_receipt() {
+        let receipt = Receipt::Failed {
+            reason: "sink unavailable".to_string(),
+            retryable: true,
+        };
+        let fixture = Fixture::pending(false, receipt.clone()).await;
+        let report = fixture.dispatch(fixture.outbox.clone()).await;
+        fixture.assert_received_stored();
+        assert!(report.applied.is_empty());
+        assert!(fixture.store.applied_effects().await.is_empty());
+        let failure = report
+            .executions
+            .iter()
+            .find(|record| record.key == format!("apply:{}", fixture.stored.identity))
+            .unwrap();
+        assert_eq!(failure.event_id, fixture.stored.origin.event.event_id);
+        assert_eq!(failure.causation, fixture.stored.origin.event.causation);
+        assert!(matches!(
+            failure.outcome,
+            ExecutionOutcome::Failed {
+                retryable: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture.store.execution_of(&failure.key).await.as_ref(),
+            Some(failure)
+        );
+        assert_eq!(
+            fixture.outbox.receipt_of(&fixture.stored.identity),
+            Some(receipt)
+        );
+        assert_eq!(
+            fixture.outbox.recover_pending(fixture.now).await.unwrap(),
+            vec![fixture.stored]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_application_uses_stored_origin_without_recording_an_effect() {
+        let receipt = Receipt::Unknown {
+            reason: "reply lost".to_string(),
+        };
+        let fixture = Fixture::pending(false, receipt.clone()).await;
+        let report = fixture.dispatch(fixture.outbox.clone()).await;
+        fixture.assert_received_stored();
+        assert!(report.applied.is_empty());
+        assert!(fixture.store.applied_effects().await.is_empty());
+        let unknown = report
+            .executions
+            .iter()
+            .find(|record| record.key == format!("apply:{}", fixture.stored.identity))
+            .unwrap();
+        assert_eq!(unknown.event_id, fixture.stored.origin.event.event_id);
+        assert_eq!(unknown.causation, fixture.stored.origin.event.causation);
+        assert!(matches!(unknown.outcome, ExecutionOutcome::Unknown { .. }));
+        assert_eq!(
+            fixture.outbox.receipt_of(&fixture.stored.identity),
+            Some(receipt)
+        );
+        assert!(
+            fixture
+                .outbox
+                .recover_pending(fixture.now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    struct ClaimErrorOutbox(Arc<InMemoryIntentOutbox>);
+
+    #[async_trait::async_trait]
+    impl IntentOutbox for ClaimErrorOutbox {
+        async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
+            self.0.put_pending(intent).await
+        }
+
+        async fn claim(
+            &self,
+            _identity: &str,
+            _owner: &str,
+            _until: DateTime<Utc>,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<Intent>, String> {
+            Err("stored intent cannot be decoded".to_string())
+        }
+
+        async fn record_receipt(&self, identity: &str, receipt: &Receipt) -> Result<(), String> {
+            self.0.record_receipt(identity, receipt).await
+        }
+
+        async fn recover_pending(&self, now: DateTime<Utc>) -> Result<Vec<Intent>, String> {
+            self.0.recover_pending(now).await
+        }
+
+        async fn reconcile(&self, identity: &str) -> Result<(), String> {
+            self.0.reconcile(identity).await
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_error_reports_retryable_failure_without_executing() {
+        let fixture = Fixture::pending(false, Receipt::Applied).await;
+        let report = fixture
+            .dispatch(Arc::new(ClaimErrorOutbox(fixture.outbox.clone())))
+            .await;
+        assert!(fixture.executor.intents.lock().unwrap().is_empty());
+        assert!(report.applied.is_empty());
+        assert!(report.suppressed.is_empty());
+        assert!(fixture.store.applied_effects().await.is_empty());
+        let failure = report
+            .executions
+            .iter()
+            .find(|record| record.key == format!("claim:{}", fixture.proposed.identity))
+            .unwrap();
+        assert!(
+            matches!(&failure.outcome, ExecutionOutcome::Failed { reason, retryable: true }
+            if reason.contains("stored intent cannot be decoded"))
+        );
+        assert_eq!(
+            fixture.store.execution_of(&failure.key).await.as_ref(),
+            Some(failure)
+        );
+        assert_eq!(fixture.outbox.receipt_of(&fixture.stored.identity), None);
+        assert_eq!(
+            fixture.outbox.recover_pending(fixture.now).await.unwrap(),
+            vec![fixture.stored]
+        );
     }
 }
