@@ -525,7 +525,7 @@ mod http_correlation_tests {
     }
 
     #[derive(Default)]
-    struct FailingReferenceLedger(AtomicUsize, bool);
+    struct FailingReferenceLedger(AtomicUsize, bool, AtomicUsize);
 
     #[async_trait::async_trait]
     impl hodei_catalog::ContentLedger for FailingReferenceLedger {
@@ -541,6 +541,7 @@ mod http_correlation_tests {
         ) -> Result<hodei_catalog::RootPage, hodei_catalog::CatalogError> {
             assert!(self.1, "only the paged fixture may read root pages");
             self.0.fetch_add(1, Ordering::SeqCst);
+            self.2.fetch_add(1, Ordering::SeqCst);
             Err(hodei_catalog::CatalogError::unavailable(
                 "reference page unavailable",
             ))
@@ -849,8 +850,14 @@ mod http_correlation_tests {
         );
     }
 
-    #[derive(Clone, Default)]
-    struct ReferenceFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
+    #[derive(Clone)]
+    struct ReferenceFailureScopes(Arc<Mutex<Vec<Vec<String>>>>, &'static str, &'static str);
+
+    impl ReferenceFailureScopes {
+        fn new(target: &'static str, message: &'static str) -> Self {
+            Self(Arc::default(), target, message)
+        }
+    }
 
     impl<S> Layer<S> for ReferenceFailureScopes
     where
@@ -874,16 +881,10 @@ mod http_correlation_tests {
         }
 
         fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
-            let expected = match event.metadata().target() {
-                "hodei_artifacts_api::handlers::storage_tiering" => {
-                    "the tiering advice could not read the references"
-                }
-                "hodei_artifacts_api::handlers::storage_relocation" => {
-                    "the relocation could not read the references"
-                }
-                _ => return,
-            };
-            let mut message = MessageVisitor(false, expected);
+            if event.metadata().target() != self.1 {
+                return;
+            }
+            let mut message = MessageVisitor(false, self.2);
             event.record(&mut message);
             if *event.metadata().level() == Level::ERROR && message.0 {
                 let correlations = context
@@ -904,7 +905,11 @@ mod http_correlation_tests {
 
         let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
         let identity = Identity::new(Arc::new(SystemClock), ids.clone());
-        let ledger = Arc::new(FailingReferenceLedger(AtomicUsize::new(0), true));
+        let ledger = Arc::new(FailingReferenceLedger(
+            AtomicUsize::new(0),
+            true,
+            AtomicUsize::new(0),
+        ));
         let sink = Arc::new(InMemoryAuditSink::new());
         let config: crate::tiering::TieringConfig = serde_json::from_value(serde_json::json!({
             "tiers": [{"name": "hot", "monthly_cost_micro_per_gib": 1}],
@@ -939,8 +944,14 @@ mod http_correlation_tests {
         );
         let router = build_router(harness.state.clone(), &AppConfig::default());
         let spans = SpanCorrelations::default();
-        let request_failures = ReferenceFailureScopes::default();
-        let outer_failures = ReferenceFailureScopes::default();
+        let request_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_tiering",
+            "the tiering advice could not read the references",
+        );
+        let outer_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_tiering",
+            "the tiering advice could not read the references",
+        );
         let outer = tracing_subscriber::registry().with(outer_failures.clone());
         let request_subscriber = tracing_subscriber::registry()
             .with(spans.clone())
@@ -1080,7 +1091,11 @@ mod http_correlation_tests {
 
         let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
         let identity = Identity::new(Arc::new(SystemClock), ids.clone());
-        let ledger = Arc::new(FailingReferenceLedger(AtomicUsize::new(0), true));
+        let ledger = Arc::new(FailingReferenceLedger(
+            AtomicUsize::new(0),
+            true,
+            AtomicUsize::new(0),
+        ));
         let journal = Arc::new(NoRelocationJournal::default());
         let sink = Arc::new(InMemoryAuditSink::new());
         // StaticAuth, PermitAll and the in-memory catalog are harness doubles.
@@ -1118,8 +1133,14 @@ mod http_correlation_tests {
         config.security.admin_api_enabled = true;
         let router = build_router(harness.state.clone(), &config);
         let spans = SpanCorrelations::default();
-        let request_failures = ReferenceFailureScopes::default();
-        let outer_failures = ReferenceFailureScopes::default();
+        let request_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_relocation",
+            "the relocation could not read the references",
+        );
+        let outer_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_relocation",
+            "the relocation could not read the references",
+        );
         let outer = tracing_subscriber::registry().with(outer_failures.clone());
         let request_subscriber = tracing_subscriber::registry()
             .with(spans.clone())
@@ -1150,7 +1171,12 @@ mod http_correlation_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(ledger.0.load(Ordering::SeqCst), 1, "one root_page failure");
+        assert_eq!(ledger.2.load(Ordering::SeqCst), 1, "one root_page failure");
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            1,
+            "no content_roots fallback"
+        );
         assert_eq!(journal.0.load(Ordering::SeqCst), 0, "no journal access");
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
