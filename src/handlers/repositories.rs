@@ -95,7 +95,7 @@ impl IntoResponse for RepositoryApiError {
 ///
 /// The shape is the one the contract declares: how many there are, the
 /// page, and the page itself.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RepositoryListView {
     /// How many repositories the principal may read.
     pub total: usize,
@@ -107,10 +107,34 @@ pub struct RepositoryListView {
     pub offset: usize,
 }
 
+// Documentation-only union of the two DTOs already returned by this route.
+#[derive(utoipa::ToSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum RepositoryReadResponse {
+    Page(RepositoryListView),
+    Repository(RepositoryView),
+}
+
 /// `GET /api/v1/repositories`
 ///
-/// The list of the repositories of the account, or the repository that the
-/// query names.
+/// The list of the repositories of the verified account, or the repository that
+/// the query names. A bearer credential and a Cedar decision are required.
+#[utoipa::path(
+    get,
+    path = "/api/v1/repositories",
+    tag = "repositories",
+    params(RepositoriesQuery),
+    responses(
+        (status = 200, description = "Account-scoped page after Cedar filtering, or one repository when hrn is present. The registry does not imply durable persistence.", body = inline(RepositoryReadResponse), content_type = "application/json"),
+        (status = 400, description = "Invalid query, duplicate recognized parameter, malformed HRN, or invalid list pagination. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 401, description = "Missing or invalid credential; authentication precedes query validation. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar denies a direct repository read. Denied list entries are instead excluded from both the page and total. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 404, description = "Missing, foreign-account, or non-repository HRN. Missing and foreign repositories have indistinguishable responses. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 500, description = "Corrupt registry row or indeterminate authorization, never an empty successful list. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 503, description = "Authentication or repository reader unavailable. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain")
+    )
+)]
 pub async fn get_repository(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -271,14 +295,32 @@ fn the_permitted(
 }
 
 /// The query of the route.
-#[derive(Debug)]
+#[derive(Debug, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RepositoriesQuery {
-    /// The repository that is asked for, when the caller names one.
+    /// Canonical repository HRN parsed by the shared HRN type. When present,
+    /// selects one repository and ignores pagination values. Duplicate recognized
+    /// parameters are rejected; unknown parameters are ignored.
     hrn: Option<String>,
-    /// The size of the page, as it was written.
+    /// Page size for list reads only. Ignored when hrn is present, even if not
+    /// numeric. Duplicate values are rejected.
+    #[param(schema_with = repository_page_size_schema)]
     limit: Option<String>,
-    /// Where the page starts, as it was written.
+    /// Number of permitted repositories to skip for list reads only. Ignored
+    /// when hrn is present, even if not numeric. Duplicate values are rejected.
+    #[param(value_type = Option<usize>, minimum = 0, default = 0)]
     offset: Option<String>,
+}
+
+fn repository_page_size_schema() -> utoipa::openapi::schema::Object {
+    // The derive attribute accepts numeric literals, not the parser's constants.
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::Type::Integer)
+        .minimum(Some(1_usize))
+        .maximum(Some(MAX_LIMIT))
+        .default(Some(serde_json::json!(DEFAULT_LIMIT)))
+        .description(Some("Page size for list reads only. Ignored when hrn is present, even if not numeric. Duplicate values are rejected."))
+        .build()
 }
 
 /// The query, as the caller writes it.
