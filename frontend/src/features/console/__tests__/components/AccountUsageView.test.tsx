@@ -9,15 +9,20 @@
 import { http, HttpResponse, delay } from 'msw';
 import { act, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 
 import Dashboard from '@/pages/Dashboard/Dashboard';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
+import type { paths } from '@/shared/types/api-contract.generated';
 
+import { accountUsage } from '../../api/consoleApi';
 import { AccountUsageSummary } from '../../components/AccountUsageSummary';
 import { AccountUsageView } from '../../components/AccountUsageView';
+
+type CanonicalUsageResponse =
+  paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json'];
 
 const baseUsage = {
   account: 'acct-alpha',
@@ -33,6 +38,10 @@ const baseUsage = {
 };
 
 describe('AccountUsageView', () => {
+  it('uses the canonical response type for the account usage producer', () => {
+    expectTypeOf<Awaited<ReturnType<typeof accountUsage>>>().toEqualTypeOf<CanonicalUsageResponse>();
+  });
+
   afterEach(() => {
     useAuthStore.getState().logout();
   });
