@@ -118,19 +118,26 @@ pub struct PromoteResponse {
     pub risk_version: u64,
 }
 
-#[derive(Debug, Deserialize)]
+/// Repository-scoped revocation; exactly one of digest and decision_id must be non-null.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeRequestBody {
+    /// Repository in the verified caller's account.
     pub repository: String,
+    /// Canonical lowercase sha256:<hex> digest; mutually exclusive with decision_id.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Decision identifier; mutually exclusive with digest.
     #[serde(default)]
     pub decision_id: Option<String>,
+    /// Nonempty revocation reason recorded with the verified actor.
     pub reason: String,
 }
 
-#[derive(Debug, Serialize)]
+/// The number of grants withdrawn by the configured trust ledger.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RevokeResponse {
+    /// Actual ledger count, including zero when no grants were withdrawn.
     pub revoked: u64,
 }
 
@@ -442,7 +449,26 @@ pub async fn promote(
     }))
 }
 
-/// `POST /api/v1/promotions/revoke`
+/// Withdraw repository grants using the verified account and actor.
+#[utoipa::path(
+    post,
+    path = "/api/v1/promotions/revoke",
+    tag = "promotions",
+    summary = "Revocar grants de confianza de un repositorio",
+    description = "Ruta de tenant, no de administración de plataforma. Requiere Bearer verificado y permiso Cedar RevokePromotion sobre el repositorio de la cuenta autenticada. La cuenta y el actor proceden del principal verificado, nunca del cuerpo ni de cabeceras auxiliares. El cuerpo rechaza campos desconocidos y exige exactamente uno de digest (sha256 canónico en minúsculas) o decision_id; repository y decision_id admiten hasta 128 bytes y reason hasta 1024, sin caracteres de control ni valores vacíos. La revocación por digest incluye los digests cubiertos por el manifiesto cuando están disponibles. Devuelve el número real de grants revocados, también cero. Los errores existentes son texto plano que contiene JSON, no respuestas application/json.",
+    security(("bearer_auth" = [])),
+    request_body(content = RevokeRequestBody, content_type = "application/json", required = true),
+    responses(
+        (status = 200, description = "Número de grants revocados por el ledger.", body = RevokeResponse, content_type = "application/json"),
+        (status = 400, description = "Cuerpo inválido, campos desconocidos o selección de destino inválida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar deniega o no puede determinar el permiso; no se revocan grants.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "Repositorio no encontrado en la cuenta verificada.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El catálogo almacenado está corrupto.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El despliegue no tiene los componentes de promociones requeridos.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Autenticación, catálogo o ledger no disponibles. Una revocación por digest puede haber retirado grants antes del fallo; no se promete atomicidad.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn revoke(
     State(state): State<AppState>,
     headers: HeaderMap,

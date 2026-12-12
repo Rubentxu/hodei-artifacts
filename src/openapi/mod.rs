@@ -38,6 +38,7 @@ use utoipa::OpenApi;
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
         (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
+        (name = "promotions", description = "Revocación de grants de confianza del repositorio autenticado"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
     ),
     paths(
@@ -51,6 +52,7 @@ use utoipa::OpenApi;
         crate::handlers::capabilities::get_capabilities,
         crate::handlers::quota::get_usage,
         crate::handlers::metrics::snapshot,
+        crate::handlers::promotions::revoke,
         crate::handlers::investigation::resolve_citation,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
@@ -92,6 +94,8 @@ use utoipa::OpenApi;
             crate::handlers::catalog_repositories::RepositorySummary,
             crate::handlers::catalog_repositories::CreateRepositoryBody,
 
+            crate::handlers::promotions::RevokeRequestBody,
+            crate::handlers::promotions::RevokeResponse,
             crate::handlers::quota::AccountUsage,
             crate::handlers::quota::AccountUsageLimits,
             crate::handlers::quota::AccountUsageAccounting,
