@@ -35,26 +35,39 @@ use hodei_artifacts_api::repository::{
 use hodei_artifacts_api::{
     AppConfig, AppState, composition_root::CompositionRoot, router::build_router,
 };
-use hodei_iam::features::{
-    create_policy::{dto::{CreatePolicyCommand, CreatedPolicy}, error::CreatePolicyError, ports::CreatePolicyPort},
-    delete_policy::{error::DeletePolicyError, ports::DeletePolicyPort},
-    evaluate_iam_policies::ports::{PolicyFinderError, PolicyFinderPort},
-    get_policy::{dto::PolicyView, error::GetPolicyError, ports::PolicyReader},
-    list_policies::{dto::{ListPoliciesQuery, ListPoliciesResponse}, error::ListPoliciesError, ports::PolicyLister},
-    update_policy::{dto::{PolicyView as UpdatedPolicyView, UpdatePolicyCommand}, error::UpdatePolicyError, ports::UpdatePolicyPort},
-};
-use hodei_policies::build_schema::{error::BuildSchemaError, ports::SchemaStoragePort};
-use kernel::domain::policy::HodeiPolicySet;
 use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
     AccountId, AuthenticationError, AuthorizationOutcome, AuthorizationRequest, Credentials,
     IndeterminateReason, PrincipalAuthenticator, PrincipalClaims, PrincipalId,
 };
+use hodei_iam::features::{
+    create_policy::{
+        dto::{CreatePolicyCommand, CreatedPolicy},
+        error::CreatePolicyError,
+        ports::CreatePolicyPort,
+    },
+    delete_policy::{error::DeletePolicyError, ports::DeletePolicyPort},
+    evaluate_iam_policies::ports::{PolicyFinderError, PolicyFinderPort},
+    get_policy::{dto::PolicyView, error::GetPolicyError, ports::PolicyReader},
+    list_policies::{
+        dto::{ListPoliciesQuery, ListPoliciesResponse},
+        error::ListPoliciesError,
+        ports::PolicyLister,
+    },
+    update_policy::{
+        dto::{PolicyView as UpdatedPolicyView, UpdatePolicyCommand},
+        error::UpdatePolicyError,
+        ports::UpdatePolicyPort,
+    },
+};
+use hodei_policies::build_schema::{error::BuildSchemaError, ports::SchemaStoragePort};
 use kernel::Hrn;
+use kernel::domain::policy::HodeiPolicySet;
 use serde_json::Value;
 // IAM is outside this router fixture's exercised surface. Every unused operation
 // fails explicitly rather than creating storage or contacting a graph service.
+#[derive(Clone)]
 struct UnusedIamStorage;
 const UNUSED_IAM: &str = "IAM operation outside the repository fixture's scope";
 
@@ -116,7 +129,8 @@ impl PolicyFinderPort for UnusedIamStorage {
 
 fn repository_state(authorizer: Arc<dyn AuthorizerPort>) -> AppState {
     let storage = Arc::new(UnusedIamStorage);
-    let root = CompositionRoot::production_with_authoritative_schema(storage.clone(), storage, None);
+    let root =
+        CompositionRoot::production_with_authoritative_schema(storage.clone(), storage, None);
     AppState::from_composition_root("test".into(), root).with_authorization(authorizer)
 }
 use tower::ServiceExt;
@@ -249,8 +263,8 @@ async fn app_with(
 ) -> axum::Router {
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
-    let state = repository_state(authorizer)
-        .with_repository_auth(Arc::new(TestAuthenticator), reader);
+    let state =
+        repository_state(authorizer).with_repository_auth(Arc::new(TestAuthenticator), reader);
     build_router(state, &config)
 }
 
@@ -283,12 +297,25 @@ async fn get(app: &axum::Router, token: Option<&str>, query: &str) -> (StatusCod
         .await
         .unwrap();
     let status = response.status();
-    let content_type = response.headers()["content-type"].to_str().unwrap().to_string();
+    let content_type = response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .to_string();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    eprintln!("GET repositories query={query:?} status={status} content-type={content_type} body={}", String::from_utf8_lossy(&bytes));
-    assert_eq!(content_type, if status.is_success() { "application/json" } else { "text/plain; charset=utf-8" });
+    eprintln!(
+        "GET repositories query={query:?} status={status} content-type={content_type} body={}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        content_type,
+        if status.is_success() {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        }
+    );
     let body = serde_json::from_slice(&bytes).expect("the wire body contains JSON text");
     (status, body)
 }
