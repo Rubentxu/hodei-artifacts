@@ -11,7 +11,9 @@ import {
   createRepository,
   listRepositories,
   resolveCitation,
+  revoke,
 } from '../../api/consoleApi';
+import type { RevokeBody } from '../../api/consoleApi';
 import type {
   CitationRequest,
   CitationView,
@@ -19,12 +21,14 @@ import type {
   InvestigationReport,
   RepositoryList,
   RepositorySummary,
+  RevokeResult,
 } from '../../api/types';
 import { InvestigationPanel } from '../../components/InvestigationPanel';
 
 type CatalogGet = paths['/api/v1/catalog/repositories']['get'];
 type CatalogPost = paths['/api/v1/catalog/repositories']['post'];
 type CitationPost = paths['/api/v1/investigations/citations']['post'];
+type RevokePost = paths['/api/v1/promotions/revoke']['post'];
 
 describe('current wire client parity', () => {
   it('does not render an empty evidence pre when the citation response omits text', async () => {
@@ -82,6 +86,8 @@ describe('current wire client parity', () => {
     expectTypeOf<CreateRepositoryBody>().toEqualTypeOf<components['schemas']['CreateRepositoryBody']>();
     expectTypeOf<CitationRequest>().toEqualTypeOf<components['schemas']['CitationRequest']>();
     expectTypeOf<CitationView>().toEqualTypeOf<components['schemas']['CitationView']>();
+    expectTypeOf<RevokeBody>().toEqualTypeOf<components['schemas']['RevokeRequestBody']>();
+    expectTypeOf<RevokeResult>().toEqualTypeOf<components['schemas']['RevokeResponse']>();
   });
 
   it('accepts the complete canonical parameter tuples including optional cancellation', () => {
@@ -94,11 +100,16 @@ describe('current wire client parity', () => {
       body: CitationPost['requestBody']['content']['application/json'],
       signal?: AbortSignal,
     ]>();
+    expectTypeOf<Parameters<typeof revoke>>().toEqualTypeOf<[
+      body: RevokePost['requestBody']['content']['application/json'],
+      signal?: AbortSignal,
+    ]>();
   });
 
   it('returns the canonical operation responses with their actual success statuses', () => {
     expectTypeOf<Awaited<ReturnType<typeof listRepositories>>>().toEqualTypeOf<CatalogGet['responses'][200]['content']['application/json']>();
     expectTypeOf<Awaited<ReturnType<typeof createRepository>>>().toEqualTypeOf<CatalogPost['responses'][201]['content']['application/json']>();
     expectTypeOf<Awaited<ReturnType<typeof resolveCitation>>>().toEqualTypeOf<CitationPost['responses'][200]['content']['application/json']>();
+    expectTypeOf<Awaited<ReturnType<typeof revoke>>>().toEqualTypeOf<RevokePost['responses'][200]['content']['application/json']>();
   });
 });
