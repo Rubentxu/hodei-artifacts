@@ -11,7 +11,23 @@ compatibilidad de protocolo completa.
 
 ## [No publicado]
 
-Nada todavía.
+### Añadido
+
+- El paquete del servicio incluye explícitamente `docs/openapi/served.json`,
+  el mismo snapshot que incrusta el binario, junto al changelog editorial y
+  la consola. La comprobación acotada usa un archivo debug real; no acredita
+  un asset release optimizado, una publicación externa ni la ejecución de OCI
+  o del instalador.
+- El contrato servido describe el uso de la cuenta autenticada en
+  `GET /api/v1/account/usage` y el cuerpo JSON del conflicto `409` de
+  `POST /api/v1/iam/policies`, conservando el comportamiento existente.
+- El tipo de uso de cuenta que consume la consola se deriva del snapshot
+  servido; esto no constituye un SDK completo ni migra todos los clientes.
+
+El catálogo sigue siendo parcial e inestable: 23 operaciones y 78 esquemas.
+Se distinguen el dialecto OpenAPI `3.1.0`, la versión del contrato
+`0.1.0-preview.1` y la del binario `0.7.0`. Estas entregas no declaran una
+API completa ni cambian la versión publicada.
 
 ## [0.7.0] - 2026-12-09
 

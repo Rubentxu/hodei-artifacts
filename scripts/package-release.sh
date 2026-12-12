@@ -110,7 +110,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
   exit 1
 fi
 
-for required in README.md LICENSE CHANGELOG.md; do
+for required in README.md LICENSE CHANGELOG.md docs/openapi/served.json; do
   if [ ! -f "$required" ]; then
     echo "error: $required is missing; the distribution would be incomplete" >&2
     exit 1
@@ -202,6 +202,10 @@ install -m 0644 docs/community/quickstart.md "$STAGE/QUICKSTART.md"
 install -m 0644 README.md "$STAGE/README.md"
 install -m 0644 LICENSE "$STAGE/LICENSE"
 install -m 0644 CHANGELOG.md "$STAGE/CHANGELOG.md"
+
+# Ship the exact snapshot embedded by the binary, not a legacy reference bundle.
+mkdir -p "$STAGE/docs/openapi"
+install -m 0644 docs/openapi/served.json "$STAGE/docs/openapi/served.json"
 
 # --- Archive ----------------------------------------------------------------
 
