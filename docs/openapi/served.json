@@ -1668,6 +1668,26 @@
         ],
         "type": "object"
       },
+      "IamErrorBody": {
+        "description": "The JSON payload serialized by IAM handler errors.",
+        "properties": {
+          "error": {
+            "description": "The existing error message supplied by the handler.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The numeric HTTP status of the response carrying this body.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "status"
+        ],
+        "type": "object"
+      },
       "ListPoliciesQueryParams": {
         "description": "Query parameters for listing policies",
         "properties": {
@@ -3058,7 +3078,14 @@
             "description": "Invalid policy content"
           },
           "409": {
-            "description": "Policy already exists"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IamErrorBody"
+                }
+              }
+            },
+            "description": "La política ya existe."
           },
           "500": {
             "description": "Internal server error"
