@@ -265,6 +265,34 @@
         ],
         "type": "object"
       },
+      "CreateRepositoryRequest": {
+        "additionalProperties": false,
+        "description": "Repository creation input parsed after authentication. Unknown fields are rejected.",
+        "properties": {
+          "description": {
+            "description": "Optional description, at most 1024 UTF-8 bytes, not Unicode characters.\nMissing and null values both mean no description.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Trimmed before validation: 1 to 128 ASCII letters, digits, hyphens,\nunderscores or dots; the names `.` and `..` are rejected.",
+            "type": "string"
+          },
+          "region": {
+            "description": "Missing or null selects `global`. Otherwise 1 to 64 lowercase ASCII\nletters, digits or hyphens; unlike the name, this value is not trimmed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "DeletePolicyRequest": {
         "description": "Request to delete a policy",
         "properties": {
@@ -1196,7 +1224,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 16 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 17 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -1688,6 +1716,113 @@
         "tags": [
           "repositories"
         ]
+      },
+      "post": {
+        "description": "Authentication precedes reading the body, which is limited to 1 MiB and parsed\nas JSON regardless of Content-Type. This registry does not promise durable\npersistence. Failures contain JSON error and message fields as plain text.",
+        "operationId": "create_repository",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRepositoryRequest"
+              }
+            }
+          },
+          "description": "JSON repository input, parsed independently of Content-Type after authentication. Unknown fields are rejected; the body is limited to 1 MiB.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryView"
+                }
+              }
+            },
+            "description": "Repository created in the verified account after a Cedar permit. The registry does not imply durable persistence.",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unreadable or oversized body, malformed JSON, unknown fields, invalid input shape, name, description or region. The plain-text body contains JSON error and message fields."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential; authentication precedes body reading and validation. The plain-text body contains JSON error and message fields.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denies repository creation. The plain-text body contains JSON error and message fields."
+          },
+          "409": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The repository writer reports that the repository already exists. The plain-text body contains JSON error and message fields."
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Invalid or indeterminate authorization, writer invariant violation, or response-header construction failure. The plain-text body contains JSON error and message fields."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authentication or repository writer unavailable. The plain-text body contains JSON error and message fields."
+          }
+        },
+        "summary": "Creates a repository in the verified principal's account after a Cedar permit.",
+        "tags": [
+          "repositories"
+        ]
       }
     },
     "/api/v1/schemas/build": {
@@ -1894,7 +2029,7 @@
       "name": "iam"
     },
     {
-      "description": "Account-scoped repository registry reads",
+      "description": "Account-scoped repository registry reads and creation",
       "name": "repositories"
     },
     {

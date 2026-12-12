@@ -29,7 +29,7 @@ use cedar_policy::Entities;
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::repository::{
     InMemoryRepositoryReader, InMemoryRepositoryStore, RepositoryReadError, RepositoryReader,
-    RepositoryView,
+    RepositoryView, RepositoryWriteError, RepositoryWriter,
 };
 use hodei_artifacts_api::{
     AppConfig, AppState, composition_root::CompositionRoot, router::build_router,
@@ -163,6 +163,21 @@ struct IndeterminateAuthorizer;
 impl AuthorizerPort for IndeterminateAuthorizer {
     fn authorize(&self, _request: &AuthorizationRequest) -> AuthorizationOutcome {
         AuthorizationOutcome::indeterminate(IndeterminateReason::EvaluationError)
+    }
+}
+
+/// A writer that exposes the existing unavailable-storage error path.
+struct UnavailableWriter;
+
+#[async_trait]
+impl RepositoryWriter for UnavailableWriter {
+    async fn create(
+        &self,
+        _: &str,
+        _: &Hrn,
+        _: RepositoryView,
+    ) -> Result<RepositoryView, RepositoryWriteError> {
+        Err(RepositoryWriteError::Unavailable)
     }
 }
 
@@ -485,10 +500,19 @@ fn the_names(body: &Value) -> Vec<String> {
 
 /// Creates a repository through the route.
 async fn post(app: &axum::Router, token: Option<&str>, body: &str) -> (StatusCode, Value) {
+    post_with_media(app, token, body, "application/json").await
+}
+
+async fn post_with_media(
+    app: &axum::Router,
+    token: Option<&str>,
+    body: &str,
+    media: &str,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method("POST")
         .uri("/api/v1/repositories")
-        .header("content-type", "application/json");
+        .header("content-type", media);
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
@@ -498,10 +522,24 @@ async fn post(app: &axum::Router, token: Option<&str>, body: &str) -> (StatusCod
         .await
         .unwrap();
     let status = response.status();
+    assert_eq!(
+        response.headers()["content-type"],
+        if status.is_success() {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        }
+    );
+    if status == StatusCode::CREATED {
+        assert!(!response.headers()["x-request-id"].is_empty());
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+    }
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let body = serde_json::from_slice(&bytes).expect("POST wire body contains JSON text");
     (status, body)
 }
 
@@ -512,14 +550,91 @@ async fn a_created_repository_is_in_the_list() {
     let store = Arc::new(InMemoryRepositoryStore::empty());
     let app = app_with_store(cedar_create_and_read(), store).await;
 
-    let (status, _created) = post(&app, Some("alice"), r#"{"name":"releases"}"#).await;
+    let (status, created) = post(&app, Some("alice"), r#"{"name":" releases "}"#).await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["name"], "releases");
+    assert_eq!(created["account"], "acme");
+    assert_eq!(
+        created["hrn"],
+        "hrn:hodei:artifacts:global:acme:repository/releases"
+    );
+    assert!(created["description"].is_null());
+
+    let (status, failure) = post(&app, Some("alice"), r#"{"name":"releases"}"#).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(failure["error"], "conflict");
+
+    let (status, failure) = post(&app, Some("alice"), "not JSON").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(failure["error"], "invalid");
+    let (status, failure) = post(&app, None, "not JSON").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(failure["error"], "unauthenticated");
+
+    let denied = app_with_store(
+        cedar_everything(),
+        Arc::new(InMemoryRepositoryStore::empty()),
+    )
+    .await;
+    let (status, failure) = post(&denied, Some("alice"), r#"{"name":"denied"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(failure["error"], "permission");
+
+    let indeterminate = app_with_store(
+        Arc::new(IndeterminateAuthorizer),
+        Arc::new(InMemoryRepositoryStore::empty()),
+    )
+    .await;
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = false;
+    let unavailable = build_router(
+        repository_state(cedar_create_and_read())
+            .with_authenticator(Arc::new(TestAuthenticator))
+            .with_repository_writer(Arc::new(UnavailableWriter)),
+        &config,
+    );
+    for (app, expected, class) in [
+        (
+            &indeterminate,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "indeterminate",
+        ),
+        (&unavailable, StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    ] {
+        let (status, failure) = post(app, Some("alice"), r#"{"name":"unwritten"}"#).await;
+        assert_eq!(status, expected);
+        assert_eq!(failure["error"], class);
+        assert!(failure["message"].is_string());
+        assert_eq!(
+            failure
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["error", "message"]
+        );
+    }
 
     let (status, body) = get(&app, Some("alice"), "").await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["total"], 1);
     assert_eq!(the_names(&body), ["releases"]);
+    assert_eq!(body["items"][0], created);
+
+    let (status, _) = post_with_media(
+        &app,
+        Some("alice"),
+        r#"{"name":"plain","region":null,"description":"accepted"}"#,
+        "text/plain",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = get(&app, Some("alice"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 2);
+    assert_eq!(the_names(&body), ["plain", "releases"]);
 }
 
 #[tokio::test]
@@ -928,5 +1043,39 @@ async fn the_contract_and_the_code_say_the_same_thing() {
                 .collect::<Vec<_>>(),
             required
         );
+    }
+
+    let creation = &contract["paths"]["/api/v1/repositories"]["post"];
+    assert!(
+        creation.is_object(),
+        "the served contract omits repository creation"
+    );
+    assert_eq!(creation["requestBody"]["required"], true);
+    assert_eq!(
+        creation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/CreateRepositoryRequest"
+    );
+    let request = &contract["components"]["schemas"]["CreateRepositoryRequest"];
+    assert_eq!(the_properties(request), ["description", "name", "region"]);
+    assert_eq!(request["required"], serde_json::json!(["name"]));
+    assert_eq!(request["additionalProperties"], false);
+    assert_eq!(
+        creation["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RepositoryView"
+    );
+    assert!(creation["responses"]["201"]["headers"]["x-request-id"].is_object());
+    assert!(creation["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+    for status in ["400", "401", "403", "409", "500", "503"] {
+        let content = creation["responses"][status]["content"]
+            .as_object()
+            .expect("POST error media");
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["text/plain"]
+        );
+        assert_eq!(content["text/plain"]["schema"]["type"], "string");
+    }
+    for status in ["404", "415", "422"] {
+        assert!(creation["responses"].get(status).is_none());
     }
 }

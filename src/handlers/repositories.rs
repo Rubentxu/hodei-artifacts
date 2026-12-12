@@ -409,17 +409,43 @@ fn the_offset(value: Option<&str>) -> Result<usize, RepositoryApiError> {
         .map_err(|_| RepositoryApiError::BadRequest("the offset is not a number".to_string()))
 }
 
-#[derive(Debug, Deserialize)]
+/// Repository creation input parsed after authentication. Unknown fields are rejected.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRepositoryRequest {
+    /// Trimmed before validation: 1 to 128 ASCII letters, digits, hyphens,
+    /// underscores or dots; the names `.` and `..` are rejected.
     pub name: String,
+    /// Optional description, at most 1024 UTF-8 bytes, not Unicode characters.
+    /// Missing and null values both mean no description.
     #[serde(default)]
     pub description: Option<String>,
+    /// Missing or null selects `global`. Otherwise 1 to 64 lowercase ASCII
+    /// letters, digits or hyphens; unlike the name, this value is not trimmed.
     #[serde(default)]
     pub region: Option<String>,
 }
 
-/// `POST /api/v1/repositories`
+/// Creates a repository in the verified principal's account after a Cedar permit.
+///
+/// Authentication precedes reading the body, which is limited to 1 MiB and parsed
+/// as JSON regardless of Content-Type. This registry does not promise durable
+/// persistence. Failures contain JSON error and message fields as plain text.
+#[utoipa::path(
+    post,
+    path = "/api/v1/repositories",
+    tag = "repositories",
+    request_body(content = CreateRepositoryRequest, content_type = "application/json", description = "JSON repository input, parsed independently of Content-Type after authentication. Unknown fields are rejected; the body is limited to 1 MiB."),
+    responses(
+        (status = 201, description = "Repository created in the verified account after a Cedar permit. The registry does not imply durable persistence.", body = RepositoryView, content_type = "application/json", headers(("x-request-id" = String, description = "Request correlation identifier"))),
+        (status = 400, description = "Unreadable or oversized body, malformed JSON, unknown fields, invalid input shape, name, description or region. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 401, description = "Missing or invalid credential; authentication precedes body reading and validation. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar denies repository creation. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 409, description = "The repository writer reports that the repository already exists. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 500, description = "Invalid or indeterminate authorization, writer invariant violation, or response-header construction failure. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 503, description = "Authentication or repository writer unavailable. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain")
+    )
+)]
 pub async fn create_repository(
     State(state): State<AppState>,
     headers: HeaderMap,

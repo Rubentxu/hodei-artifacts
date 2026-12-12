@@ -32,7 +32,7 @@ use utoipa::OpenApi;
         (name = "schemas", description = "Cedar schema management"),
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
-        (name = "repositories", description = "Account-scoped repository registry reads"),
+        (name = "repositories", description = "Account-scoped repository registry reads and creation"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
     ),
     paths(
@@ -42,6 +42,7 @@ use utoipa::OpenApi;
         crate::handlers::health::readiness,
 
         crate::handlers::repositories::get_repository,
+        crate::handlers::repositories::create_repository,
 
         // Schema management endpoints
         crate::handlers::schemas::build_schema,
@@ -72,6 +73,7 @@ use utoipa::OpenApi;
             crate::handlers::health::DependencyStatus,
 
             crate::handlers::repositories::RepositoryListView,
+            crate::handlers::repositories::CreateRepositoryRequest,
             crate::repository::RepositoryView,
 
             // Schema management schemas
