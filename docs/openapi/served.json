@@ -1031,6 +1031,66 @@
         ],
         "type": "object"
       },
+      "RepositoryListView": {
+        "description": "The list of the repositories of the account.\n\nThe shape is the one the contract declares: how many there are, the\npage, and the page itself.",
+        "properties": {
+          "items": {
+            "description": "The page that was asked for.",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryView"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "description": "The size of the page.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Where the page starts.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "How many repositories the principal may read.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "items",
+          "limit",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "RepositoryView": {
+        "description": "A repository read model. It never contains storage credentials.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hrn",
+          "account",
+          "name"
+        ],
+        "type": "object"
+      },
       "UpdatePolicyRequest": {
         "description": "Request to update an existing policy",
         "properties": {
@@ -1136,7 +1196,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 15 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 16 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -1499,6 +1559,137 @@
         ]
       }
     },
+    "/api/v1/repositories": {
+      "get": {
+        "description": "The list of the repositories of the verified account, or the repository that\nthe query names. A bearer credential and a Cedar decision are required.",
+        "operationId": "get_repository",
+        "parameters": [
+          {
+            "description": "Canonical repository HRN parsed by the shared HRN type. When present,\nselects one repository and ignores pagination values. Duplicate recognized\nparameters are rejected; unknown parameters are ignored.",
+            "in": "query",
+            "name": "hrn",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size for list reads only. Ignored when hrn is present, even if not\nnumeric. Duplicate values are rejected.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of permitted repositories to skip for list reads only. Ignored\nwhen hrn is present, even if not numeric. Duplicate values are rejected.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/RepositoryListView"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RepositoryView"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Account-scoped page after Cedar filtering, or one repository when hrn is present. The registry does not imply durable persistence."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Invalid query, duplicate recognized parameter, malformed HRN, or invalid list pagination. The plain-text body contains JSON error and message fields."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential; authentication precedes query validation. The plain-text body contains JSON error and message fields.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denies a direct repository read. Denied list entries are instead excluded from both the page and total. The plain-text body contains JSON error and message fields."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing, foreign-account, or non-repository HRN. Missing and foreign repositories have indistinguishable responses. The plain-text body contains JSON error and message fields."
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Corrupt registry row or indeterminate authorization, never an empty successful list. The plain-text body contains JSON error and message fields."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authentication or repository reader unavailable. The plain-text body contains JSON error and message fields."
+          }
+        },
+        "summary": "`GET /api/v1/repositories`",
+        "tags": [
+          "repositories"
+        ]
+      }
+    },
     "/api/v1/schemas/build": {
       "post": {
         "description": "This endpoint builds a Cedar schema from all currently registered\nentity and action types.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Build schema request parameters\n\n# Returns\n\nA JSON response with the build result or an error",
@@ -1701,6 +1892,10 @@
     {
       "description": "IAM policy management (CRUD)",
       "name": "iam"
+    },
+    {
+      "description": "Account-scoped repository registry reads",
+      "name": "repositories"
     },
     {
       "description": "Policy playground for ad-hoc testing",
