@@ -816,7 +816,10 @@ mod snapshot_pull_tests {
         assert_eq!(samples.len(), 1, "one structured probe result: {stdout}");
         let sample: Value = serde_json::from_str(samples[0]).expect("the child's JSON result");
         process_instance_id(&sample);
-        eprintln!("new execution probe: {sample}; native result: 1 passed, 0 failed, 0 ignored");
+        eprintln!("new execution native stdout:\n{stdout}");
+        if !stderr.is_empty() {
+            eprintln!("new execution native stderr:\n{stderr}");
+        }
         sample
     }
 

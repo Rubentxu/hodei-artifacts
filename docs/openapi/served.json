@@ -2494,6 +2494,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "process_instance_id": {
+            "description": "Opaque UUIDv4 per process execution, initialized on the first snapshot.\nNot a start timestamp, PID, metric label or source-counter reset signal.",
+            "format": "uuid",
+            "type": "string"
+          },
           "proxy": {
             "$ref": "#/components/schemas/ProxySnapshot",
             "description": "No counters or backend are returned when the source is not configured."
@@ -2509,6 +2514,7 @@
         },
         "required": [
           "scope",
+          "process_instance_id",
           "observation_epoch",
           "epoch_semantics",
           "counter_lifetime",
@@ -3280,7 +3286,7 @@
     },
     "/api/v1/metrics": {
       "get": {
-        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nS3 and ledger are explicitly not measured, never fabricated zero counters.",
+        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe process instance UUID is initialized on the first authorized snapshot\nand survives state recomposition. It is not a timestamp, PID, metric label\nor proof that the retained sources reset their counters.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nS3 and ledger are explicitly not measured, never fabricated zero counters.",
         "operationId": "get_metrics",
         "responses": {
           "200": {
