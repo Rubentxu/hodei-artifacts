@@ -15,7 +15,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -54,6 +54,57 @@ const repositoryRoot = resolve(here, '..', '..', '..', '..');
  * and take it away instead of seeding next to it.
  */
 const workingDirectory = join(repositoryRoot, 'target', 'e2e', 'fixture');
+
+/** Citation UAT is explicit; the ordinary console lane keeps its existing inputs. */
+const citationSeedBinary = process.env.HODEI_CITATION_SEED_BIN;
+const citationLane = Boolean(citationSeedBinary);
+
+/** Verifies both real executables against the caller's committed-source receipt. */
+const verifyCitationArtifacts = binary => {
+  if (!citationLane) return;
+  const manifest = JSON.parse(readFileSync(process.env.HODEI_CITATION_ARTIFACT_MANIFEST, 'utf8'));
+  if (!manifest.source_sha || manifest.source_sha !== process.env.HODEI_CITATION_SOURCE_SHA) {
+    throw new Error('citation executables require an explicit matching source revision');
+  }
+  for (const [path, expected] of [[binary, manifest.api_sha256], [citationSeedBinary, manifest.seed_sha256]]) {
+    if (createHash('sha256').update(readFileSync(path)).digest('hex') !== expected) {
+      throw new Error('citation executable does not match the recorded artifact');
+    }
+  }
+};
+
+/** Seeds the actual fixture namespace using product adapters, never an HTTP stand-in. */
+const seedCitations = async (directory, alpha, namespace) => {
+  if (!citationLane) return;
+  const detail = await ask(`/api/v1/packages/${theRepository}/${theAssetPath}`);
+  if (detail.status !== 200) throw new Error('the authenticated fixture caller cannot read its subject');
+  const subject = JSON.parse(detail.body).capsule.subject;
+  const privateManifest = join(directory, 'citation-seed-private.json');
+  const receiptPath = process.env.HODEI_CITATION_SEED_RECEIPT;
+  if (!receiptPath) throw new Error('citation UAT requires a retained seed receipt destination');
+  writeFileSync(privateManifest, JSON.stringify({ endpoint: alpha.endpoint, namespace: Number(namespace.id), password: namespace.password, subject, cas_path: join(directory, 'cas'), receipt_path: receiptPath }), { mode: 0o600 });
+  const result = spawnSync(citationSeedBinary, ['--ignored', '--exact', 'seed_console_citation', '--nocapture'], {
+    cwd: repositoryRoot, encoding: 'utf8',
+    env: { ...process.env, HODEI_CITATION_SEED_FILE: privateManifest },
+    timeout: 60000,
+  });
+  // Keep the private namespace input beside the retained CAS, never in public evidence.
+  writeFileSync(`${receiptPath}.log`, `${result.stdout ?? ''}\n${result.stderr ?? ''}`, { mode: 0o600 });
+  if (result.status !== 0 || !/1 passed; 0 failed; 0 ignored/.test(result.stdout ?? '')) {
+    throw new Error('the explicit product-adapter seed did not execute exactly one successful test');
+  }
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  if (receipt.status !== 'PASS' || receipt.subject !== subject || Number(receipt.namespace) !== Number(namespace.id)) {
+    throw new Error('the seed receipt does not identify this fixture namespace and subject');
+  }
+  const resolved = await ask('/api/v1/investigations/citations', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ subject, evidence_id: receipt.evidence_id }),
+  });
+  if (resolved.status !== 200 || JSON.parse(resolved.body).content_state !== 'loaded') {
+    throw new Error('the real authenticated citation request cannot read the seeded content');
+  }
+};
 
 /** The port the service listens on. */
 const port = Number(process.env.HODEI_FIXTURE_PORT ?? 18887);
@@ -349,18 +400,22 @@ const main = async () => {
     );
   }
 
+  verifyCitationArtifacts(binary);
   const directory = workingDirectory;
   rmSync(directory, { recursive: true, force: true });
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(directory, { recursive: true, mode: citationLane ? 0o700 : 0o755 });
   mkdirSync(dirname(theTokenPath), { recursive: true });
   const bundle = writeBundle(directory);
   const alpha = theAlpha();
   const namespace = await createNamespace(alpha);
   const readiness = theReadiness();
+  const childRunId = `${process.env.HODEI_LAB_RUN_ID ?? 'console-fixture'}-console`;
   const service = spawn(binary, [], {
     cwd: repositoryRoot,
     env: {
       ...process.env,
+      HODEI_LAB_RUN_ID: childRunId,
+      HODEI_SECURITY__INVESTIGATION_API_ENABLED: citationLane ? 'true' : (process.env.HODEI_SECURITY__INVESTIGATION_API_ENABLED ?? 'false'),
       HODEI_SERVER__HOST: '127.0.0.1',
       HODEI_SERVER__PORT: String(port),
       // The graph profile: `config/dgraph.toml` declares `[graph]`, and the
@@ -392,7 +447,23 @@ const main = async () => {
     stdio: ['ignore', 'inherit', 'inherit'],
   });
 
+  const childManifest = join(directory, 'ownership.manifest');
+  if (citationLane) {
+    const stat = readFileSync(`/proc/${service.pid}/stat`, 'utf8').split(')').slice(1).join(')').trim().split(/\s+/);
+    const cmdline = readFileSync(`/proc/${service.pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+    writeFileSync(childManifest, `run_id=${childRunId}\npid=${service.pid} start_ticks=${stat[19]} cmdline=${cmdline}\n`, { mode: 0o600 });
+    writeFileSync(`${process.env.HODEI_CITATION_SEED_RECEIPT}.namespace.json`, JSON.stringify({ namespace: namespace.id, child_run_id: childRunId, pid_namespace_pid: service.pid, start_ticks: stat[19], note: 'PID belongs to the test sandbox namespace, not the host; use its fenced cleanup inside the same namespace.' }), { mode: 0o600 });
+  }
   const stop = async () => {
+    if (citationLane) {
+      const doctor = process.env.HODEI_LAB_DOCTOR;
+      if (!doctor) throw new Error('the citation fixture requires fenced child-process cleanup');
+      const result = spawnSync(doctor, ['--clean', '--run-id', childRunId, '--manifest', childManifest, '--artifacts-dir', repositoryRoot], { encoding: 'utf8', env: process.env, timeout: 30000 });
+      writeFileSync(`${process.env.HODEI_CITATION_SEED_RECEIPT}.cleanup.log`, `${result.stdout ?? ''}\n${result.stderr ?? ''}\nexit=${result.status}`, { mode: 0o600 });
+      readiness.server.close();
+      // Preserve the graph namespace, CAS and receipts for acceptance and custody.
+      return;
+    }
     service.kill('SIGTERM');
     readiness.server.close();
     rmSync(directory, { recursive: true, force: true });
@@ -409,6 +480,7 @@ const main = async () => {
   // A fixture that dies without being asked to stop still takes its data
   // and its token with it.
   process.on('exit', () => {
+    if (citationLane) return;
     rmSync(directory, { recursive: true, force: true });
     rmSync(theTokenPath, { force: true });
     removeStudioTokens();
@@ -416,6 +488,7 @@ const main = async () => {
 
   await waitFor(service);
   await seed();
+  await seedCitations(directory, alpha, namespace);
   // The token is signed before the fixture says it is ready: a test that
   // reads a token that is not there yet is a test that fails for the
   // wrong reason.

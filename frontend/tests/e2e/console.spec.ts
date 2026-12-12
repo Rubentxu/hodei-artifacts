@@ -124,6 +124,30 @@ test.describe('the console of the catalog', () => {
     await expect(page.getByRole('button', { name: 'Revoke' })).toBeEnabled();
   });
 
+  // This explicit product-adapter lane is provisioned by its source-bound seed binary.
+  // The ordinary console lane remains independent and does not certify citation UAT.
+  if (process.env.HODEI_CITATION_SEED_BIN) {
+    test('opens authorized citation content and explains source and document limits', async ({ page }) => {
+      await openConsole(page, `/console/packages/${theRepository}/${theAssetPath}`);
+      await page.getByRole('tab', { name: 'Evidence' }).click();
+      await page.getByRole('button', { name: 'Investigate', exact: true }).click();
+      const answer = page.waitForResponse(response => response.url().endsWith('/api/v1/investigations/citations') && response.request().method() === 'POST');
+      await page.getByRole('button', { name: 'Open evidence console-citation-document', exact: true }).first().click();
+      expect((await answer).status()).toBe(200);
+      const viewer = page.getByRole('region', { name: 'Citation evidence' });
+      await expect(viewer.getByText('Console citation: recorded SBOM content from the accepted fixture producer.', { exact: true })).toBeVisible();
+      await expect(viewer.getByText('connector: console-fixture-producer', { exact: true })).toBeVisible();
+      await expect(viewer.getByText('Content: loaded', { exact: true })).toBeVisible();
+      await expect(viewer.getByText('Unknown', { exact: true })).toHaveCount(4);
+      await expect(page.getByText('Freshness: Unchecked', { exact: true })).toBeVisible();
+      await expect(viewer.getByRole('link')).toHaveCount(0);
+      await viewer.getByRole('button', { name: 'Close citation' }).click();
+      await expect(viewer).toHaveCount(0);
+      await page.getByRole('button', { name: 'Open evidence console-relation-without-document', exact: true }).first().click();
+      await expect(page.getByRole('region', { name: 'Citation evidence' }).getByText('No evidence document is available. Relations do not establish document support.', { exact: true })).toBeVisible();
+    });
+  }
+
   test('downloads the bytes of the asset', async ({ page }) => {
     await openConsole(
       page,

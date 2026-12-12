@@ -186,6 +186,8 @@ const CitationViewer = ({ request, close }: {
   const [view, setView] = useState<CitationView | null>(null);
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
+    setView(null);
+    setError(null);
     const controller = new AbortController();
     let active = true;
     resolveCitation(request, controller.signal).then(

@@ -963,7 +963,7 @@ describe('PackageDetailView', () => {
     }
   );
 
-  it('resolves opaque citations through the backend and separates source unknowns from freshness', async () => {
+  it.each([403, 409])('resolves citations and clears previous content when the same citation retry returns %s', async (status) => {
     const user = userEvent.setup();
     const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
     let citationRequest: unknown;
@@ -995,6 +995,11 @@ describe('PackageDetailView', () => {
     expect(within(viewer).queryByRole('link')).not.toBeInTheDocument();
     expect(view.container.querySelector('img')).toBeNull();
     expect(screen.getByText('Freshness: Unchecked')).toBeInTheDocument();
+    server.use(http.post('/api/v1/investigations/citations', () => HttpResponse.json({ error: status === 403 ? 'permission' : 'conflict', message: 'citation unavailable' }, { status })));
+    await user.click(screen.getByRole('button', { name: 'Open evidence opaque/id' }));
+    await screen.findByText(/Evidence is unavailable or access was not granted/);
+    expect(screen.queryByText(hostileText)).not.toBeInTheDocument();
+    expect(screen.queryByText('scanner: accepted-scanner')).not.toBeInTheDocument();
     view.rerender(<InvestigationPanel subject={subject.replace('example', 'another')} />);
     expect(screen.queryByRole('region', { name: 'Citation evidence' })).not.toBeInTheDocument();
     expect(screen.queryByText(hostileText)).not.toBeInTheDocument();
