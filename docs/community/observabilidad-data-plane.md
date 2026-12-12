@@ -233,9 +233,9 @@ de métricas de una cuenta. Un permiso para otra ruta no abre esta.
 
 ### Cobertura y forma del JSON
 
-La proyección tiene campos cerrados: `scope`, `observation_epoch`,
-`epoch_semantics`, `counter_lifetime`, `consistency`, `proxy`, `budget`,
-`s3` y `ledger`. No serializa `AppState`, su configuración ni objetos de
+La proyección tiene campos cerrados: `scope`, `process_instance_id`,
+`observation_epoch`, `epoch_semantics`, `counter_lifetime`, `consistency`,
+`proxy`, `budget`, `s3` y `ledger`. No serializa `AppState`, su configuración ni objetos de
 identidad. No devuelve cuentas, usuarios, digests, rutas de artefactos,
 URLs, credenciales, correlaciones ni etiquetas de cardinalidad ilimitada.
 Los nombres de backend son el vocabulario cerrado `proxy_plane` y
@@ -266,7 +266,24 @@ Los nombres de backend son el vocabulario cerrado `proxy_plane` y
   composición retiene; el ledger medido tampoco está compuesto aquí.
   Esta ruta no presenta esos snapshots como conectados ni inventa ceros.
 
-### Época y precisión de la observación
+### Identidad de proceso, época y precisión de la observación
+
+`process_instance_id` es un UUIDv4 opaco inicializado una sola vez, al atender
+el primer snapshot autorizado de cada ejecución del proceso. Permanece igual
+entre lecturas, clones y nuevas composiciones de `AppState` dentro de esa
+ejecución; una nueva ejecución obtiene otra identidad. No se deriva del PID
+ni de un reloj: no es una fecha de arranque, una identidad de dominio ni una
+etiqueta métrica. Permite distinguir ejecuciones, no certificar un reinicio
+del sistema operativo, durabilidad o resets de las fuentes retenidas.
+
+El oráculo usa el endpoint del router con las fixtures en memoria y dos
+composiciones independientes por proceso. Además ejecuta dos veces el mismo
+binario de pruebas en procesos nuevos y contrasta sus identidades UUIDv4.
+No abre un servidor ni reproduce el arranque completo del despliegue. El
+probe no se ignora; cada hijo debe ejecutar un caso y devolver un único
+resultado estructurado. La custodia y la señal de timeout por pidfd del test
+padre se verifican en Linux; no se presenta esa prueba como portabilidad de
+su control de procesos a otros sistemas.
 
 `observation_epoch` es metadato opaco creado al construir `AppState`.
 `epoch_semantics: "state_composition"` identifica esa composición y se

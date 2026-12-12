@@ -197,6 +197,10 @@ export interface paths {
          *     `AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.
          *     This is a process-wide observation, not a tenant-isolated view.
          *
+         *     The process instance UUID is initialized on the first authorized snapshot
+         *     and survives state recomposition. It is not a timestamp, PID, metric label
+         *     or proof that the retained sources reset their counters.
+         *
          *     The epoch identifies application-state composition, not counter creation:
          *     retained source instances can keep their counters across recomposition.
          *     Reads are approximate and non-transactional, with no global aggregation,
@@ -1647,6 +1651,12 @@ export interface components {
              * @description Identifies state composition; retained sources can outlive this epoch.
              */
             observation_epoch: string;
+            /**
+             * Format: uuid
+             * @description Opaque UUIDv4 per process execution, initialized on the first snapshot.
+             *     Not a start timestamp, PID, metric label or source-counter reset signal.
+             */
+            process_instance_id: string;
             /** @description No counters or backend are returned when the source is not configured. */
             proxy: components["schemas"]["ProxySnapshot"];
             /** @description S3 telemetry is not measured by this endpoint. */

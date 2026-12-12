@@ -2,6 +2,7 @@
 
 use axum::{Json, extract::State};
 use serde::Serialize;
+use std::sync::OnceLock;
 
 use crate::{app_state::AppState, upload_budget::BudgetPulse};
 
@@ -11,6 +12,10 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
 /// authenticator and authorizer, a verified Bearer JWT, and a Cedar
 /// `AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.
 /// This is a process-wide observation, not a tenant-isolated view.
+///
+/// The process instance UUID is initialized on the first authorized snapshot
+/// and survives state recomposition. It is not a timestamp, PID, metric label
+/// or proof that the retained sources reset their counters.
 ///
 /// The epoch identifies application-state composition, not counter creation:
 /// retained source instances can keep their counters across recomposition.
@@ -33,8 +38,10 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
     )
 )]
 pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
+    static PROCESS_INSTANCE_ID: OnceLock<uuid::Uuid> = OnceLock::new();
     Json(Snapshot {
         scope: Scope::Process,
+        process_instance_id: *PROCESS_INSTANCE_ID.get_or_init(uuid::Uuid::new_v4),
         observation_epoch: state.observation_epoch,
         epoch_semantics: EpochSemantics::StateComposition,
         counter_lifetime: CounterLifetime::RetainedSourceInstance,
@@ -57,6 +64,9 @@ pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
 pub(crate) struct Snapshot {
     /// Process scope, not a tenant view or a deployment aggregate.
     scope: Scope,
+    /// Opaque UUIDv4 per process execution, initialized on the first snapshot.
+    /// Not a start timestamp, PID, metric label or source-counter reset signal.
+    process_instance_id: uuid::Uuid,
     /// Identifies state composition; retained sources can outlive this epoch.
     observation_epoch: uuid::Uuid,
     epoch_semantics: EpochSemantics,
@@ -613,6 +623,221 @@ mod snapshot_pull_tests {
         assert_snapshot_contract(&document, &body);
     }
 
+    fn process_instance_id(body: &Value) -> uuid::Uuid {
+        let text = body["process_instance_id"]
+            .as_str()
+            .expect("the authorized snapshot must expose process_instance_id");
+        let id = uuid::Uuid::parse_str(text).expect("the process identity must be a UUID");
+        assert_eq!(id.as_bytes()[6] & 0xf0, 0x40, "UUID version must be four");
+        assert_eq!(
+            id.as_bytes()[8] & 0xc0,
+            0x80,
+            "UUID variant must be RFC 4122"
+        );
+        id
+    }
+
+    async fn process_instance_sample() -> Value {
+        let token = token();
+        assert_eq!(
+            request(state(Some(EXACT)), false, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(state(Some(EXACT)), true, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(state(Some(OTHER)), true, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let first = state(Some(EXACT));
+        let (status, before) = request(first.clone(), true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, again) = request(first, true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, recomposed) = request(state(Some(EXACT)), true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["scope"], "process");
+        assert_eq!(before["observation_epoch"], again["observation_epoch"]);
+        assert_ne!(before["observation_epoch"], recomposed["observation_epoch"]);
+        assert_eq!(before["epoch_semantics"], "state_composition");
+        assert_eq!(before["counter_lifetime"], "retained_source_instance");
+        let id = process_instance_id(&before);
+        assert_eq!(id, process_instance_id(&again));
+        assert_eq!(id, process_instance_id(&recomposed));
+        json!({"process_instance_id": id})
+    }
+
+    const PROCESS_PROBE_MARKER: &str = "PROCESS_INSTANCE_PROBE=";
+
+    struct ProbeDeadline {
+        done: Option<std::sync::mpsc::Sender<()>>,
+        watcher: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ProbeDeadline {
+        fn drop(&mut self) {
+            drop(self.done.take());
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_instance_probe() {
+        let _deadline = if std::env::var_os("HODEI_PROCESS_INSTANCE_PROBE_CHILD").is_some() {
+            let (done, completion) = std::sync::mpsc::channel::<()>();
+            let watcher = std::thread::spawn(move || {
+                if matches!(
+                    completion.recv_timeout(std::time::Duration::from_secs(10)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    eprintln!("the child process probe exceeded its self-watchdog deadline");
+                    std::process::exit(124);
+                }
+            });
+            Some(ProbeDeadline {
+                done: Some(done),
+                watcher: Some(watcher),
+            })
+        } else {
+            None
+        };
+        let sample = process_instance_sample().await;
+        println!("{PROCESS_PROBE_MARKER}{sample}");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn process_probe_from_new_execution() -> Value {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "handlers::metrics::snapshot_pull_tests::process_instance_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RUST_BACKTRACE", "0")
+            .env("HODEI_PROCESS_INSTANCE_PROBE_CHILD", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the same test binary as a new process");
+        // The unreaped child owns this PID until wait completes; opening its
+        // pidfd now fences a later timeout signal against PID reuse.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id().unwrap(), 0) };
+        let mut custody_error =
+            (fd < 0).then(|| format!("open child pidfd: {}", std::io::Error::last_os_error()));
+        // A successful pidfd_open returns a new descriptor owned by this scope.
+        let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let mut waited =
+            tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await;
+        if !matches!(waited, Ok(Ok(_))) {
+            custody_error.get_or_insert_with(|| "the child did not reach a reaped verdict".into());
+            if let Some(pidfd) = &pidfd {
+                // The signal targets the retained kernel handle, never a raw PID.
+                let signaled = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd.as_raw_fd(),
+                        libc::SIGTERM,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                if signaled != 0 {
+                    custody_error = Some(format!(
+                        "signal child pidfd: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+            waited = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+        }
+        let status = match waited {
+            Ok(Ok(status)) => status,
+            _ => {
+                // An OS failure cannot honestly promise bounded reaping. Keep
+                // ownership alive for the native runner instead of orphaning it.
+                eprintln!(
+                    "UNKNOWN: probe not reaped after the post-signal deadline; retaining ownership"
+                );
+                loop {
+                    if let Ok(status) = child.wait().await {
+                        break status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        };
+        assert!(
+            custody_error.is_none(),
+            "probe infrastructure failed after reap: {custody_error:?}"
+        );
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(16384)
+            .read_to_string(&mut stdout)
+            .await
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .take(16384)
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(
+            status.success(),
+            "probe failed: {status}\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "the child must execute exactly one non-ignored case: {stdout}"
+        );
+        let samples: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| {
+                line.split_once(PROCESS_PROBE_MARKER)
+                    .map(|(_, sample)| sample)
+            })
+            .collect();
+        assert_eq!(samples.len(), 1, "one structured probe result: {stdout}");
+        let sample: Value = serde_json::from_str(samples[0]).expect("the child's JSON result");
+        process_instance_id(&sample);
+        eprintln!("new execution native stdout:\n{stdout}");
+        if !stderr.is_empty() {
+            eprintln!("new execution native stderr:\n{stderr}");
+        }
+        sample
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn process_identity_survives_recomposition_and_changes_between_executions() {
+        let parent = process_instance_sample().await;
+        let first = process_probe_from_new_execution().await;
+        let second = process_probe_from_new_execution().await;
+        assert_ne!(
+            process_instance_id(&first),
+            process_instance_id(&second),
+            "separate executions must not share a process identity"
+        );
+        assert_ne!(process_instance_id(&parent), process_instance_id(&first));
+        assert_ne!(process_instance_id(&parent), process_instance_id(&second));
+    }
+
     struct UnusedLedger;
 
     #[async_trait]
@@ -794,6 +1019,7 @@ mod snapshot_pull_tests {
                 "epoch_semantics",
                 "ledger",
                 "observation_epoch",
+                "process_instance_id",
                 "proxy",
                 "s3",
                 "scope"
@@ -902,15 +1128,9 @@ mod snapshot_pull_tests {
             responses["401"]["headers"]["WWW-Authenticate"]["schema"]["type"],
             "string"
         );
-        assert_eq!(
-            document["paths"]
-                .as_object()
-                .unwrap()
-                .values()
-                .map(|path| path.as_object().unwrap().len())
-                .sum::<usize>(),
-            18
-        );
+        let canonical: Value =
+            serde_json::from_slice(&crate::openapi::export_api_doc().unwrap()).unwrap();
+        assert_eq!(document["paths"], canonical["paths"]);
     }
 
     async fn served_metrics_document() -> Value {
