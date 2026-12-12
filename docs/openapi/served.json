@@ -502,29 +502,6 @@
         ],
         "type": "object"
       },
-      "CitationRelation": {
-        "description": "One authorized relationship supported by the evidence identifier.",
-        "properties": {
-          "from": {
-            "description": "The authorized source HRN.",
-            "type": "string"
-          },
-          "relation": {
-            "description": "The recorded relationship type.",
-            "type": "string"
-          },
-          "to": {
-            "description": "The authorized target HRN.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "from",
-          "relation",
-          "to"
-        ],
-        "type": "object"
-      },
       "CitationRequest": {
         "description": "An opaque citation lookup, bound to a subject and optional observed revisions.",
         "properties": {
@@ -597,6 +574,13 @@
         },
         "type": "object"
       },
+      "CitationSupportState": {
+        "description": "Whether current relationship support can be established from the available contract.",
+        "enum": [
+          "unknown"
+        ],
+        "type": "string"
+      },
       "CitationView": {
         "description": "A newly authorized, bounded, redacted view of the available citation material.",
         "properties": {
@@ -626,13 +610,6 @@
               }
             ]
           },
-          "relations": {
-            "description": "All authorized matching relationships within the declared budget.",
-            "items": {
-              "$ref": "#/components/schemas/CitationRelation"
-            },
-            "type": "array"
-          },
           "sources": {
             "$ref": "#/components/schemas/CitationSources",
             "description": "Explicit source observations and unknowns."
@@ -640,6 +617,10 @@
           "subject": {
             "description": "The authorized subject.",
             "type": "string"
+          },
+          "support_state": {
+            "$ref": "#/components/schemas/CitationSupportState",
+            "description": "Unknown rather than an empty array falsely claiming no live relationships."
           },
           "text": {
             "description": "Available UTF-8 content after redaction; never executable HTML.",
@@ -653,7 +634,7 @@
           "subject",
           "evidence_id",
           "content_state",
-          "relations",
+          "support_state",
           "sources",
           "limits"
         ],
