@@ -70,6 +70,9 @@ impl EvidenceIngestion {
     /// The outcome says what happened: it was accepted, it had been accepted
     /// already, it is a revision of something that was accepted, or it was
     /// refused with a reason.
+    ///
+    /// Returns a contract error instead of reusing an existing record when
+    /// the same content was accepted under another normalizer major version.
     pub async fn ingest(
         &self,
         request: IngestionRequest,
@@ -122,11 +125,19 @@ impl EvidenceIngestion {
             None => None,
         };
 
-        // A delivery with the same content is the same delivery: nothing is
-        // written and the record that exists is returned.
+        // The same bytes only reuse a compatible reading. The immutable record
+        // identity cannot represent a different normalizer major version.
         if let Some(previous) = &previous
             && previous.content().digest == envelope.content_digest
         {
+            if previous.normalization().major_version() != envelope.normalization.major_version() {
+                return Err(IngestionError::Contract(format!(
+                    "the accepted normalizer major version {} is incompatible with requested major version {}",
+                    previous.normalization().major_version(),
+                    envelope.normalization.major_version(),
+                )));
+            }
+
             return Ok(IngestionOutcome::AlreadyAccepted {
                 evidence_id: previous.id().clone(),
             });
