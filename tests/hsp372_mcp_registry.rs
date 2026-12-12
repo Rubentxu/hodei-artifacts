@@ -263,6 +263,237 @@ async fn catalog_repositories_contract_matches_the_account_scoped_surface() {
     }
 }
 
+fn catalog_creation_policy() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+            principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+            action in [Artifacts::Action::"CreateRepository", Artifacts::Action::"ReadRepository"],
+            resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/created"
+        );"#,
+    )
+}
+
+/// The router and Cedar are real; authentication is a port double, not JWT
+/// cryptography. The memory catalog proves no Dgraph persistence or idempotency.
+#[tokio::test]
+async fn catalog_create_contract_matches_the_existing_http_surface() {
+    use hodei_artifacts_api::openapi::{DOCUMENT_URL, SERVED_DOCUMENT, export_api_doc};
+
+    let path = "/api/v1/catalog/repositories";
+    let body = json!({"name": " created ", "format": "raw", "mode": "hosted", "unknown": true});
+    let summary = json!({"name": "created", "format": "raw", "mode": "hosted", "channel": "open"});
+    let (app, catalog, _dir) = the_app_with(catalog_creation_policy());
+    // The manual parser accepts JSON even under a non-JSON content type and
+    // Serde currently ignores unknown request fields.
+    let mut creation = request("POST", path, Some("alice"), Some(body.clone()));
+    creation
+        .headers_mut()
+        .insert("content-type", "text/plain".parse().unwrap());
+    let response = app.clone().oneshot(creation).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert!(response.headers().get("location").is_none());
+    assert_eq!(the_body(response).await, summary);
+    let response = app
+        .clone()
+        .oneshot(request("GET", path, Some("alice"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(the_body(response).await, json!({"repositories": [summary]}));
+    assert_eq!(catalog.state.lock().unwrap().repositories.len(), 1);
+
+    for token in [Some("alice"), None] {
+        let mut builder = Request::builder().method("POST").uri(path);
+        if token.is_some() {
+            builder = builder.header("authorization", "Bearer alice");
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from("{")).unwrap())
+            .await
+            .unwrap();
+        let expected = if token.is_some() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(response.status(), expected);
+        if token.is_none() {
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        }
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+    }
+    for invalid in [
+        json!({"name": 42, "format": "raw", "mode": "hosted"}),
+        json!({"name": "  ", "format": "raw", "mode": "hosted"}),
+        json!({"name": "created", "format": "raw", "mode": "hosted", "region": "bad:region"}),
+        json!({"name": "created", "format": "raw", "mode": "hosted", "settings": []}),
+        json!({"name": "created", "format": "raw", "mode": "proxy"}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request("POST", path, Some("alice"), Some(invalid)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+    }
+    for authorizer in [
+        cedar_of(""),
+        cedar_of(
+            r#"permit(principal, action == Artifacts::Action::"CreateRepository", resource) when { context.missing_attribute };"#,
+        ),
+    ] {
+        let (denied, denied_catalog, _denied_dir) = the_app_with(authorizer);
+        let response = denied
+            .oneshot(request("POST", path, Some("alice"), Some(body.clone())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+        assert!(denied_catalog.state.lock().unwrap().repositories.is_empty());
+    }
+    for unavailable in [
+        the_app_without_a_catalog(),
+        the_app_with_an_unavailable_authenticator(),
+    ] {
+        let response = unavailable
+            .oneshot(request("POST", path, Some("alice"), Some(body.clone())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+    }
+    // Fault injection models the writer's declared errors; MemoryCatalog's
+    // normal insert overwrites and cannot establish duplicate-create semantics.
+    for (error, status) in [
+        (
+            CatalogError::conflict("repository", "created", "different content"),
+            StatusCode::CONFLICT,
+        ),
+        (
+            CatalogError::corrupt("repository", "created", "unreadable"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            CatalogError::unavailable("writer offline"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        catalog.state.lock().unwrap().repository_creation_error = Some(error);
+        let response = app
+            .clone()
+            .oneshot(request("POST", path, Some("alice"), Some(body.clone())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+    }
+    catalog.state.lock().unwrap().repository_creation_error = None;
+
+    // All HTTP controls precede the missing-operation oracle.
+    let response = app
+        .oneshot(request("GET", DOCUMENT_URL, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), SERVED_DOCUMENT);
+    assert_eq!(bytes.as_ref(), export_api_doc().unwrap());
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let operation = document["paths"][path]["post"]
+        .as_object()
+        .expect("served contract omits the existing catalog repositories POST");
+    assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+    assert!(
+        operation
+            .get("parameters")
+            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    );
+    let request_body = &operation["requestBody"];
+    assert_eq!(request_body["required"], true);
+    assert_eq!(
+        request_body["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/CreateRepositoryBody"
+    );
+    let responses = operation["responses"].as_object().unwrap();
+    assert_eq!(
+        responses.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["201", "400", "401", "403", "409", "500", "501", "503"]
+    );
+    assert_eq!(
+        responses["201"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RepositorySummary"
+    );
+    assert!(responses["201"].get("headers").is_none());
+    assert!(
+        responses["401"]["headers"]
+            .get("WWW-Authenticate")
+            .is_some()
+    );
+    for status in ["400", "401", "403", "409", "500", "501", "503"] {
+        let content = responses[status]["content"].as_object().unwrap();
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["text/plain; charset=utf-8"]
+        );
+        assert_eq!(
+            content["text/plain; charset=utf-8"]["schema"]["type"],
+            "string"
+        );
+    }
+    // Missing deployment capabilities (501) are documented statically here;
+    // this no-graph fixture does not establish a deployed capability matrix.
+    let schema = &document["components"]["schemas"]["CreateRepositoryBody"];
+    let properties = schema["properties"].as_object().unwrap();
+    assert_eq!(
+        properties
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["name", "format", "mode", "region", "settings"])
+    );
+    assert_eq!(schema["required"], json!(["name", "format", "mode"]));
+    assert!(schema.get("additionalProperties").is_none());
+    for field in ["name", "format", "mode"] {
+        assert_eq!(properties[field]["type"], "string");
+        assert!(properties[field].get("enum").is_none());
+    }
+    assert!(properties["name"].get("maxLength").is_none());
+    assert_eq!(properties["region"]["type"], json!(["string", "null"]));
+    // Value intentionally leaves JSON shape open; runtime requires an object
+    // when settings is non-null and applies the existing modality validators.
+    assert!(properties["settings"].get("type").is_none());
+    let summary_schema = &document["components"]["schemas"]["RepositorySummary"];
+    assert_eq!(summary_schema["properties"].as_object().unwrap().len(), 4);
+    for field in ["name", "format", "mode", "channel"] {
+        assert_eq!(summary_schema["properties"][field]["type"], "string");
+    }
+}
+
 /// The account of the first principal.
 const ACCOUNT: &str = "acme";
 /// The account of the second principal.
@@ -278,6 +509,7 @@ const PUBLIC_BASE_URL: &str = "https://artifacts.example.com";
 #[derive(Default)]
 struct CatalogState {
     repository_listing_error: Option<CatalogError>,
+    repository_creation_error: Option<CatalogError>,
     repositories: BTreeMap<(String, String), RepositoryDescriptor>,
     assets: BTreeMap<(String, String, String), AssetRecord>,
     versions: BTreeMap<(String, String, String, String), PackageVersion>,
@@ -571,7 +803,11 @@ impl CatalogWriter for MemoryCatalog {
         principal_account: &str,
         descriptor: RepositoryDescriptor,
     ) -> Result<RepositoryDescriptor, CatalogError> {
-        self.state.lock().expect("the catalog").repositories.insert(
+        let mut state = self.state.lock().expect("the catalog");
+        if let Some(error) = &state.repository_creation_error {
+            return Err(error.clone());
+        }
+        state.repositories.insert(
             (principal_account.to_string(), descriptor.repo_key.clone()),
             descriptor.clone(),
         );
