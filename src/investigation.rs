@@ -53,15 +53,12 @@ pub struct CitationRequest {
     pub observed_graph_cursor: Option<u64>,
 }
 
-/// One authorized relationship supported by the evidence identifier.
+/// Whether current relationship support can be established from the available contract.
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
-pub struct CitationRelation {
-    /// The authorized source HRN.
-    pub from: String,
-    /// The recorded relationship type.
-    pub relation: String,
-    /// The authorized target HRN.
-    pub to: String,
+#[serde(rename_all = "snake_case")]
+pub enum CitationSupportState {
+    /// No authoritative enumeration of live supports is available to this reader.
+    Unknown,
 }
 
 /// Recorded document provenance, not a claim that its producer is trusted.
@@ -113,8 +110,8 @@ pub struct CitationView {
     pub content_state: String,
     /// Available UTF-8 content after redaction; never executable HTML.
     pub text: Option<String>,
-    /// All authorized matching relationships within the declared budget.
-    pub relations: Vec<CitationRelation>,
+    /// Unknown rather than an empty array falsely claiming no live relationships.
+    pub support_state: CitationSupportState,
     /// Provenance only when a document belongs to the authorized subject/account.
     pub provenance: Option<CitationProvenance>,
     /// Explicit source observations and unknowns.

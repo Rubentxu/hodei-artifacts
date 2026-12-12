@@ -223,12 +223,8 @@ const CitationViewer = ({ request, close }: {
           <dt>External reference</dt><dd>{view.provenance.external_id ?? 'Unknown'}</dd>
           <dt>Source URI (not an authorized navigation link)</dt><dd>{view.provenance.uri ?? 'Unknown'}</dd>
         </dl> : <p>No evidence document is available. Relations do not establish document support.</p>}
-        {view.relations.length > 0 && <div>
-          <h4 className="font-medium">Authorized relationships</h4>
-          <ul>{view.relations.map((relation, index) => <li key={index} className="break-all text-xs">
-            {relation.from} {relation.relation} {relation.to}
-          </li>)}</ul>
-        </div>}
+        <h4 className="font-medium">Current relationship support: {view.support_state}</h4>
+        <p>Current relationship support is unavailable. This document does not establish that it still supports the conclusion.</p>
         <h4 className="font-medium">Source and projection state (separate from read-set freshness)</h4>
         <dl className="text-xs">
           <dt>Feed revision</dt><dd>{view.sources.feed_revision ?? 'Unknown'}</dd>

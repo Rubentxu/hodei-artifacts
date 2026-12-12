@@ -144,7 +144,7 @@ test.describe('the console of the catalog', () => {
       await viewer.getByRole('button', { name: 'Close citation' }).click();
       await expect(viewer).toHaveCount(0);
       await page.getByRole('button', { name: 'Open evidence console-relation-without-document', exact: true }).first().click();
-      await expect(page.getByRole('region', { name: 'Citation evidence' }).getByText('No evidence document is available. Relations do not establish document support.', { exact: true })).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Citation evidence' }).getByText(/Evidence is unavailable or access was not granted/)).toBeVisible();
     });
   }
 

@@ -753,7 +753,7 @@ fn graph_support_nodes(
 }
 
 #[tokio::test]
-async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_privacy() {
+async fn citation_documents_preserve_membership_unknown_support_revisions_and_cas_privacy() {
     use hodei_evidence::domain::graph::GraphChangeSet;
     use hodei_evidence::ports::graph::GraphWriter;
     let directory = Workdir::new();
@@ -865,6 +865,22 @@ async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_pri
                 tenant(),
                 EvidenceId::new("relation-without-document"),
                 now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::DescribedBy,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("relation-without-document"),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
+                RelationType::DescribedBy,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("visible-document"),
+                now,
             )),
         )
         .await
@@ -911,10 +927,10 @@ async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_pri
             .unwrap()
             .contains("secret-value-that-must-not-leak")
     );
-    assert_eq!(
-        view["relations"].as_array().unwrap().len(),
-        2,
-        "shared evidence ids retain all distinct authorized relations"
+    assert_eq!(view["support_state"], "unknown");
+    assert!(
+        view.get("relations").is_none(),
+        "do not attribute relationships from scalar evidence ids"
     );
     assert_eq!(view["sources"]["feed_revision"], serde_json::Value::Null);
     assert_eq!(
@@ -942,11 +958,48 @@ async fn citation_reads_preserve_membership_shared_support_revisions_and_cas_pri
         assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
     }
     let response = app.clone().oneshot(citation_request(serde_json::json!({"subject":subject().to_string(),"evidence_id":"relation-without-document"}))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        the_json(response).await,
+        absence.clone().unwrap(),
+        "a relation-only citation reveals no support metadata"
+    );
+    let mut withdrawal = GraphChangeSet::empty();
+    for relation in [RelationType::DependsOn, RelationType::DescribedBy] {
+        withdrawal = withdrawal.with_withdrawal(
+            hodei_evidence::domain::graph::GraphRelationWithdrawal::new(
+                relation,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("relation-without-document"),
+                chrono::Utc::now(),
+            ),
+        );
+    }
+    stores.graph.apply(withdrawal).await.unwrap();
+    let response = app.clone().oneshot(citation_request(serde_json::json!({"subject":subject().to_string(),"evidence_id":"relation-without-document"}))).await.unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "withdrawn supports are not attributed through the stale scalar evidence field"
+    );
+    assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
+    let response = app
+        .clone()
+        .oneshot(citation_request(
+            serde_json::json!({"subject":subject().to_string(),"evidence_id":"visible-document"}),
+        ))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let view = the_json(response).await;
-    assert_eq!(view["text"], serde_json::Value::Null);
-    assert_eq!(view["provenance"], serde_json::Value::Null);
-    assert_eq!(view["content_state"], "missing");
+    assert_eq!(view["support_state"], "unknown");
+    assert!(
+        view.get("relations").is_none(),
+        "withdrawals do not turn an unavailable support contract into an attribution"
+    );
+    let before = blobs.reads.load(Ordering::SeqCst);
     let revoked = build_router(
         state.with_authorization(cedar_without_investigation()),
         &config,

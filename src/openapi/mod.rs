@@ -77,7 +77,7 @@ use utoipa::OpenApi;
         schemas(
             crate::investigation::CitationRequest,
             crate::investigation::CitationView,
-            crate::investigation::CitationRelation,
+            crate::investigation::CitationSupportState,
             crate::investigation::CitationProvenance,
             crate::investigation::CitationSources,
             // Health schemas

@@ -366,20 +366,13 @@ export interface CitationRequest {
   observed_graph_cursor?: number;
 }
 
-/** An authorized relation supported by the citation, not a document substitute. */
-export interface CitationRelation {
-  from: string;
-  relation: string;
-  to: string;
-}
-
 /** A bounded, redacted read of one citation at the time of the request. */
 export interface CitationView {
   subject: string;
   evidence_id: string;
   content_state: 'loaded' | 'missing' | 'undecodable' | 'unavailable' | 'omitted_by_budget';
   text: string | null;
-  relations: CitationRelation[];
+  support_state: 'unknown';
   provenance: {
     evidence_type: string;
     producer_kind: string;

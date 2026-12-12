@@ -19,7 +19,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_authz::VerifiedContext;
 use hodei_evidence::domain::delta::RelationDeltaLedger;
-use hodei_evidence::ports::graph::GraphQuery;
 use hodei_evidence::ports::{ContentStore, EvidenceStore};
 use hodei_evidence_storage::{
     DgraphDeltaLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
@@ -39,8 +38,8 @@ use crate::app_state::AppState;
 use crate::authorization::AuthorizeResourceUseCase;
 use crate::config::{AppConfig, InvestigationConfig};
 use crate::investigation::{
-    CasContentStore, CedarReadAuthorizer, CitationProvenance, CitationRelation, CitationRequest,
-    CitationSources, CitationView, InvestigationPort,
+    CasContentStore, CedarReadAuthorizer, CitationProvenance, CitationRequest, CitationSources,
+    CitationSupportState, CitationView, InvestigationPort,
 };
 
 /// The investigation over the Dgraph stores of the profile.
@@ -166,55 +165,12 @@ impl InvestigationPort for DgraphInvestigation {
                     .iter()
                     .all(|subject| subject.account_id() == scope.subject.account_id())
         });
-        let mut candidates =
-            GraphQuery::relations_from(self.graph.as_ref(), &tenant, &scope.subject)
-                .await
-                .map_err(|_| unavailable(String::new()))?;
-        candidates.extend(
-            GraphQuery::relations_to(self.graph.as_ref(), &tenant, &scope.subject)
-                .await
-                .map_err(|_| unavailable(String::new()))?,
-        );
-        candidates.sort_by_key(|relation| format!("{:?}", relation.identity()));
-        candidates.dedup_by(|left, right| left.identity() == right.identity());
-        let mut relations = Vec::new();
-        let mut omitted_relations = false;
-        for relation in candidates {
-            if relation.evidence_id.as_str() != request.evidence_id
-                || (relation.from != scope.subject && relation.to != scope.subject)
-                || relation.from.account_id() != scope.subject.account_id()
-                || relation.to.account_id() != scope.subject.account_id()
-            {
-                continue;
-            }
-            // Every endpoint is reauthorized before it contributes metadata or counts.
-            if authorizer
-                .can_read(&scope.actor, &relation.from)
-                .await
-                .is_err()
-                || authorizer
-                    .can_read(&scope.actor, &relation.to)
-                    .await
-                    .is_err()
-            {
-                continue;
-            }
-            if relations.len() >= self.limits.max_relations {
-                omitted_relations = true;
-                continue;
-            }
-            relations.push(CitationRelation {
-                from: relation.from.to_string(),
-                relation: relation.relation.as_str().to_string(),
-                to: relation.to.to_string(),
-            });
-        }
-        if record.is_none() && relations.is_empty() {
+        if record.is_none() {
             return Ok(None);
         }
         let mut view = CitationView {
             subject: scope.subject.to_string(), evidence_id: request.evidence_id.clone(),
-            content_state: "missing".into(), text: None, relations, provenance: None,
+            content_state: "missing".into(), text: None, support_state: CitationSupportState::Unknown, provenance: None,
             sources: CitationSources {
                 feed_revision: None, collector_revision: None, projection_cursor: Some(cursor), projection_lag: None,
             },
@@ -223,13 +179,9 @@ impl InvestigationPort for DgraphInvestigation {
                 "The projection cursor is an observation, not read-set freshness, lag, CAS consistency or completeness.".into(),
                 "Content is untrusted third-party text, redacted and bounded by the deployment byte budget.".into(),
                 "Requirement links are unknown: this evidence contract exposes no accepted requirement mapping.".into(),
+                "Current relationship support is unknown: this document does not establish that it still supports the conclusion.".into(),
             ],
         };
-        if omitted_relations {
-            view.limits.push(
-                "Additional authorized relationships were omitted by the deployment budget.".into(),
-            );
-        }
         if let Some(record) = &record {
             let digest = record.content().digest.to_string();
             if request
@@ -254,16 +206,13 @@ impl InvestigationPort for DgraphInvestigation {
                 external_id: record.source().external_id.as_deref().map(redact),
                 uri: record.source().uri.as_deref().map(redact),
             });
-            let (state, text) = self.citation_content(record, self.limits.max_bytes).await;
+            let (state, text) = if self.limits.max_evidence == 0 {
+                ("omitted_by_budget".into(), None)
+            } else {
+                self.citation_content(record, self.limits.max_bytes).await
+            };
             view.content_state = state;
             view.text = text;
-        } else {
-            if request.observed_digest.is_some() {
-                return Err(InvestigationError::Stale(
-                    "the citation document is no longer available; investigate again".into(),
-                ));
-            }
-            view.limits.push("No evidence document is available; graph relationships alone do not establish document support.".into());
         }
         let after = self.deltas.version_of(&tenant).await.map_err(unavailable)?;
         if cursor != after {

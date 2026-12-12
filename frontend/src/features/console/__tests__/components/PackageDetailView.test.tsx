@@ -978,7 +978,7 @@ describe('PackageDetailView', () => {
         citationRequest = await request.json();
         return HttpResponse.json({
           subject, evidence_id: 'opaque/id', content_state: 'loaded', text: hostileText,
-          relations: [], provenance: { evidence_type: 'sbom', producer_kind: 'scanner', producer_id: 'accepted-scanner', producer_version: '2', digest: 'sha256:abc', observed_at: '2026-12-12T00:00:00Z', recorded_at: '2026-12-12T00:00:00Z', verification: 'unverified', external_id: null, uri: 'javascript:alert(1)' },
+          support_state: 'unknown', provenance: { evidence_type: 'sbom', producer_kind: 'scanner', producer_id: 'accepted-scanner', producer_version: '2', digest: 'sha256:abc', observed_at: '2026-12-12T00:00:00Z', recorded_at: '2026-12-12T00:00:00Z', verification: 'unverified', external_id: null, uri: 'javascript:alert(1)' },
           sources: { feed_revision: null, collector_revision: null, projection_cursor: 7, projection_lag: null },
           limits: ['Projection cursor is an observation, not lag, freshness or completeness.'],
         });
