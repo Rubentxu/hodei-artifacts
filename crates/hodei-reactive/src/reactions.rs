@@ -101,7 +101,11 @@ pub trait DecisionRequester: Send + Sync {
 
     /// Requests an immutable decision bound to the native persisted intent identity.
     /// Legacy implementations fail explicitly rather than adopting a latest decision.
-    async fn request_reevaluation_for_intent(&self, _identity: &str, _request: Reevaluation) -> Result<String, String> {
+    async fn request_reevaluation_for_intent(
+        &self,
+        _identity: &str,
+        _request: Reevaluation,
+    ) -> Result<String, String> {
         Err("intent-bound reevaluation is unsupported by this requester".into())
     }
 }

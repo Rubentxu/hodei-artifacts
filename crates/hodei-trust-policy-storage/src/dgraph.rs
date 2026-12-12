@@ -2445,38 +2445,79 @@ impl DgraphIntentStore {
 }
 
 fn point_intent_status(identity: &str, response: &Value) -> Result<Option<IntentStatus>, String> {
-    let nodes = response.get("q").and_then(Value::as_array)
+    let nodes = response
+        .get("q")
+        .and_then(Value::as_array)
         .ok_or_else(|| "the intent status response has no row array".to_string())?;
-    if nodes.is_empty() { return Ok(None); }
-    if nodes.len() != 1 { return Err(format!("{} intent nodes carry {identity}", nodes.len())); }
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    if nodes.len() != 1 {
+        return Err(format!("{} intent nodes carry {identity}", nodes.len()));
+    }
     let node = &nodes[0];
     let intent = intent_of(node)?.ok_or_else(|| "the intent has no persisted DTO".to_string())?;
-    let rebuilt = Intent::new(intent.origin.clone(), intent.tenant.clone(), intent.kind.clone(), intent.idempotency_key.clone(), intent.input_version.clone(), intent.payload.clone());
-    if intent.identity != identity || rebuilt.identity != identity
+    let rebuilt = Intent::new(
+        intent.origin.clone(),
+        intent.tenant.clone(),
+        intent.kind.clone(),
+        intent.idempotency_key.clone(),
+        intent.input_version.clone(),
+        intent.payload.clone(),
+    );
+    if intent.identity != identity
+        || rebuilt.identity != identity
         || text_of(node, "hodei.intent.key").as_deref() != Some(identity)
         || text_of(node, "hodei.intent.tenant").as_deref() != Some(intent.tenant.as_str())
         || text_of(node, "hodei.intent.kind").as_deref() != Some(intent.kind.as_str())
-        || idempotency_of(node)? != intent.idempotency_key {
+        || idempotency_of(node)? != intent.idempotency_key
+    {
         return Err("the persisted intent DTO disagrees with its indexed identity".into());
     }
     let state = state_of(node)?;
     let receipt: Option<Receipt> = text_of(node, "hodei.intent.receipt")
-        .map(|text| serde_json::from_str(&text).map_err(|error| format!("the receipt is corrupt: {error}")))
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| format!("the receipt is corrupt: {error}"))
+        })
         .transpose()?;
     let coherent = match (state.as_str(), &receipt) {
         ("applied", Some(Receipt::Applied)) => true,
         ("unknown", Some(Receipt::Unknown { .. })) => true,
-        ("failed", Some(Receipt::Failed { retryable: false, .. })) => true,
-        ("pending" | "claimed", None | Some(Receipt::Failed { retryable: true, .. })) => true,
+        (
+            "failed",
+            Some(Receipt::Failed {
+                retryable: false, ..
+            }),
+        ) => true,
+        (
+            "pending" | "claimed",
+            None
+            | Some(Receipt::Failed {
+                retryable: true, ..
+            }),
+        ) => true,
         _ => false,
     };
-    if !coherent { return Err("the intent state disagrees with its receipt".into()); }
-    Ok(Some(IntentStatus { intent, state, attempts: generation_of(node)?, receipt }))
+    if !coherent {
+        return Err("the intent state disagrees with its receipt".into());
+    }
+    Ok(Some(IntentStatus {
+        intent,
+        state,
+        attempts: generation_of(node)?,
+        receipt,
+    }))
 }
 
-async fn read_point_intent_status(client: &(impl hodei_graph_client::GraphQueryPort + ?Sized), identity: &str) -> Result<Option<IntentStatus>, String> {
+async fn read_point_intent_status(
+    client: &(impl hodei_graph_client::GraphQueryPort + ?Sized),
+    identity: &str,
+) -> Result<Option<IntentStatus>, String> {
     let query = format!("{{ q(func: eq(hodei.intent.key, {key})) {{ {INTENT_FIELDS} hodei.intent.key hodei.intent.tenant hodei.intent.kind hodei.intent.receipt }} }}", key = dql_string(identity));
-    let response = client.execute_dql(&query).await.map_err(|error| error.to_string())?;
+    let response = client
+        .execute_dql(&query)
+        .await
+        .map_err(|error| error.to_string())?;
     point_intent_status(identity, &response.json)
 }
 
@@ -2521,9 +2562,9 @@ impl IntentOutbox for DgraphIntentStore {
 #[cfg(test)]
 mod intent_status_tests {
     use super::*;
-    use hodei_graph_client::{GraphQueryPort, DqlResponse};
-    use hodei_reactive::intent::{InMemoryIntentOutbox, IntentOrigin};
+    use hodei_graph_client::{DqlResponse, GraphQueryPort};
     use hodei_reactive::events::{Event, EventKind};
+    use hodei_reactive::intent::{InMemoryIntentOutbox, IntentOrigin};
 
     struct RecordingQuery {
         response: Value,
@@ -2533,12 +2574,26 @@ mod intent_status_tests {
     impl GraphQueryPort for RecordingQuery {
         async fn execute_dql(&self, query: &str) -> Result<DqlResponse, GraphClientError> {
             self.queries.lock().unwrap().push(query.into());
-            Ok(DqlResponse { json: self.response.clone() })
+            Ok(DqlResponse {
+                json: self.response.clone(),
+            })
         }
     }
     fn intent() -> Intent {
-        let event = Event::new("status-event", EventKind::EvidenceAccepted, serde_json::json!({}), Utc::now());
-        Intent::new(IntentOrigin::of("status", &event, std::slice::from_ref(&event.id)), "tenant", "effect", "key", event.id.clone(), serde_json::json!({"value":1}))
+        let event = Event::new(
+            "status-event",
+            EventKind::EvidenceAccepted,
+            serde_json::json!({}),
+            Utc::now(),
+        );
+        Intent::new(
+            IntentOrigin::of("status", &event, std::slice::from_ref(&event.id)),
+            "tenant",
+            "effect",
+            "key",
+            event.id.clone(),
+            serde_json::json!({"value":1}),
+        )
     }
     fn node(intent: &Intent, state: &str, receipt: Option<Receipt>) -> Value {
         let mut node = serde_json::json!({
@@ -2547,7 +2602,10 @@ mod intent_status_tests {
             "hodei.intent.payload":serde_json::to_string(intent).unwrap(),
             "hodei.intent.state":state, "hodei.intent.lease_generation":1,
         });
-        if let Some(receipt) = receipt { node["hodei.intent.receipt"] = serde_json::json!(serde_json::to_string(&receipt).unwrap()); }
+        if let Some(receipt) = receipt {
+            node["hodei.intent.receipt"] =
+                serde_json::json!(serde_json::to_string(&receipt).unwrap());
+        }
         node
     }
     #[tokio::test]
@@ -2555,11 +2613,28 @@ mod intent_status_tests {
         let intent = intent();
         let memory = InMemoryIntentOutbox::empty();
         memory.put_pending(&intent).await.unwrap();
-        memory.claim(&intent.identity, "worker", Utc::now()+chrono::Duration::minutes(1), Utc::now()).await.unwrap().unwrap();
-        memory.record_receipt(&intent.identity, &Receipt::Applied).await.unwrap();
-        let query = RecordingQuery { response: serde_json::json!({"q":[node(&intent,"applied",Some(Receipt::Applied))]}), queries: Default::default() };
-        let mut actual = read_point_intent_status(&query, &intent.identity).await.unwrap().unwrap();
-        actual.attempts = 0;
+        memory
+            .claim(
+                &intent.identity,
+                "worker",
+                Utc::now() + chrono::Duration::minutes(1),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        memory
+            .record_receipt(&intent.identity, &Receipt::Applied)
+            .await
+            .unwrap();
+        let query = RecordingQuery {
+            response: serde_json::json!({"q":[node(&intent,"applied",Some(Receipt::Applied))]}),
+            queries: Default::default(),
+        };
+        let actual = read_point_intent_status(&query, &intent.identity)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(Some(actual), memory.status(&intent.identity).await.unwrap());
         let queries = query.queries.lock().unwrap();
         assert_eq!(queries.len(), 1);
@@ -2570,15 +2645,35 @@ mod intent_status_tests {
     #[test]
     fn corrupt_missing_duplicated_or_cross_bound_rows_are_not_terminal_success() {
         let intent = intent();
-        let row = node(&intent,"applied",Some(Receipt::Applied));
-        assert!(point_intent_status(&intent.identity, &serde_json::json!({"q":[row.clone(),row.clone()]})).is_err());
-        for field in ["hodei.intent.payload", "hodei.intent.receipt", "hodei.intent.key", "hodei.intent.tenant", "hodei.intent.idempotency"] {
-            let mut damaged = row.clone(); damaged.as_object_mut().unwrap().remove(field);
-            assert!(point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err(), "missing {field}");
+        let row = node(&intent, "applied", Some(Receipt::Applied));
+        assert!(point_intent_status(
+            &intent.identity,
+            &serde_json::json!({"q":[row.clone(),row.clone()]})
+        )
+        .is_err());
+        for field in [
+            "hodei.intent.payload",
+            "hodei.intent.receipt",
+            "hodei.intent.key",
+            "hodei.intent.tenant",
+            "hodei.intent.idempotency",
+        ] {
+            let mut damaged = row.clone();
+            damaged.as_object_mut().unwrap().remove(field);
+            assert!(
+                point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err(),
+                "missing {field}"
+            );
         }
-        let mut damaged = row.clone(); damaged["hodei.intent.receipt"] = serde_json::json!("not-json");
-        assert!(point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err());
-        assert_eq!(point_intent_status(&intent.identity, &serde_json::json!({"q":[]})).unwrap(), None);
+        let mut damaged = row.clone();
+        damaged["hodei.intent.receipt"] = serde_json::json!("not-json");
+        assert!(
+            point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err()
+        );
+        assert_eq!(
+            point_intent_status(&intent.identity, &serde_json::json!({"q":[]})).unwrap(),
+            None
+        );
         assert!(point_intent_status(&intent.identity, &serde_json::json!({})).is_err());
     }
 }

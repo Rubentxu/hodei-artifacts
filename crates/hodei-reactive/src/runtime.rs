@@ -337,7 +337,14 @@ impl ReactiveRuntime {
                     match previous.outcome {
                         ExecutionOutcome::Completed => {
                             report.duplicates.push(current.id.clone());
-                            self.recover_plan_intents(&previous, &outbox, &executor, now, &mut report).await?;
+                            self.recover_plan_intents(
+                                &previous,
+                                &outbox,
+                                &executor,
+                                now,
+                                &mut report,
+                            )
+                            .await?;
                             let record =
                                 previous.clone().finished(ExecutionOutcome::Duplicate, now);
                             report.executions.push(record);
@@ -535,9 +542,18 @@ impl ReactiveRuntime {
         now: DateTime<Utc>,
         report: &mut DispatchReport,
     ) -> Result<(), RuntimeError> {
-        for identity in record.trace.iter().filter_map(|entry| entry.what.strip_prefix("intent:")) {
-            let status = outbox.status(identity).await.map_err(RuntimeError::Unavailable)?
-                .ok_or_else(|| RuntimeError::Unavailable(format!("the recorded intent {identity} is missing")))?;
+        for identity in record
+            .trace
+            .iter()
+            .filter_map(|entry| entry.what.strip_prefix("intent:"))
+        {
+            let status = outbox
+                .status(identity)
+                .await
+                .map_err(RuntimeError::Unavailable)?
+                .ok_or_else(|| {
+                    RuntimeError::Unavailable(format!("the recorded intent {identity} is missing"))
+                })?;
             let intent = &status.intent;
             if intent.identity != identity
                 || intent.tenant != self.planned_tenant.as_deref().unwrap_or_default()
@@ -546,32 +562,70 @@ impl ReactiveRuntime {
                 || intent.origin.event.causation != record.causation
                 || !Self::valid_identity(intent)
             {
-                return Err(RuntimeError::Unavailable(format!("the stored intent {identity} does not belong to this plan")));
+                return Err(RuntimeError::Unavailable(format!(
+                    "the stored intent {identity} does not belong to this plan"
+                )));
             }
-            self.work_intent(outbox, executor, intent, &intent.origin.event, now, report).await;
+            self.work_intent(outbox, executor, intent, &intent.origin.event, now, report)
+                .await;
         }
         Ok(())
     }
 
     fn valid_identity(intent: &Intent) -> bool {
-        intent.identity == Intent::new(intent.origin.clone(), intent.tenant.clone(), intent.kind.clone(), intent.idempotency_key.clone(), intent.input_version.clone(), intent.payload.clone()).identity
+        intent.identity
+            == Intent::new(
+                intent.origin.clone(),
+                intent.tenant.clone(),
+                intent.kind.clone(),
+                intent.idempotency_key.clone(),
+                intent.input_version.clone(),
+                intent.payload.clone(),
+            )
+            .identity
     }
 
-    async fn record_intent_failure(&self, intent: &Intent, reason: String, now: DateTime<Utc>, report: &mut DispatchReport) {
-        let record = ExecutionRecord::new(format!("ack:{}", intent.identity), "runtime", intent.origin.event.event_id.clone(), intent.origin.event.causation.clone(), now)
-            .note(format!("intent:{}", intent.identity), now)
-            .finished(ExecutionOutcome::Failed { reason, retryable: true }, now);
+    async fn record_intent_failure(
+        &self,
+        intent: &Intent,
+        reason: String,
+        now: DateTime<Utc>,
+        report: &mut DispatchReport,
+    ) {
+        let record = ExecutionRecord::new(
+            format!("ack:{}", intent.identity),
+            "runtime",
+            intent.origin.event.event_id.clone(),
+            intent.origin.event.causation.clone(),
+            now,
+        )
+        .note(format!("intent:{}", intent.identity), now)
+        .finished(
+            ExecutionOutcome::Failed {
+                reason,
+                retryable: true,
+            },
+            now,
+        );
         self.store.put(record.clone()).await;
         report.executions.push(record);
     }
 
-    async fn terminal_applied(outbox: &Arc<dyn IntentOutbox>, intent: &Intent) -> Result<bool, String> {
-        let status = outbox.status(&intent.identity).await?
+    async fn terminal_applied(
+        outbox: &Arc<dyn IntentOutbox>,
+        intent: &Intent,
+        generation: u64,
+    ) -> Result<bool, String> {
+        let status = outbox
+            .status(&intent.identity)
+            .await?
             .ok_or_else(|| format!("the intent {} is missing", intent.identity))?;
         if status.intent != *intent || !Self::valid_identity(&status.intent) {
             return Err("the persisted intent does not match the acknowledged intent".into());
         }
-        Ok(status.state == "applied" && status.receipt == Some(Receipt::Applied))
+        Ok(status.state == "applied"
+            && status.receipt == Some(Receipt::Applied)
+            && status.attempts == generation)
     }
 
     /// Works ONE intent that is already said: it is claimed with a
@@ -628,29 +682,60 @@ impl ReactiveRuntime {
                 // Losing a claim is not completion. Only a terminal receipt
                 // for the authoritative stored DTO can certify suppression.
                 match outbox.status(&intent.identity).await {
-                    Ok(Some(status)) if status.intent.identity == intent.identity
-                        && status.intent.tenant == self.planned_tenant.as_deref().unwrap_or_default()
-                        && Self::valid_identity(&status.intent)
-                        && status.state == "applied" && status.receipt == Some(Receipt::Applied) => {
-                            report.suppressed.push(status.intent.as_effect());
-                        }
-                    Err(reason) => self.record_intent_failure(intent, reason, now, report).await,
+                    Ok(Some(status))
+                        if status.intent.identity == intent.identity
+                            && status.intent.tenant
+                                == self.planned_tenant.as_deref().unwrap_or_default()
+                            && Self::valid_identity(&status.intent)
+                            && status.state == "applied"
+                            && status.receipt == Some(Receipt::Applied) =>
+                    {
+                        report.suppressed.push(status.intent.as_effect());
+                    }
+                    Err(reason) => {
+                        self.record_intent_failure(intent, reason, now, report)
+                            .await
+                    }
                     _ => {}
                 }
                 return;
             }
             Ok(Some(claimed)) => {
-                if claimed.identity != intent.identity || !Self::valid_identity(&claimed)
-                    || claimed.tenant != self.planned_tenant.as_deref().unwrap_or_default() {
-                    self.record_intent_failure(intent, "the claimed intent has an invalid binding".into(), now, report).await;
+                if claimed.identity != intent.identity
+                    || !Self::valid_identity(&claimed)
+                    || claimed.tenant != self.planned_tenant.as_deref().unwrap_or_default()
+                {
+                    self.record_intent_failure(
+                        intent,
+                        "the claimed intent has an invalid binding".into(),
+                        now,
+                        report,
+                    )
+                    .await;
                     return;
                 }
                 claimed
-            },
+            }
         };
         // The outbox owns the first persisted intent, not the current plan.
         let origin = &intent.origin.event;
         let intent = &intent;
+
+        let generation = match outbox.status(&intent.identity).await {
+            Ok(Some(status)) if status.intent == *intent && status.state == "claimed" => {
+                status.attempts
+            }
+            result => {
+                self.record_intent_failure(
+                    intent,
+                    format!("the won claim cannot be confirmed: {result:?}"),
+                    now,
+                    report,
+                )
+                .await;
+                return;
+            }
+        };
 
         // The effect that already landed: the receipt says so, and the
         // intent closes WITHOUT touching again. This is what a claimed
@@ -663,13 +748,24 @@ impl ReactiveRuntime {
             .iter()
             .any(|applied| applied.idempotency_key == intent.idempotency_key);
         if already {
-            let confirmed = match outbox.record_receipt(&intent.identity, &Receipt::Applied).await {
-                Ok(()) => Self::terminal_applied(outbox, intent).await,
+            let confirmed = match outbox
+                .record_receipt(&intent.identity, &Receipt::Applied)
+                .await
+            {
+                Ok(()) => Self::terminal_applied(outbox, intent, generation).await,
                 Err(reason) => Err(reason),
             };
             match confirmed {
                 Ok(true) => report.suppressed.push(intent.as_effect()),
-                result => self.record_intent_failure(intent, format!("the applied receipt was not confirmed: {result:?}"), now, report).await,
+                result => {
+                    self.record_intent_failure(
+                        intent,
+                        format!("the applied receipt was not confirmed: {result:?}"),
+                        now,
+                        report,
+                    )
+                    .await
+                }
             }
             return;
         }
@@ -680,17 +776,46 @@ impl ReactiveRuntime {
         if receipt == Receipt::Applied {
             self.store.record_effect(intent.as_effect()).await;
         }
+        // This detects an observed replacement, not an atomic publication fence.
+        match outbox.status(&intent.identity).await {
+            Ok(Some(status))
+                if status.intent == *intent
+                    && status.state == "claimed"
+                    && status.attempts == generation => {}
+            result => {
+                self.record_intent_failure(
+                    intent,
+                    format!("the claim was lost before acknowledgement: {result:?}"),
+                    now,
+                    report,
+                )
+                .await;
+                return;
+            }
+        }
         if let Err(reason) = outbox.record_receipt(&intent.identity, &receipt).await {
-            self.record_intent_failure(intent, format!("the receipt was not acknowledged: {reason}"), now, report).await;
+            self.record_intent_failure(
+                intent,
+                format!("the receipt was not acknowledged: {reason}"),
+                now,
+                report,
+            )
+            .await;
             return;
         }
         match receipt {
-            Receipt::Applied => {
-                match Self::terminal_applied(outbox, intent).await {
-                    Ok(true) => report.applied.push(intent.as_effect()),
-                    result => self.record_intent_failure(intent, format!("the applied receipt is not terminal: {result:?}"), now, report).await,
+            Receipt::Applied => match Self::terminal_applied(outbox, intent, generation).await {
+                Ok(true) => report.applied.push(intent.as_effect()),
+                result => {
+                    self.record_intent_failure(
+                        intent,
+                        format!("the applied receipt is not terminal: {result:?}"),
+                        now,
+                        report,
+                    )
+                    .await
                 }
-            }
+            },
             Receipt::Failed { reason, retryable } => {
                 let mut record = ExecutionRecord::new(
                     format!("apply:{}", intent.identity),
@@ -1307,7 +1432,10 @@ mod claimed_intent_tests {
 
     #[async_trait::async_trait]
     impl IntentOutbox for ClaimErrorOutbox {
-        async fn status(&self, identity: &str) -> Result<Option<crate::intent::IntentStatus>, String> {
+        async fn status(
+            &self,
+            identity: &str,
+        ) -> Result<Option<crate::intent::IntentStatus>, String> {
             self.0.status(identity).await
         }
 

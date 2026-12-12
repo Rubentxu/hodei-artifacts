@@ -236,7 +236,10 @@ struct LosesTheFirstSay {
 
 #[async_trait::async_trait]
 impl IntentOutbox for LosesTheFirstSay {
-    async fn status(&self, identity: &str) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+    async fn status(
+        &self,
+        identity: &str,
+    ) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
         self.inner.status(identity).await
     }
 
@@ -479,7 +482,10 @@ struct LostAck {
 
 #[async_trait::async_trait]
 impl IntentOutbox for LostAck {
-    async fn status(&self, identity: &str) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+    async fn status(
+        &self,
+        identity: &str,
+    ) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
         self.inner.status(identity).await
     }
 
@@ -487,7 +493,13 @@ impl IntentOutbox for LostAck {
         self.inner.put_pending(intent).await
     }
 
-    async fn claim(&self, identity: &str, owner: &str, until: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> Result<Option<Intent>, String> {
+    async fn claim(
+        &self,
+        identity: &str,
+        owner: &str,
+        until: chrono::DateTime<Utc>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<Intent>, String> {
         self.inner.claim(identity, owner, until, now).await
     }
 
@@ -519,13 +531,24 @@ async fn an_unconfirmed_ack_is_not_an_applied_or_suppressed_effect() {
             commit_before_error,
         });
         let executor = SpyExecutor::with(Answer::Applied);
-        let mut runtime = ReactiveRuntime::new(Arc::new(InMemoryExecutionStore::empty()), Budget::default()).with_tenant("acme");
+        let mut runtime =
+            ReactiveRuntime::new(Arc::new(InMemoryExecutionStore::empty()), Budget::default())
+                .with_tenant("acme");
         runtime.with_outbox(outbox);
         runtime.register_planned(Arc::new(OneIntentPlanning), executor);
-        let report = runtime.dispatch_planned(the_event(), Utc::now()).await.unwrap();
-        assert!(report.applied.is_empty(), "an error is not an acknowledged application");
+        let report = runtime
+            .dispatch_planned(the_event(), Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            report.applied.is_empty(),
+            "an error is not an acknowledged application"
+        );
         assert!(report.suppressed.is_empty());
-        assert!(report.executions.iter().any(|record| matches!(record.outcome, hodei_reactive::execution::ExecutionOutcome::Failed { .. })));
+        assert!(report.executions.iter().any(|record| matches!(
+            record.outcome,
+            hodei_reactive::execution::ExecutionOutcome::Failed { .. }
+        )));
     }
 }
 
@@ -535,8 +558,15 @@ async fn a_completed_plan_redelivery_recovers_only_its_persisted_intent() {
     let now = Utc::now();
     runtime.dispatch_planned(the_event(), now).await.unwrap();
     assert_eq!(outbox.state_of(&the_identity()).as_deref(), Some("pending"));
-    let report = runtime.dispatch_planned(the_event(), now + Duration::seconds(1)).await.unwrap();
-    assert_eq!(report.applied.len(), 1, "Completed certifies the plan, not its effect");
+    let report = runtime
+        .dispatch_planned(the_event(), now + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        report.applied.len(),
+        1,
+        "Completed certifies the plan, not its effect"
+    );
     assert_eq!(executor.touches(), 2);
     assert_eq!(outbox.receipt_of(&the_identity()), Some(Receipt::Applied));
 }
@@ -544,11 +574,16 @@ async fn a_completed_plan_redelivery_recovers_only_its_persisted_intent() {
 #[tokio::test]
 async fn a_lost_ack_recovers_without_reexecuting_the_persisted_effect() {
     for commit_before_error in [false, true] {
-        let outbox = Arc::new(LostAck { inner: InMemoryIntentOutbox::empty(), receipts: AtomicUsize::new(0), commit_before_error });
+        let outbox = Arc::new(LostAck {
+            inner: InMemoryIntentOutbox::empty(),
+            receipts: AtomicUsize::new(0),
+            commit_before_error,
+        });
         let store = Arc::new(InMemoryExecutionStore::empty());
         let executor = SpyExecutor::with(Answer::Applied);
         let now = Utc::now();
-        let mut runtime = ReactiveRuntime::new(store.clone(), Budget::default()).with_tenant("acme");
+        let mut runtime =
+            ReactiveRuntime::new(store.clone(), Budget::default()).with_tenant("acme");
         runtime.with_outbox(outbox.clone());
         runtime.register_planned(Arc::new(OneIntentPlanning), executor.clone());
         let first = runtime.dispatch_planned(the_event(), now).await.unwrap();
@@ -558,10 +593,20 @@ async fn a_lost_ack_recovers_without_reexecuting_the_persisted_effect() {
         restored.with_outbox(outbox.clone());
         restored.register_planned(Arc::new(OneIntentPlanning), executor.clone());
         restored.resume(now + Duration::seconds(61)).await.unwrap();
-        let duplicate = restored.dispatch_planned(the_event(), now + Duration::seconds(62)).await.unwrap();
+        let duplicate = restored
+            .dispatch_planned(the_event(), now + Duration::seconds(62))
+            .await
+            .unwrap();
         assert_eq!(duplicate.suppressed.len(), 1);
-        assert_eq!(executor.touches(), 1, "recovering an ACK must not replay its persisted effect");
-        assert_eq!(outbox.inner.receipt_of(&the_identity()), Some(Receipt::Applied));
+        assert_eq!(
+            executor.touches(),
+            1,
+            "recovering an ACK must not replay its persisted effect"
+        );
+        assert_eq!(
+            outbox.inner.receipt_of(&the_identity()),
+            Some(Receipt::Applied)
+        );
     }
 }
 
@@ -569,10 +614,20 @@ struct CountingPlanner(Arc<AtomicUsize>);
 
 #[async_trait::async_trait]
 impl PlanningBehavior for CountingPlanner {
-    fn name(&self) -> &str { "one_intent" }
-    fn subscription(&self) -> Subscription { OneIntentPlanning.subscription() }
-    fn guard(&self, event: &Event) -> GuardOutcome { OneIntentPlanning.guard(event) }
-    async fn plan(&self, event: &Event, scope: &ReadScope) -> Result<Plan, hodei_reactive::behavior::BehaviorError> {
+    fn name(&self) -> &str {
+        "one_intent"
+    }
+    fn subscription(&self) -> Subscription {
+        OneIntentPlanning.subscription()
+    }
+    fn guard(&self, event: &Event) -> GuardOutcome {
+        OneIntentPlanning.guard(event)
+    }
+    async fn plan(
+        &self,
+        event: &Event,
+        scope: &ReadScope,
+    ) -> Result<Plan, hodei_reactive::behavior::BehaviorError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         OneIntentPlanning.plan(event, scope).await
     }
@@ -589,22 +644,120 @@ async fn duplicate_recovery_does_not_replan_drain_another_queue_or_take_a_live_c
     runtime.register_planned(Arc::new(CountingPlanner(planned.clone())), executor.clone());
     let now = Utc::now();
     runtime.dispatch_planned(the_event(), now).await.unwrap();
-    let other_event = Event::new("unrelated", EventKind::VulnerabilityAccepted, serde_json::json!({}), now);
-    let other = OneIntentPlanning.plan(&other_event, &ReadScope { tenant: "acme".into(), origin: hodei_reactive::intent::EventOrigin::new(other_event.id.clone(), vec![other_event.id.clone()]), at: now }).await.unwrap().intents.remove(0);
+    let other_event = Event::new(
+        "unrelated",
+        EventKind::VulnerabilityAccepted,
+        serde_json::json!({}),
+        now,
+    );
+    let other = OneIntentPlanning
+        .plan(
+            &other_event,
+            &ReadScope {
+                tenant: "acme".into(),
+                origin: hodei_reactive::intent::EventOrigin::new(
+                    other_event.id.clone(),
+                    vec![other_event.id.clone()],
+                ),
+                at: now,
+            },
+        )
+        .await
+        .unwrap()
+        .intents
+        .remove(0);
     outbox.put_pending(&other).await.unwrap();
-    outbox.claim(&the_identity(), "another-worker", now + Duration::seconds(120), now).await.unwrap().unwrap();
-    let live = runtime.dispatch_planned(the_event(), now + Duration::seconds(1)).await.unwrap();
+    outbox
+        .claim(
+            &the_identity(),
+            "another-worker",
+            now + Duration::seconds(120),
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let live = runtime
+        .dispatch_planned(the_event(), now + Duration::seconds(1))
+        .await
+        .unwrap();
     assert!(live.applied.is_empty() && live.suppressed.is_empty());
     assert_eq!(executor.touches(), 1);
-    outbox.record_receipt(&the_identity(), &Receipt::Unknown { reason: "uncertain effect".into() }).await.unwrap();
-    let unknown = runtime.dispatch_planned(the_event(), now + Duration::seconds(2)).await.unwrap();
+    outbox
+        .record_receipt(
+            &the_identity(),
+            &Receipt::Unknown {
+                reason: "uncertain effect".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let unknown = runtime
+        .dispatch_planned(the_event(), now + Duration::seconds(2))
+        .await
+        .unwrap();
     assert!(unknown.applied.is_empty() && unknown.suppressed.is_empty());
     assert_eq!(executor.touches(), 1);
     outbox.reconcile(&the_identity()).await.unwrap();
-    assert_eq!(runtime.dispatch_planned(the_event(), now + Duration::seconds(3)).await.unwrap().applied.len(), 1);
+    assert_eq!(
+        runtime
+            .dispatch_planned(the_event(), now + Duration::seconds(3))
+            .await
+            .unwrap()
+            .applied
+            .len(),
+        1
+    );
     assert_eq!(outbox.state_of(&other.identity).as_deref(), Some("pending"));
     assert_eq!(planned.load(Ordering::SeqCst), 1);
     assert_eq!(executor.touches(), 2);
+}
+
+struct ReclaimedDuringApply {
+    outbox: Arc<InMemoryIntentOutbox>,
+    now: chrono::DateTime<Utc>,
+    calls: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl IntentExecutor for ReclaimedDuringApply {
+    async fn apply(&self, intent: &Intent) -> Receipt {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.outbox
+            .claim(
+                &intent.identity,
+                "replacement",
+                self.now + Duration::seconds(121),
+                self.now + Duration::seconds(61),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        Receipt::Applied
+    }
+}
+
+#[tokio::test]
+async fn an_observed_replacement_claim_cannot_be_certified_as_completed_by_the_old_worker() {
+    let now = Utc::now();
+    let outbox = Arc::new(InMemoryIntentOutbox::empty());
+    let executor = Arc::new(ReclaimedDuringApply {
+        outbox: outbox.clone(),
+        now,
+        calls: AtomicUsize::new(0),
+    });
+    let mut runtime =
+        ReactiveRuntime::new(Arc::new(InMemoryExecutionStore::empty()), Budget::default())
+            .with_tenant("acme");
+    runtime.with_outbox(outbox.clone());
+    runtime.register_planned(Arc::new(OneIntentPlanning), executor.clone());
+    let report = runtime.dispatch_planned(the_event(), now).await.unwrap();
+    assert!(report.applied.is_empty() && report.suppressed.is_empty());
+    assert!(report.executions.iter().any(|record| record.is_failure()));
+    assert_eq!(outbox.state_of(&the_identity()).as_deref(), Some("claimed"));
+    let recovered = runtime.resume(now + Duration::seconds(122)).await.unwrap();
+    assert_eq!(recovered.suppressed.len(), 1);
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outbox.receipt_of(&the_identity()), Some(Receipt::Applied));
 }
 
 /// The decision requester that counts what it touches.
