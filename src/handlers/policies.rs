@@ -599,6 +599,184 @@ mod tests {
         }
     }
 
+    fn evaluation_router(
+        evaluator: Arc<dyn hodei_policies::evaluate_policies::ports::EvaluatePoliciesPort>,
+    ) -> (
+        axum::Router,
+        crate::upload_budget::test_support::UploadTestHarness,
+    ) {
+        use crate::config::AppConfig;
+        use crate::quota::QuotaLimits;
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+        use hodei_catalog::RepositoryFormat;
+
+        // Authentication, authorization and catalog are local harness doubles.
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Raw,
+            "evaluation-fixture",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+            |mut state| {
+                state.evaluate_policies = evaluator;
+                state
+            },
+        );
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        let router = crate::router::build_router(harness.state.clone(), &config);
+        (router, harness)
+    }
+
+    fn real_evaluation_router() -> (
+        axum::Router,
+        crate::upload_budget::test_support::UploadTestHarness,
+    ) {
+        use hodei_policies::evaluate_policies::use_case::EvaluatePoliciesUseCase;
+        let storage = Arc::new(SchemaSpy {
+            content: None,
+            unavailable: false,
+            latest_reads: Arc::new(AtomicUsize::new(0)),
+            named_reads: Arc::new(AtomicUsize::new(0)),
+        });
+        evaluation_router(Arc::new(EvaluatePoliciesUseCase::new(storage)))
+    }
+
+    async fn evaluation_http(
+        router: axum::Router,
+        policies: &[&str],
+    ) -> (StatusCode, serde_json::Value) {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, header},
+        };
+        use tower::ServiceExt;
+        let payload = serde_json::json!({
+            "principal_hrn": "hrn:hodei:iam::default:User/alice",
+            "action": "CreateUser",
+            "resource_hrn": "hrn:hodei:iam::default:User/bob",
+            "policies": policies,
+            "evaluation_mode": "NoSchema"
+        });
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/policies/evaluate")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn evaluation_http_rejects_invalid_inline_policy_syntax() {
+        let (router, _harness) = real_evaluation_router();
+        for (policies, index) in [
+            (vec!["permit(principal, action);"], 0),
+            (
+                vec![
+                    "permit(principal, action, resource);",
+                    "permit(principal, action);",
+                ],
+                1,
+            ),
+        ] {
+            let (status, body) = evaluation_http(router.clone(), &policies).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["status"], 400);
+            let message = body["error"].as_str().unwrap();
+            let prefix = format!("Invalid inline policy policy_{index}: ");
+            assert!(message.starts_with(&prefix), "{message}");
+            assert!(
+                message.len() > prefix.len(),
+                "parser diagnostic is required"
+            );
+            assert_eq!(body.as_object().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluation_http_preserves_valid_policy_decisions() {
+        let (router, _harness) = real_evaluation_router();
+        for (policies, decision, determining) in [
+            (
+                vec!["permit(principal, action, resource);"],
+                "Allow",
+                vec!["policy_0"],
+            ),
+            (
+                vec![
+                    "permit(principal, action, resource);",
+                    "forbid(principal, action, resource);",
+                ],
+                "Deny",
+                vec!["policy_1"],
+            ),
+            (vec![], "Deny", vec![]),
+        ] {
+            let (status, body) = evaluation_http(router.clone(), &policies).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["decision"], decision);
+            assert_eq!(body["determining_policies"], serde_json::json!(determining));
+            let ids: Vec<_> = (0..policies.len())
+                .map(|index| format!("policy_{index}"))
+                .collect();
+            assert_eq!(body["policy_ids_evaluated"], serde_json::json!(ids));
+            assert!(body["used_schema_version"].is_null());
+            assert!(!body["diagnostics"].as_array().unwrap().is_empty());
+        }
+    }
+
+    struct InternalEvaluationFailure;
+
+    #[async_trait]
+    impl hodei_policies::evaluate_policies::ports::EvaluatePoliciesPort for InternalEvaluationFailure {
+        async fn evaluate(
+            &self,
+            _: EvaluatePoliciesCommand<'_>,
+        ) -> Result<
+            hodei_policies::evaluate_policies::dto::EvaluationDecision,
+            hodei_policies::evaluate_policies::error::EvaluatePoliciesError,
+        > {
+            Err(
+                hodei_policies::evaluate_policies::error::EvaluatePoliciesError::PolicyLoadError(
+                    "injected internal snapshot failure".into(),
+                ),
+            )
+        }
+
+        async fn clear_cache(
+            &self,
+        ) -> Result<(), hodei_policies::evaluate_policies::error::EvaluatePoliciesError> {
+            panic!("evaluation must not clear the cache")
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluation_http_preserves_internal_policy_load_failure() {
+        let (router, _harness) = evaluation_router(Arc::new(InternalEvaluationFailure));
+        let (status, body) =
+            evaluation_http(router, &["permit(principal, action, resource);"]).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["status"], 500);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("injected internal snapshot failure")
+        );
+        assert_eq!(body.as_object().unwrap().len(), 2);
+    }
+
     #[test]
     fn test_validate_policy_request_default_use_schema() {
         let json = r#"{"content": "permit(principal, action, resource);"}"#;
