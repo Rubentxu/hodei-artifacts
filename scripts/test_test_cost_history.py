@@ -41,6 +41,7 @@ class TestCostHistoryTests(unittest.TestCase):
         self.assertIn('router::openapi_tests', source)
 
     def test_openapi_preview_gate_has_no_modular_authority(self):
+        self._assert_openapi_concurrent_invocations([('clean', 0)])
         source = (SCRIPT_PATH.parent / 'check-openapi.sh').read_text()
         # The preview gate must not make its result depend on the legacy source
         # or bundle; those files remain historical reference material.
@@ -66,20 +67,26 @@ class TestCostHistoryTests(unittest.TestCase):
                 path = bindir / name
                 path.write_text(body)
                 path.chmod(0o755)
-            env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], REDOCLY_CLI=str(cli), FIXTURE_ROOT=str(root))
+            env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], REDOCLY_CLI=str(cli), FIXTURE_ROOT=str(root), UAT_ROOT=str(root / 'target/openapi'))
             result = subprocess.run(['bash', str(script)], cwd=root, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 77, result.stderr)
             self.assertIn('NOT_RUN', result.stderr)
             self.assertFalse((root / 'cargo-was-called').exists())
 
     def test_openapi_concurrent_invocations_preserve_own_results(self):
+        self._assert_openapi_concurrent_invocations([
+            ('error', 1), ('warning', 0), ('lint-exit', 1),
+            ('incomplete', 1), ('export-drift', 3), ('zero-tests', 1),
+        ])
+
+    def _assert_openapi_concurrent_invocations(self, fault_cases):
         script = SCRIPT_PATH.parent / 'check-openapi.sh'
-        for fault, expected in [('error', 1), ('warning', 0), ('drift', 3), ('incomplete', 1), ('export-drift', 3), ('zero-tests', 1)]:
+        # Git, Node and Cargo below are unit-test doubles, not native tooling.
+        for fault, expected in fault_cases:
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / 'docs/openapi').mkdir(parents=True)
-                (root / 'docs/openapi/openapi.yaml').write_text('input')
-                (root / 'docs/openapi/bundled.yaml').write_text('expected')
+                # No modular YAML exists: a preview gate must not depend on it.
                 (root / 'docs/openapi/served.json').write_text('{}')
                 (root / 'target/openapi').mkdir(parents=True)
                 sentinel = root / 'target/openapi/lint.log'
@@ -101,14 +108,14 @@ if phase == '--version':
     print('2.90.0')
     sys.exit(0)
 (root / (who + '-' + phase)).touch()
-# Synchronize the modular lint and bundle; the served lint belongs only to
-# the good invocation after a rejected error, so it must not wait for bad.
-if (phase == 'lint' and sys.argv[3].endswith('openapi.yaml')) or (phase == 'bundle' and os.environ['FIXTURE_FAULT'] not in ('error', 'incomplete')):
-    other = 'bad' if who == 'good' else 'good'
-    until = time.monotonic() + 10
-    while not (root / (other + '-' + phase)).exists():
-        if time.monotonic() > until: sys.exit(99)
-        time.sleep(0.01)
+# Both invocations reach served lint; each must preserve its own evidence.
+if phase != 'lint' or pathlib.Path(sys.argv[3]).name != 'served.json':
+    sys.exit(98)
+other = 'bad' if who == 'good' else 'good'
+until = time.monotonic() + 10
+while not (root / (other + '-' + phase)).exists():
+    if time.monotonic() > until: sys.exit(99)
+    time.sleep(0.01)
 if phase == 'lint':
     if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'incomplete':
         print('{}')
@@ -119,8 +126,8 @@ if phase == 'lint':
                  'message': 'fixture diagnostic', 'location': [{'pointer': '#/paths'}]}] if errors or warnings else []
     print(json.dumps({'totals': {'errors': errors, 'warnings': warnings, 'ignored': 0},
                       'problems': problems, 'message': 'is valid'}))
-else:
-    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('wrong' if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'drift' else 'expected')
+    if who == 'bad' and os.environ['FIXTURE_FAULT'] == 'lint-exit':
+        sys.exit(1)
 ''')
                 node.chmod(0o755)
                 cargo = bindir / 'cargo'
@@ -135,19 +142,23 @@ else:
     print(f'test result: ok. {count} passed; 0 failed;')
 ''')
                 cargo.chmod(0o755)
-                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], REDOCLY_CLI=str(cli), FIXTURE_ROOT=str(root), FIXTURE_FAULT=fault)
+                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], REDOCLY_CLI=str(cli), FIXTURE_ROOT=str(root), FIXTURE_FAULT=fault, UAT_ROOT=str(root / 'target/openapi'))
                 jobs = [subprocess.Popen(['bash', str(script)], cwd=root, env=dict(env, FIXTURE_WHO=who), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who in ('good', 'bad')]
                 outputs = [job.communicate(timeout=30) for job in jobs]
                 self.assertEqual([job.returncode for job in jobs], [0, expected], str(outputs))
+                self.assertEqual({path.name for path in root.glob('*-lint')}, {'good-lint', 'bad-lint'})
+                self.assertFalse(list(root.glob('*-bundle')))
+                self.assertFalse(list((root / 'docs/openapi').glob('*.yaml')))
                 self.assertEqual(sentinel.read_text(), 'foreign evidence')
                 runs = list((root / 'target/openapi').glob('run.*'))
                 self.assertEqual(len(runs), 2)
-                self.assertEqual(sum(json.loads((run / 'lint.log').read_text()).get('totals', {}).get('warnings', 0) for run in runs), int(fault == 'warning'))
+                self.assertEqual(sum(json.loads((run / 'served-lint.log').read_text()).get('totals', {}).get('warnings', 0) for run in runs), int(fault == 'warning'))
                 if fault == 'warning':
                     self.assertIn('1 warnings', outputs[1][0])
                     self.assertIn('WARNING fixture', outputs[1][0])
-                if fault == 'drift':
-                    self.assertEqual(sorted((run / 'bundled.generated.yaml').read_text() for run in runs), ['expected', 'wrong'])
+                if fault == 'lint-exit':
+                    self.assertTrue(all(json.loads((run / 'served-lint.log').read_text())['totals']['errors'] == 0 for run in runs))
+                    self.assertIn('OpenAPI validation failed', outputs[1][1])
 
     def test_helm_diagnostics_are_isolated_and_wrong_errors_cannot_pass(self):
         source = (SCRIPT_PATH.parent / 'test-helm-chart.sh').read_text()
