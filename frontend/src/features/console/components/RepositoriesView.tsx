@@ -32,6 +32,7 @@ import type {
   RepositorySummary,
   ServeChannel,
 } from '../api/types';
+import { isRepositoryMode } from '../clientConnect/recipes';
 import { useRepositories } from '../hooks/useConsole';
 import { CapabilityExplorer } from './CapabilityExplorer';
 import { ClientConnectDialog } from './ClientConnectDialog';
@@ -53,6 +54,10 @@ const MODE_LABELS: Record<RepositoryMode, string> = {
   proxy: 'Proxy',
   group: 'Group',
 };
+
+/** Narrows only the two known channel literals; inherited object keys are not channels. */
+const isServeChannel = (channel: string): channel is ServeChannel =>
+  channel === 'open' || channel === 'trusted';
 
 /** The label of a channel, as the console names it. */
 const CHANNEL_LABELS: Record<ServeChannel, string> = {
@@ -203,8 +208,16 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
             <Package className="h-4 w-4 text-gray-500" aria-hidden="true" />
             {repository.name}
           </Link>
-          <Badge variant={CHANNEL_VARIANT[repository.channel]}>
-            {CHANNEL_LABELS[repository.channel]}
+          <Badge
+            variant={
+              isServeChannel(repository.channel)
+                ? CHANNEL_VARIANT[repository.channel]
+                : 'secondary'
+            }
+          >
+            {isServeChannel(repository.channel)
+              ? CHANNEL_LABELS[repository.channel]
+              : repository.channel}
           </Badge>
         </div>
 
@@ -218,7 +231,9 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
           <div className="rounded bg-gray-100 px-2 py-1">
             <dt className="inline text-gray-500">Modality </dt>
             <dd className="inline font-medium text-gray-800">
-              {MODE_LABELS[repository.mode] ?? repository.mode}
+              {isRepositoryMode(repository.mode)
+                ? MODE_LABELS[repository.mode]
+                : repository.mode}
             </dd>
           </div>
         </dl>
