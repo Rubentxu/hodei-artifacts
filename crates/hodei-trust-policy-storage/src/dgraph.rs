@@ -2642,6 +2642,24 @@ mod intent_status_tests {
         assert!(queries[0].contains("hodei.intent.receipt"));
         assert!(!queries[0].contains("schema") && !queries[0].contains("mutation"));
     }
+    #[tokio::test]
+    async fn native_point_query_rejects_error_envelopes_even_when_rows_are_present() {
+        let intent = intent();
+        let query = RecordingQuery {
+            response: serde_json::json!({
+                "q": [node(&intent, "applied", Some(Receipt::Applied))],
+                "errors": [{"message": "the query did not complete"}],
+            }),
+            queries: Default::default(),
+        };
+        assert!(
+            read_point_intent_status(&query, &intent.identity)
+                .await
+                .is_err(),
+            "rows accompanying a read error are not a successful status"
+        );
+    }
+
     #[test]
     fn corrupt_missing_duplicated_or_cross_bound_rows_are_not_terminal_success() {
         let intent = intent();
