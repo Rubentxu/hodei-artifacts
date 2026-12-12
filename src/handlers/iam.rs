@@ -891,6 +891,59 @@ mod tests {
         assert_eq!(query.offset, usize::try_from(offset_beyond_u32).unwrap());
     }
 
+    #[tokio::test]
+    async fn iam_error_variants_preserve_status_headers_and_body_bytes() {
+        use axum::{body::to_bytes, http::header};
+
+        let cases: [(IamApiError, StatusCode, &[u8]); 6] = [
+            (
+                IamApiError::BadRequest("invalid \"quoted\"\ninput".into()),
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid \"quoted\"\ninput","status":400}"#,
+            ),
+            (
+                IamApiError::Unauthorized("expired".into()),
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"expired","status":401}"#,
+            ),
+            (
+                IamApiError::Forbidden("denied".into()),
+                StatusCode::FORBIDDEN,
+                br#"{"error":"denied","status":403}"#,
+            ),
+            (
+                IamApiError::NotFound("missing".into()),
+                StatusCode::NOT_FOUND,
+                br#"{"error":"missing","status":404}"#,
+            ),
+            (
+                IamApiError::Conflict("already exists".into()),
+                StatusCode::CONFLICT,
+                br#"{"error":"already exists","status":409}"#,
+            ),
+            (
+                IamApiError::InternalServerError("unavailable".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                br#"{"error":"unavailable","status":500}"#,
+            ),
+        ];
+        for (error, expected_status, expected_bytes) in cases {
+            let response = error.into_response();
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(
+                response.headers().len(),
+                1,
+                "the serializer adds no challenge or other headers"
+            );
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+            let bytes = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("readable error body");
+            assert_eq!(bytes.as_ref(), expected_bytes);
+        }
+    }
+
     #[test]
     fn test_iam_api_error_response() {
         let error = IamApiError::BadRequest("Invalid input".to_string());
