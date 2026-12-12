@@ -108,9 +108,34 @@ if phase == '--version':
     print('2.90.0')
     sys.exit(0)
 (root / (who + '-' + phase)).touch()
-# Both invocations reach served lint; each must preserve its own evidence.
-if phase != 'lint' or pathlib.Path(sys.argv[3]).name != 'served.json':
+# Check every lint argument: config is not another contract input.
+if phase != 'lint':
     sys.exit(98)
+inputs = []
+config = None
+format_seen = False
+args = iter(sys.argv[3:])
+for argument in args:
+    if argument == '--format=json' and not format_seen:
+        format_seen = True
+    elif argument == '--config' and config is None:
+        value = next(args, None)
+        if value is None:
+            sys.exit(98)
+        config = pathlib.Path(value).resolve()
+        if (config.name != 'served-lint.yaml'
+                or config.parent.parent != (root / 'target/openapi').resolve()
+                or not config.parent.name.startswith('run.')
+                or not config.is_file()):
+            sys.exit(98)
+    elif argument.startswith('-'):
+        sys.exit(98)
+    else:
+        inputs.append(pathlib.Path(argument).resolve())
+if (inputs != [(root / 'docs/openapi/served.json').resolve()]
+        or not format_seen or config is None):
+    sys.exit(98)
+# Both invocations reach served lint; each must preserve its own evidence.
 other = 'bad' if who == 'good' else 'good'
 until = time.monotonic() + 10
 while not (root / (other + '-' + phase)).exists():
