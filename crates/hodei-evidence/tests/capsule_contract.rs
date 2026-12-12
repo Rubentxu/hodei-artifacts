@@ -467,6 +467,66 @@ fn a_profile_without_evidence_says_so_dimension_by_dimension() {
     }
 }
 
+#[test]
+fn capsule_uncertainty_verified_inventory_without_coverage_is_unknown() {
+    let record = evidence(
+        "sbom",
+        EvidenceType::Sbom,
+        EvidenceVerification::verified("schema"),
+        "cyclonedx",
+        "2.0.0",
+        moment(0),
+    );
+    let capsule = assembler().assemble(&subject(), std::slice::from_ref(&record), moment(0));
+    let inventory = capsule
+        .profile
+        .dimension(&DimensionName::InventoryCompleteness)
+        .unwrap();
+    assert_eq!(inventory.state, DimensionState::Unknown);
+    assert!(!inventory.is_satisfied());
+    assert_eq!(inventory.evidence, vec![EvidenceLink::of(&record)]);
+    assert!(
+        inventory
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("coverage"))
+    );
+}
+
+#[test]
+fn capsule_uncertainty_mixed_verification_is_not_a_content_contradiction() {
+    for kind in [EvidenceType::Sbom, EvidenceType::ArtifactIntegrity] {
+        let records = vec![
+            evidence(
+                "verified",
+                kind.clone(),
+                EvidenceVerification::verified("schema"),
+                "cyclonedx",
+                "2.0.0",
+                moment(0),
+            ),
+            evidence(
+                "invalid",
+                kind,
+                EvidenceVerification::invalid("schema"),
+                "other",
+                "1.0.0",
+                moment(0),
+            ),
+        ];
+        let capsule = assembler().assemble(&subject(), &records, moment(0));
+        let name = hodei_evidence::application::capsule::dimension_of(&records[0]);
+        let dimension = capsule.profile.dimension(&name).unwrap();
+        assert_eq!(dimension.state, DimensionState::Unknown);
+        let mut links = records.iter().map(EvidenceLink::of).collect::<Vec<_>>();
+        links.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
+        assert_eq!(dimension.evidence, links);
+        let reason = dimension.reason.as_deref().unwrap();
+        assert!(reason.contains("verification") && reason.contains("content"));
+        assert!(!dimension.is_satisfied());
+    }
+}
+
 /// The capsule is a value that can be sent and received whole.
 #[test]
 fn the_capsule_travels_whole() {

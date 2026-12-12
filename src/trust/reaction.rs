@@ -1773,6 +1773,7 @@ mod renewal_tests {
         decisions: Mutex<Vec<PromotionDecision>>,
         grants: Mutex<Vec<TrustGrant>>,
         rows: Mutex<Vec<GrantSweepRow>>,
+        evidence: Mutex<Vec<EvidenceRecord>>,
         context_reads: AtomicUsize,
         critical: AtomicBool,
         grant_committed_error: AtomicBool,
@@ -1968,11 +1969,21 @@ mod renewal_tests {
     impl EvidenceReader for Fixture {
         async fn evidence_of_subject(
             &self,
-            _account: &str,
-            _subject: &Hrn,
+            account: &str,
+            subject: &Hrn,
         ) -> Result<Vec<EvidenceRecord>, crate::evidence::EvidenceStoreError> {
             self.context_reads.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
+            Ok(self
+                .evidence
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| {
+                    record.tenant_hrn().account_id() == account
+                        && record.subject_refs().contains(subject)
+                })
+                .cloned()
+                .collect())
         }
     }
     #[async_trait::async_trait]
@@ -2208,6 +2219,153 @@ mod renewal_tests {
         DateTime::parse_from_rfc3339("2026-12-12T02:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    fn capsule_record(
+        id: &str,
+        verification: hodei_evidence::domain::evidence::EvidenceVerification,
+    ) -> EvidenceRecord {
+        let subject = Hrn::from_string(SUBJECT).unwrap();
+        EvidenceRecord::builder(EvidenceId::new(id), subject.clone())
+            .subjects(vec![subject])
+            .evidence_type(hodei_evidence::domain::evidence::EvidenceType::Sbom)
+            .content(hodei_evidence::ContentRef::by_digest(
+                ContentDigest::of_bytes(id.as_bytes()),
+            ))
+            .source(hodei_evidence::domain::evidence::SourceRef::by_external_id(
+                format!("external-{id}"),
+            ))
+            .normalization(hodei_evidence::domain::evidence::Normalization::new(
+                "cyclonedx",
+                "2.0.0",
+            ))
+            .verification(verification)
+            .observed_at(now())
+            .recorded_at(now())
+            .build()
+    }
+
+    #[tokio::test]
+    async fn capsule_uncertainty_verified_inventory_context_is_unknown() {
+        use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+        let fixture = Arc::new(Fixture::default());
+        fixture.evidence.lock().unwrap().push(capsule_record(
+            "sbom",
+            hodei_evidence::domain::evidence::EvidenceVerification::verified("schema"),
+        ));
+        let contexts = ContextFromEvidence::new(
+            fixture.clone(),
+            fixture.clone(),
+            InvestigationConfig::default(),
+        );
+        let context = contexts.context_of(SUBJECT, 0, now()).await.unwrap();
+        assert_eq!(
+            context.state_of(&DimensionName::InventoryCompleteness),
+            Some(DimensionState::Unknown)
+        );
+        assert_eq!(context.evidence_ids, vec!["sbom".to_string()]);
+        assert_eq!(
+            context.state_of(&DimensionName::EvidenceFreshness),
+            Some(DimensionState::Fresh)
+        );
+        assert_eq!(fixture.context_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn capsule_uncertainty_mixed_verification_context_is_unknown_without_losing_records() {
+        use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+        let fixture = Arc::new(Fixture::default());
+        *fixture.evidence.lock().unwrap() = vec![
+            capsule_record(
+                "verified",
+                hodei_evidence::domain::evidence::EvidenceVerification::verified("schema"),
+            ),
+            capsule_record(
+                "invalid",
+                hodei_evidence::domain::evidence::EvidenceVerification::invalid("schema"),
+            ),
+        ];
+        let contexts =
+            ContextFromEvidence::new(fixture.clone(), fixture, InvestigationConfig::default());
+        let context = contexts.context_of(SUBJECT, 0, now()).await.unwrap();
+        assert_eq!(
+            context.state_of(&DimensionName::InventoryCompleteness),
+            Some(DimensionState::Unknown)
+        );
+        let mut ids = context.evidence_ids.clone();
+        ids.sort();
+        assert_eq!(ids, vec!["invalid".to_string(), "verified".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn capsule_uncertainty_complete_inventory_policy_is_not_satisfied_by_verification() {
+        use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+        let fixture = Arc::new(Fixture::default());
+        fixture.evidence.lock().unwrap().push(capsule_record(
+            "sbom",
+            hodei_evidence::domain::evidence::EvidenceVerification::verified("schema"),
+        ));
+        let contexts = ContextFromEvidence::new(
+            fixture.clone(),
+            fixture.clone(),
+            InvestigationConfig::default(),
+        );
+        let context = contexts.context_of(SUBJECT, 0, now()).await.unwrap();
+        let registry = PolicyRegistry::empty();
+        registry.activate(
+            TrustPolicy::new(
+                "inventory",
+                "1.0.0",
+                vec![Requirement::denying(RequirementKind::Dimension {
+                    dimension: DimensionName::InventoryCompleteness,
+                    accepts: vec![DimensionState::Complete],
+                })],
+            ),
+            "fixture",
+            "explicit completeness required",
+            now(),
+        );
+        let service = PromotionService::new(
+            fixture.clone(),
+            Arc::new(TrustedChannelTargets),
+            Arc::new(registry),
+        );
+        let outcome = service
+            .request_promotion(
+                DecisionId::new("inventory-decision"),
+                PromotionRequest::new(
+                    "inventory-check",
+                    "reader",
+                    "acme",
+                    SUBJECT,
+                    TRUSTED_DISTRIBUTION,
+                    now(),
+                ),
+                hodei_trust_policy::gate::AuthorizationResult::Permit,
+                context,
+                "inventory",
+            )
+            .await
+            .unwrap();
+        assert!(
+            !outcome.promoted(),
+            "schema verification must not satisfy COMPLETE inventory policy"
+        );
+        let decision = fixture
+            .get(&DecisionId::new("inventory-decision"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decision.outcome,
+            hodei_trust_policy::decision::Outcome::Deny
+        );
+        assert_eq!(
+            decision
+                .context
+                .state_of(&DimensionName::InventoryCompleteness),
+            Some(DimensionState::Unknown)
+        );
     }
 
     #[tokio::test]
