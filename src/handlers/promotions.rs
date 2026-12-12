@@ -967,6 +967,143 @@ mod tests {
         assert!(body["revoked"].as_u64().is_some());
     }
 
+    #[derive(Default)]
+    struct PromotionDecisions(Mutex<Vec<PromotionDecision>>);
+
+    #[async_trait::async_trait]
+    impl DecisionStore for PromotionDecisions {
+        async fn put(&self, decision: &PromotionDecision) -> Result<(), DecisionStoreError> {
+            let mut rows = self.0.lock().unwrap();
+            assert!(!rows.iter().any(|row| row.id == decision.id));
+            rows.push(decision.clone());
+            Ok(())
+        }
+        async fn get(&self, id: &DecisionId) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            Ok(self.0.lock().unwrap().iter().find(|row| &row.id == id).cloned())
+        }
+        async fn list_for_subject(&self, _: &str, _: &str) -> Result<Vec<PromotionDecision>, DecisionStoreError> {
+            panic!("promotion must not list decisions")
+        }
+        async fn find_by_correlation(&self, _: &str) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            panic!("promotion must not query by correlation")
+        }
+    }
+
+    #[derive(Default)]
+    struct PromotionGrants(Mutex<Vec<TrustGrant>>);
+
+    #[async_trait::async_trait]
+    impl TrustLedger for PromotionGrants {
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            self.0.lock().unwrap().extend_from_slice(grants);
+            Ok(())
+        }
+        async fn revoke_decision(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn revoke_decision_for_account(&self, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn revoke_digest(&self, _: &str, _: &str, _: &ContentDigest, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn active_grant(&self, _: &str, _: &str, _: &ContentDigest, _: chrono::DateTime<Utc>) -> Result<Option<TrustGrant>, CatalogError> { panic!("promotion must not query grants") }
+        async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> { panic!("promotion must not list grants") }
+    }
+
+    async fn promotion_fixture(cedar_policy_text: &str, require_risk: bool) -> (UploadTestHarness, Arc<PromotionDecisions>, Arc<PromotionGrants>, ContentDigest) {
+        use hodei_catalog::{CatalogWriter, PackageCoordinates, Publication};
+        use hodei_trust_policy::{Requirement, RequirementKind, TrustPolicy};
+        let decisions = Arc::new(PromotionDecisions::default());
+        let grants = Arc::new(PromotionGrants::default());
+        let registry = PolicyRegistry::empty();
+        let requirements = if require_risk { vec![Requirement::denying(RequirementKind::RiskEstablished)] } else { Vec::new() };
+        registry.activate(TrustPolicy::new("fixture", "1", requirements), "operator", "fixture", Utc::now());
+        let plane = crate::trust::promotion::TrustPlane::new(decisions.clone(), registry, "fixture", chrono::Duration::hours(1));
+        let cedar = hodei_authz::cedar::CedarAuthorizer::from_policies(cedar_policy_text, cedar_policy::Entities::empty(), Arc::new(hodei_authz::hrn_mapper::HrnCedarMapper), cedar_policy::Schema::from_json_str(include_str!("../../config/examples/schema.json")).unwrap()).unwrap();
+        let auth = crate::auth::JwtAuthenticator::new(TEST_KEY, "revoke-fixture".into(), "revoke-contract".into()).unwrap();
+        let harness = UploadTestHarness::new_wired(hodei_catalog::RepositoryFormat::Raw, "releases", json!({}), UploadBudgetLimits::for_body_limit(1024), crate::quota::QuotaLimits::default(), |state| state.with_authenticator(Arc::new(auth)).with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(Arc::new(cedar)))).with_trust_plane(Arc::new(plane)).with_trust_ledger(grants.clone()));
+        let digest = ContentDigest::sha256("a".repeat(64));
+        harness.catalog.publish("acme", Publication { repository: "releases".into(), asset_path: "blobs/example".into(), coordinates: PackageCoordinates { package_name: "example".into(), package_version: "1".into() }, digest: digest.clone(), size_bytes: 10, tags: vec![], actor: "seeder".into(), correlation_id: "seed".into(), overwrite: false, precondition: None, subject: None }).await.unwrap();
+        (harness, decisions, grants, digest)
+    }
+
+    async fn promotion_call(harness: &UploadTestHarness, token: Option<&str>, body: String) -> Response {
+        let mut request = Request::builder().method("POST").uri("/api/v1/promotions").header(header::CONTENT_TYPE, "application/json").header("x-account-id", "untrusted-account").header("x-actor", "untrusted-actor");
+        if let Some(token) = token { request = request.header(header::AUTHORIZATION, format!("Bearer {token}")); }
+        harness.router.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn promotion_http_effects_and_json_match_the_served_contract() {
+        let token = revoke_token();
+        let permit = OTHER_ACTION;
+        let deny = PERMIT;
+        let (ok_fixture, ok_decisions, ok_grants, digest) = promotion_fixture(permit, false).await;
+        let body = json!({"repository":"releases", "path":"blobs/example", "digest":format!("sha256:{}", digest.value)}).to_string();
+        let unauthorized = promotion_call(&ok_fixture, None, "not-json".into()).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauthorized.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert!(ok_decisions.0.lock().unwrap().is_empty());
+        assert!(ok_grants.0.lock().unwrap().is_empty());
+        let response = promotion_call(&ok_fixture, Some(&token), body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let ok: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        {
+            let decisions = ok_decisions.0.lock().unwrap();
+            let grants = ok_grants.0.lock().unwrap();
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(grants.len(), 1);
+            assert_eq!(decisions[0].request.account, "acme");
+            assert_eq!(decisions[0].request.principal, SUBJECT);
+            assert_eq!(grants[0].account, "acme");
+            assert_eq!(grants[0].repository, "releases");
+            assert_eq!(grants[0].actor, SUBJECT);
+            assert_eq!(grants[0].digest, digest);
+            assert_eq!(grants[0].decision_id, decisions[0].id.as_str());
+            assert_eq!(ok, json!({"promoted":true, "decision_id": decisions[0].id.as_str(), "digest": format!("sha256:{}", digest.value), "granted":[format!("sha256:{}", digest.value)], "risk_version": decisions[0].trust.risk_version}));
+        }
+        let (refused_fixture, refused_decisions, refused_grants, _) = promotion_fixture(permit, true).await;
+        let response = promotion_call(&refused_fixture, Some(&token), body.clone()).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let refused: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        {
+            let rows = refused_decisions.0.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(refused_grants.0.lock().unwrap().is_empty());
+            assert_eq!(refused, json!({"promoted":false, "reasons":rows[0].reasons.iter().map(|reason| format!("{reason:?}")).collect::<Vec<_>>(), "risk_version":rows[0].trust.risk_version}));
+            assert!(!refused["reasons"].as_array().unwrap().is_empty());
+        }
+        let (denied_fixture, denied_decisions, denied_grants, _) = promotion_fixture(deny, false).await;
+        let denied = promotion_call(&denied_fixture, Some(&token), body).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(denied_decisions.0.lock().unwrap().len(), 1);
+        assert!(denied_grants.0.lock().unwrap().is_empty());
+        eprintln!("promotion HTTP 200 decision and grant stored; HTTP 422 decision stored without grant; HTTP 403 stores denied decision without grant; 401 precedes body parsing");
+        let document_response = ok_fixture.router.clone().oneshot(Request::builder().uri(crate::openapi::DOCUMENT_URL).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(document_response.status(), StatusCode::OK);
+        let document: Value = serde_json::from_slice(&to_bytes(document_response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let operation = document["paths"]["/api/v1/promotions"]["post"].as_object().expect("the served OpenAPI must describe the real promotion operation");
+        assert_eq!(operation["security"], json!([{"bearer_auth":[]}]));
+        assert_eq!(operation["requestBody"]["required"], true);
+        let request = resolve_contract(&document, &operation["requestBody"]["content"]["application/json"]["schema"]);
+        assert_eq!(request["type"], "object");
+        let mut required: Vec<_> = request["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect(); required.sort_unstable();
+        assert_eq!(required, ["digest", "path", "repository"]);
+        for (status, sample, fields) in [("200", &ok, vec!["decision_id", "digest", "granted", "promoted", "risk_version"]), ("422", &refused, vec!["promoted", "reasons", "risk_version"])] {
+            let schema = resolve_contract(&document, &operation["responses"][status]["content"]["application/json"]["schema"]);
+            assert_eq!(schema["type"], "object");
+            let mut required: Vec<_> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect(); required.sort_unstable();
+            assert_eq!(required, fields);
+            assert_eq!(sample.as_object().unwrap().len(), fields.len());
+            for field in &fields { assert!(schema["properties"][*field].is_object()); assert!(!sample[*field].is_null()); }
+            assert_eq!(schema["properties"]["promoted"]["type"], "boolean");
+            assert_eq!(schema["properties"]["risk_version"]["type"], "integer");
+            let array = if status == "200" { "granted" } else { "reasons" };
+            assert_eq!(schema["properties"][array]["type"], "array");
+            assert_eq!(schema["properties"][array]["items"]["type"], "string");
+        }
+        for status in ["400", "401", "403", "404", "409", "500", "501", "503"] { assert!(operation["responses"][status]["content"]["text/plain; charset=utf-8"].is_object()); }
+        assert!(operation["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+    }
+
     #[test]
     fn only_the_canonical_digest_form_is_accepted() {
         let hex = "a".repeat(64);
