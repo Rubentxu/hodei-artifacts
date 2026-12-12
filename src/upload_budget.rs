@@ -2475,6 +2475,7 @@ mod tests {
         let lease = budget.acquire(16).await.unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         // Dropping the sender opens the worker gate on every failure path.
         let gate = gate_tx;
@@ -2487,7 +2488,9 @@ mod tests {
                     gate_rx.recv_timeout(Duration::from_secs(15)),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
                 ));
-                buffer.0.len()
+                let length = buffer.0.len();
+                let _ = finished_tx.send(length);
+                length
             },
         ));
         tokio::time::timeout(Duration::from_secs(3), started_rx)
@@ -2509,6 +2512,13 @@ mod tests {
         );
         assert_eq!(budget.available_slots(), 0);
         drop(gate);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(8), finished_rx)
+                .await
+                .expect("worker reaches its normal return")
+                .expect("worker passed the gate without panic"),
+            16
+        );
         tokio::time::timeout(Duration::from_secs(8), dropped_rx)
             .await
             .expect("worker buffer is released")
