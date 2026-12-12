@@ -12,23 +12,25 @@
 //!
 //! Two rules run through all of it:
 //!
-//! - **Nothing that failed acceptance mutates anything.** A rejection writes
-//!   its event --a refusal is history-- and leaves the store of evidence and
-//!   the graph untouched.
+//! - **Content precedes acceptance.** Raw and normalized blobs are preserved
+//!   before the record and event. The ports do not provide a cross-store
+//!   transaction: a later failure can leave orphan blobs.
 //! - **The history is not overwritten.** The same delivery twice returns
 //!   the result that already exists; the same external identity with
 //!   different content is a new revision that keeps the previous one.
 
 use crate::domain::content::ContentDigest;
 use crate::domain::event::{EventEnvelope, EventId, EventType, EvidencePayload};
-use crate::domain::evidence::{EvidenceId, EvidenceRecord};
+use crate::domain::evidence::{EvidenceId, EvidenceRecord, EvidenceType, Normalization};
 use crate::domain::idempotency::IdempotencyKey;
 use crate::domain::ingestion::{IngestionEnvelope, IngestionOutcome, RejectionReason};
+use crate::domain::standards::sbom::Sbom;
 #[allow(unused_imports)]
 use crate::ports::EventLedger as _;
 use crate::ports::{
     ContentStore, EnvelopeAuthenticator, EventLedger, EvidenceStore, ExpectedVersion,
 };
+use crate::standards::read_cyclonedx_17;
 use chrono::Utc;
 use std::sync::Arc;
 
@@ -77,7 +79,10 @@ impl EvidenceIngestion {
         &self,
         request: IngestionRequest,
     ) -> Result<IngestionOutcome, IngestionError> {
-        let IngestionRequest { envelope, content } = request;
+        let IngestionRequest {
+            mut envelope,
+            content,
+        } = request;
 
         // 1. The producer is vouched for BEFORE anything else happens.
         if let Err(error) = self.authenticator.authenticate(&envelope).await {
@@ -108,8 +113,9 @@ impl EvidenceIngestion {
 
         // 5. The content is preserved before the record exists: a claim
         //    without the bytes it claims cannot be checked later.
-        self.content_store
-            .put(content)
+        let stored_raw = self
+            .content_store
+            .put(content.clone())
             .await
             .map_err(|error| IngestionError::Store(error.to_string()))?;
 
@@ -141,6 +147,35 @@ impl EvidenceIngestion {
             return Ok(IngestionOutcome::AlreadyAccepted {
                 evidence_id: previous.id().clone(),
             });
+        }
+
+        // Legacy major-one records retain their original metadata-only contract.
+        // A native reading is produced here, never selected by a client locator.
+        if envelope.evidence_type == EvidenceType::Sbom
+            && envelope.normalization.major_version() != "1"
+        {
+            if stored_raw != actual {
+                return Err(IngestionError::Contract(
+                    "the raw content store returned a different digest".into(),
+                ));
+            }
+            let sbom = normalize_native_sbom(&content, &envelope.normalization)?;
+            self.verified_content(&envelope.content_digest).await?;
+            let material = serde_json::to_vec(&sbom)
+                .map_err(|error| IngestionError::Contract(error.to_string()))?;
+            let expected = ContentDigest::of_bytes(&material);
+            let stored = self
+                .content_store
+                .put(material)
+                .await
+                .map_err(|error| IngestionError::Store(error.to_string()))?;
+            if stored != expected {
+                return Err(IngestionError::Contract(
+                    "the material store returned a different digest".into(),
+                ));
+            }
+            self.verified_content(&expected).await?;
+            envelope.normalization.result_digest = Some(expected);
         }
 
         // 7. The record of the evidence.
@@ -175,6 +210,67 @@ impl EvidenceIngestion {
                 event_id,
             },
         })
+    }
+
+    /// Reads the stored native CycloneDX material of an accepted evidence ID.
+    ///
+    /// Fetches the record, raw bytes and material through the existing stores.
+    /// Returns the recovered SBOM only when both digests, the current signed
+    /// normalizer profile and the entire re-normalized source agree. Missing,
+    /// corrupt, legacy or incompatible material fails closed with a store or
+    /// contract error. This reads no graph and writes nothing; the caller must
+    /// authorize access to the evidence before requesting its material.
+    pub async fn read_sbom(&self, id: &EvidenceId) -> Result<Sbom, IngestionError> {
+        let record = self
+            .evidence_store
+            .get(id)
+            .await
+            .map_err(|error| IngestionError::Store(error.to_string()))?
+            .ok_or_else(|| IngestionError::Contract("the evidence record is absent".into()))?;
+        record
+            .validate()
+            .map_err(|error| IngestionError::Contract(error.to_string()))?;
+        if record.id() != id || record.evidence_type() != &EvidenceType::Sbom {
+            return Err(IngestionError::Contract(
+                "the record does not identify an SBOM".into(),
+            ));
+        }
+        let raw = self.verified_content(&record.content().digest).await?;
+        let expected = normalize_native_sbom(&raw, record.normalization())?;
+        let digest = record
+            .normalization()
+            .result_digest
+            .as_ref()
+            .ok_or_else(|| IngestionError::Contract("the record has no native material".into()))?;
+        let material = self.verified_content(digest).await?;
+        let recovered: Sbom = serde_json::from_slice(&material)
+            .map_err(|error| IngestionError::Contract(error.to_string()))?;
+        if recovered != expected {
+            return Err(IngestionError::Contract(
+                "the material does not match the normalized source".into(),
+            ));
+        }
+        Ok(recovered)
+    }
+
+    async fn verified_content(&self, digest: &ContentDigest) -> Result<Vec<u8>, IngestionError> {
+        if !digest.is_well_formed() {
+            return Err(IngestionError::Contract(
+                "the content digest is malformed".into(),
+            ));
+        }
+        let bytes = self
+            .content_store
+            .get(digest)
+            .await
+            .map_err(|error| IngestionError::Store(error.to_string()))?
+            .ok_or_else(|| IngestionError::Store("the referenced content is absent".into()))?;
+        if ContentDigest::of_bytes(&bytes) != *digest {
+            return Err(IngestionError::Contract(
+                "the stored content digest does not match".into(),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Records a refusal.
@@ -275,6 +371,24 @@ impl EvidenceIngestion {
             }
         }
     }
+}
+
+fn normalize_native_sbom(
+    raw: &[u8],
+    normalization: &Normalization,
+) -> Result<Sbom, IngestionError> {
+    let document =
+        std::str::from_utf8(raw).map_err(|error| IngestionError::Contract(error.to_string()))?;
+    let sbom =
+        read_cyclonedx_17(document).map_err(|error| IngestionError::Contract(error.to_string()))?;
+    if normalization.normalizer != sbom.format.normalizer()
+        || normalization.version != sbom.normalizer_version
+    {
+        return Err(IngestionError::Contract(
+            "the declared normalizer does not match the current source reader".into(),
+        ));
+    }
+    Ok(sbom)
 }
 
 /// The error of an ingestion that could not be carried out.

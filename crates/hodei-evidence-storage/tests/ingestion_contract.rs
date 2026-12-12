@@ -1,4 +1,5 @@
-//! Ingestion contracts over the production service and authenticator, with RAM ports.
+//! Ingestion contracts with real HMAC and RAM metadata; native material uses a file CAS.
+//! Reopening the CAS does not establish graph or metadata durability.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -360,4 +361,576 @@ async fn corrupt_bytes_are_rejected_before_an_existing_record_is_returned() {
         }
     );
     fixture.assert_preserved(&original, 1).await;
+}
+
+use hodei_evidence::domain::standards::sbom::{Sbom, SbomFormat};
+use hodei_evidence::standards::read_cyclonedx_17;
+use hodei_hub::blob::{BlobError, BlobStore, FileBlobStore};
+
+struct FileContent(Arc<FileBlobStore>);
+
+#[async_trait]
+impl ContentStore for FileContent {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ContentDigest, StoreError> {
+        self.0
+            .put(&bytes)
+            .await
+            .map_err(|error| StoreError::Unavailable(error.to_string()))
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Option<Vec<u8>>, StoreError> {
+        match self.0.get(digest).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(BlobError::NotFound) => Ok(None),
+            Err(error) => Err(StoreError::Unavailable(error.to_string())),
+        }
+    }
+
+    async fn size(&self, digest: &ContentDigest) -> Result<Option<u64>, StoreError> {
+        match self.0.length(digest).await {
+            Ok(length) => Ok(Some(length)),
+            Err(BlobError::NotFound) => Ok(None),
+            Err(error) => Err(StoreError::Unavailable(error.to_string())),
+        }
+    }
+}
+
+fn native_request(fixture: &Fixture, dependencies: serde_json::Value) -> IngestionRequest {
+    let content = serde_json::to_vec(&serde_json::json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.7",
+        "metadata": {"component": {"bom-ref": "app", "type": "application", "name": "app", "version": "1"}},
+        "components": [
+            {"bom-ref": "lib", "type": "library", "name": "lib", "version": "2"},
+            {"bom-ref": "leaf", "type": "library", "name": "leaf", "version": "3"}
+        ],
+        "dependencies": dependencies
+    })).unwrap();
+    let normalized = read_cyclonedx_17(std::str::from_utf8(&content).unwrap()).unwrap();
+    let mut request = fixture.request("1.0.0");
+    request.content = content;
+    request.envelope.evidence_type = EvidenceType::Sbom;
+    request.envelope.content_digest = ContentDigest::of_bytes(&request.content);
+    request.envelope.normalization = Normalization::new(
+        SbomFormat::CycloneDx17.normalizer(),
+        normalized.normalizer_version,
+    );
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    request
+}
+
+fn native_cas_directory() -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/uat/hsp468-native-material/cas");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(root).unwrap().keep()
+}
+
+fn file_service(fixture: &Fixture, path: &std::path::Path) -> EvidenceIngestion {
+    EvidenceIngestion::new(
+        Arc::new(FileContent(Arc::new(FileBlobStore::new(path).unwrap()))),
+        fixture.evidence.clone(),
+        fixture.ledger.clone(),
+        fixture.auth.clone(),
+    )
+}
+
+#[tokio::test]
+async fn native_material_is_server_derived_despite_an_unsigned_client_locator() {
+    let fixture = Fixture::new();
+    let dir = native_cas_directory();
+    let service = file_service(&fixture, dir.as_path());
+    let mut request = native_request(
+        &fixture,
+        serde_json::json!([
+            {"ref": "app", "dependsOn": ["lib"]},
+            {"ref": "lib", "dependsOn": ["leaf"]},
+            {"ref": "leaf", "dependsOn": []}
+        ]),
+    );
+    let canonical = request.envelope.canonical_bytes();
+    let expected = read_cyclonedx_17(std::str::from_utf8(&request.content).unwrap()).unwrap();
+    let material = serde_json::to_vec(&expected).unwrap();
+    let expected_digest = ContentDigest::of_bytes(&material);
+    request.envelope.normalization.result_digest =
+        Some(ContentDigest::of_bytes(b"client-controlled locator"));
+    assert_eq!(canonical, request.envelope.canonical_bytes());
+    let outcome = service.ingest(request.clone()).await.unwrap();
+    assert!(matches!(outcome, IngestionOutcome::Accepted { .. }));
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.normalization().result_digest.as_ref(),
+        Some(&expected_digest),
+        "the server must replace the unsigned client locator with its own material digest"
+    );
+    let reopened = FileContent(Arc::new(FileBlobStore::new(dir.as_path()).unwrap()));
+    assert_eq!(
+        reopened.get(&record.content().digest).await.unwrap(),
+        Some(request.content)
+    );
+    assert_eq!(
+        reopened.get(&expected_digest).await.unwrap(),
+        Some(material)
+    );
+    let recovered: Sbom =
+        serde_json::from_slice(&reopened.get(&expected_digest).await.unwrap().unwrap()).unwrap();
+    assert_eq!(recovered, expected);
+    let subject = &record.subject_refs()[0];
+    let projected = hodei_risk::projection::project(
+        record.tenant_hrn(),
+        subject,
+        &recovered,
+        None,
+        record.id().clone(),
+        record.observed_at(),
+    );
+    use hodei_evidence::RelationType;
+    use hodei_risk::projection::component_hrn;
+    let lib = component_hrn(
+        record.tenant_hrn(),
+        &recovered.component("lib").unwrap().name,
+    );
+    let leaf = component_hrn(
+        record.tenant_hrn(),
+        &recovered.component("leaf").unwrap().name,
+    );
+    let actual: std::collections::BTreeSet<_> = projected
+        .relations
+        .iter()
+        .map(|relation| {
+            assert_eq!(&relation.evidence_id, record.id());
+            (
+                relation.relation.clone(),
+                relation.from.to_string(),
+                relation.to.to_string(),
+            )
+        })
+        .collect();
+    let expected = std::collections::BTreeSet::from([
+        (RelationType::Contains, subject.to_string(), lib.to_string()),
+        (RelationType::DependsOn, lib.to_string(), leaf.to_string()),
+    ]);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        recovered.dependency_declaration("leaf"),
+        Some([].as_slice())
+    );
+}
+
+fn native_dependencies(explicit_leaf: bool) -> serde_json::Value {
+    serde_json::json!([
+        {"ref": "app", "dependsOn": ["lib"]},
+        {"ref": "lib", "dependsOn": ["leaf"]},
+        if explicit_leaf { serde_json::json!({"ref": "leaf", "dependsOn": []}) }
+        else { serde_json::json!({"ref": "leaf"}) }
+    ])
+}
+
+async fn accept_native(
+    fixture: &Fixture,
+    path: &std::path::Path,
+    explicit_leaf: bool,
+) -> (EvidenceRecord, IngestionRequest) {
+    let request = native_request(fixture, native_dependencies(explicit_leaf));
+    let service = file_service(fixture, path);
+    let outcome = service.ingest(request.clone()).await.unwrap();
+    assert!(matches!(outcome, IngestionOutcome::Accepted { .. }));
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(
+        path.join("accepted-record.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    (record, request)
+}
+
+fn replace_locator(fixture: &Fixture, record: &EvidenceRecord, digest: ContentDigest) {
+    // Deliberately corrupt trusted metadata to exercise the reader's binding check.
+    let mut value = serde_json::to_value(record).unwrap();
+    value["normalization"]["result_digest"] = serde_json::to_value(digest).unwrap();
+    fixture.evidence.0.lock().unwrap()[0] = serde_json::from_value(value).unwrap();
+}
+
+#[tokio::test]
+async fn reopened_native_reader_feeds_risk_and_preserves_empty_versus_unknown() {
+    for explicit_leaf in [true, false] {
+        let fixture = Fixture::new();
+        let dir = native_cas_directory();
+        let (record, request) = accept_native(&fixture, &dir, explicit_leaf).await;
+        let reopened = file_service(&fixture, &dir);
+        let recovered = reopened.read_sbom(record.id()).await.unwrap();
+        assert_eq!(
+            recovered.source_digest,
+            ContentDigest::of_bytes(&request.content)
+        );
+        assert_eq!(
+            recovered,
+            read_cyclonedx_17(std::str::from_utf8(&request.content).unwrap()).unwrap()
+        );
+        if explicit_leaf {
+            assert_eq!(
+                recovered.dependency_declaration("leaf"),
+                Some([].as_slice())
+            );
+        } else {
+            assert_eq!(recovered.dependency_declaration("leaf"), None);
+        }
+        let artifact = &record.subject_refs()[0];
+        let changes = hodei_risk::projection::project(
+            record.tenant_hrn(),
+            artifact,
+            &recovered,
+            None,
+            record.id().clone(),
+            record.observed_at(),
+        );
+        let edges: std::collections::BTreeSet<_> = changes
+            .relations
+            .iter()
+            .map(|relation| {
+                assert_eq!(&relation.evidence_id, record.id());
+                (
+                    relation.relation.clone(),
+                    relation.from.to_string(),
+                    relation.to.to_string(),
+                )
+            })
+            .collect();
+        let lib = hodei_risk::component_hrn(
+            record.tenant_hrn(),
+            &recovered.component("lib").unwrap().name,
+        );
+        let leaf = hodei_risk::component_hrn(
+            record.tenant_hrn(),
+            &recovered.component("leaf").unwrap().name,
+        );
+        let expected = std::collections::BTreeSet::from([
+            (
+                hodei_evidence::RelationType::Contains,
+                artifact.to_string(),
+                lib.to_string(),
+            ),
+            (
+                hodei_evidence::RelationType::DependsOn,
+                lib.to_string(),
+                leaf.to_string(),
+            ),
+        ]);
+        assert_eq!(edges, expected);
+        assert_eq!(changes.relations.len(), expected.len());
+    }
+}
+
+#[tokio::test]
+async fn a_valid_client_locator_to_another_sbom_is_not_the_accepted_material() {
+    let fixture = Fixture::new();
+    let dir = native_cas_directory();
+    let blobs = FileBlobStore::new(&dir).unwrap();
+    let mut request = native_request(&fixture, native_dependencies(true));
+    let mut other = read_cyclonedx_17(std::str::from_utf8(&request.content).unwrap()).unwrap();
+    other.components[0].version = Some("not-the-signed-version".into());
+    let other_digest = blobs
+        .put(&serde_json::to_vec(&other).unwrap())
+        .await
+        .unwrap();
+    let canonical = request.envelope.canonical_bytes();
+    request.envelope.normalization.result_digest = Some(other_digest.clone());
+    assert_eq!(canonical, request.envelope.canonical_bytes());
+    let service = file_service(&fixture, &dir);
+    let outcome = service.ingest(request.clone()).await.unwrap();
+    let id = outcome.evidence_id().unwrap();
+    let record = fixture.evidence.get(id).await.unwrap().unwrap();
+    assert_ne!(
+        record.normalization().result_digest.as_ref(),
+        Some(&other_digest)
+    );
+    assert_eq!(
+        file_service(&fixture, &dir).read_sbom(id).await.unwrap(),
+        read_cyclonedx_17(std::str::from_utf8(&request.content).unwrap()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn native_reader_binds_the_entire_material_not_just_valid_locators_or_ids() {
+    let fixture = Fixture::new();
+    let dir = native_cas_directory();
+    let (record, _) = accept_native(&fixture, &dir, true).await;
+    let service = file_service(&fixture, &dir);
+    let expected = service.read_sbom(record.id()).await.unwrap();
+    let mut wrong_dependencies = expected.clone();
+    wrong_dependencies
+        .dependencies
+        .iter_mut()
+        .find(|row| row.reference == "lib")
+        .unwrap()
+        .depends_on
+        .clear();
+    let mut wrong_version = expected.clone();
+    wrong_version.components[0].version = Some("changed-with-same-reference".into());
+    let mut wrong_source = expected.clone();
+    wrong_source.source_digest = ContentDigest::of_bytes(b"not the raw document");
+    let mut wrong_profile = expected.clone();
+    wrong_profile.normalizer_version = "1.0.0".into();
+    let mut wrong_format = expected.clone();
+    wrong_format.format = SbomFormat::Spdx30;
+    let blobs = FileBlobStore::new(&dir).unwrap();
+    for material in [
+        wrong_dependencies,
+        wrong_version,
+        wrong_source,
+        wrong_profile,
+        wrong_format,
+    ] {
+        let bytes = serde_json::to_vec(&material).unwrap();
+        let digest = blobs.put(&bytes).await.unwrap();
+        assert_eq!(blobs.get(&digest).await.unwrap(), bytes);
+        replace_locator(&fixture, &record, digest);
+        assert!(
+            matches!(
+                service.read_sbom(record.id()).await,
+                Err(IngestionError::Contract(_))
+            ),
+            "a valid locator does not bind different native facts to the raw source"
+        );
+    }
+    fixture.evidence.0.lock().unwrap()[0] = record.clone();
+    assert_eq!(service.read_sbom(record.id()).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn native_reader_refuses_missing_or_corrupt_raw_and_material() {
+    for raw in [false, true] {
+        for missing in [false, true] {
+            let fixture = Fixture::new();
+            let dir = native_cas_directory();
+            let (record, _) = accept_native(&fixture, &dir, true).await;
+            let blobs = FileBlobStore::new(&dir).unwrap();
+            let digest = if raw {
+                &record.content().digest
+            } else {
+                record.normalization().result_digest.as_ref().unwrap()
+            };
+            let path = blobs.the_path_of(digest);
+            std::fs::copy(&path, dir.join("original-blob-before-fault")).unwrap();
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"corrupt stored bytes").unwrap();
+            }
+            assert!(
+                file_service(&fixture, &dir)
+                    .read_sbom(record.id())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                fixture.evidence.get(record.id()).await.unwrap(),
+                Some(record)
+            );
+            assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_profile_is_not_inferred_from_unsupported_or_metadata_only_content() {
+    for invalid in [
+        "normalizer",
+        "normalizer-version",
+        "format-version",
+        "metadata-only",
+    ] {
+        let fixture = Fixture::new();
+        let dir = native_cas_directory();
+        let mut request = native_request(&fixture, native_dependencies(true));
+        match invalid {
+            "normalizer" => request.envelope.normalization.normalizer = "spdx".into(),
+            "normalizer-version" => request.envelope.normalization.version = "2.1.0".into(),
+            "format-version" => {
+                let mut document: serde_json::Value =
+                    serde_json::from_slice(&request.content).unwrap();
+                document["specVersion"] = "1.6".into();
+                request.content = serde_json::to_vec(&document).unwrap();
+            }
+            _ => request.content = b"metadata only, not a CycloneDX document".to_vec(),
+        }
+        request.envelope.content_digest = ContentDigest::of_bytes(&request.content);
+        request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+        assert!(
+            matches!(
+                file_service(&fixture, &dir).ingest(request).await,
+                Err(IngestionError::Contract(_))
+            ),
+            "unsupported native profile: {invalid}"
+        );
+        assert!(fixture.evidence.0.lock().unwrap().is_empty());
+        assert!(fixture.ledger.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn legacy_sbom_remains_unchanged_and_cannot_be_read_as_current_material() {
+    let fixture = Fixture::new();
+    let dir = native_cas_directory();
+    let mut request = native_request(&fixture, native_dependencies(true));
+    request.envelope.normalization.version = "1.0.0".into();
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    let service = file_service(&fixture, &dir);
+    let outcome = service.ingest(request.clone()).await.unwrap();
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.normalization().version, "1.0.0");
+    assert_eq!(record.normalization().result_digest, None);
+    assert!(service.read_sbom(record.id()).await.is_err());
+    request.envelope.normalization.version = "1.3.2".into();
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    assert!(matches!(
+        service.ingest(request.clone()).await.unwrap(),
+        IngestionOutcome::AlreadyAccepted { .. }
+    ));
+    request.envelope.normalization.version =
+        read_cyclonedx_17(std::str::from_utf8(&request.content).unwrap())
+            .unwrap()
+            .normalizer_version;
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    assert!(matches!(
+        service.ingest(request.clone()).await,
+        Err(IngestionError::Contract(_))
+    ));
+    assert_eq!(
+        fixture.evidence.get(record.id()).await.unwrap(),
+        Some(record.clone())
+    );
+    assert_eq!(
+        FileBlobStore::new(&dir)
+            .unwrap()
+            .get(&record.content().digest)
+            .await
+            .unwrap(),
+        request.content
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn execution_receipt_build_metadata_keeps_its_legacy_profile_and_bytes() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request("1.0.0");
+    request.envelope.normalization = Normalization::new("hodei-execution-receipt", "1.0.0");
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    let outcome = fixture.service.ingest(request.clone()).await.unwrap();
+    assert!(matches!(outcome, IngestionOutcome::Accepted { .. }));
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.evidence_type(), &EvidenceType::BuildMetadata);
+    assert_eq!(record.normalization(), &request.envelope.normalization);
+    assert_eq!(
+        fixture.content.get(&record.content().digest).await.unwrap(),
+        Some(request.content)
+    );
+    assert!(fixture.service.read_sbom(record.id()).await.is_err());
+    assert_eq!(
+        fixture.evidence.get(record.id()).await.unwrap(),
+        Some(record)
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+}
+
+struct FaultyMaterialStore {
+    inner: FileContent,
+    raw_digest: ContentDigest,
+    failure: &'static str,
+}
+
+#[async_trait]
+impl ContentStore for FaultyMaterialStore {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ContentDigest, StoreError> {
+        if ContentDigest::of_bytes(&bytes) == self.raw_digest && self.failure == "raw-wrong-digest"
+        {
+            self.inner.put(bytes).await?;
+            return Ok(ContentDigest::of_bytes(b"not the returned raw digest"));
+        }
+        if ContentDigest::of_bytes(&bytes) != self.raw_digest {
+            match self.failure {
+                "put" => return Err(StoreError::Unavailable("material write failed".into())),
+                "wrong-digest" => return Ok(self.raw_digest.clone()),
+                _ => {}
+            }
+        }
+        self.inner.put(bytes).await
+    }
+    async fn get(&self, digest: &ContentDigest) -> Result<Option<Vec<u8>>, StoreError> {
+        if digest != &self.raw_digest {
+            match self.failure {
+                "missing" => return Ok(None),
+                "corrupt" => return Ok(Some(b"not the material bytes".to_vec())),
+                "unavailable" => {
+                    return Err(StoreError::Unavailable("material read failed".into()));
+                }
+                _ => {}
+            }
+        }
+        self.inner.get(digest).await
+    }
+    async fn size(&self, digest: &ContentDigest) -> Result<Option<u64>, StoreError> {
+        self.inner.size(digest).await
+    }
+}
+
+#[tokio::test]
+async fn material_persistence_and_readback_failures_never_publish_acceptance() {
+    for failure in [
+        "raw-wrong-digest",
+        "put",
+        "wrong-digest",
+        "missing",
+        "corrupt",
+        "unavailable",
+    ] {
+        let fixture = Fixture::new();
+        let dir = native_cas_directory();
+        let request = native_request(&fixture, native_dependencies(true));
+        let content = Arc::new(FaultyMaterialStore {
+            inner: FileContent(Arc::new(FileBlobStore::new(&dir).unwrap())),
+            raw_digest: request.envelope.content_digest.clone(),
+            failure,
+        });
+        let service = EvidenceIngestion::new(
+            content,
+            fixture.evidence.clone(),
+            fixture.ledger.clone(),
+            fixture.auth.clone(),
+        );
+        assert!(
+            service.ingest(request.clone()).await.is_err(),
+            "material failure {failure} must fail closed"
+        );
+        assert!(fixture.evidence.0.lock().unwrap().is_empty());
+        assert!(fixture.ledger.0.lock().unwrap().is_empty());
+        assert_eq!(
+            FileBlobStore::new(&dir)
+                .unwrap()
+                .get(&request.envelope.content_digest)
+                .await
+                .unwrap(),
+            request.content
+        );
+    }
 }
