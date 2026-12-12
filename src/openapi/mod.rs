@@ -36,6 +36,7 @@ use utoipa::OpenApi;
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
         (name = "catalog-repositories", description = "Account-scoped catalog repository discovery"),
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
+        (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
     ),
@@ -48,6 +49,7 @@ use utoipa::OpenApi;
         crate::handlers::catalog_repositories::list_repositories,
         crate::handlers::catalog_repositories::create_repository,
         crate::handlers::capabilities::get_capabilities,
+        crate::handlers::quota::get_usage,
         crate::handlers::metrics::snapshot,
         crate::handlers::investigation::resolve_citation,
         crate::handlers::repositories::get_repository,
@@ -89,6 +91,13 @@ use utoipa::OpenApi;
             crate::handlers::catalog_repositories::RepositoryList,
             crate::handlers::catalog_repositories::RepositorySummary,
             crate::handlers::catalog_repositories::CreateRepositoryBody,
+
+            crate::handlers::quota::AccountUsage,
+            crate::handlers::quota::AccountUsageLimits,
+            crate::handlers::quota::AccountUsageAccounting,
+            crate::handlers::quota::AccountStoredUsage,
+            crate::handlers::quota::AccountInFlightUsage,
+            crate::handlers::quota::AccountSessionUsage,
 
             crate::handlers::capabilities::Capabilities,
             crate::handlers::capabilities::FormatCapability,

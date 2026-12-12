@@ -1,6 +1,200 @@
 {
   "components": {
     "schemas": {
+      "AccountInFlightUsage": {
+        "description": "The selected in-flight observation and the provider-presence flag.",
+        "properties": {
+          "authority": {
+            "description": "The provider's name, or in-process when no provider is configured.",
+            "type": "string"
+          },
+          "bytes": {
+            "description": "In-flight bytes selected from the provider or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "durable": {
+            "description": "Whether a provider is configured; not independent proof of physical durability.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "authority",
+          "durable",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "AccountSessionUsage": {
+        "description": "The separate process-local session count and its explanation.",
+        "properties": {
+          "active_uploads": {
+            "description": "Active uploads in the local shaping ledger, not the provider's observation.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "authority": {
+            "description": "The local observation source, currently in-process.",
+            "type": "string"
+          },
+          "durable": {
+            "description": "The local observation's flag, currently false.",
+            "type": "boolean"
+          },
+          "note": {
+            "description": "The existing explanation of the local counter's scope.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authority",
+          "durable",
+          "active_uploads",
+          "note"
+        ],
+        "type": "object"
+      },
+      "AccountStoredUsage": {
+        "description": "The selected stored-byte observation and the provider-presence flag.",
+        "properties": {
+          "authority": {
+            "description": "The provider's name, or in-process when no provider is configured.",
+            "type": "string"
+          },
+          "durable": {
+            "description": "Whether a provider is configured; not independent proof of physical durability.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "The deployment's stored-byte ceiling, or an explicit null.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stored_bytes": {
+            "description": "Stored bytes selected from the provider or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "authority",
+          "durable",
+          "stored_bytes",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "AccountUsage": {
+        "description": "The usage observations of the verified caller's own account.",
+        "properties": {
+          "account": {
+            "description": "The account taken from the verified principal, never from request parameters.",
+            "type": "string"
+          },
+          "accounting": {
+            "$ref": "#/components/schemas/AccountUsageAccounting",
+            "description": "The provenance of the selected counters and the separate local session count."
+          },
+          "active_uploads": {
+            "description": "Active uploads from the configured authority, or the local shaping ledger.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "in_flight_bytes": {
+            "description": "In-flight bytes from the configured authority, or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/AccountUsageLimits",
+            "description": "Limits declared by the deployment, not by an observed ledger snapshot."
+          },
+          "note": {
+            "description": "The existing explanation of the configured accounting source.",
+            "type": "string"
+          },
+          "stored_bytes": {
+            "description": "Stored bytes from the configured authority, or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account",
+          "stored_bytes",
+          "in_flight_bytes",
+          "active_uploads",
+          "limits",
+          "accounting",
+          "note"
+        ],
+        "type": "object"
+      },
+      "AccountUsageAccounting": {
+        "description": "The sources of the account observations; the reads are not an atomic snapshot.",
+        "properties": {
+          "durable_storage": {
+            "$ref": "#/components/schemas/AccountStoredUsage",
+            "description": "The selected stored-byte observation and its configured limit."
+          },
+          "in_flight": {
+            "$ref": "#/components/schemas/AccountInFlightUsage",
+            "description": "The selected in-flight observation."
+          },
+          "session_counters": {
+            "$ref": "#/components/schemas/AccountSessionUsage",
+            "description": "The process's separate session observation, even when an authority is present."
+          }
+        },
+        "required": [
+          "durable_storage",
+          "in_flight",
+          "session_counters"
+        ],
+        "type": "object"
+      },
+      "AccountUsageLimits": {
+        "description": "The deployment's limits, including explicit nulls for unconfigured limits.",
+        "properties": {
+          "max_concurrent_uploads_per_account": {
+            "description": "The configured concurrent-upload ceiling, or null when unconfigured.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_stored_bytes_per_account": {
+            "description": "The configured stored-byte ceiling, or null when unconfigured.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retry_after_secs": {
+            "description": "The deployment's retry hint in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_stored_bytes_per_account",
+          "max_concurrent_uploads_per_account",
+          "retry_after_secs"
+        ],
+        "type": "object"
+      },
       "AttributeValueDto": {
         "description": "Attribute value DTO for context",
         "oneOf": [
@@ -2435,7 +2629,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 22 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 23 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -2445,6 +2639,61 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/account/usage": {
+      "get": {
+        "description": "Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los contadores superiores de la autoridad configurada o, si no existe, del registro local de regulación de carga. Los contadores de sesión siguen siendo locales al proceso. Los indicadores durable reflejan la presencia de un proveedor, no una verificación independiente de durabilidad física ni garantías de facturación. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.",
+        "operationId": "get_usage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountUsage"
+                }
+              }
+            },
+            "description": "Observaciones de la cuenta del solicitante verificado y límites configurados."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida. El cuerpo de texto plano contiene JSON con error unauthenticated y message unauthorized.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío de autenticación Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El proveedor de autenticación o la autoridad de cuotas no pudo responder. El cuerpo de texto plano contiene JSON con error unavailable y message the usage is not available."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar el uso de la cuenta del solicitante",
+        "tags": [
+          "account-usage"
+        ]
+      }
+    },
     "/api/v1/capabilities": {
       "get": {
         "description": "Requires a valid Bearer credential, not a Cedar permission. Describes release-declarable formats, deployment-served modes and profiles, and conformance accreditation separately. It does not grant the caller permission on any resource or establish tenant authorization.",
@@ -3633,6 +3882,10 @@
     {
       "description": "Authenticated deployment discovery, not resource authorization",
       "name": "capabilities"
+    },
+    {
+      "description": "Observaciones autenticadas de la cuenta del solicitante",
+      "name": "account-usage"
     },
     {
       "description": "Approximate process-local data-plane observations",
