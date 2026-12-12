@@ -675,6 +675,36 @@ async fn the_json(response: axum::response::Response) -> serde_json::Value {
     .expect("the body is JSON")
 }
 
+/// A citation is a protected read, not a public URL derived from its opaque id.
+#[tokio::test]
+async fn citation_requests_revalidate_identity_account_and_investigation_permission() {
+    let investigation = Arc::new(CountingInvestigation::new());
+    let (allowed, _allowed_directory) = app_with(cedar(), Some(investigation.clone()), true).await;
+    let (denied, _denied_directory) =
+        app_with(cedar_without_investigation(), Some(investigation.clone()), true).await;
+    let (disabled, _disabled_directory) = app_with(cedar(), Some(investigation.clone()), false).await;
+    for (app, token, resource, expected) in [
+        (&allowed, None, subject().to_string(), StatusCode::UNAUTHORIZED),
+        (&allowed, Some("invalid"), subject().to_string(), StatusCode::UNAUTHORIZED),
+        (&allowed, Some("carol"), subject().to_string(), StatusCode::NOT_FOUND),
+        (&denied, Some("alice"), subject().to_string(), StatusCode::FORBIDDEN),
+        (&disabled, Some("alice"), subject().to_string(), StatusCode::NOT_FOUND),
+    ] {
+        let mut request = request(token, &serde_json::json!({
+            "subject": resource,
+            "evidence_id": "opaque-evidence-id"
+        }).to_string());
+        *request.uri_mut() = "/api/v1/investigations/citations".parse().unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        let response_text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap().to_vec()
+        ).unwrap();
+        assert!(!response_text.contains("opaque-evidence-id"));
+    }
+    assert_eq!(investigation.calls(), 0, "rejected citations must not retrieve content");
+}
+
 /// The authorized query returns the investigator's report.
 #[tokio::test]
 async fn la_consulta_autorizada_devuelve_el_informe() {
