@@ -1,4 +1,5 @@
-//! Ingestion contracts over the production service and authenticator, with RAM ports.
+//! Ingestion contracts with real HMAC and RAM metadata; native material uses a file CAS.
+//! Reopening the CAS does not establish graph or metadata durability.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -360,4 +361,137 @@ async fn corrupt_bytes_are_rejected_before_an_existing_record_is_returned() {
         }
     );
     fixture.assert_preserved(&original, 1).await;
+}
+
+use hodei_evidence::domain::standards::sbom::{Sbom, SbomFormat};
+use hodei_evidence::standards::read_cyclonedx_17;
+use hodei_hub::blob::{BlobError, BlobStore, FileBlobStore};
+
+struct FileContent(Arc<FileBlobStore>);
+
+#[async_trait]
+impl ContentStore for FileContent {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ContentDigest, StoreError> {
+        self.0
+            .put(&bytes)
+            .await
+            .map_err(|error| StoreError::Unavailable(error.to_string()))
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Option<Vec<u8>>, StoreError> {
+        match self.0.get(digest).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(BlobError::NotFound) => Ok(None),
+            Err(error) => Err(StoreError::Unavailable(error.to_string())),
+        }
+    }
+
+    async fn size(&self, digest: &ContentDigest) -> Result<Option<u64>, StoreError> {
+        match self.0.length(digest).await {
+            Ok(length) => Ok(Some(length)),
+            Err(BlobError::NotFound) => Ok(None),
+            Err(error) => Err(StoreError::Unavailable(error.to_string())),
+        }
+    }
+}
+
+fn native_request(fixture: &Fixture, dependencies: serde_json::Value) -> IngestionRequest {
+    let content = serde_json::to_vec(&serde_json::json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.7",
+        "metadata": {"component": {"bom-ref": "app", "type": "application", "name": "app", "version": "1"}},
+        "components": [{"bom-ref": "lib", "type": "library", "name": "lib", "version": "2"}],
+        "dependencies": dependencies
+    })).unwrap();
+    let normalized = read_cyclonedx_17(std::str::from_utf8(&content).unwrap()).unwrap();
+    let mut request = fixture.request("1.0.0");
+    request.content = content;
+    request.envelope.evidence_type = EvidenceType::Sbom;
+    request.envelope.content_digest = ContentDigest::of_bytes(&request.content);
+    request.envelope.normalization = Normalization::new(
+        SbomFormat::CycloneDx17.normalizer(),
+        normalized.normalizer_version,
+    );
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    request
+}
+
+fn file_service(fixture: &Fixture, path: &std::path::Path) -> EvidenceIngestion {
+    EvidenceIngestion::new(
+        Arc::new(FileContent(Arc::new(FileBlobStore::new(path).unwrap()))),
+        fixture.evidence.clone(),
+        fixture.ledger.clone(),
+        fixture.auth.clone(),
+    )
+}
+
+#[tokio::test]
+async fn native_material_is_server_derived_despite_an_unsigned_client_locator() {
+    let fixture = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let service = file_service(&fixture, dir.path());
+    let mut request = native_request(
+        &fixture,
+        serde_json::json!([
+            {"ref": "app", "dependsOn": ["lib"]}, {"ref": "lib", "dependsOn": []}
+        ]),
+    );
+    let canonical = request.envelope.canonical_bytes();
+    let expected = read_cyclonedx_17(std::str::from_utf8(&request.content).unwrap()).unwrap();
+    let material = serde_json::to_vec(&expected).unwrap();
+    let expected_digest = ContentDigest::of_bytes(&material);
+    request.envelope.normalization.result_digest =
+        Some(ContentDigest::of_bytes(b"client-controlled locator"));
+    assert_eq!(canonical, request.envelope.canonical_bytes());
+    let outcome = service.ingest(request.clone()).await.unwrap();
+    assert!(matches!(outcome, IngestionOutcome::Accepted { .. }));
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.normalization().result_digest.as_ref(),
+        Some(&expected_digest),
+        "the server must replace the unsigned client locator with its own material digest"
+    );
+    let reopened = FileContent(Arc::new(FileBlobStore::new(dir.path()).unwrap()));
+    assert_eq!(
+        reopened.get(&record.content().digest).await.unwrap(),
+        Some(request.content)
+    );
+    assert_eq!(
+        reopened.get(&expected_digest).await.unwrap(),
+        Some(material)
+    );
+    let recovered: Sbom =
+        serde_json::from_slice(&reopened.get(&expected_digest).await.unwrap().unwrap()).unwrap();
+    assert_eq!(recovered, expected);
+    let subject = &record.subject_refs()[0];
+    let projected = hodei_risk::projection::project(
+        record.tenant_hrn(),
+        subject,
+        &recovered,
+        None,
+        record.id().clone(),
+        record.observed_at(),
+    );
+    assert!(
+        projected
+            .relations
+            .iter()
+            .any(|relation| relation.relation == hodei_evidence::RelationType::Contains)
+    );
+    assert!(
+        projected
+            .relations
+            .iter()
+            .any(|relation| relation.relation == hodei_evidence::RelationType::DependsOn)
+    );
+    assert!(
+        recovered
+            .dependencies
+            .iter()
+            .any(|row| row.reference == "lib" && row.depends_on.is_empty())
+    );
 }
