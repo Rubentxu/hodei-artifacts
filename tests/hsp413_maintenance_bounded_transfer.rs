@@ -706,3 +706,212 @@ async fn the_reservation_yields_and_the_request_ceiling_defers_what_does_not_fit
         "the place comes back when the reservation is dropped"
     );
 }
+
+#[derive(Clone, Default)]
+struct RepairFailureScopes(Arc<Mutex<Vec<Vec<u64>>>>);
+
+struct RepairMessage(bool);
+
+impl tracing::field::Visit for RepairMessage {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}") == "the repair could not measure the blob";
+        }
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for RepairFailureScopes
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut message = RepairMessage(false);
+        event.record(&mut message);
+        if event.metadata().target() == "hodei_artifacts_api::recovery::repair"
+            && *event.metadata().level() == tracing::Level::ERROR
+            && message.0
+        {
+            let scope = context
+                .event_scope(event)
+                .into_iter()
+                .flatten()
+                .map(|span| span.id().into_u64())
+                .collect();
+            self.0.lock().unwrap().push(scope);
+        }
+    }
+}
+
+// Only the selected length call fails; all other operations use the real
+// filesystem store, so the event is emitted by Inner::run itself.
+struct RepairFixtureStore {
+    inner: FileBlobStore,
+    fail_length: bool,
+    entered: Option<Arc<tokio::sync::Notify>>,
+    release: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[async_trait]
+impl BlobStore for RepairFixtureStore {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(digest).await
+    }
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_with(digest, policy).await
+    }
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        if self.fail_length {
+            return Err(BlobError::Unavailable("fixture length failure".into()));
+        }
+        self.inner.length(digest).await
+    }
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        if let (Some(entered), Some(release)) = (&self.entered, &self.release) {
+            entered.notify_one();
+            release.notified().await;
+        }
+        self.inner.open_read(digest, request).await
+    }
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        self.inner.verify(digest).await
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repair_failure_event_retains_the_original_span_across_spawn() {
+    use tracing::Instrument;
+    use tracing_subscriber::prelude::*;
+
+    let tmp = TempDir::new().unwrap();
+    let failing = RepairFixtureStore {
+        inner: FileBlobStore::new(tmp.path().join("cas")).unwrap(),
+        fail_length: true,
+        entered: None,
+        release: None,
+    };
+    let source = FileBlobStore::new(tmp.path().join("source")).unwrap();
+    let repairer = Repairer::new(Arc::new(failing), Arc::new(source), CEILING);
+    let events = RepairFailureScopes::default();
+    let subscriber = tracing_subscriber::registry().with(events.clone());
+    // The local subscriber remains installed on this single runtime thread, so
+    // an unparented event is still recorded and cannot masquerade as success.
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let span = tracing::info_span!("repair_request", request_id = "repair-fixture");
+    let expected = span.id().expect("enabled span").into_u64();
+    let digest = ContentDigest::of_bytes(b"context fixture");
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        repairer.repair(&digest).instrument(span),
+    )
+    .await
+    .expect("failing repair finishes");
+    assert_eq!(result, Err(RepairError::StoreFailed));
+    let captured = events.0.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        1,
+        "Inner::run must emit the real failure event"
+    );
+    assert!(
+        captured[0].contains(&expected),
+        "failure event lost the exact caller span: {captured:?}"
+    );
+}
+
+struct ReleaseGate(Arc<tokio::sync::Notify>);
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
+    let tmp = TempDir::new().unwrap();
+    let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).unwrap());
+    let source = FileBlobStore::new(tmp.path().join("source")).unwrap();
+    let content = the_content(4096);
+    let digest = source.put(&content).await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_on_drop = ReleaseGate(release.clone());
+    let source = Arc::new(RepairFixtureStore {
+        inner: source,
+        fail_length: false,
+        entered: Some(entered.clone()),
+        release: Some(release.clone()),
+    });
+    // Only the repair's Inner owns this source after the caller is cancelled.
+    let source_lifetime = Arc::downgrade(&source);
+    let repairer = Arc::new(
+        Repairer::new(cas.clone(), source, CEILING).with_io_timeout(Duration::from_secs(5)),
+    );
+    let task_repairer = repairer.clone();
+    let task_digest = digest.clone();
+    let caller = tokio::spawn(async move { task_repairer.repair(&task_digest).await });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("source opened");
+    caller.abort();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), caller)
+            .await
+            .expect("caller cancellation finishes")
+            .unwrap_err()
+            .is_cancelled()
+    );
+    drop(repairer);
+    assert!(
+        source_lifetime.upgrade().is_some(),
+        "detached repair still owns its source"
+    );
+    drop(release_on_drop);
+    // The JoinHandle is intentionally detached by the public API. The source
+    // is owned only by Inner, so its release observes the end of that work's
+    // resource lifetime, not a direct observation of the task's JoinHandle.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while source_lifetime.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached repair releases its source");
+    let read = tokio::time::timeout(Duration::from_secs(3), cas.get(&digest))
+        .await
+        .expect("verified read finishes")
+        .expect("repaired blob verifies");
+    assert_eq!(read, content);
+}

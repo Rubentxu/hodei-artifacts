@@ -39,6 +39,7 @@ use hodei_hub::blob::{BlobReadSession, BlobWriteSession, CommitExpectation, Read
 use hodei_hub::reclaim::{ConditionalOutcome, VersionMarker};
 use hodei_hub::{BlobError, BlobStore};
 use serde::Serialize;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use super::transfer::{self, StreamVerdict};
 
@@ -220,12 +221,16 @@ impl Repairer {
     pub async fn repair(&self, digest: &ContentDigest) -> Result<RepairOutcome, RepairError> {
         let inner = self.inner.clone();
         let digest = digest.clone();
-        tokio::spawn(async move { inner.run(&digest).await })
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "the repair task failed");
-                RepairError::StoreFailed
-            })?
+        tokio::spawn(
+            async move { inner.run(&digest).await }
+                .instrument(tracing::Span::current())
+                .with_current_subscriber(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "the repair task failed");
+            RepairError::StoreFailed
+        })?
     }
 }
 
