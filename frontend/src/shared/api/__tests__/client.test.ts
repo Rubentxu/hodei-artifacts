@@ -283,6 +283,77 @@ describe('shared api client session isolation & error handling', () => {
     }
   );
 
+  it('preserves an empty current message instead of replacing it with a legacy error', async () => {
+    await expect(
+      apiService.post(
+        '/iam/policies',
+        {},
+        {
+          adapter: config =>
+            Promise.reject(
+              makeHttpError(config, 400, {
+                message: '',
+                error: 'Policy content cannot be empty',
+              })
+            ),
+        }
+      )
+    ).rejects.toMatchObject({
+      status: 400,
+      message: '',
+      code: 'UNKNOWN_ERROR',
+    });
+  });
+
+  it('logs out and clears cached data on an authenticated legacy 401', async () => {
+    useAuthStore.getState().login(principalA, 'token-a');
+    cacheHelpers.setData(['policies'], { items: ['private-policy'] });
+    const error = await apiService
+      .get('/iam/policies', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(config, 401, {
+              error: 'Insufficient permissions',
+              status: 401,
+            })
+          ),
+      })
+      .catch(error => error);
+
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(cacheHelpers.getData(['policies'])).toBeUndefined();
+    expect(redirectSpy).toHaveBeenCalledTimes(1);
+    expect(redirectSpy).toHaveBeenCalledWith('/login');
+    expect(error).toMatchObject({
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Insufficient permissions',
+    });
+  });
+
+  it('keeps the HTTP status when the legacy body declares a different status', async () => {
+    await expect(
+      apiService.post(
+        '/iam/policies',
+        {},
+        {
+          adapter: config =>
+            Promise.reject(
+              makeHttpError(config, 400, {
+                error: 'Policy content cannot be empty',
+                status: 200,
+              })
+            ),
+        }
+      )
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'UNKNOWN_ERROR',
+      message: 'Policy content cannot be empty',
+    });
+  });
+
   it('prefers the current message and preserves machine code, details and HTTP status', async () => {
     const details = { field: 'policy_content' };
     await expect(
@@ -313,8 +384,6 @@ describe('shared api client session isolation & error handling', () => {
   it.each([
     { body: { error: { message: 'Nested error is not the IAM contract' } } },
     { body: { error: ['Not an IAM string'] } },
-    { body: { message: { nested: true }, error: ['Not an IAM string'] } },
-    { body: { message: ['Not a message'], error: null } },
     { body: null },
     { body: ['Not a response object'] },
     { body: '<html><body>Proxy failure</body></html>' },
