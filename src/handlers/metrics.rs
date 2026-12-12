@@ -194,7 +194,7 @@ mod snapshot_pull_tests {
     }
 
 
-    const SCHEMA: &str = r#"{"Iam":{"entityTypes":{"User":{}},"actions":{}},"Admin":{"entityTypes":{"AdminApi":{}},"actions":{"AccessAdminApi":{"appliesTo":{"principalTypes":["Iam::User"],"resourceTypes":["Admin::AdminApi"]}}}}"#;
+    const SCHEMA: &str = r#"{"Iam":{"entityTypes":{"User":{}},"actions":{}},"Admin":{"entityTypes":{"AdminApi":{}},"actions":{"AccessAdminApi":{"appliesTo":{"principalTypes":["Iam::User"],"resourceTypes":["Admin::AdminApi"]}}}}}"#;
 
     fn state(policy: Option<&str>) -> crate::AppState {
         let storage = Arc::new(MemoryIamStorage::default());
