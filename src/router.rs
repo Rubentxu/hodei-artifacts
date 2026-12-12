@@ -874,7 +874,8 @@ mod http_correlation_tests {
         }
 
         fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
-            let mut message = MessageVisitor(false, "the tiering advice could not read the references");
+            let mut message =
+                MessageVisitor(false, "the tiering advice could not read the references");
             event.record(&mut message);
             if event.metadata().target() == "hodei_artifacts_api::handlers::storage_tiering"
                 && *event.metadata().level() == Level::ERROR
@@ -903,7 +904,8 @@ mod http_correlation_tests {
         let config: crate::tiering::TieringConfig = serde_json::from_value(serde_json::json!({
             "tiers": [{"name": "hot", "monthly_cost_micro_per_gib": 1}],
             "placement_enabled": false
-        })).unwrap();
+        }))
+        .unwrap();
         let advisor = crate::tiering::TieringAdvisor::new(config).unwrap();
         assert!(!advisor.placement_enabled());
         assert!(advisor.config().usage_guard.is_none());
@@ -920,7 +922,8 @@ mod http_correlation_tests {
                     ledger.clone(),
                     state.content_store.clone().unwrap(),
                     Duration::from_secs(60),
-                ).unwrap();
+                )
+                .unwrap();
                 state
                     .with_content_store(Arc::new(NoMigrationData))
                     .with_gc(Arc::new(gc))
@@ -940,18 +943,29 @@ mod http_correlation_tests {
         // Spawn drops a request-local dispatcher unless the task explicitly carries it.
         // The outer dispatcher positively captures the uninstrumented baseline event.
         let _outer = tracing::subscriber::set_default(outer);
-        let response = router.oneshot(
-            Request::builder()
-                .uri("/api/v1/storage/tiering/advice?repository=tiering-origin")
-                .header(header::AUTHORIZATION, "Bearer fixture-credential")
-                .header("x-request-id", "invalid request id")
-                .header("x-account-id", "untrusted-account")
-                .header("x-actor", "untrusted-actor")
-                .body(Body::empty()).unwrap(),
-        ).with_subscriber(request_subscriber).await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/storage/tiering/advice?repository=tiering-origin")
+                    .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                    .header("x-request-id", "invalid request id")
+                    .header("x-account-id", "untrusted-account")
+                    .header("x-actor", "untrusted-actor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .with_subscriber(request_subscriber)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(ledger.0.load(Ordering::SeqCst), 1, "one real root_page failure");
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            1,
+            "one real root_page failure"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"], "E_TIERING_FAILED");
         assert_eq!(body["message"], "the references could not be read");
@@ -966,13 +980,24 @@ mod http_correlation_tests {
         assert_eq!(ids.0.load(Ordering::SeqCst), events.len() + 1);
         let request = request_failures.0.lock().unwrap();
         let outer = outer_failures.0.lock().unwrap();
-        assert_eq!(request.len() + outer.len(), 1, "positively capture the production error");
+        assert_eq!(
+            request.len() + outer.len(),
+            1,
+            "positively capture the production error"
+        );
         if request.is_empty() {
-            assert_eq!(outer.as_slice(), [Vec::<String>::new()], "baseline loses HTTP scope");
+            assert_eq!(
+                outer.as_slice(),
+                [Vec::<String>::new()],
+                "baseline loses HTTP scope"
+            );
         }
         eprintln!("tiering error: request_scopes={request:?}, outer_scopes={outer:?}");
-        assert_eq!(request.as_slice(), [vec!["generated-0".to_owned()]],
-            "the error must retain both the request dispatcher and HTTP span");
+        assert_eq!(
+            request.as_slice(),
+            [vec!["generated-0".to_owned()]],
+            "the error must retain both the request dispatcher and HTTP span"
+        );
     }
 
     #[test]
