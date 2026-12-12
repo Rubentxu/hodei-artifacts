@@ -552,7 +552,7 @@ impl ReactiveRuntime {
                 now,
             )
             .await;
-        match claimed {
+        let intent = match claimed {
             Err(reason) => {
                 let record = ExecutionRecord::new(
                     format!("claim:{}", intent.identity),
@@ -582,8 +582,11 @@ impl ReactiveRuntime {
                 report.suppressed.push(intent.as_effect());
                 return;
             }
-            Ok(Some(_)) => {}
-        }
+            Ok(Some(intent)) => intent,
+        };
+        // The outbox owns the first persisted intent, not the current plan.
+        let origin = &intent.origin.event;
+        let intent = &intent;
 
         // The effect that already landed: the receipt says so, and the
         // intent closes WITHOUT touching again. This is what a claimed
