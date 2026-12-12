@@ -2444,8 +2444,44 @@ impl DgraphIntentStore {
     }
 }
 
+fn point_intent_status(identity: &str, response: &Value) -> Result<Option<IntentStatus>, String> {
+    let nodes = response.get("q").and_then(Value::as_array)
+        .ok_or_else(|| "the intent status response has no row array".to_string())?;
+    if nodes.is_empty() { return Ok(None); }
+    if nodes.len() != 1 { return Err(format!("{} intent nodes carry {identity}", nodes.len())); }
+    let node = &nodes[0];
+    let intent = intent_of(node)?.ok_or_else(|| "the intent has no persisted DTO".to_string())?;
+    let rebuilt = Intent::new(intent.origin.clone(), intent.tenant.clone(), intent.kind.clone(), intent.idempotency_key.clone(), intent.input_version.clone(), intent.payload.clone());
+    if intent.identity != identity || rebuilt.identity != identity
+        || text_of(node, "hodei.intent.key").as_deref() != Some(identity)
+        || text_of(node, "hodei.intent.tenant").as_deref() != Some(intent.tenant.as_str())
+        || text_of(node, "hodei.intent.kind").as_deref() != Some(intent.kind.as_str())
+        || idempotency_of(node)? != intent.idempotency_key {
+        return Err("the persisted intent DTO disagrees with its indexed identity".into());
+    }
+    let state = state_of(node)?;
+    let receipt: Option<Receipt> = text_of(node, "hodei.intent.receipt")
+        .map(|text| serde_json::from_str(&text).map_err(|error| format!("the receipt is corrupt: {error}")))
+        .transpose()?;
+    let coherent = match (state.as_str(), &receipt) {
+        ("applied", Some(Receipt::Applied)) => true,
+        ("unknown", Some(Receipt::Unknown { .. })) => true,
+        ("failed", Some(Receipt::Failed { retryable: false, .. })) => true,
+        ("pending" | "claimed", None | Some(Receipt::Failed { retryable: true, .. })) => true,
+        _ => false,
+    };
+    if !coherent { return Err("the intent state disagrees with its receipt".into()); }
+    Ok(Some(IntentStatus { intent, state, attempts: generation_of(node)?, receipt }))
+}
+
 #[async_trait]
 impl IntentOutbox for DgraphIntentStore {
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
+        let query = format!("{{ q(func: eq(hodei.intent.key, {key})) {{ {INTENT_FIELDS} hodei.intent.key hodei.intent.tenant hodei.intent.kind hodei.intent.receipt }} }}", key = dql_string(identity));
+        let response = query_json(&self.client, &query).await.map_err(|error| error.to_string())?;
+        point_intent_status(identity, &response)
+    }
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         self.say_intent(intent).await.map_err(Into::into)
     }

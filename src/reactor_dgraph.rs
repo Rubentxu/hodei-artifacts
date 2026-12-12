@@ -86,6 +86,9 @@ pub async fn wire_graph_reactor(
             clock.tick().await;
             loop {
                 clock.tick().await;
+                if let Err(error) = sweeper.resume(chrono::Utc::now()).await {
+                    tracing::warn!(%error, "the pending reactive operations could not resume");
+                }
                 if let Err(error) = sweeper.sweep_stale_grants(chrono::Utc::now()).await {
                     tracing::warn!(%error, "the validity sweep could not run");
                 }

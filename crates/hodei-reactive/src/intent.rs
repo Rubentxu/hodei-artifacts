@@ -238,6 +238,12 @@ pub trait IntentOutbox: Send + Sync {
     /// once.
     async fn put_pending(&self, intent: &Intent) -> Result<(), String>;
 
+    /// Reads one persisted intent and its receipt without claiming it.
+    /// Unsupported stores return an error, never a false absence.
+    async fn status(&self, _identity: &str) -> Result<Option<IntentStatus>, String> {
+        Err("point intent status is unsupported by this outbox".to_string())
+    }
+
     /// Tries to take an intent from `pending` (or from an expired lease)
     /// to `claimed`. One worker wins, and the loser knows it lost.
     async fn claim(
@@ -365,6 +371,16 @@ impl InMemoryIntentOutbox {
 
 #[async_trait::async_trait]
 impl IntentOutbox for InMemoryIntentOutbox {
+    async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
+        let inner = self.inner.lock().map_err(|_| "the outbox is poisoned".to_string())?;
+        Ok(inner.get(identity).map(|row| IntentStatus {
+            intent: row.intent.clone(),
+            state: row.state.clone(),
+            attempts: 0,
+            receipt: row.receipt.clone(),
+        }))
+    }
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("the outbox is not poisoned");
         inner

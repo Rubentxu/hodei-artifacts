@@ -183,6 +183,111 @@ const MAX_RECONCILE_DELTAS: usize = 512;
 /// The cap on concessions a validity-sweep pass reads.
 const MAX_SWEEP_GRANTS: usize = 4096;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalTarget {
+    account: String,
+    repository: String,
+    digest: ContentDigest,
+    previous_decision_id: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalOperation {
+    version: u8,
+    subject: String,
+    reason: ReasonCode,
+    at: DateTime<Utc>,
+    targets: Vec<RenewalTarget>,
+}
+
+impl RenewalOperation {
+    fn from_event(event: &Event, subject: &str, at: DateTime<Utc>) -> Result<Option<Self>, BehaviorError> {
+        let Some(targets) = event.payload.get("renewal_targets") else { return Ok(None); };
+        let targets: BTreeMap<String, Vec<RenewalTarget>> = serde_json::from_value(targets.clone())
+            .map_err(|error| BehaviorError::permanent(format!("the captured renewal targets are invalid: {error}")))?;
+        let targets = targets.get(subject).cloned().ok_or_else(|| BehaviorError::permanent("the renewal has no captured targets for this subject"))?;
+        Ok(Some(Self { version: 2, subject: subject.into(), reason: ReasonCode::ExceptionExpired, at, targets }))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let subject = Hrn::from_string(&self.subject).ok_or_else(|| "the renewal subject is not canonical".to_string())?;
+        if self.version != 2 || self.reason != ReasonCode::ExceptionExpired || self.targets.is_empty() {
+            return Err("the renewal has no supported version and captured targets; reconciliation is required".into());
+        }
+        if self.targets.iter().any(|target| target.account != subject.account_id() || target.repository.trim().is_empty()
+            || target.previous_decision_id.is_empty() || !target.digest.is_well_formed()) {
+            return Err("the captured renewal targets do not belong to this operation".into());
+        }
+        Ok(())
+    }
+}
+
+struct RenewalExecutor {
+    legacy: DomainIntentExecutor,
+    requester: Arc<dyn DecisionRequester>,
+    decisions: Arc<dyn DecisionStore>,
+    ledger: Arc<dyn TrustLedger>,
+    plane: Arc<TrustPlane>,
+}
+
+impl RenewalExecutor {
+    async fn renew(&self, intent: &Intent) -> Result<(), String> {
+        let operation: RenewalOperation = serde_json::from_value(intent.payload.clone())
+            .map_err(|error| format!("the versioned renewal payload is invalid: {error}"))?;
+        operation.validate()?;
+        let request = hodei_reactive::reactions::Reevaluation::new(&operation.subject, operation.reason, operation.at);
+        let decision_id = self.requester.request_reevaluation_for_intent(&intent.identity, request).await?;
+        let decision = self.decisions.get(&hodei_trust_policy::promotion::DecisionId::new(&decision_id)).await
+            .map_err(|error| error.to_string())?.ok_or_else(|| "the intent decision is absent".to_string())?;
+        let correlation: serde_json::Value = serde_json::from_str(decision.correlation_id()).map_err(|error| error.to_string())?;
+        if decision.id.as_str() != decision_id || correlation.get("identity").and_then(serde_json::Value::as_str) != Some(intent.identity.as_str())
+            || correlation.get("version").and_then(serde_json::Value::as_u64) != Some(2)
+            || decision.request.subject != operation.subject || decision.request.requested_at != operation.at {
+            return Err("the decision does not answer the captured renewal request".into());
+        }
+        if !decision.advanced() {
+            for target in &operation.targets {
+                self.ledger.revoke_decision_for_account(&target.account, &target.previous_decision_id, "reactor", "renewal refused", operation.at)
+                    .await.map_err(|error| error.to_string())?;
+            }
+            return Ok(());
+        }
+        // Retry uses the persisted observation, never a new now or latest decision.
+        let until = self.plane.validity_of(&decision, operation.at);
+        let grants: Vec<_> = operation.targets.iter().map(|target| hodei_catalog::TrustGrant {
+            account: target.account.clone(), repository: target.repository.clone(), digest: target.digest.clone(),
+            decision_id: decision_id.clone(), actor: "reactor".into(), granted_at: operation.at,
+            revoked_at: None, revoked_by: None, revoke_reason: None,
+            subject: Some(operation.subject.clone()), policy_version: Some(decision.trust.policy_version.clone()),
+            capsule_hash: decision.trust.capsule_hash.clone(), risk_version: Some(decision.trust.risk_version), valid_until: Some(until),
+        }).collect();
+        self.ledger.grant(&grants).await.map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl IntentExecutor for RenewalExecutor {
+    async fn apply(&self, intent: &Intent) -> hodei_reactive::intent::Receipt {
+        use hodei_reactive::intent::Receipt;
+        if intent.tenant != COMPOSITION_MARK {
+            return Receipt::Failed { reason: "the renewal belongs to another composition".into(), retryable: false };
+        }
+        if intent.kind == "concession_renewal_v2" {
+            return match self.renew(intent).await {
+                Ok(()) => Receipt::Applied,
+                Err(reason) => Receipt::Failed { reason, retryable: true },
+            };
+        }
+        if intent.kind == "decision_reevaluation" && matches!(intent.origin.behavior.as_str(), "grant_expiry" | "policy_drift") {
+            return Receipt::Failed { reason: "legacy renewal has no versioned captured targets; explicit reconciliation is required".into(), retryable: false };
+        }
+        self.legacy.apply(intent).await
+    }
+}
+
+
 /// The blast radius of the service: the tenant of every question comes
 /// from the subject's own account and region, through the same template
 /// the promotion and the risk facts already use.
@@ -421,18 +526,18 @@ impl PlanningBehavior for PlannedGrantExpiryReaction {
             .get("pass")
             .and_then(|value| value.as_str())
             .unwrap_or_default();
+        let operation = RenewalOperation::from_event(event, subject, scope.at)?;
+        let kind = if operation.is_some() { "concession_renewal_v2" } else { "decision_reevaluation" };
+        let key = if operation.is_some() { format!("renewal:v2:expired:{subject}:{pass}:{}", event.id) } else { format!("decision:expired:{subject}:{pass}") };
+        let payload = match operation {
+            Some(operation) => serde_json::to_value(operation).map_err(|error| BehaviorError::permanent(error.to_string()))?,
+            None => serde_json::json!({ "subject": subject, "reason": ReasonCode::ExceptionExpired, "at": scope.at.to_rfc3339() }),
+        };
         Ok(Plan {
             intents: vec![Intent::new(
                 IntentOrigin::of(self.name(), event, &scope.origin.causation),
-                scope.tenant.clone(),
-                "decision_reevaluation",
-                format!("decision:expired:{subject}:{pass}"),
-                scope.origin.event_id.clone(),
-                serde_json::json!({
-                    "subject": subject,
-                    "reason": ReasonCode::ExceptionExpired,
-                    "at": scope.at.to_rfc3339(),
-                }),
+                scope.tenant.clone(), kind, key,
+                scope.origin.event_id.clone(), payload,
             )],
             events: Vec::new(),
         })
@@ -506,20 +611,17 @@ impl PlanningBehavior for PlannedPolicyDriftReaction {
                     "the drift names {subject}, which is not a canonical HRN"
                 )));
             }
+            let operation = RenewalOperation::from_event(event, subject, scope.at)?;
+            let kind = if operation.is_some() { "concession_renewal_v2" } else { "decision_reevaluation" };
+            let key = if operation.is_some() { format!("renewal:v2:drift:{subject}:{version}:{}", event.id) } else { format!("decision:drift:{subject}:{version}") };
+            let payload = match operation {
+                Some(operation) => serde_json::to_value(operation).map_err(|error| BehaviorError::permanent(error.to_string()))?,
+                None => serde_json::json!({ "subject": subject, "reason": ReasonCode::ExceptionExpired, "at": scope.at.to_rfc3339() }),
+            };
             intents.push(Intent::new(
                 IntentOrigin::of(self.name(), event, &scope.origin.causation),
-                scope.tenant.clone(),
-                "decision_reevaluation",
-                format!("decision:drift:{subject}:{version}"),
-                scope.origin.event_id.clone(),
-                serde_json::json!({
-                    "subject": subject,
-                    // The truth of a drift is a lapsed validity under a
-                    // superseded policy: the engine's reason vocabulary
-                    // says exactly that.
-                    "reason": ReasonCode::ExceptionExpired,
-                    "at": scope.at.to_rfc3339(),
-                }),
+                scope.tenant.clone(), kind, key,
+                scope.origin.event_id.clone(), payload,
             ));
         }
         Ok(Plan {
@@ -545,7 +647,6 @@ pub struct VulnerabilityReactor {
     grants: Arc<dyn GrantSweepSource>,
     plane: Arc<TrustPlane>,
     decisions: Arc<dyn DecisionStore>,
-    ledger: Arc<dyn TrustLedger>,
     limits: InvestigationConfig,
     /// The read side of the outbox, when the store has one (HSP-323).
     status: Option<Arc<dyn IntentStatusSource>>,
@@ -725,11 +826,13 @@ impl VulnerabilityReactor {
             )
             .with_ledger(ledger.clone()),
         );
-        let executor: Arc<dyn IntentExecutor> = Arc::new(DomainIntentExecutor::new(
-            COMPOSITION_MARK,
-            cases,
+        let executor: Arc<dyn IntentExecutor> = Arc::new(RenewalExecutor {
+            legacy: DomainIntentExecutor::new(COMPOSITION_MARK, cases, requester.clone()),
             requester,
-        ));
+            decisions: decisions.clone(),
+            ledger: ledger.clone(),
+            plane: plane.clone(),
+        });
 
         let mut runtime =
             ReactiveRuntime::new(execution, Default::default()).with_tenant(COMPOSITION_MARK);
@@ -749,7 +852,6 @@ impl VulnerabilityReactor {
             grants,
             plane,
             decisions,
-            ledger,
             limits,
             status: None,
         }
@@ -1082,10 +1184,12 @@ impl VulnerabilityReactor {
             // the same pass, which is what lets a LATER lapse of the
             // same subject be said again (see the module note).
             let pass = (now.timestamp() / 60).to_string();
+            let targets = captured_targets(&rows)?;
+            let targets_digest = ContentDigest::of_bytes(&serde_json::to_vec(&targets).map_err(|error| ReactorError::Unavailable(error.to_string()))?).value;
             let event = Event::new(
-                format!("evt-expiry-{}-{pass}", sanitize(&subject)),
+                format!("evt-expiry-v2-{}-{pass}-{targets_digest}", sanitize(&subject)),
                 EventKind::ExceptionExpired,
-                serde_json::json!({ "subject": subject, "pass": pass }),
+                serde_json::json!({ "subject": subject, "pass": pass, "renewal_targets": targets }),
                 now,
             );
             let report = self
@@ -1098,7 +1202,7 @@ impl VulnerabilityReactor {
             } else {
                 counters.already_said += 1;
             }
-            self.renew_concessions(&rows, now, &mut counters).await?;
+            counters.regenerated += confirmed_renewals(&report, &self.decisions).await?;
         }
 
         {
@@ -1119,11 +1223,11 @@ impl VulnerabilityReactor {
                 // subject that went stale in a later pass makes a new
                 // set, and a later pass of the same complete set is the
                 // same pass again.
-                let joined: Vec<&str> = subjects.iter().map(String::as_str).collect();
-                let set_digest = ContentDigest::of_bytes(joined.join("\n").as_bytes()).value;
+                let targets = captured_targets(&rows)?;
+                let set_digest = ContentDigest::of_bytes(&serde_json::to_vec(&targets).map_err(|error| ReactorError::Unavailable(error.to_string()))?).value;
                 let event = Event::new(
                     format!(
-                        "evt-drift-{}-{}-{set_digest}",
+                        "evt-drift-v2-{}-{}-{set_digest}",
                         sanitize(&account),
                         sanitize(&version)
                     ),
@@ -1132,6 +1236,7 @@ impl VulnerabilityReactor {
                         "policy_version": version,
                         "account": account,
                         "subjects": Vec::from_iter(subjects),
+                        "renewal_targets": targets,
                     }),
                     now,
                 );
@@ -1145,83 +1250,11 @@ impl VulnerabilityReactor {
                 } else {
                     counters.already_said += 1;
                 }
-                self.renew_concessions(&rows, now, &mut counters).await?;
+                counters.regenerated += confirmed_renewals(&report, &self.decisions).await?;
             }
         }
 
         Ok(counters)
-    }
-
-    /// Gives a concession back to the decision that still wants it.
-    ///
-    /// It reads the newest decision of each swept subject — the one the
-    /// dispatch that just ran wrote — and grants for it, with the
-    /// horizon the plane computes. A subject whose newest decision is
-    /// not a concession gets nothing: its old concession was already
-    /// revoked by the requester, and inventing a grant here would be
-    /// deciding, which this module does not do.
-    async fn renew_concessions(
-        &self,
-        rows: &[&GrantSweepRow],
-        now: DateTime<Utc>,
-        counters: &mut SweepCounters,
-    ) -> Result<(), ReactorError> {
-        let mut newest: BTreeMap<String, hodei_trust_policy::promotion::PromotionDecision> =
-            BTreeMap::new();
-        for row in rows {
-            let Some(subject) = row.subject.as_deref() else {
-                continue;
-            };
-            if newest.contains_key(subject) {
-                continue;
-            }
-            let decisions = self
-                .decisions
-                .list_for_subject(&row.account, subject)
-                .await
-                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-            if let Some(decision) = decisions.into_iter().next() {
-                newest.insert(subject.to_string(), decision);
-            }
-        }
-        for row in rows {
-            let Some(subject) = row.subject.as_deref() else {
-                continue;
-            };
-            let Some(decision) = newest.get(subject) else {
-                continue;
-            };
-            if !decision.applied || decision.id.as_str() == row.decision_id {
-                // Not a concession, or the very decision that already
-                // granted it: nothing to renew, nothing to say twice.
-                continue;
-            }
-            let Ok(digest) = digest_of_row(row) else {
-                continue;
-            };
-            let grant = hodei_catalog::TrustGrant {
-                account: row.account.clone(),
-                repository: row.repository.clone(),
-                digest,
-                decision_id: decision.id.as_str().to_string(),
-                actor: "reactor".to_string(),
-                granted_at: now,
-                revoked_at: None,
-                revoked_by: None,
-                revoke_reason: None,
-                subject: Some(subject.to_string()),
-                policy_version: Some(decision.trust.policy_version.clone()),
-                capsule_hash: decision.trust.capsule_hash.clone(),
-                risk_version: Some(decision.trust.risk_version),
-                valid_until: Some(self.plane.validity_of(decision, now)),
-            };
-            self.ledger
-                .grant(std::slice::from_ref(&grant))
-                .await
-                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-            counters.regenerated += 1;
-        }
-        Ok(())
     }
 
     /// Reconciles a bounded page and acknowledges it only after every
@@ -1272,6 +1305,44 @@ impl VulnerabilityReactor {
     pub fn the_limits(&self) -> &InvestigationConfig {
         &self.limits
     }
+}
+
+fn captured_targets(rows: &[&GrantSweepRow]) -> Result<BTreeMap<String, Vec<RenewalTarget>>, ReactorError> {
+    let mut subjects: BTreeMap<String, Vec<RenewalTarget>> = BTreeMap::new();
+    for row in rows {
+        let subject = row.subject.as_deref().ok_or_else(|| ReactorError::Unavailable("a renewal target has no subject".into()))?;
+        let target = RenewalTarget { account: row.account.clone(), repository: row.repository.clone(), digest: digest_of_row(row).map_err(ReactorError::Unavailable)?, previous_decision_id: row.decision_id.clone() };
+        subjects.entry(subject.into()).or_default().push(target);
+    }
+    for targets in subjects.values_mut() {
+        targets.sort_by_key(|target| (target.account.clone(), target.repository.clone(), format!("{:?}", target.digest.algorithm), target.digest.value.clone(), target.previous_decision_id.clone()));
+        targets.dedup();
+    }
+    Ok(subjects)
+}
+
+async fn confirmed_renewals(report: &DispatchReport, decisions: &Arc<dyn DecisionStore>) -> Result<usize, ReactorError> {
+    let expected: BTreeSet<_> = report.executions.iter().filter(|record| record.behavior != "runtime")
+        .flat_map(|record| record.trace.iter().filter_map(|entry| entry.what.strip_prefix("intent:"))).collect();
+    if report.cut.is_some() || report.executions.iter().any(|record| matches!(record.outcome, hodei_reactive::execution::ExecutionOutcome::Failed { .. } | hodei_reactive::execution::ExecutionOutcome::Unknown { .. }))
+        || expected.len() != report.applied.len() + report.suppressed.len() {
+        return Err(ReactorError::Unavailable("the renewal operation has no confirmed terminal receipt; recovery or reconciliation is required".into()));
+    }
+    let mut count = 0;
+    for effect in report.applied.iter().filter(|effect| effect.kind == "concession_renewal_v2") {
+        let identity = report.executions.iter().find_map(|record| {
+            let identity = format!("intent:{}:{}:{}", record.behavior, record.event_id, effect.idempotency_key);
+            record.trace.iter().any(|entry| entry.what == format!("intent:{identity}")).then_some(identity)
+        }).ok_or_else(|| ReactorError::Unavailable("the acknowledged renewal has no recorded native identity".into()))?;
+        let decision = decisions.get(&PromotionDecisionRequester::decision_id_for_intent(&identity)).await
+            .map_err(|error| ReactorError::Unavailable(error.to_string()))?
+            .ok_or_else(|| ReactorError::Unavailable("the acknowledged renewal has no decision".into()))?;
+        if decision.advanced() {
+            let operation: RenewalOperation = serde_json::from_value(effect.payload.clone()).map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+            count += operation.targets.len();
+        }
+    }
+    Ok(count)
 }
 
 /// The account that owns an intent, derived from the HRN its payload names.
@@ -1611,6 +1682,7 @@ mod renewal_tests {
     }
     #[async_trait::async_trait]
     impl IntentOutbox for ControlledOutbox {
+        async fn status(&self, identity: &str) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> { self.inner.status(identity).await }
         async fn put_pending(&self, intent: &Intent) -> Result<(), String> { self.inner.put_pending(intent).await }
         async fn claim(&self, identity: &str, owner: &str, until: DateTime<Utc>, now: DateTime<Utc>) -> Result<Option<Intent>, String> {
             if self.fail_claim.load(Ordering::SeqCst) { return Err("claim unavailable".into()); }

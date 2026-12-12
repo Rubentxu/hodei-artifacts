@@ -35,6 +35,15 @@ pub trait TrustContextSource: Send + Sync {
     ) -> Result<TrustContext, String>;
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentDecisionCorrelation {
+    version: u8,
+    identity: String,
+    request: Reevaluation,
+    superseded_applied: Option<String>,
+}
+
 /// The reevaluation over the real promotion service.
 pub struct PromotionDecisionRequester {
     service: Arc<PromotionService>,
@@ -51,6 +60,13 @@ pub struct PromotionDecisionRequester {
 }
 
 impl PromotionDecisionRequester {
+    /// Derives the new decision key injectively from a persisted native intent
+    /// identity, in a namespace disjoint from every legacy reevaluation key.
+    pub fn decision_id_for_intent(identity: &str) -> DecisionId {
+        let encoded: String = identity.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        DecisionId::new(format!("dec-intent-v2-{encoded}"))
+    }
+
     /// The adapter with everything it needs to decide.
     pub fn new(
         service: Arc<PromotionService>,
@@ -93,6 +109,58 @@ impl PromotionDecisionRequester {
 
 #[async_trait]
 impl DecisionRequester for PromotionDecisionRequester {
+    async fn request_reevaluation_for_intent(&self, identity: &str, request: Reevaluation) -> Result<String, String> {
+        if identity.is_empty() { return Err("the native intent identity is empty".into()); }
+        let account = Self::the_account_of(&request.subject)?;
+        // Hex is injective over the complete native identity and stays within
+        // the string key vocabulary. The prefix is disjoint from legacy IDs.
+        let id = Self::decision_id_for_intent(identity);
+        let existing = self.store.get(&id).await.map_err(|error| error.to_string())?;
+        let decision = match existing {
+            Some(decision) => decision,
+            None => {
+                let context = self.contexts.context_of(&request.subject, request.advisories.len() as u32, request.at).await?;
+                if context.subject.hrn != request.subject {
+                    return Err("the context does not belong to the requested subject".into());
+                }
+                let previous = self.store.list_for_subject(&account, &request.subject).await.map_err(|error| error.to_string())?;
+                let correlation = IntentDecisionCorrelation {
+                    version: 2,
+                    identity: identity.to_string(),
+                    request: request.clone(),
+                    superseded_applied: previous.first().filter(|decision| decision.applied).map(|decision| decision.id.as_str().to_string()),
+                };
+                let correlation = serde_json::to_string(&correlation).map_err(|error| error.to_string())?;
+                let promotion = PromotionRequest::new(correlation, self.principal.clone(), account.clone(), request.subject.clone(), self.distribution.clone(), request.at);
+                let outcome = self.service.request_promotion(id.clone(), promotion, AuthorizationResult::Permit, context, &self.policy_id).await.map_err(|error| error.to_string())?;
+                if matches!(outcome, hodei_trust_policy::promotion::PromotionOutcome::Failed(hodei_trust_policy::promotion::PromotionFailure::NoTarget)) {
+                    return Err("the intent reevaluation has no promotion target".into());
+                }
+                self.store.get(&id).await.map_err(|error| error.to_string())?
+                    .ok_or_else(|| "the intent decision was not persisted".to_string())?
+            }
+        };
+        let correlation: IntentDecisionCorrelation = serde_json::from_str(decision.correlation_id()).map_err(|error| format!("the intent decision correlation is invalid: {error}"))?;
+        if correlation.version != 2 || correlation.identity != identity || correlation.request != request
+            || decision.id != id || decision.request.subject != request.subject
+            || decision.request.account != account || decision.request.principal != self.principal
+            || decision.request.distribution != self.distribution || decision.request.requested_at != request.at
+            || decision.context.subject.hrn != request.subject {
+            return Err("the immutable decision does not answer the original intent request".into());
+        }
+        // A persisted denial may have crashed before revocation. Its saved
+        // correlation, not today's latest decision, identifies that work.
+        if !decision.advanced() {
+            if let Some(previous_id) = correlation.superseded_applied {
+                let ledger = self.ledger.as_ref().ok_or_else(|| "the denied intent decision has no revocation ledger".to_string())?;
+                ledger.revoke_decision_for_account(&account, &previous_id, &self.principal,
+                    &format!("reevaluation:{}", request.reason_label()), decision.request.requested_at)
+                    .await.map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(id.as_str().to_string())
+    }
+
     async fn request_reevaluation(&self, request: Reevaluation) -> Result<String, String> {
         let account = Self::the_account_of(&request.subject)?;
 

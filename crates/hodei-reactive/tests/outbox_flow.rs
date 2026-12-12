@@ -236,6 +236,10 @@ struct LosesTheFirstSay {
 
 #[async_trait::async_trait]
 impl IntentOutbox for LosesTheFirstSay {
+    async fn status(&self, identity: &str) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+        self.inner.status(identity).await
+    }
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         if self.said.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err("the process died before saying".to_string());
@@ -475,6 +479,10 @@ struct LostAck {
 
 #[async_trait::async_trait]
 impl IntentOutbox for LostAck {
+    async fn status(&self, identity: &str) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+        self.inner.status(identity).await
+    }
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         self.inner.put_pending(intent).await
     }
