@@ -3167,26 +3167,45 @@ async fn the_profile_of_the_registry_is_declared_apart_from_the_formats() {
 /// Compare the concrete discovery DTO graph, not arbitrary JSON Schema dialects.
 fn capability_shape_matches(value: &Value, schema: &Value, document: &Value) -> bool {
     if let Some(reference) = schema["$ref"].as_str() {
-        return reference.strip_prefix('#').and_then(|path| document.pointer(path))
+        return reference
+            .strip_prefix('#')
+            .and_then(|path| document.pointer(path))
             .is_some_and(|target| capability_shape_matches(value, target, document));
     }
     if let Some(variants) = schema["anyOf"].as_array() {
-        return variants.iter().any(|variant| capability_shape_matches(value, variant, document));
+        return variants
+            .iter()
+            .any(|variant| capability_shape_matches(value, variant, document));
     }
     let matches_type = |kind: &str| match kind {
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
         "string" => value.is_string(),
-        "array" => value.as_array().is_some_and(|items| items.iter().all(|item| capability_shape_matches(item, &schema["items"], document))),
+        "array" => value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| capability_shape_matches(item, &schema["items"], document))
+        }),
         "object" => value.as_object().is_some_and(|object| {
-            let Some(properties) = schema["properties"].as_object() else { return false; };
-            schema["required"].as_array().is_none_or(|required| required.iter().all(|name| name.as_str().is_some_and(|name| object.contains_key(name))))
-                && object.iter().all(|(name, value)| properties.get(name).is_some_and(|property| capability_shape_matches(value, property, document)))
+            let Some(properties) = schema["properties"].as_object() else {
+                return false;
+            };
+            schema["required"].as_array().is_none_or(|required| {
+                required
+                    .iter()
+                    .all(|name| name.as_str().is_some_and(|name| object.contains_key(name)))
+            }) && object.iter().all(|(name, value)| {
+                properties
+                    .get(name)
+                    .is_some_and(|property| capability_shape_matches(value, property, document))
+            })
         }),
         _ => false,
     };
     if let Some(kinds) = schema["type"].as_array() {
-        kinds.iter().any(|kind| kind.as_str().is_some_and(matches_type))
+        kinds
+            .iter()
+            .any(|kind| kind.as_str().is_some_and(matches_type))
     } else {
         schema["type"].as_str().is_some_and(matches_type)
     }
@@ -3240,118 +3259,391 @@ async fn capabilities_contract_matches_the_authenticated_discovery_surface() {
             .await
             .expect("authentication refusal");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
         assert_eq!(response.headers()["www-authenticate"], "Bearer");
-        assert_eq!(the_body(response).await, json!({"error": "unauthenticated", "message": "unauthorized"}));
+        assert_eq!(
+            the_body(response).await,
+            json!({"error": "unauthenticated", "message": "unauthorized"})
+        );
     }
     let response = the_app_with_an_unavailable_authenticator()
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
         .await
         .expect("unavailable authenticator");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
     assert!(response.headers().get("www-authenticate").is_none());
-    assert_eq!(the_body(response).await, json!({"error": "unavailable", "message": "the capabilities are not available"}));
+    assert_eq!(
+        the_body(response).await,
+        json!({"error": "unavailable", "message": "the capabilities are not available"})
+    );
 
     let response = app
         .oneshot(request("GET", DOCUMENT_URL, None, None))
         .await
         .expect("served contract");
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     let document: Value = serde_json::from_slice(&bytes).unwrap();
     let operation = &document["paths"]["/api/v1/capabilities"]["get"];
-    assert!(operation.is_object(), "served contract omits the existing capabilities operation");
-    assert!(capability_shape_matches(&capabilities, &document["components"]["schemas"]["Capabilities"], &document));
+    assert!(
+        operation.is_object(),
+        "served contract omits the existing capabilities operation"
+    );
+    assert!(capability_shape_matches(
+        &capabilities,
+        &document["components"]["schemas"]["Capabilities"],
+        &document
+    ));
     let mut invalid = capabilities.clone();
     invalid["profiles"][0]["served"] = json!("true");
-    assert!(!capability_shape_matches(&invalid, &document["components"]["schemas"]["Capabilities"], &document));
+    assert!(!capability_shape_matches(
+        &invalid,
+        &document["components"]["schemas"]["Capabilities"],
+        &document
+    ));
+    assert!(operation.get("requestBody").is_none());
+    assert!(
+        operation
+            .get("parameters")
+            .is_none_or(|parameters| parameters.as_array().is_some_and(Vec::is_empty))
+    );
     assert_eq!(operation["operationId"], "get_capabilities");
     assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
-    assert_eq!(operation["responses"].as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["200", "401", "503"]));
-    assert_eq!(operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/Capabilities");
+    assert_eq!(
+        operation["responses"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["200", "401", "503"])
+    );
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/Capabilities"
+    );
     for status in ["401", "503"] {
         let content = &operation["responses"][status]["content"];
         assert_eq!(content.as_object().unwrap().len(), 1);
-        assert_eq!(content["text/plain; charset=utf-8"]["schema"]["type"], "string");
+        assert_eq!(
+            content["text/plain; charset=utf-8"]["schema"]["type"],
+            "string"
+        );
     }
-    assert_eq!(operation["responses"]["401"]["headers"]["WWW-Authenticate"]["schema"]["type"], "string");
+    assert_eq!(
+        operation["responses"]["401"]["headers"]["WWW-Authenticate"]["schema"]["type"],
+        "string"
+    );
     assert_eq!(bytes.as_ref(), SERVED_DOCUMENT);
     assert_eq!(export_api_doc().unwrap(), SERVED_DOCUMENT);
-    assert_eq!(document["paths"].as_object().unwrap().values().map(|path| path.as_object().unwrap().keys().filter(|method| ["get", "post", "put", "patch", "delete", "head", "options", "trace"].contains(&method.as_str())).count()).sum::<usize>(), 19);
+    assert_eq!(
+        document["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|path| path
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|method| [
+                    "get", "post", "put", "patch", "delete", "head", "options", "trace"
+                ]
+                .contains(&method.as_str()))
+                .count())
+            .sum::<usize>(),
+        19
+    );
 }
 
 /// The public DTO graph preserves omitted fields and concrete conformance verdicts.
 #[test]
 fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
-    use hodei_artifacts_api::handlers::capabilities::{CaseConformance, CellConformance};
+    use hodei_artifacts_api::handlers::capabilities::{
+        CaseConformance, CellConformance, ModeCapability, ProfileCapability,
+    };
     use hodei_artifacts_api::openapi::SERVED_DOCUMENT;
 
     let document: Value = serde_json::from_slice(SERVED_DOCUMENT).unwrap();
     let schemas = &document["components"]["schemas"];
     let required = |name: &str| -> BTreeSet<String> {
-        schemas[name]["required"].as_array().expect("required fields").iter().map(|value| value.as_str().unwrap().to_string()).collect()
+        schemas[name]["required"]
+            .as_array()
+            .expect("required fields")
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect()
     };
     for (name, fields) in [
-        ("Capabilities", vec!["formats", "declared_formats", "profiles", "deployment"]),
+        (
+            "Capabilities",
+            vec!["formats", "declared_formats", "profiles", "deployment"],
+        ),
         ("FormatCapability", vec!["name", "modes", "operations"]),
-        ("ModeCapability", vec!["mode", "dialect", "declarable", "served", "accreditation", "accredited_with_native_client"]),
-        ("ProfileCapability", vec!["name", "kind", "dialect", "served", "accreditation", "accredited_with_native_client", "requires", "note"]),
-        ("DeploymentCapabilities", vec!["repository_creation", "catalog_search", "proxy", "apt_snapshots", "rpm_snapshots", "trusted_channel", "promotions", "signed_urls", "trusted_publishers", "investigations", "mcp_registry", "mcp_mirror"]),
+        (
+            "ModeCapability",
+            vec![
+                "mode",
+                "dialect",
+                "declarable",
+                "served",
+                "accreditation",
+                "accredited_with_native_client",
+            ],
+        ),
+        (
+            "ProfileCapability",
+            vec![
+                "name",
+                "kind",
+                "dialect",
+                "served",
+                "accreditation",
+                "accredited_with_native_client",
+                "requires",
+                "note",
+            ],
+        ),
+        (
+            "DeploymentCapabilities",
+            vec![
+                "repository_creation",
+                "catalog_search",
+                "proxy",
+                "apt_snapshots",
+                "rpm_snapshots",
+                "trusted_channel",
+                "promotions",
+                "signed_urls",
+                "trusted_publishers",
+                "investigations",
+                "mcp_registry",
+                "mcp_mirror",
+            ],
+        ),
         ("DeploymentFeatureCapability", vec!["available"]),
         ("CellConformance", vec!["verified", "status", "cases"]),
-        ("CaseConformance", vec!["suite", "case", "client", "modality", "status"]),
+        (
+            "CaseConformance",
+            vec!["suite", "case", "client", "modality", "status"],
+        ),
     ] {
         assert_eq!(schemas[name]["type"], "object", "opaque {name}");
-        assert_eq!(required(name), fields.into_iter().map(str::to_string).collect(), "required fields of {name}");
+        assert_eq!(
+            required(name),
+            fields.into_iter().map(str::to_string).collect(),
+            "required fields of {name}"
+        );
     }
     for (owner, field, target, array) in [
         ("Capabilities", "formats", "FormatCapability", true),
         ("Capabilities", "declared_formats", "FormatCapability", true),
         ("Capabilities", "profiles", "ProfileCapability", true),
-        ("Capabilities", "deployment", "DeploymentCapabilities", false),
+        (
+            "Capabilities",
+            "deployment",
+            "DeploymentCapabilities",
+            false,
+        ),
         ("FormatCapability", "operations", "ModeCapability", true),
         ("CellConformance", "cases", "CaseConformance", true),
-        ("DeploymentCapabilities", "mcp_registry", "DeploymentFeatureCapability", false),
+        (
+            "DeploymentCapabilities",
+            "mcp_registry",
+            "DeploymentFeatureCapability",
+            false,
+        ),
     ] {
         let property = &schemas[owner]["properties"][field];
-        let reference = if array { assert_eq!(property["type"], "array"); &property["items"]["$ref"] } else { &property["$ref"] };
+        let reference = if array {
+            assert_eq!(property["type"], "array");
+            &property["items"]["$ref"]
+        } else {
+            &property["$ref"]
+        };
         assert_eq!(reference, &json!(format!("#/components/schemas/{target}")));
     }
-    assert!(schemas["ModeCapability"]["properties"]["conformance"].to_string().contains("#/components/schemas/CellConformance"));
+    let conformance = &schemas["ModeCapability"]["properties"]["conformance"];
+    assert!(
+        conformance["$ref"] == "#/components/schemas/CellConformance"
+            || conformance["anyOf"]
+                .as_array()
+                .is_some_and(|variants| variants
+                    .iter()
+                    .any(|variant| variant["$ref"] == "#/components/schemas/CellConformance"))
+    );
     for (owner, fields) in [
         ("Capabilities", vec!["public_base_url"]),
         ("FormatCapability", vec!["experimental"]),
-        ("ModeCapability", vec!["experimental", "requires", "unavailable_reason", "note", "conformance"]),
+        (
+            "ModeCapability",
+            vec![
+                "experimental",
+                "requires",
+                "unavailable_reason",
+                "note",
+                "conformance",
+            ],
+        ),
         ("ProfileCapability", vec!["unavailable_reason"]),
         ("DeploymentFeatureCapability", vec!["reason"]),
         ("CellConformance", vec!["deployment_commit", "reason"]),
         ("CaseConformance", vec!["reason", "client_version", "route"]),
     ] {
         for field in fields {
-            assert!(schemas[owner]["properties"].get(field).is_some(), "missing {owner}.{field}");
-            assert!(!required(owner).contains(field), "omittable {owner}.{field} is required");
+            assert!(
+                schemas[owner]["properties"].get(field).is_some(),
+                "missing {owner}.{field}"
+            );
+            assert!(
+                !required(owner).contains(field),
+                "omittable {owner}.{field} is required"
+            );
         }
     }
     assert!(schemas.get("ConformanceEvidence").is_none());
-    let case = CaseConformance { suite: "suite", case: "case", client: "curl", modality: "hosted", status: "unverified", reason: Some("not observed".into()), client_version: None, route: None };
-    let verdict = CellConformance { deployment_commit: None, verified: false, status: "unverified", reason: Some("not observed".into()), cases: vec![case] };
+    let case = CaseConformance {
+        suite: "suite",
+        case: "case",
+        client: "curl",
+        modality: "hosted",
+        status: "unverified",
+        reason: Some("not observed".into()),
+        client_version: None,
+        route: None,
+    };
+    let verdict = CellConformance {
+        deployment_commit: None,
+        verified: false,
+        status: "unverified",
+        reason: Some("not observed".into()),
+        cases: vec![case],
+    };
     let serialized = serde_json::to_value(verdict).unwrap();
     assert_eq!(serialized["verified"], false);
     assert!(serialized.get("deployment_commit").is_none());
     assert_eq!(serialized["cases"][0]["reason"], "not observed");
     assert!(serialized["cases"][0].get("client_version").is_none());
     assert!(serialized["cases"][0].get("route").is_none());
-    assert!(capability_shape_matches(&serialized, &schemas["CellConformance"], &document));
+    assert!(capability_shape_matches(
+        &serialized,
+        &schemas["CellConformance"],
+        &document
+    ));
     let verified = serde_json::to_value(CellConformance {
-        deployment_commit: Some("build".into()), verified: true, status: "verified", reason: None,
-        cases: vec![CaseConformance { suite: "suite", case: "case", client: "curl", modality: "hosted", status: "verified", reason: None, client_version: Some("1.0".into()), route: Some("/repository/raw/file".into()) }],
-    }).unwrap();
+        deployment_commit: Some("build".into()),
+        verified: true,
+        status: "verified",
+        reason: None,
+        cases: vec![CaseConformance {
+            suite: "suite",
+            case: "case",
+            client: "curl",
+            modality: "hosted",
+            status: "verified",
+            reason: None,
+            client_version: Some("1.0".into()),
+            route: Some("/repository/raw/file".into()),
+        }],
+    })
+    .unwrap();
     assert!(verified.get("reason").is_none());
     assert!(verified["cases"][0].get("reason").is_none());
-    assert!(capability_shape_matches(&verified, &schemas["CellConformance"], &document));
-    assert!(!capability_shape_matches(&json!({}), &schemas["CellConformance"], &document));
-    assert!(!capability_shape_matches(&serialized, &json!({"type": "object"}), &document));
+    assert!(capability_shape_matches(
+        &verified,
+        &schemas["CellConformance"],
+        &document
+    ));
+    assert!(!capability_shape_matches(
+        &json!({}),
+        &schemas["CellConformance"],
+        &document
+    ));
+    assert!(!capability_shape_matches(
+        &serialized,
+        &json!({"type": "object"}),
+        &document
+    ));
+    let mode = serde_json::to_value(ModeCapability {
+        mode: "hosted",
+        dialect: "raw",
+        declarable: true,
+        served: false,
+        accreditation: "protocol_only",
+        accredited_with_native_client: false,
+        experimental: false,
+        requires: vec!["content_store"],
+        unavailable_reason: Some("not wired"),
+        note: Some("declaration is not verification"),
+        conformance: Some(CellConformance {
+            deployment_commit: Some("build".into()),
+            verified: false,
+            status: "unverified",
+            reason: Some("not observed".into()),
+            cases: vec![CaseConformance {
+                suite: "suite",
+                case: "case",
+                client: "curl",
+                modality: "hosted",
+                status: "unverified",
+                reason: Some("not observed".into()),
+                client_version: None,
+                route: None,
+            }],
+        }),
+    })
+    .unwrap();
+    assert!(mode.get("experimental").is_none());
+    assert!(capability_shape_matches(
+        &mode,
+        &schemas["ModeCapability"],
+        &document
+    ));
+    let mut broken_mode = schemas["ModeCapability"].clone();
+    broken_mode["properties"]["conformance"] =
+        json!({"description": "#/components/schemas/CellConformance"});
+    assert!(!capability_shape_matches(&mode, &broken_mode, &document));
+    broken_mode["properties"]["conformance"] =
+        json!({"$ref": "#/components/schemas/MissingConformance"});
+    assert!(!capability_shape_matches(&mode, &broken_mode, &document));
+    let profile = serde_json::to_value(ProfileCapability {
+        name: "mcp-descriptor-registry",
+        kind: "descriptor_registry",
+        dialect: "mcp-registry-v0.1",
+        served: false,
+        accreditation: "protocol_only",
+        accredited_with_native_client: false,
+        requires: vec!["content_store"],
+        unavailable_reason: Some("not wired"),
+        note: "a deployment profile is not a physical format",
+    })
+    .unwrap();
+    assert!(capability_shape_matches(
+        &profile,
+        &schemas["ProfileCapability"],
+        &document
+    ));
+    let mut broken_profile = schemas["ProfileCapability"].clone();
+    broken_profile["properties"]["unavailable_reason"] = json!({});
+    assert!(!capability_shape_matches(
+        &profile,
+        &broken_profile,
+        &document
+    ));
+    broken_profile["properties"]["unavailable_reason"] = json!({"type": "boolean"});
+    assert!(!capability_shape_matches(
+        &profile,
+        &broken_profile,
+        &document
+    ));
 }
 
 // ---------------------------------------------------------------------------
