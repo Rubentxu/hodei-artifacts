@@ -2205,6 +2205,92 @@
         ],
         "type": "object"
       },
+      "PromoteRequestBody": {
+        "additionalProperties": false,
+        "description": "Repository, asset path and canonical digest selected for promotion.",
+        "properties": {
+          "digest": {
+            "description": "Canonical lowercase `sha256:<hex>` digest matching the asset.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Existing asset path inside the repository.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Repository in the verified caller's account.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "path",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "PromoteResponse": {
+        "description": "The decision and digests granted to the trusted channel.",
+        "properties": {
+          "decision_id": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "granted": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "promoted": {
+            "type": "boolean"
+          },
+          "risk_version": {
+            "description": "The version of the risk feed the decision was measured against.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "promoted",
+          "decision_id",
+          "digest",
+          "granted",
+          "risk_version"
+        ],
+        "type": "object"
+      },
+      "PromotionRefusalContract": {
+        "description": "Documentation-only schema for the JSON object constructed by the refusal branch.\n\nThis is not a runtime response DTO: the existing handler continues to build\nthe 422 body with `serde_json::json!`. The HTTP contract test compares it.",
+        "properties": {
+          "promoted": {
+            "description": "Always false in the existing refusal response.",
+            "type": "boolean"
+          },
+          "reasons": {
+            "description": "Debug-formatted reasons from the stored decision, possibly empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "risk_version": {
+            "description": "Version of the risk facts used by the request.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "promoted",
+          "reasons",
+          "risk_version"
+        ],
+        "type": "object"
+      },
       "ProxyCounters": {
         "properties": {
           "coalesced": {
@@ -2806,7 +2892,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 24 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 25 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -3614,6 +3700,141 @@
         ]
       }
     },
+    "/api/v1/promotions": {
+      "post": {
+        "description": "Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Se describe contenido application/json, pero el parser no valida Content-Type y también acepta JSON enviado como text/plain. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos de los digests efectivamente identificados y concedidos; la cobertura de un manifiesto puede ser parcial por límites o lecturas fallidas. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.",
+        "operationId": "promote",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromoteResponse"
+                }
+              }
+            },
+            "description": "Decisión y digests efectivamente identificados y concedidos; la cobertura puede ser parcial."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cuerpo, campos o digest inválidos."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; se responde antes de leer el cuerpo.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega o no puede determinar el permiso. Puede persistirse la decisión denegada; no se concede el grant."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Repositorio no encontrado en la cuenta verificada o asset ausente cuando Cedar permite la promoción."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El digest del asset cambió o la política activa cambió antes de conceder."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromotionRefusalContract"
+                }
+              }
+            },
+            "description": "La política de confianza rechazó la promoción; el objeto JSON tiene promoted false, reasons y risk_version. Se describe el objeto construido por el handler, no un DTO runtime."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo almacenado está corrupto."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Faltan componentes requeridos o no hay destino para la promoción."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Proveedor de autenticación, catálogo, evidencia, decisiones o ledger no disponible."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Promover un asset al canal de confianza",
+        "tags": [
+          "promotions"
+        ]
+      }
+    },
     "/api/v1/promotions/revoke": {
       "post": {
         "description": "Ruta de tenant, no de administración de plataforma. Requiere Bearer verificado y permiso Cedar RevokePromotion sobre el repositorio de la cuenta autenticada. La cuenta y el actor proceden del principal verificado, nunca del cuerpo ni de cabeceras auxiliares. El cuerpo rechaza campos desconocidos y exige exactamente uno de digest (sha256 canónico en minúsculas) o decision_id; repository y decision_id admiten hasta 128 bytes y reason hasta 1024, sin caracteres de control ni valores vacíos. La revocación por digest incluye los digests cubiertos por el manifiesto cuando están disponibles. Devuelve el número real de grants revocados, también cero. Los errores existentes son texto plano que contiene JSON, no respuestas application/json.",
@@ -4191,7 +4412,7 @@
       "name": "metrics"
     },
     {
-      "description": "Revocación de grants de confianza del repositorio autenticado",
+      "description": "Promoción y revocación de grants de confianza del repositorio autenticado",
       "name": "promotions"
     },
     {

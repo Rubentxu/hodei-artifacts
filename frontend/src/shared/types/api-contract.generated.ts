@@ -409,6 +409,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/promotions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promover un asset al canal de confianza
+         * @description Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Se describe contenido application/json, pero el parser no valida Content-Type y también acepta JSON enviado como text/plain. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos de los digests efectivamente identificados y concedidos; la cobertura de un manifiesto puede ser parcial por límites o lecturas fallidas. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.
+         */
+        post: operations["promote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/promotions/revoke": {
         parameters: {
             query?: never;
@@ -1563,6 +1583,44 @@ export interface components {
             /** @description Why the profile is not served, when it is not. */
             unavailable_reason?: string | null;
         };
+        /** @description Repository, asset path and canonical digest selected for promotion. */
+        PromoteRequestBody: {
+            /** @description Canonical lowercase `sha256:<hex>` digest matching the asset. */
+            digest: string;
+            /** @description Existing asset path inside the repository. */
+            path: string;
+            /** @description Repository in the verified caller's account. */
+            repository: string;
+        };
+        /** @description The decision and digests granted to the trusted channel. */
+        PromoteResponse: {
+            decision_id: string;
+            digest: string;
+            granted: string[];
+            promoted: boolean;
+            /**
+             * Format: int64
+             * @description The version of the risk feed the decision was measured against.
+             */
+            risk_version: number;
+        };
+        /**
+         * @description Documentation-only schema for the JSON object constructed by the refusal branch.
+         *
+         *     This is not a runtime response DTO: the existing handler continues to build
+         *     the 422 body with `serde_json::json!`. The HTTP contract test compares it.
+         */
+        PromotionRefusalContract: {
+            /** @description Always false in the existing refusal response. */
+            promoted: boolean;
+            /** @description Debug-formatted reasons from the stored decision, possibly empty. */
+            reasons: string[];
+            /**
+             * Format: int64
+             * @description Version of the risk facts used by the request.
+             */
+            risk_version: number;
+        };
         ProxyCounters: {
             /** Format: int64 */
             coalesced: number;
@@ -2522,6 +2580,113 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    promote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromoteRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Decisión y digests efectivamente identificados y concedidos; la cobertura puede ser parcial. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromoteResponse"];
+                };
+            };
+            /** @description Cuerpo, campos o digest inválidos. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; se responde antes de leer el cuerpo. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega o no puede determinar el permiso. Puede persistirse la decisión denegada; no se concede el grant. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Repositorio no encontrado en la cuenta verificada o asset ausente cuando Cedar permite la promoción. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El digest del asset cambió o la política activa cambió antes de conceder. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La política de confianza rechazó la promoción; el objeto JSON tiene promoted false, reasons y risk_version. Se describe el objeto construido por el handler, no un DTO runtime. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromotionRefusalContract"];
+                };
+            };
+            /** @description El catálogo almacenado está corrupto. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Faltan componentes requeridos o no hay destino para la promoción. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Proveedor de autenticación, catálogo, evidencia, decisiones o ledger no disponible. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
             };
         };
     };
