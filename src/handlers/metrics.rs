@@ -2,6 +2,7 @@
 
 use axum::{Json, extract::State};
 use serde::Serialize;
+use std::sync::OnceLock;
 
 use crate::{app_state::AppState, upload_budget::BudgetPulse};
 
@@ -11,6 +12,10 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
 /// authenticator and authorizer, a verified Bearer JWT, and a Cedar
 /// `AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.
 /// This is a process-wide observation, not a tenant-isolated view.
+///
+/// The process instance UUID is initialized on the first authorized snapshot
+/// and survives state recomposition. It is not a timestamp, PID, metric label
+/// or proof that the retained sources reset their counters.
 ///
 /// The epoch identifies application-state composition, not counter creation:
 /// retained source instances can keep their counters across recomposition.
@@ -33,8 +38,10 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
     )
 )]
 pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
+    static PROCESS_INSTANCE_ID: OnceLock<uuid::Uuid> = OnceLock::new();
     Json(Snapshot {
         scope: Scope::Process,
+        process_instance_id: *PROCESS_INSTANCE_ID.get_or_init(uuid::Uuid::new_v4),
         observation_epoch: state.observation_epoch,
         epoch_semantics: EpochSemantics::StateComposition,
         counter_lifetime: CounterLifetime::RetainedSourceInstance,
@@ -57,6 +64,9 @@ pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
 pub(crate) struct Snapshot {
     /// Process scope, not a tenant view or a deployment aggregate.
     scope: Scope,
+    /// Opaque UUIDv4 per process execution, initialized on the first snapshot.
+    /// Not a start timestamp, PID, metric label or source-counter reset signal.
+    process_instance_id: uuid::Uuid,
     /// Identifies state composition; retained sources can outlive this epoch.
     observation_epoch: uuid::Uuid,
     epoch_semantics: EpochSemantics,
