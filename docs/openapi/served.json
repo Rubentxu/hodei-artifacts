@@ -1910,6 +1910,22 @@
         ],
         "type": "object"
       },
+      "RepositoryList": {
+        "description": "The repositories of the account.",
+        "properties": {
+          "repositories": {
+            "description": "The repositories the principal may read.",
+            "items": {
+              "$ref": "#/components/schemas/RepositorySummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "type": "object"
+      },
       "RepositoryListView": {
         "description": "The list of the repositories of the account.\n\nThe shape is the one the contract declares: how many there are, the\npage, and the page itself.",
         "properties": {
@@ -1941,6 +1957,34 @@
           "items",
           "limit",
           "offset"
+        ],
+        "type": "object"
+      },
+      "RepositorySummary": {
+        "description": "What the console sees of a repository.",
+        "properties": {
+          "channel": {
+            "description": "The channel it is served on.",
+            "type": "string"
+          },
+          "format": {
+            "description": "The format of the content it holds.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "How it behaves.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of the repository inside the account.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "format",
+          "mode",
+          "channel"
         ],
         "type": "object"
       },
@@ -2156,7 +2200,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 19 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 20 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -2218,6 +2262,91 @@
         "summary": "Discover deployment capabilities",
         "tags": [
           "capabilities"
+        ]
+      }
+    },
+    "/api/v1/catalog/repositories": {
+      "get": {
+        "description": "Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. This catalog listing is distinct from the ephemeral repository registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+        "operationId": "list_repositories",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryList"
+                }
+              }
+            },
+            "description": "The repositories the principal may read, possibly empty."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog adapter rejected its request. This operation declares no query parameters."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog adapter reported a conflict."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Catalog data could not be read, an internal catalog failure occurred, or Cedar could not decide."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog search dependency is missing or unavailable, or the authentication provider is unavailable."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List readable catalog repositories",
+        "tags": [
+          "catalog-repositories"
         ]
       }
     },
@@ -3083,6 +3212,10 @@
     {
       "description": "Account-scoped repository registry reads and creation",
       "name": "repositories"
+    },
+    {
+      "description": "Account-scoped catalog repository discovery",
+      "name": "catalog-repositories"
     },
     {
       "description": "Authenticated deployment discovery, not resource authorization",

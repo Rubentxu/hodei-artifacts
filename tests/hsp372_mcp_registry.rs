@@ -54,6 +54,215 @@ use tower::ServiceExt;
 
 mod support;
 
+fn catalog_repository_policy() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+            principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+            action == Artifacts::Action::"ReadRepository",
+            resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/visible"
+        );"#,
+    )
+}
+
+/// The HTTP checks run before consulting the served document, so an absent
+/// operation is a contract failure, not a substitute for exercising the route.
+#[tokio::test]
+async fn catalog_repositories_contract_matches_the_account_scoped_surface() {
+    use hodei_artifacts_api::openapi::{DOCUMENT_URL, SERVED_DOCUMENT, export_api_doc};
+
+    let path = "/api/v1/catalog/repositories";
+    let (app, catalog, _dir) = the_app_with(catalog_repository_policy());
+    catalog.add_repository(ACCOUNT, "visible", RepositoryFormat::Raw);
+    catalog.add_repository(ACCOUNT, "hidden", RepositoryFormat::Npm);
+    catalog.add_repository(OTHER, "visible", RepositoryFormat::Raw);
+    let response = app
+        .clone()
+        .oneshot(request("GET", path, Some("alice"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let listed = the_body(response).await;
+    assert_eq!(
+        listed,
+        json!({"repositories": [{
+            "name": "visible", "format": "raw", "mode": "hosted", "channel": "open"
+        }]})
+    );
+
+    let (denied_app, denied_catalog, _denied_dir) = the_app_with(cedar_of(""));
+    denied_catalog.add_repository(ACCOUNT, "visible", RepositoryFormat::Raw);
+    let response = denied_app
+        .oneshot(request("GET", path, Some("alice"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(the_body(response).await, json!({"repositories": []}));
+
+    for token in [None, Some("invalid")] {
+        let response = app
+            .clone()
+            .oneshot(request("GET", path, token, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+    }
+    for unavailable in [
+        the_app_without_a_catalog(),
+        the_app_with_an_unavailable_authenticator(),
+    ] {
+        let response = unavailable
+            .oneshot(request("GET", path, Some("alice"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert_ne!(the_body(response).await, json!({"repositories": []}));
+    }
+
+    // Cedar evaluation errors are real decisions, not a permissive authorizer
+    // double. The missing context attribute makes this matching policy fail.
+    let (indeterminate_app, indeterminate_catalog, _indeterminate_dir) = the_app_with(cedar_of(
+        r#"permit(principal, action == Artifacts::Action::"ReadRepository", resource)
+            when { context.missing_attribute };"#,
+    ));
+    indeterminate_catalog.add_repository(ACCOUNT, "visible", RepositoryFormat::Raw);
+    let response = indeterminate_app
+        .oneshot(request("GET", path, Some("alice"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert!(!the_text(response).await.is_empty());
+
+    // These are fault injections at the catalog port, not invalid query
+    // parameters or a claim that the in-memory adapter produces these faults.
+    for (error, status) in [
+        (
+            CatalogError::invalid("catalog request refused"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            CatalogError::conflict("repository", "visible", "catalog conflict"),
+            StatusCode::CONFLICT,
+        ),
+        (
+            CatalogError::corrupt("repository", "visible", "unreadable"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            CatalogError::unavailable("catalog offline"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        catalog.state.lock().unwrap().repository_listing_error = Some(error);
+        let response = app
+            .clone()
+            .oneshot(request("GET", path, Some("alice"), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert!(!the_text(response).await.is_empty());
+    }
+    catalog.state.lock().unwrap().repository_listing_error = None;
+
+    let response = app
+        .oneshot(request("GET", DOCUMENT_URL, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), SERVED_DOCUMENT);
+    assert_eq!(bytes.as_ref(), export_api_doc().unwrap());
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let operation = document["paths"][path]["get"]
+        .as_object()
+        .expect("served contract omits the existing catalog repositories GET");
+    assert!(
+        operation
+            .get("parameters")
+            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    );
+    assert!(!operation.contains_key("requestBody"));
+    assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+    let responses = operation["responses"].as_object().unwrap();
+    assert_eq!(
+        responses.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["200", "400", "401", "409", "500", "503"]
+    );
+    assert!(
+        responses["401"]["headers"]
+            .get("WWW-Authenticate")
+            .is_some()
+    );
+    for status in ["400", "401", "409", "500", "503"] {
+        let content = responses[status]["content"].as_object().unwrap();
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["text/plain; charset=utf-8"]
+        );
+        assert_eq!(
+            content["text/plain; charset=utf-8"]["schema"]["type"],
+            "string"
+        );
+    }
+    let content = responses["200"]["content"].as_object().unwrap();
+    assert_eq!(
+        content.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["application/json"]
+    );
+    assert_eq!(
+        content["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RepositoryList"
+    );
+    let list = &document["components"]["schemas"]["RepositoryList"];
+    assert_eq!(list["type"], "object");
+    assert_eq!(list["required"], json!(["repositories"]));
+    assert_eq!(list["properties"].as_object().unwrap().len(), 1);
+    assert_eq!(list["properties"]["repositories"]["type"], "array");
+    assert_eq!(
+        list["properties"]["repositories"]["items"]["$ref"],
+        "#/components/schemas/RepositorySummary"
+    );
+    let summary = &document["components"]["schemas"]["RepositorySummary"];
+    assert_eq!(summary["type"], "object");
+    assert_eq!(summary["properties"].as_object().unwrap().len(), 4);
+    let required = summary["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        required,
+        BTreeSet::from(["name", "format", "mode", "channel"])
+    );
+    for field in ["name", "format", "mode", "channel"] {
+        assert_eq!(summary["properties"][field]["type"], "string");
+        assert!(listed["repositories"][0][field].is_string());
+        assert!(summary["properties"][field].get("enum").is_none());
+    }
+}
+
 /// The account of the first principal.
 const ACCOUNT: &str = "acme";
 /// The account of the second principal.
@@ -68,6 +277,7 @@ const PUBLIC_BASE_URL: &str = "https://artifacts.example.com";
 /// What the catalog of the test keeps.
 #[derive(Default)]
 struct CatalogState {
+    repository_listing_error: Option<CatalogError>,
     repositories: BTreeMap<(String, String), RepositoryDescriptor>,
     assets: BTreeMap<(String, String, String), AssetRecord>,
     versions: BTreeMap<(String, String, String, String), PackageVersion>,
@@ -557,6 +767,9 @@ impl CatalogSearch for MemoryCatalog {
         &self,
         principal_account: &str,
     ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
+        if let Some(error) = &self.state.lock().expect("the catalog").repository_listing_error {
+            return Err(error.clone());
+        }
         Ok(self
             .state
             .lock()
