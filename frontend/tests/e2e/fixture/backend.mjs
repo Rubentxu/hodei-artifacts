@@ -495,6 +495,27 @@ const main = async () => {
   writeFileSync(theTokenPath, theToken(), { mode: 0o600 });
   writeStudioTokens();
   readiness.announce();
+  // Capture the public document while this exact shipping process is alive.
+  if (citationLane && process.env.HODEI_CITATION_OPENAPI_CAPTURE) {
+    const source = readFileSync(join(repositoryRoot, 'src/openapi/mod.rs'), 'utf8');
+    const documentPath = source.match(/pub const DOCUMENT_URL: &str = "([^"]+)";/)?.[1];
+    if (!documentPath) throw new Error('the public OpenAPI path is not declared');
+    const response = await fetch(`${address}${documentPath}`);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const snapshot = readFileSync(join(repositoryRoot, 'docs/openapi/served.json'));
+    if (response.status !== 200 || !bytes.equals(snapshot)) {
+      throw new Error('the live shipping API does not embed this source snapshot');
+    }
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    if (response.headers.get('x-openapi-sha256') !== sha256) {
+      throw new Error('the public OpenAPI digest header does not match its body');
+    }
+    writeFileSync(process.env.HODEI_CITATION_OPENAPI_CAPTURE, JSON.stringify({
+      source_sha: process.env.HODEI_CITATION_SOURCE_SHA,
+      path: documentPath, status: response.status, sha256,
+      snapshot_equal: true, captured_while_alive: true,
+    }), { mode: 0o600 });
+  }
   console.log(`the fixture of the console is ready at ${address}`);
 };
 

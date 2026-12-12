@@ -1233,6 +1233,49 @@ async fn citation_requests_revalidate_identity_account_and_investigation_permiss
         .unwrap();
         assert!(!response_text.contains("opaque-evidence-id"));
     }
+    // Extraction runs before identity checks, including for anonymous requests.
+    for (content_type, payload, expected) in [
+        (None, "{}".to_string(), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            Some("text/plain"),
+            "{}".to_string(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            Some("application/json"),
+            "{".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("application/json"),
+            "{}".to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some("application/json"),
+            " ".repeat(2 * 1024 * 1024 + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/investigations/citations");
+        if let Some(content_type) = content_type {
+            builder = builder.header("content-type", content_type);
+        }
+        let response = allowed
+            .clone()
+            .oneshot(builder.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+    }
     assert_eq!(
         investigation.calls(),
         0,

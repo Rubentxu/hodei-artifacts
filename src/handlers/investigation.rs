@@ -270,13 +270,19 @@ pub async fn freshness(
 ///
 /// This is a new authorized read, not a dereference of a browser URL or a grant
 /// derived from a read-set. Missing and inaccessible identifiers are indistinguishable.
+/// JSON extraction precedes the handler's identity gates: malformed JSON, unsupported
+/// media types, incompatible shapes and bodies above the default 2 MiB limit are
+/// rejected without entering the handler or reading evidence.
 #[utoipa::path(
     post, path = "/api/v1/investigations/citations", tag = "investigations",
     request_body = crate::investigation::CitationRequest,
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Authorized bounded citation view", body = crate::investigation::CitationView),
-        (status = 400, description = "Invalid canonical subject or citation request"),
+        (status = 400, description = "Invalid canonical subject or citation request; malformed JSON or body buffering failure is rejected before the handler"),
+        (status = 413, description = "JSON body exceeds the default 2 MiB limit; rejected before the handler"),
+        (status = 415, description = "Missing or unsupported JSON content type; rejected before the handler"),
+        (status = 422, description = "JSON cannot deserialize as a citation request; rejected before the handler"),
         (status = 401, description = "Verified credential required"),
         (status = 403, description = "Investigation permission denied or indeterminate"),
         (status = 404, description = "Missing, foreign or inaccessible evidence; also returned when surface disabled"),
