@@ -227,7 +227,7 @@ impl Fixture {
             source: SourceRef::by_external_id("immutable-run"),
             content_digest: ContentDigest::of_bytes(&content),
             relation_claim: None,
-            observed_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            observed_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             valid_from: None,
             verification: EvidenceVerification::verified("hmac-sha256"),
             normalization: Normalization::new("contract-normalizer", version),
@@ -241,11 +241,19 @@ impl Fixture {
     async fn accept_v1(&self) -> EvidenceRecord {
         let outcome = self.service.ingest(self.request("1.0.0")).await.unwrap();
         assert!(matches!(outcome, IngestionOutcome::Accepted { .. }));
-        self.evidence
+        let record = self
+            .evidence
             .get(outcome.evidence_id().unwrap())
             .await
             .unwrap()
-            .unwrap()
+            .unwrap();
+        assert_eq!(record.normalization().normalizer, "contract-normalizer");
+        assert_eq!(record.normalization().version, "1.0.0");
+        assert_eq!(
+            self.content.get(&record.content().digest).await.unwrap(),
+            Some(self.request("1.0.0").content)
+        );
+        record
     }
 
     async fn assert_preserved(&self, original: &EvidenceRecord, accepted_events: usize) {
