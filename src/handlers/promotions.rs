@@ -618,6 +618,329 @@ enum Target {
 mod tests {
     use super::*;
 
+    use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+    use hodei_catalog::TrustLedger;
+    use hodei_trust_policy::{
+        DecisionStore, DecisionStoreError, PolicyRegistry, PromotionDecision,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tower::ServiceExt;
+
+    const TEST_KEY: &[u8] = b"revoke-contract-test-key-at-least-thirty-two-bytes";
+    const SUBJECT: &str = "hrn:hodei:iam::acme:User/alice";
+    const PERMIT: &str = r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"RevokePromotion", resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/releases");"#;
+    const OTHER_ACTION: &str =
+        r#"permit(principal, action == Artifacts::Action::"PromoteAsset", resource);"#;
+
+    struct UnusedDecisions;
+
+    #[async_trait::async_trait]
+    impl DecisionStore for UnusedDecisions {
+        async fn put(&self, _: &PromotionDecision) -> Result<(), DecisionStoreError> {
+            panic!("revocation must not write a promotion decision")
+        }
+        async fn get(
+            &self,
+            _: &DecisionId,
+        ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            panic!("revocation must not read a promotion decision")
+        }
+        async fn list_for_subject(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<PromotionDecision>, DecisionStoreError> {
+            panic!("revocation must not list promotion decisions")
+        }
+        async fn find_by_correlation(
+            &self,
+            _: &str,
+        ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            panic!("revocation must not look up a promotion decision")
+        }
+    }
+
+    struct MemoryGrants {
+        rows: Mutex<Vec<TrustGrant>>,
+        revocations: AtomicUsize,
+    }
+
+    impl MemoryGrants {
+        fn seeded() -> Self {
+            let now = Utc::now();
+            Self {
+                rows: Mutex::new(
+                    ["a", "b"]
+                        .into_iter()
+                        .map(|hex| TrustGrant {
+                            account: "acme".into(),
+                            repository: "releases".into(),
+                            digest: ContentDigest::sha256(hex.repeat(64)),
+                            decision_id: "decision-one".into(),
+                            actor: "original-operator".into(),
+                            granted_at: now,
+                            revoked_at: None,
+                            revoked_by: None,
+                            revoke_reason: None,
+                            subject: None,
+                            policy_version: None,
+                            capsule_hash: None,
+                            risk_version: None,
+                            valid_until: Some(now + chrono::Duration::hours(1)),
+                        })
+                        .collect(),
+                ),
+                revocations: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrustLedger for MemoryGrants {
+        async fn grant(&self, _: &[TrustGrant]) -> Result<(), CatalogError> {
+            panic!("the seeded grants must not be rewritten")
+        }
+        async fn revoke_decision(
+            &self,
+            account: &str,
+            repository: &str,
+            decision: &str,
+            actor: &str,
+            reason: &str,
+            at: chrono::DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            self.revocations.fetch_add(1, Ordering::SeqCst);
+            let mut rows = self.rows.lock().unwrap();
+            let mut count = 0;
+            for row in rows.iter_mut().filter(|row| {
+                row.account == account
+                    && row.repository == repository
+                    && row.decision_id == decision
+                    && row.revoked_at.is_none()
+            }) {
+                row.revoked_at = Some(at);
+                row.revoked_by = Some(actor.into());
+                row.revoke_reason = Some(reason.into());
+                count += 1;
+            }
+            Ok(count)
+        }
+        async fn revoke_decision_for_account(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            panic!("the HTTP request must stay repository scoped")
+        }
+        async fn revoke_digest(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            panic!("the request selects a decision, not a digest")
+        }
+        async fn active_grant(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<TrustGrant>, CatalogError> {
+            panic!("revoking a decision must not read blob grants individually")
+        }
+        async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> {
+            panic!("the handler must not list grants")
+        }
+    }
+
+    fn revoke_fixture(policy: &str, ledger: Arc<MemoryGrants>) -> UploadTestHarness {
+        let cedar = hodei_authz::cedar::CedarAuthorizer::from_policies(
+            policy,
+            cedar_policy::Entities::empty(),
+            Arc::new(hodei_authz::hrn_mapper::HrnCedarMapper),
+            cedar_policy::Schema::from_json_str(include_str!("../../config/examples/schema.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let auth = crate::auth::JwtAuthenticator::new(
+            TEST_KEY,
+            "revoke-fixture".into(),
+            "revoke-contract".into(),
+        )
+        .unwrap();
+        let plane = crate::trust::promotion::TrustPlane::new(
+            Arc::new(UnusedDecisions),
+            PolicyRegistry::empty(),
+            "unused-for-revocation",
+            chrono::Duration::hours(1),
+        );
+        // Reuse the production router harness; replace both permissive identity doubles.
+        UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "releases",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                state
+                    .with_authenticator(Arc::new(auth))
+                    .with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(
+                        Arc::new(cedar),
+                    )))
+                    .with_trust_plane(Arc::new(plane))
+                    .with_trust_ledger(ledger)
+            },
+        )
+    }
+
+    fn revoke_token() -> String {
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &json!({"sub": SUBJECT, "account":"acme", "iss":"revoke-fixture", "aud":"revoke-contract", "exp":4000000000u64}),
+            &jsonwebtoken::EncodingKey::from_secret(TEST_KEY)).unwrap()
+    }
+
+    async fn revoke_call(harness: &UploadTestHarness, token: Option<&str>) -> Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/promotions/revoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-account-id", "untrusted-account")
+            .header("x-actor", "untrusted-actor");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        harness.router.clone().oneshot(request.body(Body::from(json!({
+            "repository":"releases", "decision_id":"decision-one", "reason":"operator withdrew approval"
+        }).to_string())).unwrap()).await.unwrap()
+    }
+
+    fn resolve_contract<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
+        match schema["$ref"].as_str() {
+            Some(reference) => document
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap(),
+            None => schema,
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_http_response_matches_the_served_contract() {
+        let ledger = Arc::new(MemoryGrants::seeded());
+        let denied = revoke_fixture(OTHER_ACTION, ledger.clone());
+        let token = revoke_token();
+        assert_eq!(
+            revoke_call(&denied, Some(&token)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(ledger.revocations.load(Ordering::SeqCst), 0);
+        assert!(
+            ledger
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|row| row.revoked_at.is_none())
+        );
+        let permitted = revoke_fixture(PERMIT, ledger.clone());
+        let unauthorized = revoke_call(&permitted, None).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauthorized.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert_eq!(ledger.revocations.load(Ordering::SeqCst), 0);
+        let response = revoke_call(&permitted, Some(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(ledger.revocations.load(Ordering::SeqCst), 1);
+        {
+            let rows = ledger.rows.lock().unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows.iter() {
+                assert_eq!(row.account, "acme");
+                assert_eq!(row.repository, "releases");
+                assert_eq!(row.decision_id, "decision-one");
+                assert!(row.revoked_at.is_some());
+                assert_eq!(row.revoked_by.as_deref(), Some(SUBJECT));
+                assert_eq!(
+                    row.revoke_reason.as_deref(),
+                    Some("operator withdrew approval")
+                );
+            }
+        }
+        eprintln!(
+            "real revoke HTTP 200 body={body}; both in-memory grants revoked after one ledger call"
+        );
+        assert_eq!(body, json!({"revoked":2}));
+        let response = permitted
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(crate::openapi::DOCUMENT_URL)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let document: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let operation = document["paths"]["/api/v1/promotions/revoke"]["post"]
+            .as_object()
+            .expect("the served OpenAPI must describe the real revoke operation");
+        assert_eq!(operation["security"], json!([{"bearer_auth":[]}]));
+        assert_eq!(operation["requestBody"]["required"], true);
+        let request = resolve_contract(
+            &document,
+            &operation["requestBody"]["content"]["application/json"]["schema"],
+        );
+        assert_eq!(request["type"], "object");
+        let mut required: Vec<_> = request["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["reason", "repository"]);
+        let mut properties: Vec<_> = request["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        properties.sort_unstable();
+        assert_eq!(
+            properties,
+            ["decision_id", "digest", "reason", "repository"]
+        );
+        let response = resolve_contract(
+            &document,
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+        );
+        assert_eq!(response["type"], "object");
+        assert_eq!(response["required"], json!(["revoked"]));
+        assert_eq!(response["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(response["properties"]["revoked"]["type"], "integer");
+        assert_eq!(
+            response["properties"]["revoked"]["minimum"].as_f64(),
+            Some(0.0)
+        );
+        assert!(body["revoked"].as_u64().is_some());
+    }
+
     #[test]
     fn only_the_canonical_digest_form_is_accepted() {
         let hex = "a".repeat(64);
