@@ -201,11 +201,13 @@ export const packageDetail = async (
 
 /** The promotion of a content to the trusted channel. */
 export const promote = async (
-  repository: string,
-  path: string,
-  digest: string,
+  repository: paths['/api/v1/promotions']['post']['requestBody']['content']['application/json']['repository'],
+  path: paths['/api/v1/promotions']['post']['requestBody']['content']['application/json']['path'],
+  digest: paths['/api/v1/promotions']['post']['requestBody']['content']['application/json']['digest'],
   signal?: AbortSignal
-): Promise<PromotionResult> => {
+): Promise<
+  paths['/api/v1/promotions']['post']['responses'][200]['content']['application/json']
+> => {
   const response = await client.post<PromotionResult>(
     '/promotions',
     {

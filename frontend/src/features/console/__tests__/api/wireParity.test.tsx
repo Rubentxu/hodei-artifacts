@@ -10,6 +10,7 @@ import type { components, paths } from '@/shared/types/api-contract.generated';
 import {
   createRepository,
   listRepositories,
+  promote,
   resolveCitation,
   revoke,
 } from '../../api/consoleApi';
@@ -19,6 +20,7 @@ import type {
   CitationView,
   CreateRepositoryBody,
   InvestigationReport,
+  PromotionResult,
   RepositoryList,
   RepositorySummary,
   RevokeResult,
@@ -29,6 +31,8 @@ type CatalogGet = paths['/api/v1/catalog/repositories']['get'];
 type CatalogPost = paths['/api/v1/catalog/repositories']['post'];
 type CitationPost = paths['/api/v1/investigations/citations']['post'];
 type RevokePost = paths['/api/v1/promotions/revoke']['post'];
+type PromotePost = paths['/api/v1/promotions']['post'];
+type PromoteBody = PromotePost['requestBody']['content']['application/json'];
 
 describe('current wire client parity', () => {
   it('does not render an empty evidence pre when the citation response omits text', async () => {
@@ -88,6 +92,7 @@ describe('current wire client parity', () => {
     expectTypeOf<CitationView>().toEqualTypeOf<components['schemas']['CitationView']>();
     expectTypeOf<RevokeBody>().toEqualTypeOf<components['schemas']['RevokeRequestBody']>();
     expectTypeOf<RevokeResult>().toEqualTypeOf<components['schemas']['RevokeResponse']>();
+    expectTypeOf<PromotionResult>().toEqualTypeOf<components['schemas']['PromoteResponse']>();
   });
 
   it('accepts the complete canonical parameter tuples including optional cancellation', () => {
@@ -104,6 +109,12 @@ describe('current wire client parity', () => {
       body: RevokePost['requestBody']['content']['application/json'],
       signal?: AbortSignal,
     ]>();
+    expectTypeOf<Parameters<typeof promote>>().toEqualTypeOf<[
+      repository: PromoteBody['repository'],
+      path: PromoteBody['path'],
+      digest: PromoteBody['digest'],
+      signal?: AbortSignal,
+    ]>();
   });
 
   it('returns the canonical operation responses with their actual success statuses', () => {
@@ -111,5 +122,6 @@ describe('current wire client parity', () => {
     expectTypeOf<Awaited<ReturnType<typeof createRepository>>>().toEqualTypeOf<CatalogPost['responses'][201]['content']['application/json']>();
     expectTypeOf<Awaited<ReturnType<typeof resolveCitation>>>().toEqualTypeOf<CitationPost['responses'][200]['content']['application/json']>();
     expectTypeOf<Awaited<ReturnType<typeof revoke>>>().toEqualTypeOf<RevokePost['responses'][200]['content']['application/json']>();
+    expectTypeOf<Awaited<ReturnType<typeof promote>>>().toEqualTypeOf<PromotePost['responses'][200]['content']['application/json']>();
   });
 });
