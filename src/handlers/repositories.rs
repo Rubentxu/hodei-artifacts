@@ -95,7 +95,7 @@ impl IntoResponse for RepositoryApiError {
 ///
 /// The shape is the one the contract declares: how many there are, the
 /// page, and the page itself.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RepositoryListView {
     /// How many repositories the principal may read.
     pub total: usize,
@@ -107,10 +107,38 @@ pub struct RepositoryListView {
     pub offset: usize,
 }
 
+// Documentation-only union of the two DTOs already returned by this route.
+#[derive(utoipa::ToSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum RepositoryReadResponse {
+    Page(RepositoryListView),
+    Repository(RepositoryView),
+}
+
 /// `GET /api/v1/repositories`
 ///
-/// The list of the repositories of the account, or the repository that the
-/// query names.
+/// The list of the repositories of the verified account, or the repository that
+/// the query names. A bearer credential and a Cedar decision are required.
+#[utoipa::path(
+    get,
+    path = "/api/v1/repositories",
+    tag = "repositories",
+    params(
+        ("hrn" = Option<String>, Query, description = "Canonical repository HRN parsed by the shared HRN type. When present, selects one repository and ignores pagination values. Duplicate recognized parameters are rejected; unknown parameters are ignored."),
+        ("limit" = Option<usize>, Query, minimum = 1, maximum = 100, default = json!(DEFAULT_LIMIT), description = "Page size for list reads only. Ignored when hrn is present, even if not numeric. Duplicate values are rejected."),
+        ("offset" = Option<usize>, Query, minimum = 0, default = 0, description = "Number of permitted repositories to skip for list reads only. Ignored when hrn is present. Duplicate values are rejected.")
+    ),
+    responses(
+        (status = 200, description = "Account-scoped page after Cedar filtering, or one repository when hrn is present. The registry does not imply durable persistence.", body = inline(RepositoryReadResponse), content_type = "application/json"),
+        (status = 400, description = "Invalid query, duplicate recognized parameter, malformed HRN, or invalid list pagination. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 401, description = "Missing or invalid credential; authentication precedes query validation. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar denies a direct repository read. Denied list entries are instead excluded from both the page and total. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 404, description = "Missing, foreign-account, or non-repository HRN. Missing and foreign repositories have indistinguishable responses. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 500, description = "Corrupt registry row or indeterminate authorization, never an empty successful list. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain"),
+        (status = 503, description = "Authentication or repository reader unavailable. The plain-text body contains JSON error and message fields.", body = String, content_type = "text/plain")
+    )
+)]
 pub async fn get_repository(
     State(state): State<AppState>,
     headers: HeaderMap,
