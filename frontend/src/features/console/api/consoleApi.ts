@@ -21,7 +21,7 @@ import axios, {
 
 import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import { useAuthStore } from '@/shared/stores/auth.store';
-import type { paths } from '@/shared/types/api-contract.generated';
+import type { components, paths } from '@/shared/types/api-contract.generated';
 import { encodeAssetPath } from '../lib/packageReference';
 import type {
   AccountUsage,
@@ -54,12 +54,7 @@ export interface SearchParams {
 }
 
 /** The body of a revocation. */
-export interface RevokeBody {
-  repository: string;
-  digest?: string;
-  decision_id?: string;
-  reason: string;
-}
+export type RevokeBody = components['schemas']['RevokeRequestBody'];
 
 type SessionGuardedConfig = InternalAxiosRequestConfig & {
   _sessionEpoch?: number;
@@ -225,9 +220,11 @@ export const promote = async (
 
 /** The revocation of a concession. */
 export const revoke = async (
-  body: RevokeBody,
+  body: paths['/api/v1/promotions/revoke']['post']['requestBody']['content']['application/json'],
   signal?: AbortSignal
-): Promise<RevokeResult> => {
+): Promise<
+  paths['/api/v1/promotions/revoke']['post']['responses'][200]['content']['application/json']
+> => {
   const response = await client.post<RevokeResult>('/promotions/revoke', body, {
     signal,
   });

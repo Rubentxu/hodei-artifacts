@@ -237,9 +237,7 @@ export interface PromotionResult {
 }
 
 /** The answer of a revocation. */
-export interface RevokeResult {
-  revoked: number;
-}
+export type RevokeResult = components['schemas']['RevokeResponse'];
 
 /** The body of a creation of a repository. */
 export type CreateRepositoryBody = components['schemas']['CreateRepositoryBody'];
