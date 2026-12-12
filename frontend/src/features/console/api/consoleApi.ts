@@ -21,6 +21,7 @@ import axios, {
 
 import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import { useAuthStore } from '@/shared/stores/auth.store';
+import type { paths } from '@/shared/types/api-contract.generated';
 import { encodeAssetPath } from '../lib/packageReference';
 import type {
   AccountUsage,
@@ -157,7 +158,9 @@ export const capabilities = async (
  */
 export const accountUsage = async (
   signal?: AbortSignal
-): Promise<AccountUsage> => {
+): Promise<
+  paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json']
+> => {
   const response = await client.get<AccountUsage>('/account/usage', { signal });
   return response.data;
 };

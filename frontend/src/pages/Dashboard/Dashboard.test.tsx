@@ -4,13 +4,17 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 import { render } from '@/shared/test/test-utils';
 import { server } from '@/shared/test/mocks/server';
+import type { paths } from '@/shared/types/api-contract.generated';
 import Dashboard from './Dashboard';
+
+type CanonicalUsageResponse =
+  paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json'];
 
 describe('Dashboard', () => {
   it('shows authoritative account usage and only navigable registry actions', async () => {
     server.use(
       http.get('/api/v1/account/usage', () =>
-        HttpResponse.json({
+        HttpResponse.json<CanonicalUsageResponse>({
           account: 'real-account',
           stored_bytes: 2048,
           in_flight_bytes: 0,
@@ -20,6 +24,26 @@ describe('Dashboard', () => {
             max_concurrent_uploads_per_account: null,
             retry_after_secs: 30,
           },
+          accounting: {
+            durable_storage: {
+              authority: 'in-process',
+              durable: false,
+              stored_bytes: 2048,
+              limit: null,
+            },
+            in_flight: {
+              authority: 'in-process',
+              durable: false,
+              bytes: 0,
+            },
+            session_counters: {
+              authority: 'in-process',
+              durable: false,
+              active_uploads: 2,
+              note: 'the counters of this process: rate shaping, not accounting',
+            },
+          },
+          note: 'this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book',
         })
       )
     );

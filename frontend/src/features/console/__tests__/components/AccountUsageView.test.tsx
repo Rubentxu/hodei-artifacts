@@ -9,17 +9,22 @@
 import { http, HttpResponse, delay } from 'msw';
 import { act, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 
 import Dashboard from '@/pages/Dashboard/Dashboard';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
+import type { paths } from '@/shared/types/api-contract.generated';
 
+import { accountUsage } from '../../api/consoleApi';
 import { AccountUsageSummary } from '../../components/AccountUsageSummary';
 import { AccountUsageView } from '../../components/AccountUsageView';
 
-const baseUsage = {
+type CanonicalUsageResponse =
+  paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json'];
+
+const baseUsage: CanonicalUsageResponse = {
   account: 'acct-alpha',
   stored_bytes: 2048,
   in_flight_bytes: 512,
@@ -29,10 +34,33 @@ const baseUsage = {
     max_concurrent_uploads_per_account: 5,
     retry_after_secs: 30,
   },
-  note: 'the ledger is in memory and rate-shaping: a restart forgets it, and it is not a billing book',
+  accounting: {
+    durable_storage: {
+      authority: 'in-process',
+      durable: false,
+      stored_bytes: 2048,
+      limit: 1048576,
+    },
+    in_flight: {
+      authority: 'in-process',
+      durable: false,
+      bytes: 512,
+    },
+    session_counters: {
+      authority: 'in-process',
+      durable: false,
+      active_uploads: 2,
+      note: 'the counters of this process: rate shaping, not accounting',
+    },
+  },
+  note: 'this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book',
 };
 
 describe('AccountUsageView', () => {
+  it('uses the canonical response type for the account usage producer', () => {
+    expectTypeOf<Awaited<ReturnType<typeof accountUsage>>>().toEqualTypeOf<CanonicalUsageResponse>();
+  });
+
   afterEach(() => {
     useAuthStore.getState().logout();
   });
@@ -84,7 +112,7 @@ describe('AccountUsageView', () => {
   it('distinguishes null/unconfigured limits from zero limits', async () => {
     server.use(
       http.get('/api/v1/account/usage', () =>
-        HttpResponse.json({
+        HttpResponse.json<CanonicalUsageResponse>({
           ...baseUsage,
           stored_bytes: 0,
           in_flight_bytes: 0,
@@ -93,6 +121,18 @@ describe('AccountUsageView', () => {
             max_stored_bytes_per_account: null,
             max_concurrent_uploads_per_account: null,
             retry_after_secs: 15,
+          },
+          accounting: {
+            durable_storage: {
+              ...baseUsage.accounting.durable_storage,
+              stored_bytes: 0,
+              limit: null,
+            },
+            in_flight: { ...baseUsage.accounting.in_flight, bytes: 0 },
+            session_counters: {
+              ...baseUsage.accounting.session_counters,
+              active_uploads: 0,
+            },
           },
         })
       )
@@ -116,7 +156,7 @@ describe('AccountUsageView', () => {
   it('renders zero limits explicitly as 0 rather than unlimited', async () => {
     server.use(
       http.get('/api/v1/account/usage', () =>
-        HttpResponse.json({
+        HttpResponse.json<CanonicalUsageResponse>({
           ...baseUsage,
           stored_bytes: 0,
           in_flight_bytes: 0,
@@ -125,6 +165,18 @@ describe('AccountUsageView', () => {
             max_stored_bytes_per_account: 0,
             max_concurrent_uploads_per_account: 0,
             retry_after_secs: 60,
+          },
+          accounting: {
+            durable_storage: {
+              ...baseUsage.accounting.durable_storage,
+              stored_bytes: 0,
+              limit: 0,
+            },
+            in_flight: { ...baseUsage.accounting.in_flight, bytes: 0 },
+            session_counters: {
+              ...baseUsage.accounting.session_counters,
+              active_uploads: 0,
+            },
           },
         })
       )
@@ -232,10 +284,17 @@ describe('AccountUsageView', () => {
       http.get('/api/v1/account/usage', ({ request }) => {
         const auth = request.headers.get('authorization');
         if (auth === 'Bearer token-beta') {
-          return HttpResponse.json({
+          return HttpResponse.json<CanonicalUsageResponse>({
             ...baseUsage,
             account: 'acct-beta',
             stored_bytes: 4096,
+            accounting: {
+              ...baseUsage.accounting,
+              durable_storage: {
+                ...baseUsage.accounting.durable_storage,
+                stored_bytes: 4096,
+              },
+            },
           });
         }
         return HttpResponse.json(baseUsage);
