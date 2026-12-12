@@ -524,6 +524,223 @@ mod http_correlation_tests {
         }
     }
 
+    #[derive(Default)]
+    struct FailingReferenceLedger(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::ContentLedger for FailingReferenceLedger {
+        async fn content_roots(
+            &self,
+        ) -> Result<Vec<hodei_catalog::ContentRoot>, hodei_catalog::CatalogError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(hodei_catalog::CatalogError::unavailable("reference probe unavailable"))
+        }
+
+        async fn holds(&self) -> Result<Vec<hodei_catalog::ContentHold>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede hold reads")
+        }
+
+        async fn place_hold(&self, _: &hodei_catalog::ContentHold) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede hold writes")
+        }
+
+        async fn release_hold(&self, _: &str) -> Result<bool, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede hold release")
+        }
+
+        async fn pending_run(&self) -> Result<Option<hodei_catalog::GcRun>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal reads")
+        }
+
+        async fn last_swept_run(&self) -> Result<Option<hodei_catalog::GcRun>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal reads")
+        }
+
+        async fn open_run(&self, _: &hodei_catalog::GcRun) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal writes")
+        }
+
+        async fn complete_run(
+            &self, _: &str, _: u64, _: u64, _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal completion")
+        }
+
+        async fn record_deletion(&self, _: &hodei_catalog::GcDeletion) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede deletion writes")
+        }
+
+        async fn deletion_of(
+            &self, _: &hodei_evidence::ContentDigest,
+        ) -> Result<Option<hodei_catalog::GcDeletion>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede deletion reads")
+        }
+    }
+
+    struct NoMigrationData;
+
+    #[async_trait::async_trait]
+    impl hodei_hub::BlobStore for NoMigrationData {
+        async fn put(&self, _: &[u8]) -> Result<hodei_evidence::ContentDigest, hodei_hub::BlobError> {
+            panic!("no migration data may be written")
+        }
+
+        async fn get(&self, _: &hodei_evidence::ContentDigest) -> Result<Vec<u8>, hodei_hub::BlobError> {
+            panic!("no migration data may be read")
+        }
+
+        async fn exists(&self, _: &hodei_evidence::ContentDigest) -> Result<bool, hodei_hub::BlobError> {
+            panic!("no migration data may be probed")
+        }
+
+        async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, hodei_hub::BlobError> {
+            panic!("no migration write session may open")
+        }
+
+        async fn get_with(
+            &self, _: &hodei_evidence::ContentDigest, _: hodei_hub::blob::ReadPolicy,
+        ) -> Result<Vec<u8>, hodei_hub::BlobError> {
+            panic!("no migration data may be read")
+        }
+
+        async fn length(&self, _: &hodei_evidence::ContentDigest) -> Result<u64, hodei_hub::BlobError> {
+            panic!("no migration data metadata may be probed")
+        }
+
+        async fn read_range(
+            &self, _: &hodei_evidence::ContentDigest, _: u64, _: u64,
+        ) -> Result<Vec<u8>, hodei_hub::BlobError> {
+            panic!("no migration range may be read")
+        }
+
+        async fn open_read(
+            &self, _: &hodei_evidence::ContentDigest, _: hodei_hub::blob::ReadRequest,
+        ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, hodei_hub::BlobError> {
+            panic!("no migration read session may open")
+        }
+
+        async fn verify(&self, _: &hodei_evidence::ContentDigest) -> Result<(), hodei_hub::BlobError> {
+            panic!("no migration data may be verified")
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MigrationFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
+
+    struct MessageVisitor(bool);
+
+    impl Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}") == "the migration could not read the references";
+            }
+        }
+    }
+
+    impl<S> Layer<S> for MigrationFailureScopes
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            context: Context<'_, S>,
+        ) {
+            if attributes.metadata().name() == "http_request" {
+                let mut visitor = CorrelationVisitor(None);
+                attributes.record(&mut visitor);
+                context.span(id).unwrap().extensions_mut().insert(visitor.0.unwrap());
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+            let mut message = MessageVisitor(false);
+            event.record(&mut message);
+            if event.metadata().target() == "hodei_artifacts_api::handlers::storage_migration"
+                && *event.metadata().level() == Level::ERROR
+                && message.0
+            {
+                let correlations = context.event_scope(event).into_iter().flatten()
+                    .filter(|span| span.metadata().name() == "http_request")
+                    .map(|span| span.extensions().get::<String>().unwrap().clone())
+                    .collect();
+                self.0.lock().unwrap().push(correlations);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn migration_reference_failure_retains_http_span_across_spawn() {
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+        let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
+        let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+        let ledger = Arc::new(FailingReferenceLedger::default());
+        let sink = Arc::new(InMemoryAuditSink::new());
+        // The existing harness uses an in-memory catalog, authenticator and permit-all
+        // authorizer, not GraphData. Its owned temporary directories only prepare
+        // local metadata; the migrator has panic-only source and destination stores.
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "migration-origin",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                let gc = crate::gc::GcService::new(
+                    ledger.clone(), state.content_store.clone().unwrap(), Duration::from_secs(60),
+                ).unwrap();
+                state.with_gc(Arc::new(gc))
+                    .with_migrator(Arc::new(crate::recovery::Migrator::new(
+                        Arc::new(NoMigrationData), Arc::new(NoMigrationData), 1024, 1024,
+                    )))
+                    .with_identity(identity)
+                    .with_audit_sink(sink.clone())
+            },
+        );
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        let router = build_router(harness.state.clone(), &config);
+        let spans = SpanCorrelations::default();
+        let failures = MigrationFailureScopes::default();
+        let subscriber = tracing_subscriber::registry().with(spans.clone()).with(failures.clone());
+        // A thread-local root on this single-thread runtime captures the baseline
+        // spawned event even without its parent. Missing dispatch is not the oracle.
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let response = router.oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/storage/migrate")
+                .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-request-id", "invalid request id")
+                .header("x-account-id", "untrusted-account")
+                .header("x-actor", "untrusted-actor")
+                .body(Body::from(serde_json::json!({
+                    "repository": "migration-origin",
+                    "digests": [format!("sha256:{}", "a".repeat(64))],
+                }).to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ledger.0.load(Ordering::SeqCst), 1, "the failure must come from the reference ledger, not the admin gate");
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("the surface is not available"));
+        // The production TraceLayer reads this field from the normalized request
+        // header before entering the handler; no response-header echo is introduced.
+        assert_eq!(*spans.0.lock().unwrap(), ["generated-0"]);
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].correlation_id(), "generated-0");
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+        assert_eq!(events[0].result, AuditResult::Failed);
+        assert_eq!(ids.0.load(Ordering::SeqCst), 2, "one correlation and one independent audit event identity");
+        let failures = failures.0.lock().unwrap();
+        assert_eq!(failures.len(), 1, "the existing error event must be positively captured even in the baseline");
+        assert_eq!(failures[0], ["generated-0"], "the captured migration error must inherit the HTTP span across spawn");
+    }
+
     #[test]
     fn final_router_keeps_correlation_outside_existing_layers_and_console_fallback() {
         let source = include_str!("router.rs");
