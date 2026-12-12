@@ -162,6 +162,7 @@ pub async fn get_usage(
 mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use axum::body::Body;
@@ -300,18 +301,22 @@ mod tests {
         }
     }
 
-    struct NoAuthorizationExpected;
+    struct NoAuthorizationExpected(Arc<AtomicUsize>);
 
     impl crate::authorization::AuthorizerPort for NoAuthorizationExpected {
         fn authorize(
             &self,
             _request: &hodei_authz::AuthorizationRequest,
         ) -> hodei_authz::AuthorizationOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
             panic!("account usage must not consult the resource authorizer")
         }
     }
 
-    fn usage_harness(authority: Option<Arc<dyn StoredBytesAuthority>>) -> UploadTestHarness {
+    fn usage_harness(
+        authority: Option<Arc<dyn StoredBytesAuthority>>,
+        authorization_calls: Arc<AtomicUsize>,
+    ) -> UploadTestHarness {
         UploadTestHarness::new_wired(
             RepositoryFormat::Raw,
             "usage",
@@ -321,7 +326,7 @@ mod tests {
             move |state| {
                 let state = state
                     .with_authenticator(Arc::new(UsageAuthenticator))
-                    .with_authorization(Arc::new(NoAuthorizationExpected));
+                    .with_authorization(Arc::new(NoAuthorizationExpected(authorization_calls)));
                 match authority {
                     Some(authority) => state.with_quota_authority(
                         QuotaLimits {
@@ -433,7 +438,8 @@ mod tests {
     #[tokio::test]
     async fn account_usage_http_controls_then_served_contract() {
         const PATH: &str = "/api/v1/account/usage";
-        let local = usage_harness(None);
+        let authorization_calls = Arc::new(AtomicUsize::new(0));
+        let local = usage_harness(None, authorization_calls.clone());
         let mut samples = Vec::new();
         let (status, headers, bytes) = usage_response(&local, PATH, Some("alice")).await;
         assert_eq!(status, StatusCode::OK);
@@ -442,7 +448,9 @@ mod tests {
         assert_eq!(value, expected_usage("acme", 0, 0, 0, 0, false));
         samples.push(value);
         let _local_ticket = local.state.quota.begin("acme", Some(13)).await.unwrap();
-        let (_, _, bytes) = usage_response(&local, PATH, Some("alice")).await;
+        let (status, headers, bytes) = usage_response(&local, PATH, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value, expected_usage("acme", 0, 13, 1, 1, false));
         samples.push(value);
@@ -465,7 +473,7 @@ mod tests {
             ]),
             ..Default::default()
         });
-        let durable = usage_harness(Some(authority));
+        let durable = usage_harness(Some(authority), authorization_calls.clone());
         let _durable_ticket = durable.state.quota.begin("acme", Some(13)).await.unwrap();
         for (token, expected) in [
             ("alice", expected_usage("acme", 600, 77, 9, 1, true)),
@@ -480,7 +488,7 @@ mod tests {
         }
         let broken = usage_harness(Some(Arc::new(TheAuthority {
             unavailable: true, ..Default::default()
-        })));
+        })), authorization_calls.clone());
         for (harness, token, expected_status, expected_error) in [
             (&local, None, StatusCode::UNAUTHORIZED, serde_json::json!({"error":"unauthenticated", "message":"unauthorized"})),
             (&local, Some("invalid"), StatusCode::UNAUTHORIZED, serde_json::json!({"error":"unauthenticated", "message":"unauthorized"})),
@@ -494,6 +502,8 @@ mod tests {
                 (status == StatusCode::UNAUTHORIZED).then_some("Bearer"));
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), expected_error);
         }
+        assert_eq!(authorization_calls.load(Ordering::SeqCst), 0,
+            "the completed HTTP controls must not consult the resource authorizer");
         println!("HTTP controls complete: local/durable objects, account isolation, limits, auth, authority failure, media and no Cedar");
 
         let (status, headers, bytes) = usage_response(&local, crate::openapi::DOCUMENT_URL, None).await;
