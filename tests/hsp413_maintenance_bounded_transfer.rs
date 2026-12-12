@@ -831,7 +831,12 @@ async fn repair_failure_event_retains_the_original_span_across_spawn() {
     let span = tracing::info_span!("repair_request", request_id = "repair-fixture");
     let expected = span.id().expect("enabled span").into_u64();
     let digest = ContentDigest::of_bytes(b"context fixture");
-    let result = repairer.repair(&digest).instrument(span).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        repairer.repair(&digest).instrument(span),
+    )
+    .await
+    .expect("failing repair finishes");
     assert_eq!(result, Err(RepairError::StoreFailed));
     let captured = events.0.lock().unwrap();
     assert_eq!(
@@ -854,15 +859,16 @@ async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
     let digest = source.put(&content).await.unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let source = RepairFixtureStore {
+    let source = Arc::new(RepairFixtureStore {
         inner: source,
         fail_length: false,
         entered: Some(entered.clone()),
         release: Some(release.clone()),
-    };
+    });
+    // Only the repair's Inner owns this source after the caller is cancelled.
+    let source_lifetime = Arc::downgrade(&source);
     let repairer = Arc::new(
-        Repairer::new(cas.clone(), Arc::new(source), CEILING)
-            .with_io_timeout(Duration::from_secs(5)),
+        Repairer::new(cas.clone(), source, CEILING).with_io_timeout(Duration::from_secs(5)),
     );
     let task_repairer = repairer.clone();
     let task_digest = digest.clone();
@@ -871,18 +877,40 @@ async fn caller_cancellation_does_not_cancel_an_inflight_repair() {
         .await
         .expect("source opened");
     caller.abort();
-    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), caller)
+            .await
+            .expect("caller cancellation finishes")
+            .unwrap_err()
+            .is_cancelled()
+    );
+    drop(repairer);
+    assert!(
+        source_lifetime.upgrade().is_some(),
+        "detached repair still owns its source"
+    );
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !cas.exists(&digest).await.unwrap() {
+    // The JoinHandle is intentionally detached by the public API. The source
+    // is owned only by Inner, so its release observes the end of that work's
+    // resource lifetime, not a direct observation of the task's JoinHandle.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while source_lifetime.upgrade().is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("detached repair publishes");
-    assert_eq!(
-        repairer.repair(&digest).await.unwrap(),
-        RepairOutcome::AlreadySound
-    );
-    assert_eq!(cas.get(&digest).await.unwrap(), content);
+    .expect("detached repair releases its source");
+    let read = tokio::time::timeout(Duration::from_secs(3), cas.get(&digest))
+        .await
+        .expect("verified read finishes")
+        .expect("repaired blob verifies");
+    assert_eq!(read, content);
+    let source = FileBlobStore::new(tmp.path().join("source")).unwrap();
+    let retry =
+        Repairer::new(cas, Arc::new(source), CEILING).with_io_timeout(Duration::from_secs(5));
+    let outcome = tokio::time::timeout(Duration::from_secs(8), retry.repair(&digest))
+        .await
+        .expect("second repair finishes")
+        .unwrap();
+    assert_eq!(outcome, RepairOutcome::AlreadySound);
 }
