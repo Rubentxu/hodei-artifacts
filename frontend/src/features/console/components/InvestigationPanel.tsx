@@ -210,7 +210,7 @@ const CitationViewer = ({ request, close }: {
       {view && <>
         <p className="break-all font-mono">{view.evidence_id}</p>
         <p role="status">Content: {view.content_state}</p>
-        {view.text !== null && <pre className="whitespace-pre-wrap break-words text-sm">{view.text}</pre>}
+        {typeof view.text === 'string' && <pre className="whitespace-pre-wrap break-words text-sm">{view.text}</pre>}
         <h4 className="font-medium">Provenance</h4>
         {view.provenance ? <dl className="break-all text-xs">
           <dt>Evidence type</dt><dd>{view.provenance.evidence_type}</dd>

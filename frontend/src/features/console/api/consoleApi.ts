@@ -26,9 +26,7 @@ import { encodeAssetPath } from '../lib/packageReference';
 import type {
   AccountUsage,
   Capabilities,
-  CitationRequest,
   CitationView,
-  CreateRepositoryBody,
   DownloadAction,
   FreshnessRequest,
   FreshnessResponse,
@@ -135,7 +133,9 @@ attachSessionGuard(content);
 /** The repositories of the account that the principal may read. */
 export const listRepositories = async (
   signal?: AbortSignal
-): Promise<RepositoryList> => {
+): Promise<
+  paths['/api/v1/catalog/repositories']['get']['responses'][200]['content']['application/json']
+> => {
   const response = await client.get<RepositoryList>('/catalog/repositories', {
     signal,
   });
@@ -169,9 +169,11 @@ export const accountUsage = async (
 
 /** The creation of a repository of the catalog. */
 export const createRepository = async (
-  body: CreateRepositoryBody,
+  body: paths['/api/v1/catalog/repositories']['post']['requestBody']['content']['application/json'],
   signal?: AbortSignal
-): Promise<RepositorySummary> => {
+): Promise<
+  paths['/api/v1/catalog/repositories']['post']['responses'][201]['content']['application/json']
+> => {
   const response = await client.post<RepositorySummary>(
     '/catalog/repositories',
     body,
@@ -266,9 +268,11 @@ export const investigateFreshness = async (
 
 /** Revalidates access and resolves an opaque citation; no client-supplied URL is followed. */
 export const resolveCitation = async (
-  body: CitationRequest,
+  body: paths['/api/v1/investigations/citations']['post']['requestBody']['content']['application/json'],
   signal?: AbortSignal
-): Promise<CitationView> => {
+): Promise<
+  paths['/api/v1/investigations/citations']['post']['responses'][200]['content']['application/json']
+> => {
   const response = await client.post<CitationView>(
     '/investigations/citations', body, { signal }
   );

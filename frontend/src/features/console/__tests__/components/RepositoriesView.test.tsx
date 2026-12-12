@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 
+import type { RepositoryList, RepositorySummary } from '../../api/types';
 import { RepositoriesView } from '../../components/RepositoriesView';
 
 const renderRepositoriesView = () =>
@@ -16,7 +17,7 @@ const renderRepositoriesView = () =>
     </MemoryRouter>
   );
 
-const CONNECT_REPOSITORIES = [
+const CONNECT_REPOSITORIES: RepositorySummary[] = [
   { name: 'doc-maven', format: 'maven2', mode: 'hosted', channel: 'open' },
   { name: 'npmjs-proxy', format: 'npm', mode: 'proxy', channel: 'trusted' },
   { name: 'doc-oci', format: 'oci', mode: 'hosted', channel: 'open' },
@@ -26,7 +27,7 @@ describe('RepositoriesView', () => {
   beforeEach(() => {
     server.use(
       http.get('/api/v1/catalog/repositories', () =>
-        HttpResponse.json({ repositories: CONNECT_REPOSITORIES })
+        HttpResponse.json<RepositoryList>({ repositories: CONNECT_REPOSITORIES })
       ),
       http.get('/api/v1/capabilities', () =>
         HttpResponse.json({
@@ -43,7 +44,7 @@ describe('RepositoriesView', () => {
 
   it('refreshes the repository list after creating a repository from capabilities', async () => {
     const user = userEvent.setup();
-    const repositories = [
+    const repositories: RepositorySummary[] = [
       {
         name: 'releases',
         format: 'maven2',
@@ -136,6 +137,49 @@ describe('RepositoriesView', () => {
     );
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(listCalls).toBe(1);
+  });
+
+  it('preserves unknown wire literals without trusted badges or client recipes', async () => {
+    const payload: RepositoryList = {
+      repositories: [
+        { name: 'future-wire', format: 'npm', mode: 'federated', channel: 'future-channel' },
+        { name: 'prototype-wire', format: 'npm', mode: '__proto__', channel: 'constructor' },
+        { name: 'constructor-wire', format: 'npm', mode: 'constructor', channel: '__proto__' },
+        { name: 'trusted-wire', format: 'npm', mode: 'hosted', channel: 'trusted' },
+      ],
+    };
+    server.use(
+      http.get('/api/v1/catalog/repositories', () => HttpResponse.json(payload))
+    );
+    const user = userEvent.setup();
+    renderRepositoriesView();
+
+    await screen.findByText('future-wire');
+    const cards = screen.getAllByRole('listitem');
+    expect(cards).toHaveLength(4);
+    expect(within(cards[0]).getByText('federated')).toBeInTheDocument();
+    expect(within(cards[0]).getByText('future-channel')).toHaveClass('bg-gray-200');
+    expect(within(cards[0]).queryByText('Trusted')).not.toBeInTheDocument();
+    expect(within(cards[1]).getByText('__proto__')).toBeInTheDocument();
+    expect(within(cards[1]).getByText('constructor')).toHaveClass('bg-gray-200');
+    expect(within(cards[2]).getByText('constructor')).toBeInTheDocument();
+    expect(within(cards[2]).getByText('__proto__')).toHaveClass('bg-gray-200');
+    expect(within(cards[3]).getByText('Hosted')).toBeInTheDocument();
+    expect(within(cards[3]).getByText('Trusted')).toHaveClass('bg-green-100');
+
+    await user.click(
+      screen.getByRole('button', { name: 'Connect client to future-wire' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText(
+        'No hay instrucciones de cliente nativo para este formato o modalidad del repositorio.'
+      )
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('NOT_RUN')).not.toBeInTheDocument();
+    expect(dialog.querySelector('pre')).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: /^Copy / })).not.toBeInTheDocument();
   });
 
   it('shows a verified Maven recipe using the configured public base URL', async () => {

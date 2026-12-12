@@ -32,17 +32,10 @@ export interface ContentDigest {
 }
 
 /** A repository of the catalog, as the console sees it. */
-export interface RepositorySummary {
-  name: string;
-  format: RepositoryFormat;
-  mode: RepositoryMode;
-  channel: ServeChannel;
-}
+export type RepositorySummary = components['schemas']['RepositorySummary'];
 
 /** The repositories of the account that the principal may read. */
-export interface RepositoryList {
-  repositories: RepositorySummary[];
-}
+export type RepositoryList = components['schemas']['RepositoryList'];
 
 /** Conformance accreditation level reported by `/api/v1/capabilities`. */
 export type AccreditationStatus =
@@ -249,13 +242,7 @@ export interface RevokeResult {
 }
 
 /** The body of a creation of a repository. */
-export interface CreateRepositoryBody {
-  name: string;
-  format: RepositoryFormat;
-  mode: string;
-  region?: string;
-  settings?: Record<string, unknown>;
-}
+export type CreateRepositoryBody = components['schemas']['CreateRepositoryBody'];
 
 /** The class of an investigation finding. */
 export type InvestigationFindingKind =
@@ -321,40 +308,10 @@ export interface InvestigationReport {
 }
 
 /** A citation id is opaque; only the backend resolves it within a subject. */
-export interface CitationRequest {
-  subject: string;
-  evidence_id: string;
-  observed_digest?: string;
-  observed_graph_cursor?: number;
-}
+export type CitationRequest = components['schemas']['CitationRequest'];
 
 /** A bounded, redacted read of one citation at the time of the request. */
-export interface CitationView {
-  subject: string;
-  evidence_id: string;
-  content_state: 'loaded' | 'missing' | 'undecodable' | 'unavailable' | 'omitted_by_budget';
-  text: string | null;
-  support_state: 'unknown';
-  provenance: {
-    evidence_type: string;
-    producer_kind: string;
-    producer_id: string;
-    producer_version: string | null;
-    digest: string;
-    observed_at: string;
-    recorded_at: string;
-    verification: string;
-    external_id: string | null;
-    uri: string | null;
-  } | null;
-  sources: {
-    feed_revision: string | null;
-    collector_revision: string | null;
-    projection_cursor: number | null;
-    projection_lag: number | null;
-  };
-  limits: string[];
-}
+export type CitationView = components['schemas']['CitationView'];
 
 /** The verdict of an on-demand investigation freshness check. */
 export type InvestigationFreshnessStatus = 'current' | 'stale' | 'unknown';

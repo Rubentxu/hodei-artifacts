@@ -23,6 +23,7 @@ import {
 import type { RepositorySummary } from '../api/types';
 import {
   buildClientRecipe,
+  isRepositoryMode,
   resolveValidatedBaseUrl,
 } from '../clientConnect/recipes';
 import { useCapabilities } from '../hooks/useConsole';
@@ -100,7 +101,9 @@ export const ClientConnectDialog = ({
             className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
             role="status"
           >
-            No native client instructions are available for this repository format.
+            {isRepositoryMode(repository.mode)
+              ? 'No native client instructions are available for this repository format.'
+              : 'No hay instrucciones de cliente nativo para este formato o modalidad del repositorio.'}
           </div>
         )}
 

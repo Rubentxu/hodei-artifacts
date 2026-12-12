@@ -161,6 +161,23 @@ describe('buildClientRecipe', () => {
     );
   });
 
+  it('rejects unknown and prototype-named modalities before selecting a format', () => {
+    for (const mode of ['federated', '__proto__', 'constructor']) {
+      expect(() =>
+        buildClientRecipe(
+          { name: 'future-mode', format: 'npm', mode },
+          'https://artifacts.example.com'
+        )
+      ).toThrow('Unsupported repository mode');
+    }
+    expect(() =>
+      buildClientRecipe(
+        { name: 'future-format', format: 'future-format', mode: 'federated' },
+        'https://artifacts.example.com'
+      )
+    ).toThrow('Unsupported repository mode');
+  });
+
   it('marks non-accredited formats as NOT_RUN with client version', () => {
     const oci = buildClientRecipe(
       { name: 'containers', format: 'oci', mode: 'hosted' },
@@ -177,6 +194,8 @@ describe('buildClientRecipe', () => {
           { name: 'test-repo', format, mode },
           'https://artifacts.example.com'
         );
+        expect(recipe.mode).toBe(mode);
+        expect(recipe.readOnly).toBe(mode !== 'hosted');
         const fullText = [
           recipe.endpointUrl,
           recipe.credentialGuidance,
