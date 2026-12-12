@@ -66,7 +66,7 @@ impl IntoResponse for CapabilitiesApiError {
 }
 
 /// Availability of one user-facing deployment capability.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct DeploymentFeatureCapability {
     /// Whether the underlying port/configuration is wired in this deployment.
     pub available: bool,
@@ -91,7 +91,7 @@ impl DeploymentFeatureCapability {
 /// it is served apart from them. It is declared here, in its own list,
 /// so that a client that offers what can be created does not offer a
 /// repository of a format that does not exist.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ProfileCapability {
     /// The name of the profile.
     pub name: &'static str,
@@ -139,7 +139,7 @@ fn deployment_profiles(wiring: DeploymentWiring) -> Vec<ProfileCapability> {
 }
 
 /// Deployment-level features that affect repository creation or user-facing workflows.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct DeploymentCapabilities {
     /// Whether repositories can be created (`catalog_writer` wired).
     pub repository_creation: DeploymentFeatureCapability,
@@ -181,7 +181,7 @@ pub struct DeploymentCapabilities {
 /// - `accreditation` / `accredited_with_native_client`: whether conformance
 ///   evidence includes a real native client (`native_client`), protocol-only
 ///   suites (`protocol_only`), or is unsupported (`not_supported`).
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ModeCapability {
     /// The modality name (`hosted`, `proxy`, `group`).
     pub mode: &'static str,
@@ -221,7 +221,7 @@ pub struct ModeCapability {
 }
 
 /// The observed conformance verdict for one `(format, mode)` cell.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct CellConformance {
     /// The build of this deployment the verification was asked about, when
     /// the deployment declares one.
@@ -240,7 +240,7 @@ pub struct CellConformance {
 }
 
 /// The observed conformance verdict for one declared case.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct CaseConformance {
     /// The suite that holds the case.
     pub suite: &'static str,
@@ -428,7 +428,7 @@ fn cell_conformance(
 }
 
 /// What a format admits.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct FormatCapability {
     /// The name of the format, the one that goes on the wire.
     pub name: &'static str,
@@ -445,7 +445,7 @@ pub struct FormatCapability {
 }
 
 /// What can be created and operated in this deployment.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct Capabilities {
     /// The formats that this deployment serves and allows creating, with their
     /// currently served modalities and operational details.
@@ -796,6 +796,19 @@ pub(crate) fn capabilities_for(state: &AppState) -> Capabilities {
 /// It asks for the credential and not for a permission: it says what the
 /// service can do, not what the caller may do. What the caller may do is
 /// decided by Cedar, on the resource, when the caller asks for it.
+#[utoipa::path(
+    get,
+    path = "/api/v1/capabilities",
+    tag = "capabilities",
+    summary = "Discover deployment capabilities",
+    description = "Requires a valid Bearer credential, not a Cedar permission. Describes release-declarable formats, deployment-served modes and profiles, and conformance accreditation separately. It does not grant the caller permission on any resource or establish tenant authorization.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "The deployment capability snapshot.", body = Capabilities, content_type = "application/json"),
+        (status = 401, description = "Missing or invalid credential. The plain-text body contains JSON with error unauthenticated and message unauthorized.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 503, description = "Authentication provider unavailable. The plain-text body contains JSON with error unavailable and message the capabilities are not available.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn get_capabilities(
     State(state): State<AppState>,
     headers: HeaderMap,
