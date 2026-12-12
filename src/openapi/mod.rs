@@ -9,6 +9,7 @@ use utoipa::OpenApi;
 /// Derives only the currently documented operations, not the complete API.
 #[derive(OpenApi)]
 #[openapi(
+    modifiers(&MetricsSecurity),
     info(
         title = "Hodei Artifacts API",
         version = "2.1.0",
@@ -33,6 +34,7 @@ use utoipa::OpenApi;
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
+        (name = "metrics", description = "Approximate process-local data-plane observations"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
     ),
     paths(
@@ -41,6 +43,7 @@ use utoipa::OpenApi;
         crate::handlers::health::liveness,
         crate::handlers::health::readiness,
 
+        crate::handlers::metrics::snapshot,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
 
@@ -115,6 +118,21 @@ use utoipa::OpenApi;
     )
 )]
 pub struct ApiDoc;
+
+struct MetricsSecurity;
+
+impl utoipa::Modify for MetricsSecurity {
+    fn modify(&self, document: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+        document
+            .components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme(
+                "bearer_auth",
+                SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+            );
+    }
+}
 
 /// Version of the partial served contract, independent of the binary and dialect.
 pub const CONTRACT_VERSION: &str = "0.1.0-preview.1";

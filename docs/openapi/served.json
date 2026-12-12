@@ -136,6 +136,116 @@
           }
         ]
       },
+      "Backend": {
+        "enum": [
+          "proxy_plane",
+          "upload_admission"
+        ],
+        "type": "string"
+      },
+      "BudgetDeclared": {
+        "properties": {
+          "deployment_ceiling_bytes": {
+            "$ref": "#/components/schemas/Declaration_usize"
+          },
+          "per_replica_bytes": {
+            "$ref": "#/components/schemas/Declaration_usize"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/Declaration_Profile"
+          },
+          "replicas": {
+            "$ref": "#/components/schemas/Declaration_u32"
+          },
+          "spool_limit_bytes": {
+            "$ref": "#/components/schemas/Declaration_usize"
+          }
+        },
+        "required": [
+          "profile",
+          "per_replica_bytes",
+          "replicas",
+          "deployment_ceiling_bytes",
+          "spool_limit_bytes"
+        ],
+        "type": "object"
+      },
+      "BudgetMeasured": {
+        "properties": {
+          "available_maintenance_bytes": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_maintenance_transfers": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_multipart_bytes": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_multipart_sessions": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_pool_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_spool_bytes": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_upload_slots": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_validation_slots": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "recorded_verdicts": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "available_pool_bytes",
+          "available_upload_slots",
+          "available_validation_slots",
+          "available_multipart_sessions",
+          "available_multipart_bytes",
+          "available_maintenance_transfers",
+          "available_maintenance_bytes",
+          "available_spool_bytes",
+          "recorded_verdicts"
+        ],
+        "type": "object"
+      },
+      "BudgetMode": {
+        "enum": [
+          "joint",
+          "isolated"
+        ],
+        "type": "string"
+      },
+      "BudgetSnapshot": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/Backend"
+          },
+          "declared": {
+            "$ref": "#/components/schemas/BudgetDeclared"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/BudgetMeasured"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BudgetMode"
+          }
+        },
+        "required": [
+          "backend",
+          "mode",
+          "measured",
+          "declared"
+        ],
+        "type": "object"
+      },
       "BuildSchemaRequest": {
         "description": "Request to build a schema",
         "properties": {
@@ -189,6 +299,18 @@
           "schema_id"
         ],
         "type": "object"
+      },
+      "Consistency": {
+        "enum": [
+          "approximate_non_transactional"
+        ],
+        "type": "string"
+      },
+      "CounterLifetime": {
+        "enum": [
+          "retained_source_instance"
+        ],
+        "type": "string"
       },
       "CreatePolicyRequest": {
         "description": "Request to create a new IAM policy",
@@ -293,6 +415,167 @@
         ],
         "type": "object"
       },
+      "Declaration_Profile": {
+        "description": "A configuration declaration, not a measured gauge or a durability promise.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "declared"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "enum": [
+                  "lean",
+                  "balanced",
+                  "throughput"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Declaration_u32": {
+        "description": "A configuration declaration, not a measured gauge or a durability promise.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "declared"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Declaration_usize": {
+        "description": "A configuration declaration, not a measured gauge or a durability promise.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "declared"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "DeletePolicyRequest": {
         "description": "Request to delete a policy",
         "properties": {
@@ -392,6 +675,12 @@
           "message"
         ],
         "type": "object"
+      },
+      "EpochSemantics": {
+        "enum": [
+          "state_composition"
+        ],
+        "type": "string"
       },
       "EvaluateIamPoliciesRequest": {
         "description": "Request to evaluate the IAM policies of a principal",
@@ -973,6 +1262,125 @@
         ],
         "type": "object"
       },
+      "ProxyCounters": {
+        "properties": {
+          "coalesced": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "misses": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative_hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offline_hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offline_misses": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quarantined": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refreshed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revalidated": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_errors": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_requests": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hits",
+          "misses",
+          "revalidated",
+          "refreshed",
+          "stale",
+          "negative_hits",
+          "offline_hits",
+          "offline_misses",
+          "quarantined",
+          "coalesced",
+          "upstream_requests",
+          "upstream_errors"
+        ],
+        "type": "object"
+      },
+      "ProxySnapshot": {
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "backend": {
+                "$ref": "#/components/schemas/Backend"
+              },
+              "counters": {
+                "$ref": "#/components/schemas/ProxyCounters"
+              },
+              "status": {
+                "enum": [
+                  "configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "backend",
+              "counters",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ReadinessResponse": {
         "description": "Readiness response",
         "example": {
@@ -1006,6 +1414,58 @@
           "dependencies"
         ],
         "type": "object"
+      },
+      "Reading_usize": {
+        "description": "A gauge's availability; absence never implies a measured zero.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "measured"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "RegisterIamSchemaRequest": {
         "description": "Request to register IAM schema",
@@ -1119,6 +1579,81 @@
         ],
         "type": "object"
       },
+      "Scope": {
+        "enum": [
+          "process"
+        ],
+        "type": "string"
+      },
+      "Snapshot": {
+        "description": "The closed projection of the sources retained by this application state.",
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/BudgetSnapshot",
+            "description": "Available gauges and configuration declarations occupy separate objects."
+          },
+          "consistency": {
+            "$ref": "#/components/schemas/Consistency"
+          },
+          "counter_lifetime": {
+            "$ref": "#/components/schemas/CounterLifetime"
+          },
+          "epoch_semantics": {
+            "$ref": "#/components/schemas/EpochSemantics"
+          },
+          "ledger": {
+            "$ref": "#/components/schemas/Unmeasured",
+            "description": "Ledger telemetry is not measured by this endpoint."
+          },
+          "observation_epoch": {
+            "description": "Identifies state composition; retained sources can outlive this epoch.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/ProxySnapshot",
+            "description": "No counters or backend are returned when the source is not configured."
+          },
+          "s3": {
+            "$ref": "#/components/schemas/Unmeasured",
+            "description": "S3 telemetry is not measured by this endpoint."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Process scope, not a tenant view or a deployment aggregate."
+          }
+        },
+        "required": [
+          "scope",
+          "observation_epoch",
+          "epoch_semantics",
+          "counter_lifetime",
+          "consistency",
+          "proxy",
+          "budget",
+          "s3",
+          "ledger"
+        ],
+        "type": "object"
+      },
+      "Unmeasured": {
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "UpdatePolicyRequest": {
         "description": "Request to update an existing policy",
         "properties": {
@@ -1217,6 +1752,12 @@
         ],
         "type": "object"
       }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "scheme": "bearer",
+        "type": "http"
+      }
     }
   },
   "info": {
@@ -1224,7 +1765,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 17 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 18 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -1470,6 +2011,71 @@
         "summary": "Handler to update an existing policy",
         "tags": [
           "iam"
+        ]
+      }
+    },
+    "/api/v1/metrics": {
+      "get": {
+        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nS3 and ledger are explicitly not measured, never fabricated zero counters.",
+        "operationId": "get_metrics",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            },
+            "description": "Approximate process-local readings of retained sources; configuration declarations are not measurements."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential. Plain-text body: unauthorized.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Administrative API disabled, authentication/authorization wiring absent, or exact Cedar permission denied. Plain-text explanation."
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Administrative authorization gate failed. Plain-text body: authorization unavailable."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reads process-local data-plane observations.",
+        "tags": [
+          "metrics"
         ]
       }
     },
@@ -2031,6 +2637,10 @@
     {
       "description": "Account-scoped repository registry reads and creation",
       "name": "repositories"
+    },
+    {
+      "description": "Approximate process-local data-plane observations",
+      "name": "metrics"
     },
     {
       "description": "Policy playground for ad-hoc testing",
