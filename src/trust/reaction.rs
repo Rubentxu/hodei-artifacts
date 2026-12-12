@@ -241,9 +241,8 @@ impl RenewalExecutor {
         let decision_id = self.requester.request_reevaluation_for_intent(&intent.identity, request).await?;
         let decision = self.decisions.get(&hodei_trust_policy::promotion::DecisionId::new(&decision_id)).await
             .map_err(|error| error.to_string())?.ok_or_else(|| "the intent decision is absent".to_string())?;
-        let correlation: serde_json::Value = serde_json::from_str(decision.correlation_id()).map_err(|error| error.to_string())?;
-        if decision.id.as_str() != decision_id || correlation.get("identity").and_then(serde_json::Value::as_str) != Some(intent.identity.as_str())
-            || correlation.get("version").and_then(serde_json::Value::as_u64) != Some(2)
+        if decision.id != PromotionDecisionRequester::decision_id_for_intent(&intent.identity)
+            || decision.id.as_str() != decision_id
             || decision.request.subject != operation.subject || decision.request.requested_at != operation.at {
             return Err("the decision does not answer the captured renewal request".into());
         }
@@ -824,7 +823,8 @@ impl VulnerabilityReactor {
                 TRUSTED_DISTRIBUTION,
                 "reactor",
             )
-            .with_ledger(ledger.clone()),
+            .with_ledger(ledger.clone())
+            .with_intent_outbox(COMPOSITION_MARK, outbox.clone()),
         );
         let executor: Arc<dyn IntentExecutor> = Arc::new(RenewalExecutor {
             legacy: DomainIntentExecutor::new(COMPOSITION_MARK, cases, requester.clone()),
@@ -1656,7 +1656,7 @@ mod renewal_tests {
     }
     #[async_trait::async_trait]
     impl BlastRadiusReader for Fixture {
-        async fn blast_radius_of(&self, _tenant: &Hrn, _vulnerability: &Hrn) -> Result<BlastRadius, hodei_risk_storage::RiskError> { Ok(BlastRadius::default()) }
+        async fn blast_radius_of(&self, _tenant: &Hrn, _vulnerability: &Hrn) -> Result<BlastRadius, hodei_risk_storage::RiskError> { Ok(BlastRadius { affected_subjects: Vec::new(), affected_deployments: Vec::new(), affected_components: Vec::new(), depths: Vec::new() }) }
     }
     #[async_trait::async_trait]
     impl ImpactMaterializer for Fixture {
