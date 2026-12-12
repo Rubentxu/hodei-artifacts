@@ -74,16 +74,115 @@ impl From<crate::handlers::Authentication> for UsageApiError {
     }
 }
 
+/// The usage observations of the verified caller's own account.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct AccountUsage {
+    /// The account taken from the verified principal, never from request parameters.
+    pub account: String,
+    /// Stored bytes from the configured authority, or the local shaping ledger.
+    pub stored_bytes: u64,
+    /// In-flight bytes from the configured authority, or the local shaping ledger.
+    pub in_flight_bytes: u64,
+    /// Active uploads from the configured authority, or the local shaping ledger.
+    pub active_uploads: usize,
+    /// Limits declared by the deployment, not by an observed ledger snapshot.
+    pub limits: AccountUsageLimits,
+    /// The provenance of the selected counters and the separate local session count.
+    pub accounting: AccountUsageAccounting,
+    /// The existing explanation of the configured accounting source.
+    pub note: String,
+}
+
+/// The deployment's limits, including explicit nulls for unconfigured limits.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct AccountUsageLimits {
+    /// The configured stored-byte ceiling, or null when unconfigured.
+    #[schema(required = true)]
+    pub max_stored_bytes_per_account: Option<u64>,
+    /// The configured concurrent-upload ceiling, or null when unconfigured.
+    #[schema(required = true)]
+    pub max_concurrent_uploads_per_account: Option<usize>,
+    /// The deployment's retry hint in seconds.
+    pub retry_after_secs: u64,
+}
+
+/// The sources of the account observations; the reads are not an atomic snapshot.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct AccountUsageAccounting {
+    /// The selected stored-byte observation and its configured limit.
+    pub durable_storage: AccountStoredUsage,
+    /// The selected in-flight observation.
+    pub in_flight: AccountInFlightUsage,
+    /// The process's separate session observation, even when an authority is present.
+    pub session_counters: AccountSessionUsage,
+}
+
+/// The selected stored-byte observation and the provider-presence flag.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct AccountStoredUsage {
+    /// The provider's name, or in-process when no provider is configured.
+    pub authority: String,
+    /// Whether a provider is configured; not independent proof of physical durability.
+    pub durable: bool,
+    /// Stored bytes selected from the provider or the local shaping ledger.
+    pub stored_bytes: u64,
+    /// The deployment's stored-byte ceiling, or an explicit null.
+    #[schema(required = true)]
+    pub limit: Option<u64>,
+}
+
+/// The selected in-flight observation and the provider-presence flag.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct AccountInFlightUsage {
+    /// The provider's name, or in-process when no provider is configured.
+    pub authority: String,
+    /// Whether a provider is configured; not independent proof of physical durability.
+    pub durable: bool,
+    /// In-flight bytes selected from the provider or the local shaping ledger.
+    pub bytes: u64,
+}
+
+/// The separate process-local session count and its explanation.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct AccountSessionUsage {
+    /// The local observation source, currently in-process.
+    pub authority: String,
+    /// The local observation's flag, currently false.
+    pub durable: bool,
+    /// Active uploads in the local shaping ledger, not the provider's observation.
+    pub active_uploads: usize,
+    /// The existing explanation of the local counter's scope.
+    pub note: String,
+}
+
 /// `GET /api/v1/account/usage`
 ///
 /// The ledger of the caller's own account, as it is now: a deployment
 /// without quotas says so with nulls instead of inventing limits, and
 /// an account that has never uploaded reads zeros instead of a 404 —
 /// having nothing is an answer, not an absence.
+///
+/// Reads the verified account without a resource authorization request. Returns
+/// JSON observations or a plain-text JSON error with a Bearer challenge for an
+/// invalid credential (401), or service unavailability (503). It does not admit
+/// uploads or change their accounting.
+#[utoipa::path(
+    get,
+    path = "/api/v1/account/usage",
+    tag = "account-usage",
+    summary = "Read the caller's account usage",
+    description = "Requires a verified Bearer credential, not a Cedar permission or an account parameter. Reads configured limits and selects the top-level counters from the configured authority, or the local shaping ledger when absent. Session counters remain process-local. The durable flags report provider presence, not independently verified physical durability or billing guarantees. Reads are sequential, not an atomic snapshot. Unconfigured limits are emitted as null; an account without activity returns zero observations.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "The verified caller's account observations and configured limits.", body = AccountUsage, content_type = "application/json"),
+        (status = 401, description = "Missing or invalid credential. The plain-text body contains JSON with error unauthenticated and message unauthorized.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer challenge"))),
+        (status = 503, description = "The authentication provider or quota authority could not answer. The plain-text body contains JSON with error unavailable and message the usage is not available.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn get_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, UsageApiError> {
+) -> Result<Json<AccountUsage>, UsageApiError> {
     let context = the_context(&state, &headers).await?;
     let account = context.account().as_str();
     let limits = state.quota.limits();
@@ -125,44 +224,44 @@ pub async fn get_usage(
                  rate-shaping, a restart forgets it, and it is not a billing book"
             .to_string(),
     };
-    Ok(Json(serde_json::json!({
-        "account": account,
-        "stored_bytes": stored_bytes,
-        "in_flight_bytes": in_flight_bytes,
-        "active_uploads": active_uploads,
-        "limits": {
-            "max_stored_bytes_per_account": limits.max_stored_bytes_per_account,
-            "max_concurrent_uploads_per_account": limits.max_concurrent_uploads_per_account,
-            "retry_after_secs": limits.retry_after_secs,
+    Ok(Json(AccountUsage {
+        account: account.to_owned(),
+        stored_bytes,
+        in_flight_bytes,
+        active_uploads,
+        limits: AccountUsageLimits {
+            max_stored_bytes_per_account: limits.max_stored_bytes_per_account,
+            max_concurrent_uploads_per_account: limits.max_concurrent_uploads_per_account,
+            retry_after_secs: limits.retry_after_secs,
         },
-        "accounting": {
-            "durable_storage": {
-                "authority": durable_authority,
-                "durable": authority.is_some(),
-                "stored_bytes": stored_bytes,
-                "limit": limits.max_stored_bytes_per_account,
+        accounting: AccountUsageAccounting {
+            durable_storage: AccountStoredUsage {
+                authority: durable_authority.to_owned(),
+                durable: authority.is_some(),
+                stored_bytes,
+                limit: limits.max_stored_bytes_per_account,
             },
-            "in_flight": {
-                "authority": durable_authority,
-                "durable": authority.is_some(),
-                "bytes": in_flight_bytes,
+            in_flight: AccountInFlightUsage {
+                authority: durable_authority.to_owned(),
+                durable: authority.is_some(),
+                bytes: in_flight_bytes,
             },
-            "session_counters": {
-                "authority": "in-process",
-                "durable": false,
-                "active_uploads": shaping.active_uploads,
-                "note": "the counters of this process: rate shaping, not accounting",
+            session_counters: AccountSessionUsage {
+                authority: "in-process".to_owned(),
+                durable: false,
+                active_uploads: shaping.active_uploads,
+                note: "the counters of this process: rate shaping, not accounting".to_owned(),
             },
         },
-        "note": note,
-    })))
+        note,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use axum::body::Body;
@@ -284,14 +383,18 @@ mod tests {
             &self,
             credentials: &hodei_authz::Credentials,
         ) -> Result<hodei_authz::PrincipalClaims, hodei_authz::AuthenticationError> {
-            use hodei_authz::{AccountId, AuthenticationError, Credentials, PrincipalClaims, PrincipalId};
+            use hodei_authz::{
+                AccountId, AuthenticationError, Credentials, PrincipalClaims, PrincipalId,
+            };
             let Credentials::Bearer(token) = credentials else {
                 return Err(AuthenticationError::InvalidCredentials);
             };
             let account = match token.as_str() {
                 "alice" => "acme",
                 "bob" => "other",
-                "offline" => return Err(AuthenticationError::ProviderUnavailable("offline".into())),
+                "offline" => {
+                    return Err(AuthenticationError::ProviderUnavailable("offline".into()));
+                }
                 _ => return Err(AuthenticationError::InvalidCredentials),
             };
             Ok(PrincipalClaims::new(
@@ -351,11 +454,17 @@ mod tests {
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let response = harness.router.clone()
-            .oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let response = harness
+            .router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         let status = response.status();
         let headers = response.headers().clone();
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         (status, headers, body.to_vec())
     }
 
@@ -367,7 +476,11 @@ mod tests {
         local_active: usize,
         durable: bool,
     ) -> serde_json::Value {
-        let authority = if durable { "the-test-authority" } else { "in-process" };
+        let authority = if durable {
+            "the-test-authority"
+        } else {
+            "in-process"
+        };
         let note = if durable {
             "the stored bytes and the bytes in flight are kept by 'the-test-authority': they survive a restart and every replica of the deployment reads the same ones; the session counters are this process's rate shaping"
         } else {
@@ -409,16 +522,21 @@ mod tests {
         }
         let types = match &schema["type"] {
             serde_json::Value::String(kind) => vec![kind.as_str()],
-            serde_json::Value::Array(types) => types.iter().map(|kind| kind.as_str().unwrap()).collect(),
+            serde_json::Value::Array(types) => {
+                types.iter().map(|kind| kind.as_str().unwrap()).collect()
+            }
             _ => panic!("missing concrete schema type: {schema}"),
         };
         let kind = match value {
             serde_json::Value::Null => "null",
             serde_json::Value::Bool(_) => "boolean",
             serde_json::Value::Number(number) => {
-                assert!(number.as_u64().is_some(), "usage counters must be unsigned integers");
+                assert!(
+                    number.as_u64().is_some(),
+                    "usage counters must be unsigned integers"
+                );
                 "integer"
-            },
+            }
             serde_json::Value::String(_) => "string",
             serde_json::Value::Object(_) => "object",
             _ => panic!("unexpected usage value: {value}"),
@@ -426,11 +544,24 @@ mod tests {
         assert!(types.contains(&kind), "{value} does not match {schema}");
         if let Some(object) = value.as_object() {
             let properties = schema["properties"].as_object().unwrap();
-            assert_eq!(object.len(), properties.len(), "complete HTTP object must be documented");
-            let required = schema["required"].as_array().expect("emitted fields must be required");
+            assert_eq!(
+                object.len(),
+                properties.len(),
+                "complete HTTP object must be documented"
+            );
+            let required = schema["required"]
+                .as_array()
+                .expect("emitted fields must be required");
             for (name, value) in object {
-                assert!(required.iter().any(|field| field == name), "{name} is always emitted");
-                assert_usage_schema(document, properties.get(name).expect("documented property"), value);
+                assert!(
+                    required.iter().any(|field| field == name),
+                    "{name} is always emitted"
+                );
+                assert_usage_schema(
+                    document,
+                    properties.get(name).expect("documented property"),
+                    value,
+                );
             }
         }
     }
@@ -462,14 +593,24 @@ mod tests {
         };
         let authority = Arc::new(TheAuthority {
             observations: HashMap::from([
-                ("acme".into(), QuotaUsage {
-                    stored_bytes: 600, in_flight_bytes: 77, active_uploads: 9,
-                    limits: poisoned_limits.clone(),
-                }),
-                ("other".into(), QuotaUsage {
-                    stored_bytes: 901, in_flight_bytes: 22, active_uploads: 4,
-                    limits: poisoned_limits,
-                }),
+                (
+                    "acme".into(),
+                    QuotaUsage {
+                        stored_bytes: 600,
+                        in_flight_bytes: 77,
+                        active_uploads: 9,
+                        limits: poisoned_limits.clone(),
+                    },
+                ),
+                (
+                    "other".into(),
+                    QuotaUsage {
+                        stored_bytes: 901,
+                        in_flight_bytes: 22,
+                        active_uploads: 4,
+                        limits: poisoned_limits,
+                    },
+                ),
             ]),
             ..Default::default()
         });
@@ -486,48 +627,108 @@ mod tests {
             assert_eq!(value, expected);
             samples.push(value);
         }
-        let broken = usage_harness(Some(Arc::new(TheAuthority {
-            unavailable: true, ..Default::default()
-        })), authorization_calls.clone());
+        let broken = usage_harness(
+            Some(Arc::new(TheAuthority {
+                unavailable: true,
+                ..Default::default()
+            })),
+            authorization_calls.clone(),
+        );
         for (harness, token, expected_status, expected_error) in [
-            (&local, None, StatusCode::UNAUTHORIZED, serde_json::json!({"error":"unauthenticated", "message":"unauthorized"})),
-            (&local, Some("invalid"), StatusCode::UNAUTHORIZED, serde_json::json!({"error":"unauthenticated", "message":"unauthorized"})),
-            (&local, Some("offline"), StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error":"unavailable", "message":"the usage is not available"})),
-            (&broken, Some("alice"), StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error":"unavailable", "message":"the usage is not available"})),
+            (
+                &local,
+                None,
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error":"unauthenticated", "message":"unauthorized"}),
+            ),
+            (
+                &local,
+                Some("invalid"),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error":"unauthenticated", "message":"unauthorized"}),
+            ),
+            (
+                &local,
+                Some("offline"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"unavailable", "message":"the usage is not available"}),
+            ),
+            (
+                &broken,
+                Some("alice"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"unavailable", "message":"the usage is not available"}),
+            ),
         ] {
             let (status, headers, bytes) = usage_response(harness, PATH, token).await;
             assert_eq!(status, expected_status);
             assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
-            assert_eq!(headers.get(header::WWW_AUTHENTICATE).map(|h| h.to_str().unwrap()),
-                (status == StatusCode::UNAUTHORIZED).then_some("Bearer"));
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), expected_error);
+            assert_eq!(
+                headers
+                    .get(header::WWW_AUTHENTICATE)
+                    .map(|h| h.to_str().unwrap()),
+                (status == StatusCode::UNAUTHORIZED).then_some("Bearer")
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected_error
+            );
         }
-        assert_eq!(authorization_calls.load(Ordering::SeqCst), 0,
-            "the completed HTTP controls must not consult the resource authorizer");
-        println!("HTTP controls complete: local/durable objects, account isolation, limits, auth, authority failure, media and no Cedar");
+        assert_eq!(
+            authorization_calls.load(Ordering::SeqCst),
+            0,
+            "the completed HTTP controls must not consult the resource authorizer"
+        );
+        println!(
+            "HTTP controls complete: local/durable objects, account isolation, limits, auth, authority failure, media and no Cedar"
+        );
 
-        let (status, headers, bytes) = usage_response(&local, crate::openapi::DOCUMENT_URL, None).await;
+        let (status, headers, bytes) =
+            usage_response(&local, crate::openapi::DOCUMENT_URL, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         assert_eq!(bytes, crate::openapi::SERVED_DOCUMENT);
         let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let operation = &document["paths"][PATH]["get"];
-        assert!(operation.is_object(), "GET account usage is absent from the served contract after passing HTTP controls");
+        assert!(
+            operation.is_object(),
+            "GET account usage is absent from the served contract after passing HTTP controls"
+        );
         assert!(operation.get("requestBody").is_none());
-        assert!(operation.get("parameters").is_none_or(|p| p.as_array().unwrap().is_empty()));
-        assert_eq!(operation["security"], serde_json::json!([{"bearer_auth":[]}]));
+        assert!(
+            operation
+                .get("parameters")
+                .is_none_or(|p| p.as_array().unwrap().is_empty())
+        );
+        assert_eq!(
+            operation["security"],
+            serde_json::json!([{"bearer_auth":[]}])
+        );
         let responses = operation["responses"].as_object().unwrap();
-        assert_eq!(responses.keys().map(String::as_str).collect::<Vec<_>>(), ["200", "401", "503"]);
-        for (status, media) in [("200", "application/json"), ("401", "text/plain; charset=utf-8"), ("503", "text/plain; charset=utf-8")] {
+        assert_eq!(
+            responses.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["200", "401", "503"]
+        );
+        for (status, media) in [
+            ("200", "application/json"),
+            ("401", "text/plain; charset=utf-8"),
+            ("503", "text/plain; charset=utf-8"),
+        ] {
             let content = responses[status]["content"].as_object().unwrap();
-            assert_eq!(content.keys().map(String::as_str).collect::<Vec<_>>(), [media]);
+            assert_eq!(
+                content.keys().map(String::as_str).collect::<Vec<_>>(),
+                [media]
+            );
         }
         let schema = &responses["200"]["content"]["application/json"]["schema"];
         for sample in samples {
             assert_usage_schema(&document, schema, &sample);
         }
         for status in ["401", "503"] {
-            assert_eq!(responses[status]["content"]["text/plain; charset=utf-8"]["schema"]["type"], "string");
+            assert_eq!(
+                responses[status]["content"]["text/plain; charset=utf-8"]["schema"]["type"],
+                "string"
+            );
         }
         assert!(responses["401"]["headers"]["WWW-Authenticate"].is_object());
     }
