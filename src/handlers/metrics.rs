@@ -1,0 +1,769 @@
+//! Administrative, process-local readings of the composed data-plane sources.
+
+use axum::{Json, extract::State};
+use serde::Serialize;
+
+use crate::{app_state::AppState, upload_budget::BudgetPulse};
+
+/// Reads the retained local sources after the administrative router's gate.
+/// The result is a closed JSON projection, not a transactional measurement.
+pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
+    Json(Snapshot {
+        scope: Scope::Process,
+        observation_epoch: state.observation_epoch,
+        epoch_semantics: EpochSemantics::StateComposition,
+        counter_lifetime: CounterLifetime::RetainedSourceInstance,
+        consistency: Consistency::ApproximateNonTransactional,
+        proxy: match state.proxy_plane.as_ref() {
+            Some(plane) => ProxySnapshot::Configured {
+                backend: Backend::ProxyPlane,
+                counters: plane.metrics.snapshot().into(),
+            },
+            None => ProxySnapshot::NotConfigured,
+        },
+        budget: BudgetSnapshot::of(state.upload_budget.the_budget_pulse()),
+        s3: Unmeasured::NotMeasured,
+        ledger: Unmeasured::NotMeasured,
+    })
+}
+
+/// The closed projection of the sources retained by this application state.
+#[derive(Serialize)]
+pub(crate) struct Snapshot {
+    scope: Scope,
+    observation_epoch: uuid::Uuid,
+    epoch_semantics: EpochSemantics,
+    counter_lifetime: CounterLifetime,
+    consistency: Consistency,
+    proxy: ProxySnapshot,
+    budget: BudgetSnapshot,
+    s3: Unmeasured,
+    ledger: Unmeasured,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Process,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EpochSemantics {
+    StateComposition,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CounterLifetime {
+    RetainedSourceInstance,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Consistency {
+    ApproximateNonTransactional,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Backend {
+    ProxyPlane,
+    UploadAdmission,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Unmeasured {
+    NotMeasured,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ProxySnapshot {
+    NotConfigured,
+    Configured {
+        backend: Backend,
+        counters: ProxyCounters,
+    },
+}
+
+#[derive(Serialize)]
+struct ProxyCounters {
+    hits: u64,
+    misses: u64,
+    revalidated: u64,
+    refreshed: u64,
+    stale: u64,
+    negative_hits: u64,
+    offline_hits: u64,
+    offline_misses: u64,
+    quarantined: u64,
+    coalesced: u64,
+    upstream_requests: u64,
+    upstream_errors: u64,
+}
+
+impl From<crate::proxy::cache::MetricsSnapshot> for ProxyCounters {
+    fn from(source: crate::proxy::cache::MetricsSnapshot) -> Self {
+        Self {
+            hits: source.hits,
+            misses: source.misses,
+            revalidated: source.revalidated,
+            refreshed: source.refreshed,
+            stale: source.stale,
+            negative_hits: source.negative_hits,
+            offline_hits: source.offline_hits,
+            offline_misses: source.offline_misses,
+            quarantined: source.quarantined,
+            coalesced: source.coalesced,
+            upstream_requests: source.upstream_requests,
+            upstream_errors: source.upstream_errors,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Reading<T> {
+    Measured { value: T },
+    NotConfigured,
+    NotMeasured,
+}
+
+impl<T> Reading<T> {
+    fn of(value: Option<T>) -> Self {
+        match value {
+            Some(value) => Self::Measured { value },
+            None => Self::NotConfigured,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Declaration<T> {
+    Declared { value: T },
+    NotConfigured,
+    NotMeasured,
+}
+
+impl<T> Declaration<T> {
+    fn of(value: Option<T>) -> Self {
+        match value {
+            Some(value) => Self::Declared { value },
+            None => Self::NotConfigured,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BudgetMode {
+    Joint,
+    Isolated,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Profile {
+    Lean,
+    Balanced,
+    Throughput,
+}
+
+impl Profile {
+    fn of(name: Option<&str>) -> Declaration<Self> {
+        let value = match name {
+            Some("lean") => Self::Lean,
+            Some("balanced") => Self::Balanced,
+            Some("throughput") => Self::Throughput,
+            None => return Declaration::NotConfigured,
+            Some(_) => return Declaration::NotMeasured,
+        };
+        Declaration::Declared { value }
+    }
+}
+
+#[derive(Serialize)]
+struct BudgetSnapshot {
+    backend: Backend,
+    mode: BudgetMode,
+    measured: BudgetMeasured,
+    declared: BudgetDeclared,
+}
+
+#[derive(Serialize)]
+struct BudgetMeasured {
+    available_pool_bytes: usize,
+    available_upload_slots: usize,
+    available_validation_slots: Reading<usize>,
+    available_multipart_sessions: Reading<usize>,
+    available_multipart_bytes: Reading<usize>,
+    available_maintenance_transfers: Reading<usize>,
+    available_maintenance_bytes: Reading<usize>,
+    available_spool_bytes: Reading<usize>,
+    recorded_verdicts: usize,
+}
+
+#[derive(Serialize)]
+struct BudgetDeclared {
+    profile: Declaration<Profile>,
+    per_replica_bytes: Declaration<usize>,
+    replicas: Declaration<u32>,
+    deployment_ceiling_bytes: Declaration<usize>,
+    spool_limit_bytes: Declaration<usize>,
+}
+
+impl BudgetSnapshot {
+    fn of(pulse: BudgetPulse) -> Self {
+        // An unlimited spool has no semaphore to read. It is not zero free
+        // bytes; its zero declaration and its unmeasured gauge stay separate.
+        let available_spool_bytes = match pulse.spool.as_ref() {
+            None => Reading::NotConfigured,
+            Some(spool) => match spool.available_bytes {
+                Some(value) => Reading::Measured { value },
+                None => Reading::NotMeasured,
+            },
+        };
+        Self {
+            backend: Backend::UploadAdmission,
+            mode: if pulse.joint {
+                BudgetMode::Joint
+            } else {
+                BudgetMode::Isolated
+            },
+            measured: BudgetMeasured {
+                available_pool_bytes: pulse.available_pool_bytes,
+                available_upload_slots: pulse.available_upload_slots,
+                available_validation_slots: Reading::of(pulse.available_validation_slots),
+                available_multipart_sessions: Reading::of(pulse.available_multipart_sessions),
+                available_multipart_bytes: Reading::of(pulse.available_multipart_bytes),
+                available_maintenance_transfers: Reading::of(pulse.available_maintenance_transfers),
+                available_maintenance_bytes: Reading::of(pulse.available_maintenance_bytes),
+                available_spool_bytes,
+                recorded_verdicts: pulse.recorded_verdicts,
+            },
+            declared: BudgetDeclared {
+                profile: Profile::of(pulse.profile),
+                per_replica_bytes: Declaration::of(pulse.per_replica_bytes),
+                replicas: Declaration::of(pulse.replicas),
+                deployment_ceiling_bytes: Declaration::of(pulse.deployment_ceiling_bytes),
+                spool_limit_bytes: Declaration::of(
+                    pulse.spool.map(|spool| spool.declared_limit_bytes),
+                ),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_pull_tests {
+    use async_trait::async_trait;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    const SECRET: &[u8] = b"snapshot-test-secret-with-at-least-32-bytes";
+
+    fn token() -> String {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &json!({"sub": "hrn:hodei:iam::acme:User/alice", "account": "acme",
+                "iss": "snapshot-fixture", "aud": "snapshot-pull", "exp": 4000000000u64}),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET),
+        )
+        .unwrap()
+    }
+
+    async fn request(
+        state: crate::AppState,
+        enabled: bool,
+        credential: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut config = crate::AppConfig::default();
+        config.security.admin_api_enabled = enabled;
+        let app = crate::router::build_router(state, &config);
+        let mut request = Request::builder().uri("/api/v1/metrics");
+        if let Some(credential) = credential {
+            request = request.header("authorization", format!("Bearer {credential}"));
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    use hodei_iam::features::{
+        create_policy::{
+            dto::{CreatePolicyCommand, CreatedPolicy},
+            error::CreatePolicyError,
+            ports::CreatePolicyPort,
+        },
+        delete_policy::{error::DeletePolicyError, ports::DeletePolicyPort},
+        evaluate_iam_policies::ports::{PolicyFinderError, PolicyFinderPort},
+        get_policy::{dto::PolicyView, error::GetPolicyError, ports::PolicyReader},
+        list_policies::{
+            dto::{ListPoliciesQuery, ListPoliciesResponse},
+            error::ListPoliciesError,
+            ports::PolicyLister,
+        },
+        update_policy::{
+            dto::{PolicyView as UpdatedPolicyView, UpdatePolicyCommand},
+            error::UpdatePolicyError,
+            ports::UpdatePolicyPort,
+        },
+    };
+    use hodei_policies::build_schema::{error::BuildSchemaError, ports::SchemaStoragePort};
+    use kernel::{
+        Hrn,
+        domain::policy::{HodeiPolicy, HodeiPolicySet, PolicyId},
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const SCHEMA_ID: &str = "partial-iam-schema";
+    const UNUSED_OPERATION: &str = "operation outside the memory fixture's scope";
+
+    // Only the storage ports are doubles. Recorded commands survive router clones
+    // within this test, not a process restart or a database failure.
+    #[derive(Clone, Default)]
+    struct MemoryIamStorage {
+        writes: Arc<Mutex<Vec<CreatePolicyCommand>>>,
+        list_calls: Arc<AtomicUsize>,
+        schema_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SchemaStoragePort for MemoryIamStorage {
+        async fn save_schema(
+            &self,
+            _schema_json: String,
+            _version: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            assert_eq!(
+                version, SCHEMA_ID,
+                "validation must use the declared schema"
+            );
+            self.schema_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(
+                json!({
+                    "format": "cedar-schema-fragments-v1",
+                    "fragments": [serde_json::from_str::<serde_json::Value>(SCHEMA).unwrap()]
+                })
+                .to_string(),
+            ))
+        }
+
+        async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+    }
+
+    #[async_trait]
+    impl CreatePolicyPort for MemoryIamStorage {
+        async fn create(
+            &self,
+            command: CreatePolicyCommand,
+        ) -> Result<CreatedPolicy, CreatePolicyError> {
+            let mut writes = self.writes.lock().unwrap();
+            if writes
+                .iter()
+                .any(|stored| stored.policy_id == command.policy_id)
+            {
+                return Err(CreatePolicyError::PolicyAlreadyExists(command.policy_id));
+            }
+            let policy = HodeiPolicy::new(
+                PolicyId::new(command.policy_id.clone()),
+                command.policy_content.clone(),
+            );
+            writes.push(command);
+            Ok(CreatedPolicy {
+                policy,
+                created_at: None,
+                updated_at: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PolicyReader for MemoryIamStorage {
+        async fn get_by_hrn(&self, _hrn: &Hrn) -> Result<PolicyView, GetPolicyError> {
+            Err(GetPolicyError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyLister for MemoryIamStorage {
+        async fn list(
+            &self,
+            _query: ListPoliciesQuery,
+        ) -> Result<ListPoliciesResponse, ListPoliciesError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ListPoliciesError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl UpdatePolicyPort for MemoryIamStorage {
+        async fn update(
+            &self,
+            _command: UpdatePolicyCommand,
+        ) -> Result<UpdatedPolicyView, UpdatePolicyError> {
+            Err(UpdatePolicyError::StorageError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl DeletePolicyPort for MemoryIamStorage {
+        async fn delete(&self, _policy_id: &str) -> Result<(), DeletePolicyError> {
+            Err(DeletePolicyError::StorageError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyFinderPort for MemoryIamStorage {
+        async fn get_effective_policies(
+            &self,
+            _principal_hrn: &Hrn,
+        ) -> Result<HodeiPolicySet, PolicyFinderError> {
+            Err(PolicyFinderError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    const SCHEMA: &str = r#"{"Iam":{"entityTypes":{"User":{}},"actions":{}},"Admin":{"entityTypes":{"AdminApi":{}},"actions":{"AccessAdminApi":{"appliesTo":{"principalTypes":["Iam::User"],"resourceTypes":["Admin::AdminApi"]}}}}}"#;
+
+    fn state(policy: Option<&str>) -> crate::AppState {
+        let storage = Arc::new(MemoryIamStorage::default());
+        let root = crate::composition_root::CompositionRoot::production(storage.clone(), storage);
+        let state = crate::AppState::from_composition_root("test".into(), root);
+        let Some(policy) = policy else {
+            return state;
+        };
+        let cedar = hodei_authz::cedar::CedarAuthorizer::from_policies(
+            policy,
+            cedar_policy::Entities::empty(),
+            Arc::new(hodei_authz::hrn_mapper::HrnCedarMapper),
+            cedar_policy::Schema::from_json_str(SCHEMA).unwrap(),
+        )
+        .unwrap();
+        state
+            .with_authenticator(Arc::new(
+                crate::auth::JwtAuthenticator::new(
+                    SECRET,
+                    "snapshot-fixture".into(),
+                    "snapshot-pull".into(),
+                )
+                .unwrap(),
+            ))
+            .with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(
+                Arc::new(cedar),
+            )))
+    }
+
+    const EXACT: &str = r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-metrics");"#;
+    const OTHER: &str = r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-schemas-load");"#;
+
+    #[tokio::test]
+    async fn metrics_require_opt_in_complete_authentication_and_exact_cedar_permission() {
+        // JWT verification, Cedar and the production router are real; only storage is in memory.
+        let token = token();
+        assert_eq!(
+            request(state(Some(EXACT)), false, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(state(None), true, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(state(Some(EXACT)), true, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(state(Some(EXACT)), true, Some("invalid")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(state(Some("")), true, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(state(Some(OTHER)), true, Some(&token)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, body) = request(state(Some(EXACT)), true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["scope"], "process");
+        assert_eq!(body["proxy"]["status"], "not_configured");
+        assert!(body["proxy"].get("counters").is_none());
+        assert_eq!(body["s3"]["status"], "not_measured");
+        assert_eq!(body["ledger"]["status"], "not_measured");
+        assert_eq!(body["budget"]["mode"], "isolated");
+        assert_eq!(
+            body["budget"]["measured"]["available_validation_slots"]["status"],
+            "not_configured"
+        );
+        assert_eq!(
+            body["budget"]["declared"]["deployment_ceiling_bytes"]["status"],
+            "not_configured"
+        );
+    }
+
+    struct UnusedLedger;
+
+    #[async_trait]
+    impl hodei_catalog::ProvenanceLedger for UnusedLedger {
+        async fn record(
+            &self,
+            _: &hodei_catalog::ProvenanceReceipt,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("offline absence must not record a receipt")
+        }
+
+        async fn receipts_of(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<hodei_catalog::ProvenanceReceipt>, hodei_catalog::CatalogError> {
+            panic!("an absent asset has no receipts to read")
+        }
+    }
+
+    #[tokio::test]
+    async fn instrumented_offline_resolution_is_published_without_network_or_identity_labels() {
+        use hodei_catalog::{
+            DigestScope, RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+        };
+        let fetcher = crate::proxy::fetch::ProxyFetcher::new(
+            crate::proxy::egress::EgressPolicy::default(),
+            crate::proxy::fetch::FetchLimits::default(),
+            4,
+        )
+        .with_offline(true);
+        let plane = Arc::new(crate::proxy::ProxyPlane::new(
+            fetcher,
+            Arc::new(UnusedLedger),
+        ));
+        let catalog = Arc::new(crate::upload_budget::test_support::InMemoryCatalog::default());
+        let state = state(Some(EXACT))
+            .with_proxy_plane(plane.clone())
+            .with_catalog(catalog.clone(), catalog)
+            .with_content_store(Arc::new(hodei_hub::blob::InMemoryBlobStore::empty()));
+        let repository = RepositoryDescriptor {
+            hrn: Hrn::from_string("hrn:hodei:artifacts:eu:acme:repository/private-repo").unwrap(),
+            account: "acme".into(),
+            repo_key: "private-repo".into(),
+            format: RepositoryFormat::Raw,
+            mode: RepositoryMode::Proxy,
+            config: RepositoryConfig {
+                version: 1,
+                digest_scope: DigestScope::Global,
+                config_settings: json!({"proxy": {"upstream": {"id": "private-upstream", "url": "https://private.invalid/releases/", "scopes": ["private/"]}}}),
+            },
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        assert!(
+            hodei_catalog::UpstreamConfig::of(&repository.config)
+                .unwrap()
+                .is_some()
+        );
+        let token = token();
+        let before = request(state.clone(), true, Some(&token)).await.1;
+        assert_eq!(before["proxy"]["status"], "configured");
+        assert_eq!(before["proxy"]["counters"]["offline_misses"], 0);
+        let result = crate::resolution::the_proxy_asset_as(
+            &state,
+            "acme",
+            "private-actor",
+            &repository,
+            "private/missing.bin",
+            None,
+            None,
+            "private-correlation",
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::resolution::ResolutionError::Offline(_))
+        ));
+        let after = request(state.clone(), true, Some(&token)).await.1;
+        assert_eq!(plane.metrics.snapshot().offline_misses, 1);
+        assert_eq!(after["proxy"]["counters"]["offline_misses"], 1);
+        assert_eq!(after["proxy"]["counters"]["upstream_requests"], 0);
+        assert_eq!(after["observation_epoch"], before["observation_epoch"]);
+        assert_eq!(after["proxy"]["counters"].as_object().unwrap().len(), 12);
+        let encoded = after.to_string();
+        for private in [
+            "acme",
+            "private-repo",
+            "private-upstream",
+            "private.invalid",
+            "private-actor",
+            "private-correlation",
+            "missing.bin",
+            &token,
+        ] {
+            assert!(!encoded.contains(private));
+        }
+        // A fresh composition can observe an existing plane; it must not reset its counters.
+        let recomposed = self::state(Some(EXACT)).with_proxy_plane(plane);
+        let other = request(recomposed, true, Some(&token)).await.1;
+        assert_ne!(other["observation_epoch"], after["observation_epoch"]);
+        assert_eq!(other["proxy"]["counters"]["offline_misses"], 1);
+    }
+
+    #[tokio::test]
+    async fn closed_local_projection_keeps_joint_declarations_out_of_measurements() {
+        use crate::upload_budget::{
+            BudgetProfile, DataPlaneLimits, UploadBudget, UploadBudgetLimits,
+        };
+        let budget = UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: 1024,
+                max_concurrent_uploads: 2,
+                acquire_timeout: std::time::Duration::ZERO,
+                retry_after_secs: 1,
+            },
+            DataPlaneLimits {
+                profile: BudgetProfile::Lean,
+                max_concurrent_validations: 1,
+                max_multipart_sessions: 2,
+                max_multipart_bytes: 1024,
+                max_maintenance_transfers: 1,
+                max_maintenance_bytes: 256,
+                max_concurrent_per_account: 0,
+                max_spool_bytes: 0,
+                replicas: 2,
+                per_replica_bytes: 1024,
+            },
+        );
+        let state = state(Some(EXACT)).with_upload_budget(budget);
+        let token = token();
+        let (status, body) = request(state, true, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut keys: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "budget",
+                "consistency",
+                "counter_lifetime",
+                "epoch_semantics",
+                "ledger",
+                "observation_epoch",
+                "proxy",
+                "s3",
+                "scope"
+            ]
+        );
+        assert_eq!(body["epoch_semantics"], "state_composition");
+        assert_eq!(body["counter_lifetime"], "retained_source_instance");
+        assert_eq!(body["consistency"], "approximate_non_transactional");
+        assert_eq!(body["budget"]["backend"], "upload_admission");
+        assert_eq!(body["budget"]["mode"], "joint");
+        assert_eq!(body["budget"]["measured"]["available_pool_bytes"], 1024);
+        assert_eq!(
+            body["budget"]["declared"]["deployment_ceiling_bytes"],
+            json!({"status": "declared", "value": 2048})
+        );
+        assert!(
+            body["budget"]["measured"]
+                .get("deployment_ceiling_bytes")
+                .is_none()
+        );
+        assert_eq!(
+            body["budget"]["declared"]["profile"],
+            json!({"status": "declared", "value": "lean"})
+        );
+        assert_eq!(
+            body["budget"]["declared"]["spool_limit_bytes"],
+            json!({"status": "declared", "value": 0})
+        );
+        assert_eq!(
+            body["budget"]["measured"]["available_spool_bytes"],
+            json!({"status": "not_measured"})
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_reads_change_with_real_admission_and_restore_after_release() {
+        let state = state(Some(EXACT));
+        let token = token();
+        let before = request(state.clone(), true, Some(&token)).await.1;
+        let lease = state.upload_budget.acquire(1024).await.unwrap();
+        let during = request(state.clone(), true, Some(&token)).await.1;
+        assert_eq!(
+            during["budget"]["measured"]["available_pool_bytes"]
+                .as_u64()
+                .unwrap()
+                + 1024,
+            before["budget"]["measured"]["available_pool_bytes"]
+                .as_u64()
+                .unwrap()
+        );
+        assert_eq!(
+            during["budget"]["measured"]["available_upload_slots"]
+                .as_u64()
+                .unwrap()
+                + 1,
+            before["budget"]["measured"]["available_upload_slots"]
+                .as_u64()
+                .unwrap()
+        );
+        drop(lease);
+        let after = request(state.clone(), true, Some(&token)).await.1;
+        assert_eq!(before["budget"], after["budget"]);
+        assert_eq!(before["observation_epoch"], during["observation_epoch"]);
+        assert_eq!(before["observation_epoch"], after["observation_epoch"]);
+        let other = request(self::state(Some(EXACT)), true, Some(&token))
+            .await
+            .1;
+        assert_ne!(before["observation_epoch"], other["observation_epoch"]);
+    }
+}

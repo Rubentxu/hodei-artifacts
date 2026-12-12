@@ -1016,6 +1016,7 @@ mod cors_tests {
 /// API v1 routes
 fn admin_v1_routes(app_state: AppState) -> Router {
     Router::new()
+        .route("/metrics", get(crate::handlers::metrics::snapshot))
         // Schema management
         .route(
             "/schemas/build",
