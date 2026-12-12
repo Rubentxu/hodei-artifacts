@@ -3164,6 +3164,154 @@ async fn the_profile_of_the_registry_is_declared_apart_from_the_formats() {
     );
 }
 
+/// Capability discovery authenticates the caller but grants no resource permission.
+#[tokio::test]
+async fn capabilities_contract_matches_the_authenticated_discovery_surface() {
+    use hodei_artifacts_api::openapi::{DOCUMENT_URL, SERVED_DOCUMENT, export_api_doc};
+
+    let (app, _catalog, _dir) = the_app();
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
+        .await
+        .expect("capabilities response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let capabilities = the_body(response).await;
+    assert_eq!(capabilities["public_base_url"], PUBLIC_BASE_URL);
+    let profile = &capabilities["profiles"][0];
+    assert_eq!(profile["served"], true);
+    assert_eq!(profile["accreditation"], "protocol_only");
+    assert_eq!(profile["accredited_with_native_client"], false);
+    assert!(profile.get("unavailable_reason").is_none());
+    for list in ["formats", "declared_formats"] {
+        let formats = capabilities[list].as_array().expect("format matrix");
+        assert!(!formats.is_empty());
+        assert!(formats.iter().all(|format| format["name"] != "mcp"));
+        for format in formats {
+            for operation in format["operations"].as_array().expect("mode matrix") {
+                assert!(operation["declarable"].is_boolean());
+                assert!(operation["served"].is_boolean());
+                assert!(operation["accreditation"].is_string());
+                assert!(operation.get("conformance").is_none());
+            }
+        }
+    }
+    let (denied_app, _denied_catalog, _denied_dir) = the_app_with(cedar_of(""));
+    let response = denied_app
+        .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
+        .await
+        .expect("authenticated caller without Cedar permits");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(the_body(response).await, capabilities);
+
+    for token in [None, Some("invalid")] {
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/api/v1/capabilities", token, None))
+            .await
+            .expect("authentication refusal");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        assert_eq!(the_body(response).await, json!({"error": "unauthenticated", "message": "unauthorized"}));
+    }
+    let response = the_app_with_an_unavailable_authenticator()
+        .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
+        .await
+        .expect("unavailable authenticator");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert!(response.headers().get("www-authenticate").is_none());
+    assert_eq!(the_body(response).await, json!({"error": "unavailable", "message": "the capabilities are not available"}));
+
+    let response = app
+        .oneshot(request("GET", DOCUMENT_URL, None, None))
+        .await
+        .expect("served contract");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let operation = &document["paths"]["/api/v1/capabilities"]["get"];
+    assert!(operation.is_object(), "served contract omits the existing capabilities operation");
+    assert_eq!(operation["operationId"], "get_capabilities");
+    assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+    assert_eq!(operation["responses"].as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["200", "401", "503"]));
+    assert_eq!(operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/Capabilities");
+    for status in ["401", "503"] {
+        let content = &operation["responses"][status]["content"];
+        assert_eq!(content.as_object().unwrap().len(), 1);
+        assert_eq!(content["text/plain; charset=utf-8"]["schema"]["type"], "string");
+    }
+    assert_eq!(operation["responses"]["401"]["headers"]["WWW-Authenticate"]["schema"]["type"], "string");
+    assert_eq!(bytes.as_ref(), SERVED_DOCUMENT);
+    assert_eq!(export_api_doc().unwrap(), SERVED_DOCUMENT);
+    assert_eq!(document["paths"].as_object().unwrap().values().map(|path| path.as_object().unwrap().keys().filter(|method| ["get", "post", "put", "patch", "delete", "head", "options", "trace"].contains(&method.as_str())).count()).sum::<usize>(), 19);
+}
+
+/// The public DTO graph preserves omitted fields and concrete conformance verdicts.
+#[test]
+fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
+    use hodei_artifacts_api::handlers::capabilities::{CaseConformance, CellConformance};
+    use hodei_artifacts_api::openapi::SERVED_DOCUMENT;
+
+    let document: Value = serde_json::from_slice(SERVED_DOCUMENT).unwrap();
+    let schemas = &document["components"]["schemas"];
+    let required = |name: &str| -> BTreeSet<String> {
+        schemas[name]["required"].as_array().expect("required fields").iter().map(|value| value.as_str().unwrap().to_string()).collect()
+    };
+    for (name, fields) in [
+        ("Capabilities", vec!["formats", "declared_formats", "profiles", "deployment"]),
+        ("FormatCapability", vec!["name", "modes", "operations"]),
+        ("ModeCapability", vec!["mode", "dialect", "declarable", "served", "accreditation", "accredited_with_native_client"]),
+        ("ProfileCapability", vec!["name", "kind", "dialect", "served", "accreditation", "accredited_with_native_client", "requires", "note"]),
+        ("DeploymentCapabilities", vec!["repository_creation", "catalog_search", "proxy", "apt_snapshots", "rpm_snapshots", "trusted_channel", "promotions", "signed_urls", "trusted_publishers", "investigations", "mcp_registry", "mcp_mirror"]),
+        ("DeploymentFeatureCapability", vec!["available"]),
+        ("CellConformance", vec!["verified", "status", "cases"]),
+        ("CaseConformance", vec!["suite", "case", "client", "modality", "status"]),
+    ] {
+        assert_eq!(schemas[name]["type"], "object", "opaque {name}");
+        assert_eq!(required(name), fields.into_iter().map(str::to_string).collect(), "required fields of {name}");
+    }
+    for (owner, field, target, array) in [
+        ("Capabilities", "formats", "FormatCapability", true),
+        ("Capabilities", "declared_formats", "FormatCapability", true),
+        ("Capabilities", "profiles", "ProfileCapability", true),
+        ("Capabilities", "deployment", "DeploymentCapabilities", false),
+        ("FormatCapability", "operations", "ModeCapability", true),
+        ("CellConformance", "cases", "CaseConformance", true),
+        ("DeploymentCapabilities", "mcp_registry", "DeploymentFeatureCapability", false),
+    ] {
+        let property = &schemas[owner]["properties"][field];
+        let reference = if array { assert_eq!(property["type"], "array"); &property["items"]["$ref"] } else { &property["$ref"] };
+        assert_eq!(reference, &json!(format!("#/components/schemas/{target}")));
+    }
+    assert!(schemas["ModeCapability"]["properties"]["conformance"].to_string().contains("#/components/schemas/CellConformance"));
+    for (owner, fields) in [
+        ("Capabilities", vec!["public_base_url"]),
+        ("FormatCapability", vec!["experimental"]),
+        ("ModeCapability", vec!["experimental", "requires", "unavailable_reason", "note", "conformance"]),
+        ("ProfileCapability", vec!["unavailable_reason"]),
+        ("DeploymentFeatureCapability", vec!["reason"]),
+        ("CellConformance", vec!["deployment_commit", "reason"]),
+        ("CaseConformance", vec!["reason", "client_version", "route"]),
+    ] {
+        for field in fields {
+            assert!(schemas[owner]["properties"].get(field).is_some(), "missing {owner}.{field}");
+            assert!(!required(owner).contains(field), "omittable {owner}.{field} is required");
+        }
+    }
+    assert!(schemas.get("ConformanceEvidence").is_none());
+    let case = CaseConformance { suite: "suite", case: "case", client: "curl", modality: "hosted", status: "unverified", reason: Some("not observed".into()), client_version: None, route: None };
+    let verdict = CellConformance { deployment_commit: None, verified: false, status: "unverified", reason: Some("not observed".into()), cases: vec![case] };
+    let serialized = serde_json::to_value(verdict).unwrap();
+    assert_eq!(serialized["verified"], false);
+    assert!(serialized.get("deployment_commit").is_none());
+    assert_eq!(serialized["cases"][0]["reason"], "not observed");
+    assert!(serialized["cases"][0].get("client_version").is_none());
+    assert!(serialized["cases"][0].get("route").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // The consumer
 // ---------------------------------------------------------------------------
