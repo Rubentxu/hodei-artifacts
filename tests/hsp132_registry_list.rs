@@ -20,7 +20,6 @@
 //!    repository that does not exist is.
 //! 6. The contract and the code say the same thing.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -282,6 +281,15 @@ async fn app_with_store(
 }
 
 async fn get(app: &axum::Router, token: Option<&str>, query: &str) -> (StatusCode, Value) {
+    let (status, _, body) = get_with_media(app, token, query).await;
+    (status, body)
+}
+
+async fn get_with_media(
+    app: &axum::Router,
+    token: Option<&str>,
+    query: &str,
+) -> (StatusCode, String, Value) {
     let uri = if query.is_empty() {
         "/api/v1/repositories".to_string()
     } else {
@@ -317,7 +325,7 @@ async fn get(app: &axum::Router, token: Option<&str>, query: &str) -> (StatusCod
         }
     );
     let body = serde_json::from_slice(&bytes).expect("the wire body contains JSON text");
-    (status, body)
+    (status, content_type, body)
 }
 
 /// A reader whose row cannot be read as a canonical name.
@@ -636,29 +644,46 @@ async fn a_repository_of_another_account_is_the_same_404_that_a_missing_one_is()
     assert_eq!(foreign_body, missing_body);
 }
 
-/// The contract, as it is bundled.
-fn the_contract() -> serde_yaml::Value {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/openapi/bundled.yaml");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("the contract cannot be read: {error}"));
-    serde_yaml::from_str(&text).expect("the contract is a valid YAML")
+/// The document consumed by clients, served from the embedded Rust derivative.
+async fn the_contract(app: &axum::Router) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(hodei_artifacts_api::openapi::DOCUMENT_URL)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let document: Value = serde_json::from_slice(&bytes).expect("the served OpenAPI JSON");
+    assert_eq!(
+        document,
+        serde_json::to_value(hodei_artifacts_api::openapi::create_api_doc()).unwrap()
+    );
+    document
 }
 
-/// The names of the properties of a schema.
-fn the_properties(schema: &serde_yaml::Value) -> Vec<String> {
+/// The names of the properties of a Rust-derived schema.
+fn the_properties(schema: &Value) -> Vec<String> {
     schema["properties"]
-        .as_mapping()
+        .as_object()
         .expect("the properties of the schema")
         .keys()
-        .map(|key| key.as_str().expect("the name of the property").to_string())
+        .cloned()
         .collect()
 }
 
 #[tokio::test]
 async fn the_contract_and_the_code_say_the_same_thing() {
-    let contract = the_contract();
     let app = app_with(cedar_everything(), the_reader()).await;
-    let (status, body) = get(&app, Some("alice"), "").await;
+    let contract = the_contract(&app).await;
+    let (status, page_media, body) = get_with_media(&app, Some("alice"), "").await;
     assert_eq!(status, StatusCode::OK);
 
     // The path the service serves is the one the contract declares.
@@ -670,7 +695,7 @@ async fn the_contract_and_the_code_say_the_same_thing() {
 
     // The parameters of the contract are the ones the route reads.
     let parameters: Vec<String> = operation["parameters"]
-        .as_sequence()
+        .as_array()
         .expect("the parameters of the operation")
         .iter()
         .map(|parameter| parameter["name"].as_str().expect("the name").to_string())
@@ -683,7 +708,7 @@ async fn the_contract_and_the_code_say_the_same_thing() {
     }
 
     // The page the route serves is the page the contract declares.
-    let list = &contract["components"]["schemas"]["RepositoryListResponse"];
+    let list = &contract["components"]["schemas"]["RepositoryListView"];
     let declared = the_properties(list);
     let served: Vec<String> = body
         .as_object()
@@ -703,7 +728,7 @@ async fn the_contract_and_the_code_say_the_same_thing() {
     }
 
     // The repository of the page is the repository the contract declares.
-    let repository = &contract["components"]["schemas"]["Repository"];
+    let repository = &contract["components"]["schemas"]["RepositoryView"];
     let declared = the_properties(repository);
     let served: Vec<String> = body["items"][0]
         .as_object()
@@ -724,10 +749,10 @@ async fn the_contract_and_the_code_say_the_same_thing() {
 
     // The failures the route serves are the failures the contract declares.
     let responses = operation["responses"]
-        .as_mapping()
+        .as_object()
         .expect("the responses of the operation")
         .keys()
-        .map(|key| key.as_str().expect("the status").to_string())
+        .cloned()
         .collect::<Vec<String>>();
     for status in ["200", "400", "401", "403", "404", "500", "503"] {
         assert!(
@@ -736,19 +761,21 @@ async fn the_contract_and_the_code_say_the_same_thing() {
         );
     }
 
-    // The body of a failure is the one the contract declares: the class of
-    // the failure and a message, and nothing else that the service does not
-    // send.
-    let error = &contract["components"]["schemas"]["Error"];
-    let required: Vec<String> = error["required"]
-        .as_sequence()
-        .expect("the required fields of the error")
-        .iter()
-        .map(|value| value.as_str().expect("the name").to_string())
-        .collect();
-    assert_eq!(required, ["error", "message"], "the contract: {error:?}");
+    // Failures are JSON text carried as text/plain, not a public JSON DTO.
+    // Keep the semantic body checks separate from the documented wire schema.
+    for status in ["400", "401", "403", "404", "500", "503"] {
+        let content = operation["responses"][status]["content"]
+            .as_object()
+            .expect("error media");
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["text/plain"]
+        );
+        assert_eq!(content["text/plain"]["schema"]["type"], "string");
+    }
+    let required = ["error", "message"];
 
-    let (status, failure) = get(
+    let (status, error_media, failure) = get_with_media(
         &app,
         Some("alice"),
         "hrn=hrn%3Ahodei%3Aartifacts%3Aeu%3Aacme%3Arepository%2Fmissing",
@@ -761,10 +788,85 @@ async fn the_contract_and_the_code_say_the_same_thing() {
         .keys()
         .map(|key| key.to_string())
         .collect();
-    for name in &required {
+    assert_eq!(error_media, "text/plain; charset=utf-8");
+    assert_eq!(served, required);
+    for name in required {
         assert!(
-            served.contains(name),
-            "the route does not serve {name} of the error: {served:?}"
+            failure[name].is_string(),
+            "the error field {name}: {failure}"
         );
     }
+
+    // Both 200 shapes use the actual DTO schemas, without another HRN grammar.
+    let success = &operation["responses"]["200"]["content"][&page_media]["schema"];
+    let variants = success["oneOf"]
+        .as_array()
+        .expect("page or repository response");
+    assert_eq!(variants.len(), 2);
+    for schema_name in ["RepositoryListView", "RepositoryView"] {
+        let reference = format!("#/components/schemas/{schema_name}");
+        assert!(variants.iter().any(|variant| variant["$ref"] == reference));
+    }
+    assert_eq!(
+        list["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/RepositoryView"
+    );
+    assert_eq!(repository["properties"]["hrn"]["type"], "string");
+    assert!(repository["properties"]["hrn"].get("pattern").is_none());
+    assert_eq!(
+        the_properties(list),
+        body.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        the_properties(repository),
+        body["items"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let (status, hrn_media, direct) = get_with_media(
+        &app,
+        Some("alice"),
+        "hrn=hrn%3Ahodei%3Aartifacts%3Aeu%3Aacme%3Arepository%2Freleases",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hrn_media, page_media);
+    assert_eq!(direct, body["items"][1]);
+    assert_eq!(
+        the_properties(repository),
+        direct
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+
+    let parameters = operation["parameters"].as_array().unwrap();
+    for name in ["hrn", "limit", "offset"] {
+        let parameter = parameters.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(parameter["in"], "query");
+        assert_eq!(parameter["required"], false);
+        if name == "hrn" {
+            assert_eq!(parameter["schema"]["type"], "string");
+        } else {
+            for field in ["type", "format"] {
+                assert_eq!(parameter["schema"][field], list["properties"][name][field]);
+            }
+        }
+    }
+    let limit = &parameters.iter().find(|p| p["name"] == "limit").unwrap()["schema"];
+    assert_eq!(limit["minimum"], 1);
+    assert_eq!(limit["maximum"], 100);
+    assert_eq!(limit["default"], body["limit"]);
+    let offset = &parameters.iter().find(|p| p["name"] == "offset").unwrap()["schema"];
+    assert_eq!(offset["minimum"], 0);
+    assert_eq!(offset["default"], body["offset"]);
 }
