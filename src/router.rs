@@ -1095,7 +1095,7 @@ mod http_correlation_tests {
                 let store = Arc::new(NoMigrationData);
                 let gc = crate::gc::GcService::new(
                     ledger.clone(),
-                    store.clone(),
+                    state.content_store.clone().unwrap(),
                     Duration::from_secs(60),
                 )
                 .unwrap();
