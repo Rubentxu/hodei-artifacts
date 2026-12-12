@@ -409,6 +409,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/promotions/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revocar grants de confianza de un repositorio
+         * @description Ruta de tenant, no de administración de plataforma. Requiere Bearer verificado y permiso Cedar RevokePromotion sobre el repositorio de la cuenta autenticada. La cuenta y el actor proceden del principal verificado, nunca del cuerpo ni de cabeceras auxiliares. El cuerpo rechaza campos desconocidos y exige exactamente uno de digest (sha256 canónico en minúsculas) o decision_id; repository y decision_id admiten hasta 128 bytes y reason hasta 1024, sin caracteres de control ni valores vacíos. La revocación por digest incluye los digests cubiertos por el manifiesto cuando están disponibles. Devuelve el número real de grants revocados, también cero. Los errores existentes son texto plano que contiene JSON, no respuestas application/json.
+         */
+        post: operations["revoke"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repositories": {
         parameters: {
             query?: never;
@@ -1635,6 +1655,25 @@ export interface components {
             hrn: string;
             name: string;
         };
+        /** @description Repository-scoped revocation; exactly one of digest and decision_id must be non-null. */
+        RevokeRequestBody: {
+            /** @description Decision identifier; mutually exclusive with digest. */
+            decision_id?: string | null;
+            /** @description Canonical lowercase sha256:<hex> digest; mutually exclusive with decision_id. */
+            digest?: string | null;
+            /** @description Nonempty revocation reason recorded with the verified actor. */
+            reason: string;
+            /** @description Repository in the verified caller's account. */
+            repository: string;
+        };
+        /** @description The number of grants withdrawn by the configured trust ledger. */
+        RevokeResponse: {
+            /**
+             * Format: int64
+             * @description Actual ledger count, including zero when no grants were withdrawn.
+             */
+            revoked: number;
+        };
         /** @enum {string} */
         Scope: "process";
         /** @description The closed projection of the sources retained by this application state. */
@@ -2447,6 +2486,95 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    revoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Número de grants revocados por el ledger. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokeResponse"];
+                };
+            };
+            /** @description Cuerpo inválido, campos desconocidos o selección de destino inválida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega o no puede determinar el permiso; no se revocan grants. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Repositorio no encontrado en la cuenta verificada. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo almacenado está corrupto. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El despliegue no tiene los componentes de promociones requeridos. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Autenticación, catálogo o ledger no disponibles. Una revocación por digest puede haber retirado grants antes del fallo; no se promete atomicidad. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
             };
         };
     };
