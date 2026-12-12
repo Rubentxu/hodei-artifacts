@@ -525,6 +525,39 @@
         ],
         "type": "object"
       },
+      "CreateRepositoryBody": {
+        "description": "JSON input for creating a catalog repository in the verified account.\n\nFormat, modality and deployment availability are discovered through\n`GET /api/v1/capabilities`; the existing runtime validators decide whether\ntheir combination and settings can be used. Unknown fields are ignored.",
+        "properties": {
+          "format": {
+            "description": "Serialized format name understood by this release; discover supported\ncombinations through `GET /api/v1/capabilities`.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Serialized modality name, validated against the selected format.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name inside the account. Whitespace is trimmed before validation; the\nresult must contain 1 to 128 bytes of ASCII letters, digits, `-` or `_`.",
+            "type": "string"
+          },
+          "region": {
+            "description": "Optional region, defaulting to `eu` when omitted or null. The resulting\ncanonical repository HRN must be readable by this release.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "description": "Optional JSON value. Omission or null uses the default configuration;\nany other value must be an object at runtime. Proxy upstream, group\nmembers, channel and format-specific settings use the existing runtime\nvalidators. The open JSON schema does not replace those checks."
+          }
+        },
+        "required": [
+          "name",
+          "format",
+          "mode"
+        ],
+        "type": "object"
+      },
       "CreateRepositoryRequest": {
         "additionalProperties": false,
         "description": "Repository creation input parsed after authentication. Unknown fields are rejected.",
@@ -2200,7 +2233,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 20 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 21 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -2345,6 +2378,120 @@
           }
         ],
         "summary": "List readable catalog repositories",
+        "tags": [
+          "catalog-repositories"
+        ]
+      },
+      "post": {
+        "description": "Requires a verified Bearer principal and Cedar CreateRepository on the proposed repository. The account and audit actor come from the verified context. Declaring tags, admission or freeze settings also requires ManageRepositoryTags, ManageRepositoryAdmission or ManageRepositoryFreeze respectively; CreateRepository does not imply these permissions. The body is manually decoded as JSON after authentication, independently of Content-Type; unknown fields are ignored. Names are trimmed before validation. Format/modality combinations, region and settings are validated at runtime using the existing rules; discover supported combinations and deployment availability through GET /api/v1/capabilities. This operation is distinct from the ephemeral registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+        "operationId": "create_catalog_repository",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRepositoryBody"
+              }
+            }
+          },
+          "description": "JSON repository input, parsed after authentication regardless of Content-Type; body limit is 1 MiB. Settings retain an open JSON schema and are validated by the existing modality and format rules at runtime.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositorySummary"
+                }
+              }
+            },
+            "description": "The catalog writer accepted the repository; its summary is returned without a Location header."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unreadable or oversized body, malformed JSON, invalid field types, name, region, settings or incompatible format/modality; or the catalog adapter rejected its request."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential. Authentication precedes body reading and validation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denied creation or a required settings-management action, or returned an indeterminate decision."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog writer reported a conflict."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Stored catalog data could not be read, or an internal catalog or authorization failure occurred."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A required deployment capability for the selected format/modality or trusted channel is not configured."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog writer is missing or unavailable, the catalog could not answer, or the authentication provider is unavailable."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Create a catalog repository",
         "tags": [
           "catalog-repositories"
         ]
