@@ -195,6 +195,105 @@
         ],
         "type": "object"
       },
+      "AdmissionBucket": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upper_bound_ns": {
+            "description": "Inclusive nanosecond bound; explicit null represents positive infinity.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "upper_bound_ns",
+          "count"
+        ],
+        "type": "object"
+      },
+      "AdmissionHistogramReading": {
+        "oneOf": [
+          {
+            "properties": {
+              "buckets": {
+                "description": "Inclusive cumulative buckets, ending with the infinite bucket.",
+                "items": {
+                  "$ref": "#/components/schemas/AdmissionBucket"
+                },
+                "type": "array"
+              },
+              "complete": {
+                "description": "False after at least one sample was omitted; the counts are then partial.",
+                "type": "boolean"
+              },
+              "count": {
+                "description": "Retained successful admissions; refused or cancelled attempts are excluded.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "enum": [
+                  "measured"
+                ],
+                "type": "string"
+              },
+              "sum_ns": {
+                "description": "Sum of their admission latencies in nanoseconds, not a percentile.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "count",
+              "sum_ns",
+              "buckets",
+              "complete",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A busy or poisoned recorder could not be read; no fabricated counters.",
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AdmissionHistograms": {
+        "description": "The two successful-admission operations, not transfer or upstream durations.",
+        "properties": {
+          "maintenance": {
+            "$ref": "#/components/schemas/AdmissionHistogramReading"
+          },
+          "validation": {
+            "$ref": "#/components/schemas/AdmissionHistogramReading"
+          }
+        },
+        "required": [
+          "validation",
+          "maintenance"
+        ],
+        "type": "object"
+      },
       "AttributeValueDto": {
         "description": "Attribute value DTO for context",
         "oneOf": [
@@ -419,6 +518,9 @@
       },
       "BudgetSnapshot": {
         "properties": {
+          "admission_histograms": {
+            "$ref": "#/components/schemas/AdmissionHistograms"
+          },
           "backend": {
             "$ref": "#/components/schemas/Backend"
           },
@@ -436,7 +538,8 @@
           "backend",
           "mode",
           "measured",
-          "declared"
+          "declared",
+          "admission_histograms"
         ],
         "type": "object"
       },
