@@ -558,10 +558,8 @@ fn s8_the_version_of_the_normalizer_is_part_of_the_facts() {
         cyclonedx.format, spdx.format,
         "each format has its own normalizer"
     );
-    assert_eq!(
-        cyclonedx.normalizer_version, spdx.normalizer_version,
-        "and the version of each one is its own"
-    );
+    assert_eq!(cyclonedx.normalizer_version, "2.0.0");
+    assert_eq!(spdx.normalizer_version, "1.0.0");
 }
 
 fn inventory_document(dependencies: serde_json::Value) -> String {
@@ -594,10 +592,181 @@ fn native_inventory_keeps_the_legacy_first_nonempty_dependency_list() {
         serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": []}]),
         serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": ["other"]}]),
     ] {
-        let inventory = read_cyclonedx_17(&inventory_document(declarations)).expect("the document is read");
+        let inventory =
+            read_cyclonedx_17(&inventory_document(declarations)).expect("the document is read");
         assert_eq!(inventory.dependencies_of("app"), vec!["lib".to_string()]);
-        assert_eq!(inventory.transitive_dependencies("app"), vec!["lib".to_string()]);
+        assert_eq!(
+            inventory.transitive_dependencies("app"),
+            vec!["lib".to_string()]
+        );
     }
+}
+
+#[test]
+fn native_inventory_query_distinguishes_empty_present_and_absent_declarations() {
+    let inventory = read_cyclonedx_17(&inventory_document(serde_json::json!([
+        {"ref": "app", "dependsOn": ["lib"]},
+        {"ref": "lib", "dependsOn": []}
+    ])))
+    .expect("explicit declarations are read");
+    assert_eq!(
+        inventory.dependency_declaration("app"),
+        Some(["lib".to_string()].as_slice())
+    );
+    assert_eq!(inventory.dependency_declaration("lib"), Some([].as_slice()));
+    assert_eq!(inventory.dependency_declaration("absent"), None);
+    assert_eq!(inventory.dependency_declaration(""), None);
+
+    for declarations in [serde_json::json!([]), serde_json::json!([{"ref": "app"}])] {
+        let inventory =
+            read_cyclonedx_17(&inventory_document(declarations)).expect("absence is unknown");
+        assert_eq!(inventory.dependency_declaration("app"), None);
+        assert!(inventory.dependencies.is_empty());
+    }
+    let mut document: serde_json::Value =
+        serde_json::from_str(&inventory_document(serde_json::json!([]))).unwrap();
+    document.as_object_mut().unwrap().remove("dependencies");
+    let inventory =
+        read_cyclonedx_17(&document.to_string()).expect("an absent dependency section is unknown");
+    assert_eq!(inventory.dependency_declaration("app"), None);
+}
+
+#[test]
+fn native_inventory_rejects_uninterpretable_declarations_instead_of_claiming_empty() {
+    use hodei_evidence::standards::inventory::InventoryError;
+
+    for declaration in [
+        serde_json::json!({"dependsOn": []}),
+        serde_json::json!({"ref": null, "dependsOn": []}),
+        serde_json::json!({"ref": "", "dependsOn": []}),
+        serde_json::json!({"ref": 42, "dependsOn": []}),
+        serde_json::json!({"ref": "app", "dependsOn": null}),
+        serde_json::json!({"ref": "app", "dependsOn": "lib"}),
+        serde_json::json!({"ref": "app", "dependsOn": {}}),
+        serde_json::json!({"ref": "app", "dependsOn": [42]}),
+        serde_json::json!({"ref": "app", "dependsOn": ["lib", 42]}),
+        serde_json::json!({"ref": "app", "dependsOn": [""]}),
+        serde_json::json!(42),
+    ] {
+        let result = read_cyclonedx_17(&inventory_document(serde_json::json!([declaration])));
+        assert_eq!(result, Err(InventoryError::InvalidDependencyDeclaration));
+    }
+    for declarations in [
+        serde_json::json!(null),
+        serde_json::json!({}),
+        serde_json::json!("app"),
+    ] {
+        assert_eq!(
+            read_cyclonedx_17(&inventory_document(declarations)),
+            Err(InventoryError::InvalidDependencyDeclaration)
+        );
+    }
+}
+
+#[test]
+fn native_inventory_duplicate_explicit_declarations_are_ambiguous_without_merging() {
+    for declarations in [
+        serde_json::json!([{"ref": "app", "dependsOn": []}, {"ref": "app", "dependsOn": ["lib"]}]),
+        serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": []}]),
+        serde_json::json!([{"ref": "app", "dependsOn": []}, {"ref": "app", "dependsOn": []}]),
+        serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": ["other"]}]),
+        serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app", "dependsOn": ["lib"]}]),
+    ] {
+        let inventory = read_cyclonedx_17(&inventory_document(declarations.clone()))
+            .expect("explicit duplicates stay readable");
+        assert_eq!(inventory.dependencies.len(), 2);
+        assert_eq!(inventory.dependency_declaration("app"), None);
+        let json = serde_json::to_value(&inventory).expect("native facts serialize");
+        assert_eq!(json["dependencies"].as_array().unwrap().len(), 2);
+        let restored: hodei_evidence::domain::standards::sbom::Sbom =
+            serde_json::from_value(json).unwrap();
+        assert_eq!(restored, inventory);
+        assert_eq!(restored.dependency_declaration("app"), None);
+    }
+}
+
+#[test]
+fn native_inventory_duplicate_unknown_rows_cannot_make_a_declaration_unique() {
+    use hodei_evidence::standards::inventory::InventoryError;
+
+    for declarations in [
+        serde_json::json!([{"ref": "app"}, {"ref": "app", "dependsOn": []}]),
+        serde_json::json!([{"ref": "app", "dependsOn": []}, {"ref": "app"}]),
+        serde_json::json!([{"ref": "app"}, {"ref": "app", "dependsOn": ["lib"]}]),
+        serde_json::json!([{"ref": "app", "dependsOn": ["lib"]}, {"ref": "app"}]),
+        serde_json::json!([{"ref": "app"}, {"ref": "app"}]),
+    ] {
+        assert_eq!(
+            read_cyclonedx_17(&inventory_document(declarations)),
+            Err(InventoryError::InvalidDependencyDeclaration)
+        );
+    }
+}
+
+#[test]
+fn native_inventory_versioned_json_roundtrip_preserves_declarations_and_source() {
+    let document = inventory_document(serde_json::json!([{"ref": "app", "dependsOn": []}]));
+    let inventory = read_cyclonedx_17(&document).unwrap();
+    let json = serde_json::to_value(&inventory).unwrap();
+    assert_eq!(json["normalizer_version"], "2.0.0");
+    assert_eq!(
+        json["dependencies"],
+        serde_json::json!([{"reference": "app", "depends_on": []}])
+    );
+    let restored: hodei_evidence::domain::standards::sbom::Sbom =
+        serde_json::from_value(json).unwrap();
+    assert_eq!(restored, inventory);
+    assert_eq!(restored.dependency_declaration("app"), Some([].as_slice()));
+    assert_eq!(
+        restored.source_digest,
+        hodei_evidence::ContentDigest::of_bytes(document.as_bytes())
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&document).unwrap()["specVersion"],
+        "1.7"
+    );
+    assert_eq!(restored.format.format_version(), "1.7");
+
+    let mut unsupported: serde_json::Value = serde_json::from_str(&document).unwrap();
+    unsupported["specVersion"] = serde_json::json!("1.5");
+    assert!(
+        matches!(read_cyclonedx_17(&unsupported.to_string()), Err(hodei_evidence::standards::inventory::InventoryError::UnsupportedVersion { found, expected }) if found == "1.5" && expected == "1.7")
+    );
+    assert_eq!(unsupported["specVersion"], "1.5");
+}
+
+#[test]
+fn native_inventory_legacy_normalized_absence_remains_unknown() {
+    let inventory = read_cyclonedx_17(&inventory_document(serde_json::json!([]))).unwrap();
+    let mut legacy_json = serde_json::to_value(&inventory).unwrap();
+    legacy_json["normalizer_version"] = serde_json::json!("1.0.0");
+    let original = legacy_json.clone();
+    let legacy: hodei_evidence::domain::standards::sbom::Sbom =
+        serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy.dependency_declaration("app"), None);
+    assert!(legacy.dependencies_of("app").is_empty());
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), original);
+}
+
+#[test]
+fn native_inventory_keeps_declarations_without_component_references() {
+    let document = serde_json::json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.7",
+        "metadata": {"component": {"name": "app", "type": "application"}},
+        "dependencies": [{"ref": "app", "dependsOn": ["lib"]}]
+    });
+    let inventory = read_cyclonedx_17(&document.to_string()).unwrap();
+    assert!(
+        inventory
+            .components
+            .iter()
+            .all(|component| component.reference.is_empty())
+    );
+    assert_eq!(
+        inventory.dependency_declaration("app"),
+        Some(["lib".to_string()].as_slice())
+    );
+    assert_eq!(inventory.dependencies_of("app"), vec!["lib".to_string()]);
 }
 
 /// The pre-authentication encoding is the one DSSE defines.

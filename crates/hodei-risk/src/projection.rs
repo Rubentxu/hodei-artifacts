@@ -233,6 +233,94 @@ mod tests {
     }
 
     #[test]
+    fn native_empty_declarations_preserve_legacy_projection_relations() {
+        let empty = serde_json::json!({"ref": "app", "dependsOn": []});
+        let direct = serde_json::json!({"ref": "app", "dependsOn": ["lib"]});
+        let indirect = serde_json::json!({"ref": "lib", "dependsOn": ["leaf"]});
+        let leaf = serde_json::json!({"ref": "leaf", "dependsOn": []});
+        let lib_empty = serde_json::json!({"ref": "lib", "dependsOn": []});
+        for (declarations, contains, depends_on) in [
+            (serde_json::json!([empty, leaf]), 0, 0),
+            (serde_json::json!([direct, indirect, leaf]), 1, 1),
+            (serde_json::json!([empty, direct, indirect, leaf]), 1, 1),
+            (serde_json::json!([direct, empty, indirect, leaf]), 1, 1),
+            (serde_json::json!([empty, empty, leaf]), 0, 0),
+            (
+                serde_json::json!([direct, {"ref": "app", "dependsOn": ["leaf"]}, indirect, leaf]),
+                1,
+                1,
+            ),
+            (serde_json::json!([direct, lib_empty, indirect, leaf]), 1, 1),
+            (serde_json::json!([direct, indirect, lib_empty, leaf]), 1, 1),
+        ] {
+            let document = serde_json::json!({
+                "bomFormat": "CycloneDX", "specVersion": "1.7",
+                "metadata": {"component": {"bom-ref": "app", "name": "app", "type": "application"}},
+                "components": [
+                    {"bom-ref": "lib", "name": "lib", "type": "library"},
+                    {"bom-ref": "leaf", "name": "leaf", "type": "library"}
+                ],
+                "dependencies": declarations
+            });
+            let inventory =
+                hodei_evidence::standards::inventory::read_cyclonedx_17(&document.to_string())
+                    .expect("explicit dependency declarations are readable");
+            let mut legacy = inventory.clone();
+            legacy.normalizer_version = "1.0.0".to_string();
+            legacy
+                .dependencies
+                .retain(|dependency| !dependency.depends_on.is_empty());
+            let project_inventory = |inventory: &Sbom| {
+                project(
+                    &tenant(),
+                    &tenant(),
+                    inventory,
+                    None,
+                    hodei_evidence::EvidenceId::new("ev-sbom"),
+                    "2026-03-04T10:15:00Z".parse().unwrap(),
+                )
+            };
+            let actual = project_inventory(&inventory);
+            assert_eq!(actual, project_inventory(&legacy));
+            assert_eq!(
+                actual
+                    .relations
+                    .iter()
+                    .filter(|relation| relation.relation == RelationType::Contains)
+                    .count(),
+                contains
+            );
+            assert_eq!(
+                actual
+                    .relations
+                    .iter()
+                    .filter(|relation| relation.relation == RelationType::DependsOn)
+                    .count(),
+                depends_on
+            );
+            assert_eq!(actual.relations.len(), contains + depends_on);
+            if contains == 1 {
+                let relation = actual
+                    .relations
+                    .iter()
+                    .find(|relation| relation.relation == RelationType::Contains)
+                    .unwrap();
+                assert_eq!(relation.from, tenant());
+                assert_eq!(relation.to, component_hrn(&tenant(), "lib"));
+            }
+            if depends_on == 1 {
+                let relation = actual
+                    .relations
+                    .iter()
+                    .find(|relation| relation.relation == RelationType::DependsOn)
+                    .unwrap();
+                assert_eq!(relation.from, component_hrn(&tenant(), "lib"));
+                assert_eq!(relation.to, component_hrn(&tenant(), "leaf"));
+            }
+        }
+    }
+
+    #[test]
     fn the_projection_names_the_components_and_the_relations() {
         let inventory = hodei_evidence::domain::standards::sbom::Sbom {
             format: hodei_evidence::domain::standards::sbom::SbomFormat::CycloneDx17,
