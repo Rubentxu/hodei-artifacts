@@ -384,8 +384,9 @@ impl VerifiedBlockStream {
             }
             return Err(IntegrityManifestError::BlockCorrupted { index });
         }
+        // The returned block owns its allocation. Allocate the next buffer
+        // only on demand, never while this completed block is being served.
         let bytes = std::mem::take(&mut self.block);
-        self.block = Vec::with_capacity(self.evidence.block_size as usize);
         self.index += 1;
         Ok(bytes)
     }
@@ -404,10 +405,12 @@ impl std::fmt::Debug for VerifiedBlockStream {
 
 /// A window of the content, verified block by block.
 ///
-/// The window is served from the blocks it touches: each block is read
-/// WHOLE through its own native range read, verified WHOLE against the
-/// sealed table, and only then does the window's part of it go out. The
-/// memory the stream holds is one block.
+/// The window is served from the blocks it touches, through a pinned
+/// manifest-aware range or one native range per block. Every block is
+/// verified WHOLE against the sealed table before its window bytes go out.
+/// The next block is allocated only on demand: a completed block never
+/// coexists with a preallocated successor. Native transport buffering is
+/// bounded separately by [`READ_CHUNK_CEILING_BYTES`].
 pub struct VerifiedWindowStream {
     origin: crate::blob::ReadOriginTracker,
     /// A manifest-aware decorator pins one range session for the window.
@@ -479,6 +482,19 @@ impl VerifiedWindowStream {
     /// The next chunk of the window, verified, or `None` when the window
     /// is over.
     pub async fn the_next_chunk(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
+        let result = self.the_read_chunk().await;
+        if result.is_err() {
+            self.failed = true;
+            if let Some(mut blocks) = self.pinned.take()
+                && let Some(session) = blocks.session.as_mut()
+            {
+                let _ = session.close().await;
+            }
+        }
+        result
+    }
+
+    async fn the_read_chunk(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
         if self.failed || self.served >= self.length {
             return Ok(None);
         }
@@ -526,6 +542,16 @@ impl VerifiedWindowStream {
             loop {
                 match session.next_chunk().await {
                     Ok(Some(chunk)) => {
+                        if chunk.len() > READ_CHUNK_CEILING_BYTES
+                            || chunk.len() as u64 > block_len - bytes.len() as u64
+                        {
+                            let _ = session.close().await;
+                            return Err(BlobError::LengthMismatch {
+                                expected: block_len,
+                                found: bytes.len() as u64 + chunk.len() as u64,
+                            }
+                            .into());
+                        }
                         hasher.update(&chunk);
                         bytes.extend_from_slice(&chunk);
                     }
@@ -618,6 +644,7 @@ mod usage_origin_tests {
     struct OriginSession {
         inner: Box<dyn BlobReadSession>,
         origin: ReadOrigin,
+        fail_close: bool,
     }
 
     #[async_trait::async_trait]
@@ -635,7 +662,11 @@ mod usage_origin_tests {
             self.inner.bytes_read()
         }
         async fn close(&mut self) -> Result<(), BlobError> {
-            self.inner.close().await
+            self.inner.close().await?;
+            if self.fail_close {
+                return Err(BlobError::Unavailable("the pinned close failed".into()));
+            }
+            Ok(())
         }
     }
 
@@ -687,11 +718,89 @@ mod usage_origin_tests {
             } else {
                 ReadOrigin::Underlying
             };
-            Ok(Box::new(OriginSession { inner, origin }))
+            Ok(Box::new(OriginSession {
+                inner,
+                origin,
+                fail_close: false,
+            }))
         }
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
             self.inner.verify(digest).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_pinned_close_is_terminal_and_never_reopens_a_source() {
+        let store = Arc::new(AlternatingStore {
+            inner: InMemoryBlobStore::empty(),
+            opens: AtomicUsize::new(0),
+        });
+        let content = vec![7u8; 1024];
+        let digest = store.put(&content).await.unwrap();
+        let manifest = IntegrityManifest {
+            version: crate::integrity_manifest::MANIFEST_VERSION,
+            algorithm: 1,
+            block_size: 1024,
+            total_length: 1024,
+            blob_digest: digest.clone(),
+            block_hashes: vec![Sha256::digest(&content).into()],
+        };
+        let inner = store
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .unwrap();
+        let session = Box::new(OriginSession {
+            inner,
+            origin: ReadOrigin::Underlying,
+            fail_close: true,
+        });
+        let mut window =
+            VerifiedWindowStream::new(store.clone(), digest, 1024, manifest.clone(), 0, 1024);
+        window.pinned = Some(VerifiedBlockStream::new(session, manifest, 1024));
+        assert!(matches!(
+            window.the_next_chunk().await,
+            Err(IntegrityManifestError::Store(BlobError::Unavailable(_)))
+        ));
+        assert!(window.the_next_chunk().await.unwrap().is_none());
+        assert_eq!(store.opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_window_does_not_reserve_the_next_block_before_demand() {
+        let store = Arc::new(AlternatingStore {
+            inner: InMemoryBlobStore::empty(),
+            opens: AtomicUsize::new(0),
+        });
+        let content = vec![7u8; 2048];
+        let digest = store.put(&content).await.unwrap();
+        let hash: [u8; 32] = Sha256::digest(&content[..1024]).into();
+        let manifest = IntegrityManifest {
+            version: crate::integrity_manifest::MANIFEST_VERSION,
+            algorithm: 1,
+            block_size: 1024,
+            total_length: 2048,
+            blob_digest: digest.clone(),
+            block_hashes: vec![hash, hash],
+        };
+        let session = store
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .unwrap();
+        let mut window =
+            VerifiedWindowStream::new(store.clone(), digest, 2048, manifest.clone(), 0, 2048);
+        window.pinned = Some(VerifiedBlockStream::new(session, manifest, 2048));
+        let first = window.the_next_chunk().await.unwrap().unwrap();
+        assert_eq!(first, content[..1024]);
+        let retained = window.pinned.as_ref().unwrap().block.capacity();
+        assert_eq!(
+            retained, 0,
+            "the returned block must not coexist with a preallocated next block"
+        );
+        assert_eq!(
+            window.the_next_chunk().await.unwrap().unwrap(),
+            content[1024..]
+        );
+        assert!(window.the_next_chunk().await.unwrap().is_none());
     }
 
     #[tokio::test]
