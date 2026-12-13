@@ -244,6 +244,91 @@ describe('RepositoriesView', () => {
     ).toBeInTheDocument();
   });
 
+  it('keeps only the selected repository section in the tab sequence', async () => {
+    const user = userEvent.setup();
+    renderRepositoriesView();
+    await screen.findByText('doc-maven');
+
+    const tablist = screen.getByRole('tablist', {
+      name: 'Repository console sections',
+    });
+    const repositories = within(tablist).getByRole('tab', {
+      name: 'Repositories',
+    });
+    const capabilities = within(tablist).getByRole('tab', {
+      name: 'Capability explorer',
+    });
+
+    expect(repositories).toHaveAttribute('tabindex', '0');
+    expect(capabilities).toHaveAttribute('tabindex', '-1');
+    await user.tab();
+    expect(repositories).toHaveFocus();
+    await user.tab();
+    expect(
+      screen.getByRole('button', { name: /New repository/ })
+    ).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(repositories).toHaveFocus();
+  });
+
+  it.each([
+    ['Repositories', '{ArrowRight}', 'Capability explorer'],
+    ['Capability explorer', '{ArrowRight}', 'Repositories'],
+    ['Repositories', '{ArrowLeft}', 'Capability explorer'],
+    ['Capability explorer', '{ArrowLeft}', 'Repositories'],
+    ['Repositories', '{Home}', 'Repositories'],
+    ['Capability explorer', '{Home}', 'Repositories'],
+    ['Repositories', '{End}', 'Capability explorer'],
+    ['Capability explorer', '{End}', 'Capability explorer'],
+  ])(
+    'moves from %s with %s to %s without a pointer',
+    async (initial, key, expected) => {
+      const user = userEvent.setup();
+      renderRepositoriesView();
+      await screen.findByText('doc-maven');
+
+      const tablist = screen.getByRole('tablist', {
+        name: 'Repository console sections',
+      });
+      await user.tab();
+      if (initial === 'Capability explorer') {
+        await user.keyboard('{End}');
+      }
+      expect(within(tablist).getByRole('tab', { name: initial })).toHaveFocus();
+
+      await user.keyboard(key);
+
+      const selected = within(tablist).getByRole('tab', {
+        name: expected,
+        selected: true,
+      });
+      expect(selected).toHaveFocus();
+      expect(selected).toHaveAttribute('tabindex', '0');
+      const inactive = within(tablist).getByRole('tab', { selected: false });
+      expect(inactive).toHaveAttribute('tabindex', '-1');
+      const panel = screen.getByRole('tabpanel', { name: expected });
+      expect(screen.getAllByRole('tabpanel')).toHaveLength(1);
+      expect(selected).toHaveAttribute('aria-controls', panel.id);
+      expect(panel).toHaveAttribute('aria-labelledby', selected.id);
+      expect(
+        document.getElementById(inactive.getAttribute('aria-controls')!)
+      ).toBeNull();
+      if (expected === 'Repositories') {
+        expect(await within(panel).findByText('doc-maven')).toBeInTheDocument();
+        expect(
+          within(panel).getByRole('button', { name: /New repository/ })
+        ).toBeEnabled();
+      } else {
+        expect(
+          await within(panel).findByRole('heading', { name: expected })
+        ).toBeInTheDocument();
+        expect(
+          within(panel).getByText('Showing 8 of 8 cells')
+        ).toBeInTheDocument();
+      }
+    }
+  );
+
   it('opens the capability explorer from its tab and returns to the repositories', async () => {
     const user = userEvent.setup();
     renderRepositoriesView();
