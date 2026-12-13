@@ -98,7 +98,20 @@ for (const viewport of [
               ...rect(command),
               clientWidth: command.clientWidth,
               scrollWidth: command.scrollWidth,
+              clientHeight: command.clientHeight,
+              scrollHeight: command.scrollHeight,
+              contentTop:
+                command.getBoundingClientRect().top + command.clientTop,
               overflowX: getComputedStyle(command).overflowX,
+              lines: Array.from(command.querySelectorAll('code')).flatMap(
+                code => {
+                  const range = document.createRange();
+                  range.selectNodeContents(code);
+                  return Array.from(range.getClientRects())
+                    .filter(line => line.width > 0 && line.height > 0)
+                    .map(line => ({ top: line.top, bottom: line.bottom }));
+                }
+              ),
             })
           ),
         };
@@ -150,15 +163,60 @@ for (const viewport of [
       for (const box of geometry.commands) {
         expect(box.overflowX).toMatch(/auto|scroll/);
         expect(box.scrollWidth).toBeGreaterThan(box.clientWidth);
+        expect(
+          box.scrollHeight,
+          'commands have no vertical clipping'
+        ).toBeLessThanOrEqual(box.clientHeight + tolerance);
+        expect(
+          box.lines,
+          'both command lines have rendered bounds'
+        ).toHaveLength(2);
+        for (const line of box.lines) {
+          expect(line.top).toBeGreaterThanOrEqual(box.contentTop - tolerance);
+          expect(line.bottom).toBeLessThanOrEqual(
+            box.contentTop + box.clientHeight + tolerance
+          );
+        }
         expect
           .soft(box.right)
           .toBeLessThanOrEqual(geometry.dialog.right + tolerance);
       }
       await command.hover();
-      await page.mouse.wheel(600, 0);
+      await page.mouse.wheel(
+        await command.evaluate(element => element.scrollWidth),
+        0
+      );
       await expect
-        .poll(() => command.evaluate(element => element.scrollLeft))
-        .toBeGreaterThan(0);
+        .poll(() =>
+          command.evaluate(
+            element =>
+              element.scrollWidth - element.clientWidth - element.scrollLeft
+          )
+        )
+        .toBeLessThanOrEqual(tolerance);
+      const scrolledContent = await command.evaluate(element => {
+        const box = element.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(element.querySelector('code')!);
+        return {
+          left: box.left + element.clientLeft,
+          right: box.left + element.clientLeft + element.clientWidth,
+          lines: Array.from(range.getClientRects())
+            .filter(line => line.width > 0 && line.height > 0)
+            .map(line => ({ right: line.right })),
+        };
+      });
+      await testInfo.attach('recipe-horizontal-end', {
+        body: JSON.stringify(scrolledContent, null, 2),
+        contentType: 'application/json',
+      });
+      expect(scrolledContent.lines).toHaveLength(2);
+      for (const line of scrolledContent.lines) {
+        expect(line.right).toBeGreaterThan(scrolledContent.left);
+        expect(line.right).toBeLessThanOrEqual(
+          scrolledContent.right + tolerance
+        );
+      }
       await page.keyboard.press('Escape');
       await expect(dialog).toHaveCount(0);
     });
