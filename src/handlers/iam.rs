@@ -953,6 +953,60 @@ mod tests {
         }
     }
 
+    // This captures the formatter, not a mounted route or a live backend.
+    async fn iam_bad_request_wire() -> String {
+        let response =
+            IamApiError::BadRequest("Policy content cannot be empty".into()).into_response();
+        let status = response.status().as_u16();
+        let headers: std::collections::BTreeMap<_, _> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().expect("text response header").to_string(),
+                )
+            })
+            .collect();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("readable IAM error body");
+        let wire = serde_json::json!({
+            "status": status,
+            "headers": headers,
+            "body": String::from_utf8(body.to_vec()).expect("UTF-8 JSON body"),
+        });
+        format!("{}\n", serde_json::to_string_pretty(&wire).unwrap())
+    }
+
+    // Check (read-only): cargo test -p hodei-artifacts-api --lib handlers::iam::tests::iam_bad_request_wire_fixture -- --exact
+    // Update: UPDATE_IAM_WIRE_FIXTURE=1 followed by the same command.
+    #[tokio::test]
+    async fn iam_bad_request_wire_fixture() {
+        let generated = iam_bad_request_wire().await;
+        assert_eq!(
+            generated,
+            iam_bad_request_wire().await,
+            "deterministic wire fixture"
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("frontend/src/shared/api/__tests__/fixtures/iam-bad-request.wire.json");
+        match std::env::var("UPDATE_IAM_WIRE_FIXTURE") {
+            Ok(value) if value == "1" => {
+                std::fs::write(&path, generated).expect("write IAM wire fixture");
+            }
+            Err(std::env::VarError::NotPresent) => {
+                let fixture = std::fs::read_to_string(&path)
+                    .expect("read IAM wire fixture; regenerate with UPDATE_IAM_WIRE_FIXTURE=1");
+                assert_eq!(
+                    fixture, generated,
+                    "IAM formatter drift; regenerate with UPDATE_IAM_WIRE_FIXTURE=1"
+                );
+            }
+            _ => panic!("UPDATE_IAM_WIRE_FIXTURE must be unset (check) or 1 (update)"),
+        }
+    }
+
     #[test]
     fn test_iam_api_error_response() {
         let error = IamApiError::BadRequest("Invalid input".to_string());

@@ -8,6 +8,7 @@ import {
 import { cacheHelpers, queryClient } from '@/shared/lib/react-query';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import type { ApiError, User } from '@/shared/types';
+import iamBadRequestWire from './fixtures/iam-bad-request.wire.json';
 
 const principalA: User = {
   id: 'principal-a',
@@ -38,7 +39,8 @@ const createDeferred = <T>() => {
 const makeHttpError = (
   config: InternalAxiosRequestConfig,
   status: number,
-  data: unknown
+  data: unknown,
+  headers: Record<string, string> = {}
 ): AxiosError =>
   new AxiosError(
     `Request failed with status code ${status}`,
@@ -48,7 +50,7 @@ const makeHttpError = (
     {
       status,
       statusText: String(status),
-      headers: {},
+      headers,
       config,
       data,
     }
@@ -265,12 +267,21 @@ describe('shared api client session isolation & error handling', () => {
           '/iam/policies',
           {},
           {
+            // Only 400 replays the generated IAM formatter response. Other
+            // statuses remain deliberate interceptor vectors, not wire evidence.
             adapter: config =>
               Promise.reject(
-                makeHttpError(config, status, {
-                  error: 'Policy content cannot be empty',
-                  status,
-                })
+                status === 400
+                  ? makeHttpError(
+                      config,
+                      iamBadRequestWire.status,
+                      iamBadRequestWire.body,
+                      iamBadRequestWire.headers
+                    )
+                  : makeHttpError(config, status, {
+                      error: 'Policy content cannot be empty',
+                      status,
+                    })
               ),
           }
         )
