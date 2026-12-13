@@ -17,8 +17,8 @@
 //!   is bound to the trusted digest and length before a byte of the
 //!   content is read.
 //! - [`VerifiedBlockStream`] serves the WHOLE content block by block
-//!   through ONE native read session: the memory it holds is one block,
-//!   and the disk it uses is none.
+//!   through ONE native read session, without a disk spool. With a gate,
+//!   transport, evidence and every live block have reservations.
 //! - [`VerifiedWindowStream`] serves a WINDOW block by block: a
 //!   manifest-aware decorator pins ONE range covering the touched blocks,
 //!   without a whole-object proof. Plain stores retain one native range
@@ -47,8 +47,50 @@ use crate::blob::{
     BlobError, BlobReadSession, BlobStore, READ_CHUNK_CEILING_BYTES, ReadRange, ReadRequest,
 };
 use crate::integrity_manifest::{
-    IntegrityManifest, IntegrityManifestError, ManifestAuthority, the_authenticated_evidence,
+    IntegrityManifest, IntegrityManifestError, MAX_MANIFEST_BYTES, ManifestAuthority,
+    the_authenticated_evidence,
 };
+
+use crate::verified_read::{VerifiedLeaseHandle, VerifiedReadGate};
+
+// Wire evidence and the parsed table coexist. File sidecar reads can grow
+// geometrically up to twice their bounded length (2 bounds). Reserve that
+// capacity plus a native sidecar body (1 bound) and the parsed table (1 bound),
+// conservatively even though fetching and parsing peaks need not coincide.
+const EVIDENCE_RESERVATION_BYTES: u64 = 4 * MAX_MANIFEST_BYTES as u64;
+
+async fn reserve(
+    gate: &Option<Arc<dyn VerifiedReadGate>>,
+    bytes: u64,
+) -> Result<Option<VerifiedLeaseHandle>, IntegrityManifestError> {
+    match gate {
+        Some(gate) => gate
+            .acquire_buffer(bytes)
+            .await
+            .map(VerifiedLeaseHandle::of)
+            .map(Some)
+            .map_err(|refusal| {
+                BlobError::Unavailable(format!(
+                    "the verified fragment memory reservation was refused: {refusal:?}"
+                ))
+                .into()
+            }),
+        None => Ok(None),
+    }
+}
+
+// Field order frees the allocation before returning its permits. Bytes shares
+// this owner across clones and slices, including frames that outlive the Body.
+struct ReservedBlock {
+    bytes: Vec<u8>,
+    _lease: Option<VerifiedLeaseHandle>,
+}
+
+impl AsRef<[u8]> for ReservedBlock {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// The authenticated evidence of one content, ready to serve.
 ///
@@ -65,11 +107,16 @@ pub struct VerifiedManifestSource {
     /// The length of the content, as the trusted metadata declares it.
     trusted_length: u64,
     /// The evidence: the table of block hashes under the anchor.
-    evidence: IntegrityManifest,
+    evidence: Arc<IntegrityManifest>,
+    evidence_lease: Option<VerifiedLeaseHandle>,
+    gate: Option<Arc<dyn VerifiedReadGate>>,
 }
 
 impl VerifiedManifestSource {
-    /// Opens the source of a content.
+    /// Opens the source of a content without a shared memory gate.
+    ///
+    /// Production serving should use [`Self::open_with_gate`] so evidence,
+    /// transport and emitted blocks share the deployment's admission budget.
     ///
     /// The order is the promise's: the registration comes first (without
     /// it there is no evidence), the evidence is fetched under the bound
@@ -85,13 +132,44 @@ impl VerifiedManifestSource {
         digest: &ContentDigest,
         trusted_length: u64,
     ) -> Result<Self, IntegrityManifestError> {
+        Self::open_inner(store, authority, digest, trusted_length, None).await
+    }
+
+    /// Opens authenticated evidence under the shared verified-read memory gate.
+    ///
+    /// Reserves the bounded wire evidence and parsed table before fetching them.
+    /// Each serving additionally reserves a transport ceiling before opening its
+    /// session and a block before allocating it. Refusal is explicit, never a
+    /// fallback. Reservations cover payload capacity, not allocator overhead,
+    /// backend caches or RSS. Returned Bytes retain their block reservation
+    /// through the last clone or slice, independently of cancellation.
+    pub async fn open_with_gate(
+        store: Arc<dyn BlobStore>,
+        authority: &dyn ManifestAuthority,
+        digest: &ContentDigest,
+        trusted_length: u64,
+        gate: Arc<dyn VerifiedReadGate>,
+    ) -> Result<Self, IntegrityManifestError> {
+        Self::open_inner(store, authority, digest, trusted_length, Some(gate)).await
+    }
+
+    async fn open_inner(
+        store: Arc<dyn BlobStore>,
+        authority: &dyn ManifestAuthority,
+        digest: &ContentDigest,
+        trusted_length: u64,
+        gate: Option<Arc<dyn VerifiedReadGate>>,
+    ) -> Result<Self, IntegrityManifestError> {
+        let evidence_lease = reserve(&gate, EVIDENCE_RESERVATION_BYTES).await?;
         let evidence =
             the_authenticated_evidence(&*store, authority, digest, trusted_length).await?;
         Ok(Self {
             store,
             digest: digest.clone(),
             trusted_length,
-            evidence,
+            evidence: Arc::new(evidence),
+            evidence_lease,
+            gate,
         })
     }
 
@@ -115,9 +193,10 @@ impl VerifiedManifestSource {
     /// ONE native read session over the whole content, with the trusted
     /// length fixed at open: the blocks arrive in order, each one is
     /// verified WHOLE against the sealed table before it is handed out,
-    /// and the memory the stream holds is one block. No spool, no disk,
+    /// and emitted blocks retain their reservation. No spool, no disk,
     /// and the content's digest is the one the evidence is anchored to.
     pub async fn the_whole(&self) -> Result<VerifiedBlockStream, IntegrityManifestError> {
+        let transport_lease = reserve(&self.gate, READ_CHUNK_CEILING_BYTES as u64).await?;
         let session = self
             .store
             .open_read(
@@ -128,11 +207,12 @@ impl VerifiedManifestSource {
                 },
             )
             .await?;
-        Ok(VerifiedBlockStream::new(
-            session,
-            self.evidence.clone(),
-            self.trusted_length,
-        ))
+        let mut blocks =
+            VerifiedBlockStream::new(session, self.evidence.clone(), self.trusted_length);
+        blocks.gate = self.gate.clone();
+        blocks.evidence_lease = self.evidence_lease.clone();
+        blocks.transport_lease = transport_lease;
+        Ok(blocks)
     }
 
     /// A window of the content, block by block.
@@ -166,7 +246,10 @@ impl VerifiedManifestSource {
             offset,
             length,
         );
+        window.gate = self.gate.clone();
+        window.evidence_lease = self.evidence_lease.clone();
         if length > 0 {
+            window.transport_lease = reserve(&self.gate, READ_CHUNK_CEILING_BYTES as u64).await?;
             let start = u64::from(window.next) * self.evidence.block_size;
             let end = (u64::from(window.last) + 1)
                 .saturating_mul(self.evidence.block_size)
@@ -188,6 +271,9 @@ impl VerifiedManifestSource {
                 window.origin.observe(session.read_origin());
                 let mut blocks =
                     VerifiedBlockStream::new(session, self.evidence.clone(), self.trusted_length);
+                blocks.gate = self.gate.clone();
+                blocks.evidence_lease = self.evidence_lease.clone();
+                blocks.transport_lease = window.transport_lease.take();
                 blocks.index = window.next;
                 blocks.read = start;
                 window.pinned = Some(blocks);
@@ -218,7 +304,7 @@ pub struct VerifiedBlockStream {
     /// The session the content comes from; taken when the stream ends.
     session: Option<Box<dyn BlobReadSession>>,
     /// The evidence: the table of block hashes under the anchor.
-    evidence: IntegrityManifest,
+    evidence: Arc<IntegrityManifest>,
     /// The length the content is trusted to have.
     trusted_length: u64,
     /// The bytes of the block being filled.
@@ -236,6 +322,10 @@ pub struct VerifiedBlockStream {
     /// Whether the stream failed: a failed stream never hands out bytes
     /// again.
     failed: bool,
+    block_lease: Option<VerifiedLeaseHandle>,
+    transport_lease: Option<VerifiedLeaseHandle>,
+    evidence_lease: Option<VerifiedLeaseHandle>,
+    gate: Option<Arc<dyn VerifiedReadGate>>,
 }
 
 impl VerifiedBlockStream {
@@ -246,21 +336,26 @@ impl VerifiedBlockStream {
 
     fn new(
         session: Box<dyn BlobReadSession>,
-        evidence: IntegrityManifest,
+        evidence: impl Into<Arc<IntegrityManifest>>,
         trusted_length: u64,
     ) -> Self {
+        let evidence = evidence.into();
         let origin = crate::blob::ReadOriginTracker::default();
         origin.observe(session.read_origin());
         Self {
             origin,
             session: Some(session),
-            block: Vec::with_capacity(evidence.block_size as usize),
+            block: Vec::new(),
             hasher: Sha256::new(),
             index: 0,
             read: 0,
             pending: bytes::Bytes::new(),
             exhausted: false,
             failed: false,
+            block_lease: None,
+            transport_lease: None,
+            evidence_lease: None,
+            gate: None,
             evidence,
             trusted_length,
         }
@@ -272,8 +367,21 @@ impl VerifiedBlockStream {
     /// The block is complete before it is compared with the sealed
     /// table: a block that does not check is
     /// [`IntegrityManifestError::BlockCorrupted`] and NOT ONE byte of
-    /// it is handed out.
-    pub async fn the_next_block(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
+    /// it is handed out. The returned Bytes own the block reservation until
+    /// their last clone or slice is dropped; cancellation cannot release it.
+    /// Gate saturation or an oversized ask is an explicit store refusal.
+    pub async fn the_next_block(&mut self) -> Result<Option<bytes::Bytes>, IntegrityManifestError> {
+        let result = self.read_block().await;
+        if result.is_err() {
+            self.failed = true;
+            if let Some(mut session) = self.session.take() {
+                let _ = session.close().await;
+            }
+        }
+        result
+    }
+
+    async fn read_block(&mut self) -> Result<Option<bytes::Bytes>, IntegrityManifestError> {
         if self.failed {
             return Ok(None);
         }
@@ -282,6 +390,9 @@ impl VerifiedBlockStream {
                 return self.the_verified_block().await.map(Some);
             }
             if self.pending.is_empty() && !self.exhausted {
+                // An empty slice may still own the previous transport chunk.
+                // Drop it before the source can allocate the next one.
+                self.pending = bytes::Bytes::new();
                 let chunk = {
                     let session = self.session.as_mut().ok_or_else(|| {
                         IntegrityManifestError::Corrupted("the stream lost its session".to_owned())
@@ -292,20 +403,12 @@ impl VerifiedBlockStream {
                             self.exhausted = true;
                             continue;
                         }
-                        Err(error) => {
-                            self.failed = true;
-                            let _ = session.close().await;
-                            return Err(error.into());
-                        }
+                        Err(error) => return Err(error.into()),
                     }
                 };
                 if chunk.len() > READ_CHUNK_CEILING_BYTES {
                     // The source broke the transport's contract: the
                     // chunk is refused before it is held.
-                    self.failed = true;
-                    if let Some(session) = self.session.as_mut() {
-                        let _ = session.close().await;
-                    }
                     return Err(IntegrityManifestError::Store(BlobError::Unavailable(
                         format!(
                             "the source handed a chunk of {} bytes, above the bound of {}",
@@ -330,6 +433,7 @@ impl VerifiedBlockStream {
             if self.block.capacity() == 0 {
                 // Reserve on first use, without geometric growth past a
                 // non-power-of-two block's payload capacity budget.
+                self.block_lease = reserve(&self.gate, self.evidence.block_size).await?;
                 self.block.reserve_exact(self.evidence.block_size as usize);
             }
             self.hasher.update(&self.pending[..take]);
@@ -365,7 +469,7 @@ impl VerifiedBlockStream {
 
     /// The block that is filled: it is compared with the sealed table
     /// WHOLE, and only then handed out.
-    async fn the_verified_block(&mut self) -> Result<Vec<u8>, IntegrityManifestError> {
+    async fn the_verified_block(&mut self) -> Result<bytes::Bytes, IntegrityManifestError> {
         let sealed: [u8; 32] = std::mem::replace(&mut self.hasher, Sha256::new())
             .finalize()
             .into();
@@ -383,17 +487,17 @@ impl VerifiedBlockStream {
         if sealed != expected {
             // The block does not check: the stream fails and NOT ONE
             // byte of it is ever handed out.
-            self.failed = true;
-            if let Some(session) = self.session.as_mut() {
-                let _ = session.close().await;
-            }
             return Err(IntegrityManifestError::BlockCorrupted { index });
         }
         // The returned block owns its allocation. Allocate the next buffer
         // only on demand, never while this completed block is being served.
         let bytes = std::mem::take(&mut self.block);
         self.index += 1;
-        Ok(bytes)
+        debug_assert!(bytes.capacity() <= self.evidence.block_size as usize);
+        Ok(bytes::Bytes::from_owner(ReservedBlock {
+            bytes,
+            _lease: self.block_lease.take(),
+        }))
     }
 }
 
@@ -414,10 +518,13 @@ impl std::fmt::Debug for VerifiedBlockStream {
 /// manifest-aware range or one native range per block. Every block is
 /// verified WHOLE against the sealed table before its window bytes go out.
 /// The next block is allocated only on demand: a completed block never
-/// coexists with a preallocated successor. The payload budget bounds Vec
+/// coexists with a preallocated successor before demand. Consumers may retain
+/// earlier frames while the next block is allocated: each has its own global
+/// reservation, distinct from the per-request block-size bound. This bounds Vec
 /// capacity, not allocator bookkeeping or physical allocation granularity.
-/// Native transport chunks and the authenticated evidence table have their
-/// separate bounds; transport is capped by [`READ_CHUNK_CEILING_BYTES`].
+/// The gate also reserves the transport ceiling [`READ_CHUNK_CEILING_BYTES`]
+/// per serving and four times [`MAX_MANIFEST_BYTES`] for authenticated evidence,
+/// shared without table copies. These are conservative reservations, not RSS.
 pub struct VerifiedWindowStream {
     origin: crate::blob::ReadOriginTracker,
     /// A manifest-aware decorator pins one range session for the window.
@@ -429,7 +536,7 @@ pub struct VerifiedWindowStream {
     /// The length the content is trusted to have.
     trusted_length: u64,
     /// The evidence: the table of block hashes under the anchor.
-    evidence: IntegrityManifest,
+    evidence: Arc<IntegrityManifest>,
     /// The last block the window touches.
     last: u32,
     /// The next block to read.
@@ -443,6 +550,9 @@ pub struct VerifiedWindowStream {
     /// Whether the stream failed: a failed stream never hands out bytes
     /// again.
     failed: bool,
+    transport_lease: Option<VerifiedLeaseHandle>,
+    evidence_lease: Option<VerifiedLeaseHandle>,
+    gate: Option<Arc<dyn VerifiedReadGate>>,
 }
 
 impl VerifiedWindowStream {
@@ -455,10 +565,11 @@ impl VerifiedWindowStream {
         store: Arc<dyn BlobStore>,
         digest: ContentDigest,
         trusted_length: u64,
-        evidence: IntegrityManifest,
+        evidence: impl Into<Arc<IntegrityManifest>>,
         offset: u64,
         length: u64,
     ) -> Self {
+        let evidence = evidence.into();
         let block_size = evidence.block_size;
         let first = if length == 0 {
             0u32
@@ -483,12 +594,17 @@ impl VerifiedWindowStream {
             length,
             served: 0,
             failed: false,
+            transport_lease: None,
+            evidence_lease: None,
+            gate: None,
         }
     }
 
     /// The next chunk of the window, verified, or `None` when the window
-    /// is over.
-    pub async fn the_next_chunk(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
+    /// is over. Slices retain the entire verified block allocation and its
+    /// reservation, not just the visible range. Gate refusal terminates the
+    /// stream, including when a previous frame is retained by the consumer.
+    pub async fn the_next_chunk(&mut self) -> Result<Option<bytes::Bytes>, IntegrityManifestError> {
         let result = self.the_read_chunk().await;
         if result.is_err() {
             self.failed = true;
@@ -501,7 +617,7 @@ impl VerifiedWindowStream {
         result
     }
 
-    async fn the_read_chunk(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
+    async fn the_read_chunk(&mut self) -> Result<Option<bytes::Bytes>, IntegrityManifestError> {
         if self.failed || self.served >= self.length {
             return Ok(None);
         }
@@ -545,6 +661,7 @@ impl VerifiedWindowStream {
                 .await?;
             self.origin.observe(session.read_origin());
             let mut hasher = Sha256::new();
+            let block_lease = reserve(&self.gate, block_len).await?;
             let mut bytes: Vec<u8> = Vec::with_capacity(block_len as usize);
             loop {
                 match session.next_chunk().await {
@@ -595,7 +712,10 @@ impl VerifiedWindowStream {
                 self.failed = true;
                 return Err(IntegrityManifestError::BlockCorrupted { index });
             }
-            bytes
+            bytes::Bytes::from_owner(ReservedBlock {
+                bytes,
+                _lease: block_lease,
+            })
         };
         if bytes.len() as u64 != block_len {
             self.failed = true;
@@ -615,9 +735,7 @@ impl VerifiedWindowStream {
         // The window's part of this verified block.
         let from = self.offset.max(block_start) - block_start;
         let to = (self.offset + self.length).min(block_start + block_len) - block_start;
-        let mut chunk = bytes;
-        chunk.drain(..from as usize);
-        chunk.truncate((to - from) as usize);
+        let chunk = bytes.slice(from as usize..to as usize);
         self.served += chunk.len() as u64;
         Ok(Some(chunk))
     }
@@ -814,9 +932,9 @@ mod usage_origin_tests {
             let second = window.the_next_chunk().await.unwrap().unwrap();
             assert_eq!(second, content[block_size..]);
             assert!(
-                second.capacity() <= block_size,
-                "block size {block_size}: returned payload capacity {} exceeds the block budget",
-                second.capacity()
+                second.len() <= block_size,
+                "block size {block_size}: returned payload length {} exceeds the block budget",
+                second.len()
             );
             assert!(window.the_next_chunk().await.unwrap().is_none());
         }
