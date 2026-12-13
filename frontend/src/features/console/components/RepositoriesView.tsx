@@ -80,6 +80,25 @@ export const RepositoriesView = () => {
         role="tablist"
         aria-label="Repository console sections"
         className="flex gap-1 border-b border-gray-200"
+        onKeyDown={event => {
+          const currentIndex = SECTION_TABS.findIndex(tab => tab.id === section);
+          const nextIndex =
+            event.key === 'ArrowRight'
+              ? (currentIndex + 1) % SECTION_TABS.length
+              : event.key === 'ArrowLeft'
+                ? (currentIndex - 1 + SECTION_TABS.length) % SECTION_TABS.length
+                : event.key === 'Home'
+                  ? 0
+                  : event.key === 'End'
+                    ? SECTION_TABS.length - 1
+                    : -1;
+          if (nextIndex >= 0) {
+            event.preventDefault();
+            const nextTab = SECTION_TABS[nextIndex];
+            setSection(nextTab.id);
+            document.getElementById(`console-tab-${nextTab.id}`)?.focus();
+          }
+        }}
       >
         {SECTION_TABS.map(tab => (
           <button
@@ -88,6 +107,7 @@ export const RepositoriesView = () => {
             role="tab"
             id={`console-tab-${tab.id}`}
             aria-selected={section === tab.id}
+            tabIndex={section === tab.id ? 0 : -1}
             aria-controls={`console-panel-${tab.id}`}
             onClick={() => setSection(tab.id)}
             className={`-mb-px rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium transition-colors ${
