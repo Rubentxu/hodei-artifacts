@@ -690,6 +690,25 @@ pub trait BlobStore: Send + Sync {
         None
     }
 
+    /// Opens a pinned range for an authenticated manifest reader, if supported.
+    ///
+    /// Unlike `open_read`, this capability need not prove the whole digest:
+    /// the caller MUST authenticate the manifest and verify every complete
+    /// block before emitting bytes. The session fixes one candidate at open;
+    /// failures after open are explicit, never a switch to another candidate.
+    /// Implementations read only the requested range, without a whole-object
+    /// proof or spool. Decorators must preserve this capability and the
+    /// strict verified-source capability, including reservation ownership.
+    /// `None` retains the ordinary per-block session route.
+    async fn open_manifest_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Option<Box<dyn BlobReadSession>>, BlobError> {
+        let _ = (digest, request);
+        Ok(None)
+    }
+
     /// The byte-reclaim view, if the store has it.
     ///
     /// A store that cannot list or delete with a barrier cannot be

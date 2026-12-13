@@ -2613,11 +2613,14 @@ impl BlobReadSession for VirtualSession {
             // it is cancelled.
             std::future::pending::<()>().await;
         }
-        if self.position >= self.info.total_length {
+        if self.position >= self.info.length {
             return Ok(None);
         }
-        let wanted = THE_VIRTUAL_BLOCK_BYTES.min(self.info.total_length - self.position) as usize;
-        let chunk = the_virtual_block().slice(0..wanted);
+        let wanted = THE_VIRTUAL_BLOCK_BYTES.min(self.info.length - self.position) as usize;
+        let block = the_virtual_block();
+        let start = ((self.info.offset + self.position) % THE_VIRTUAL_BLOCK_BYTES) as usize;
+        let wanted = wanted.min(block.len() - start);
+        let chunk = block.slice(start..start + wanted);
         self.position += wanted as u64;
         self.served.fetch_add(wanted as u64, Ordering::SeqCst);
         Ok(Some(chunk))
@@ -2645,6 +2648,7 @@ struct VirtualStore {
     gets: AtomicU64,
     /// The bytes this source handed out.
     served: Arc<AtomicU64>,
+    sidecars: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl VirtualStore {
@@ -2656,6 +2660,7 @@ impl VirtualStore {
             stalls: false,
             gets: AtomicU64::new(0),
             served: Arc::new(AtomicU64::new(0)),
+            sidecars: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2667,6 +2672,7 @@ impl VirtualStore {
             stalls: false,
             gets: AtomicU64::new(0),
             served: Arc::new(AtomicU64::new(0)),
+            sidecars: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2678,6 +2684,7 @@ impl VirtualStore {
             stalls: true,
             gets: AtomicU64::new(0),
             served: Arc::new(AtomicU64::new(0)),
+            sidecars: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2758,24 +2765,346 @@ impl BlobStore for VirtualStore {
     async fn open_read(
         &self,
         digest: &ContentDigest,
-        _request: ReadRequest,
+        request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
         if !self.holds {
             return Err(BlobError::NotFound);
+        }
+        if let Some(expected) = request.expected_length
+            && expected != self.size
+        {
+            return Err(BlobError::LengthMismatch {
+                expected,
+                found: self.size,
+            });
+        }
+        let (offset, length) = request
+            .range
+            .map_or((0, self.size), |range| (range.offset, range.length));
+        if offset.checked_add(length).is_none_or(|end| end > self.size) {
+            return Err(BlobError::LengthMismatch {
+                expected: length,
+                found: self.size.saturating_sub(offset),
+            });
         }
         self.gets.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(VirtualSession {
             info: ReadSessionInfo {
                 digest: digest.clone(),
                 total_length: self.size,
-                offset: 0,
-                length: self.size,
+                offset,
+                length,
             },
             position: 0,
             served: Arc::clone(&self.served),
             stalls: self.stalls,
         }))
     }
+
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        self.sidecars
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        Ok(self.sidecars.lock().unwrap().get(name).cloned())
+    }
+}
+
+struct ComposedRead {
+    cache: Arc<hodei_hub::hot_cache::HotBlobCache>,
+    origin: Arc<VirtualStore>,
+    destination: Arc<VirtualStore>,
+    journal: Arc<MemoryJournal>,
+    root: TempDir,
+    digest: ContentDigest,
+    size: u64,
+}
+
+impl ComposedRead {
+    fn new() -> Self {
+        let size = THE_VIRTUAL_BLOCK_BYTES * 8;
+        let digest = the_virtual_digest(size);
+        let origin = VirtualStore::absent();
+        let destination = VirtualStore::holding(size);
+        let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+        journal.place_at(&digest, Phase::Retired);
+        let located = Arc::new(LocatedStore::new(
+            origin.clone(),
+            destination.clone(),
+            journal.clone(),
+        ));
+        let root = the_spool_place();
+        let cache = Arc::new(
+            hodei_hub::hot_cache::HotBlobCache::open(
+                located,
+                hodei_hub::hot_cache::HotCacheConfig::over(root.path().join("cache")),
+            )
+            .expect("the cache opens"),
+        );
+        Self {
+            cache,
+            origin,
+            destination,
+            journal,
+            root,
+            digest,
+            size,
+        }
+    }
+}
+
+#[tokio::test]
+async fn composed_cold_and_warm_reads_preserve_one_proof_and_lease() {
+    for small_limit in [THE_VIRTUAL_BLOCK_BYTES * 8, 1024] {
+        let fixture = ComposedRead::new();
+        let (budget, gate) = TheCountingGate::new();
+        let reader = VerifiedReader::strict(
+            fixture.cache.clone(),
+            Some(gate),
+            fixture.root.path(),
+            small_limit,
+        );
+        for attempt in 1..=2 {
+            let content = reader
+                .the_whole(&fixture.digest, Some(fixture.size))
+                .await
+                .unwrap();
+            assert_eq!(
+                content
+                    .the_interval(0, THE_VIRTUAL_BLOCK_BYTES)
+                    .await
+                    .unwrap(),
+                the_virtual_block()
+            );
+            assert_eq!(
+                fixture.destination.the_gets(),
+                1,
+                "warm read must use the cache"
+            );
+            assert_eq!(fixture.destination.the_served(), fixture.size);
+            assert_eq!(fixture.origin.the_gets(), 0);
+            assert_eq!(budget.the_peak(), 1);
+            assert_eq!(budget.the_live(), 1, "the returned content owns the lease");
+            assert_eq!(budget.the_spools() + budget.the_buffers(), attempt);
+            assert_eq!(
+                budget.the_spooled_bytes() + budget.the_buffered_bytes(),
+                fixture.size * attempt
+            );
+            drop(content);
+            assert_eq!(budget.the_live(), 0);
+        }
+        assert_eq!(fixture.cache.the_entries(), (1, fixture.size));
+        assert!(fixture.cache.the_cache_is_clean());
+    }
+}
+
+#[tokio::test]
+async fn composed_manifest_window_is_pinned_and_costs_only_its_blocks() {
+    use hodei_hub::integrity_manifest::{InMemoryManifestAuthority, seal_registered};
+    use hodei_hub::verified_manifest::VerifiedManifestSource;
+    let fixture = ComposedRead::new();
+    let authority = InMemoryManifestAuthority::default();
+    seal_registered(
+        &*fixture.destination,
+        &authority,
+        &fixture.digest,
+        fixture.size,
+        1024,
+    )
+    .await
+    .unwrap();
+    let before_bytes = fixture.destination.the_served();
+    let before_gets = fixture.destination.the_gets();
+    let source = VerifiedManifestSource::open(
+        fixture.cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let offset = 777;
+    let length = 4096;
+    let mut window = source.the_window(offset, length).await.unwrap();
+    let mut served = window.the_next_chunk().await.unwrap().unwrap();
+    fixture.journal.place_at(&fixture.digest, Phase::Origin);
+    while let Some(chunk) = window.the_next_chunk().await.unwrap() {
+        served.extend(chunk);
+    }
+    assert_eq!(
+        served,
+        the_virtual_block().slice(offset as usize..(offset + length) as usize)
+    );
+    assert_eq!(fixture.destination.the_gets() - before_gets, 1);
+    assert_eq!(fixture.destination.the_served() - before_bytes, 5120);
+    assert!(fixture.destination.the_served() - before_bytes <= length + 2 * 1024);
+    assert_eq!(fixture.origin.the_gets(), 0);
+    assert_eq!(
+        fixture.cache.the_entries(),
+        (0, 0),
+        "fragments are never admitted"
+    );
+    assert!(fixture.cache.the_cache_is_clean());
+    println!(
+        "window_bytes=5120 window_sessions=1 window_length=4096 block_size=1024 spool_bytes=0"
+    );
+}
+
+#[tokio::test]
+async fn composed_manifest_refuses_corrupt_cached_block_and_tampered_evidence() {
+    use hodei_hub::integrity_manifest::{
+        InMemoryManifestAuthority, IntegrityManifestError, seal_registered,
+        the_manifest_sidecar_name,
+    };
+    use hodei_hub::verified_manifest::VerifiedManifestSource;
+    let fixture = ComposedRead::new();
+    let authority = InMemoryManifestAuthority::default();
+    seal_registered(
+        &*fixture.destination,
+        &authority,
+        &fixture.digest,
+        fixture.size,
+        1024,
+    )
+    .await
+    .unwrap();
+    let reader = VerifiedReader::strict(fixture.cache.clone(), None, fixture.root.path(), 1024);
+    drop(
+        reader
+            .the_whole(&fixture.digest, Some(fixture.size))
+            .await
+            .unwrap(),
+    );
+    let before = fixture.destination.the_served();
+    let source = VerifiedManifestSource::open(
+        fixture.cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let value = &fixture.digest.value;
+    let entry = fixture
+        .root
+        .path()
+        .join("cache")
+        .join(&value[..2])
+        .join(&value[2..4])
+        .join(value);
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(entry).unwrap();
+        file.seek(SeekFrom::Start(1024)).unwrap();
+        file.write_all(&[0]).unwrap();
+    }
+    let mut window = source.the_window(1024, 1024).await.unwrap();
+    assert!(matches!(
+        window.the_next_chunk().await,
+        Err(IntegrityManifestError::BlockCorrupted { index: 1 })
+    ));
+    assert!(window.the_next_chunk().await.unwrap().is_none());
+    assert_eq!(
+        fixture.destination.the_served(),
+        before,
+        "a corrupt pinned source never switches"
+    );
+    let sidecar = the_manifest_sidecar_name(&fixture.digest);
+    fixture
+        .destination
+        .put_sidecar(&sidecar, b"tampered")
+        .await
+        .unwrap();
+    assert!(matches!(
+        VerifiedManifestSource::open(
+            fixture.cache.clone(),
+            &authority,
+            &fixture.digest,
+            fixture.size
+        )
+        .await,
+        Err(IntegrityManifestError::Unauthenticated { .. })
+    ));
+    assert_eq!(fixture.destination.the_served(), before);
+}
+
+#[tokio::test]
+async fn composed_cache_hit_retains_the_located_read_ceiling() {
+    let ComposedRead {
+        cache,
+        origin,
+        destination,
+        journal,
+        root,
+        digest,
+        size,
+    } = ComposedRead::new();
+    let reader = VerifiedReader::strict(cache.clone(), None, root.path(), 1024);
+    drop(reader.the_whole(&digest, Some(size)).await.unwrap());
+    drop(reader);
+    drop(cache);
+    let located = LocatedStore::new(origin, destination.clone(), journal)
+        .with_read_ceiling(size - 1)
+        .unwrap();
+    let cache = Arc::new(
+        hodei_hub::hot_cache::HotBlobCache::open(
+            Arc::new(located),
+            hodei_hub::hot_cache::HotCacheConfig::over(root.path().join("cache")),
+        )
+        .unwrap(),
+    );
+    let (budget, gate) = TheCountingGate::new();
+    let reader = VerifiedReader::strict(cache.clone(), Some(gate), root.path(), 1024);
+    assert!(matches!(
+        reader.the_whole(&digest, Some(size)).await,
+        Err(VerifiedReadError::SpoolExceeds)
+    ));
+    assert_eq!(destination.the_gets(), 1);
+    assert_eq!(budget.the_spools() + budget.the_buffers(), 0);
+    assert!(matches!(
+        cache
+            .open_manifest_read(&digest, ReadRequest::the_range(0, 1024))
+            .await,
+        Err(BlobError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn composed_cold_corruption_is_never_admitted_and_returns_the_lease() {
+    let fixture = ComposedRead::new();
+    let digest = ContentDigest::of_bytes(b"not the content the destination serves");
+    fixture.journal.place_at(&digest, Phase::Retired);
+    let (budget, gate) = TheCountingGate::new();
+    let reader =
+        VerifiedReader::strict(fixture.cache.clone(), Some(gate), fixture.root.path(), 1024);
+    assert!(matches!(
+        reader.the_whole(&digest, Some(fixture.size)).await,
+        Err(VerifiedReadError::Store(BlobError::Corrupted { .. }))
+    ));
+    assert_eq!(budget.the_live(), 0);
+    assert_eq!(budget.the_peak(), 1);
+    assert_eq!(fixture.cache.the_entries(), (0, 0));
+    assert!(fixture.cache.the_cache_is_clean());
+}
+
+#[tokio::test]
+async fn composed_missing_location_keeps_an_explicit_failure_without_reservation_leak() {
+    let fixture = ComposedRead::new();
+    fixture.journal.place_at(&fixture.digest, Phase::Origin);
+    let (budget, gate) = TheCountingGate::new();
+    let reader =
+        VerifiedReader::strict(fixture.cache.clone(), Some(gate), fixture.root.path(), 1024);
+    assert!(matches!(
+        reader.the_whole(&fixture.digest, Some(fixture.size)).await,
+        Err(VerifiedReadError::Store(BlobError::NotFound))
+    ));
+    assert_eq!(budget.the_live(), 0);
+    assert_eq!(fixture.destination.the_gets(), 0);
+    assert_eq!(fixture.cache.the_entries(), (0, 0));
 }
 
 // A migrated content above the OLD ceiling of the proof is still served,

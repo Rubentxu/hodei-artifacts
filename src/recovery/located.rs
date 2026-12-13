@@ -467,6 +467,10 @@ macro_rules! first_that_answers {
 
 #[async_trait]
 impl VerifiedContentSource for LocatedStore {
+    fn the_read_ceiling(&self) -> Option<u64> {
+        Some(self.read_ceiling)
+    }
+
     /// The whole content, proved by the candidate that holds it, and
     /// served from the private spool that proved it.
     ///
@@ -821,6 +825,39 @@ impl BlobStore for LocatedStore {
                         )));
                     }
                     return Ok(session);
+                }
+                Err(error) => {
+                    let again = may_fall_back(&error);
+                    first_error.get_or_insert(error);
+                    if !again {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or(BlobError::NotFound))
+    }
+
+    /// Pins one candidate for a manifest-authenticated range without a whole
+    /// digest proof. Only failed opens may fall back; block verification and
+    /// all failures after open belong to the manifest reader.
+    async fn open_manifest_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Option<Box<dyn BlobReadSession>>, BlobError> {
+        let mut first_error = None;
+        for store in self.order(digest).await {
+            match store.open_read(digest, request).await {
+                Ok(mut session) => {
+                    if session.the_info().total_length > self.read_ceiling {
+                        let _ = session.close().await;
+                        return Err(BlobError::Unavailable(format!(
+                            "the located read serves at most {} bytes",
+                            self.read_ceiling
+                        )));
+                    }
+                    return Ok(Some(session));
                 }
                 Err(error) => {
                     let again = may_fall_back(&error);
