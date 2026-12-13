@@ -327,6 +327,11 @@ impl VerifiedBlockStream {
             }
             let room = (self.evidence.block_size - self.block.len() as u64) as usize;
             let take = room.min(self.pending.len());
+            if self.block.capacity() == 0 {
+                // Reserve on first use, without geometric growth past a
+                // non-power-of-two block's payload capacity budget.
+                self.block.reserve_exact(self.evidence.block_size as usize);
+            }
             self.hasher.update(&self.pending[..take]);
             self.block.extend_from_slice(&self.pending[..take]);
             self.read += take as u64;
@@ -409,8 +414,10 @@ impl std::fmt::Debug for VerifiedBlockStream {
 /// manifest-aware range or one native range per block. Every block is
 /// verified WHOLE against the sealed table before its window bytes go out.
 /// The next block is allocated only on demand: a completed block never
-/// coexists with a preallocated successor. Native transport buffering is
-/// bounded separately by [`READ_CHUNK_CEILING_BYTES`].
+/// coexists with a preallocated successor. The payload budget bounds Vec
+/// capacity, not allocator bookkeeping or physical allocation granularity.
+/// Native transport chunks and the authenticated evidence table have their
+/// separate bounds; transport is capped by [`READ_CHUNK_CEILING_BYTES`].
 pub struct VerifiedWindowStream {
     origin: crate::blob::ReadOriginTracker,
     /// A manifest-aware decorator pins one range session for the window.
@@ -767,40 +774,52 @@ mod usage_origin_tests {
 
     #[tokio::test]
     async fn a_pinned_window_does_not_reserve_the_next_block_before_demand() {
-        let store = Arc::new(AlternatingStore {
-            inner: InMemoryBlobStore::empty(),
-            opens: AtomicUsize::new(0),
-        });
-        let content = vec![7u8; 2048];
-        let digest = store.put(&content).await.unwrap();
-        let hash: [u8; 32] = Sha256::digest(&content[..1024]).into();
-        let manifest = IntegrityManifest {
-            version: crate::integrity_manifest::MANIFEST_VERSION,
-            algorithm: 1,
-            block_size: 1024,
-            total_length: 2048,
-            blob_digest: digest.clone(),
-            block_hashes: vec![hash, hash],
-        };
-        let session = store
-            .open_read(&digest, ReadRequest::default())
-            .await
-            .unwrap();
-        let mut window =
-            VerifiedWindowStream::new(store.clone(), digest, 2048, manifest.clone(), 0, 2048);
-        window.pinned = Some(VerifiedBlockStream::new(session, manifest, 2048));
-        let first = window.the_next_chunk().await.unwrap().unwrap();
-        assert_eq!(first, content[..1024]);
-        let retained = window.pinned.as_ref().unwrap().block.capacity();
-        assert_eq!(
-            retained, 0,
-            "the returned block must not coexist with a preallocated next block"
-        );
-        assert_eq!(
-            window.the_next_chunk().await.unwrap().unwrap(),
-            content[1024..]
-        );
-        assert!(window.the_next_chunk().await.unwrap().is_none());
+        for block_size in [1024usize, 80 * 1024] {
+            let store = Arc::new(AlternatingStore {
+                inner: InMemoryBlobStore::empty(),
+                opens: AtomicUsize::new(0),
+            });
+            let content = vec![7u8; block_size * 2];
+            let digest = store.put(&content).await.unwrap();
+            let hash: [u8; 32] = Sha256::digest(&content[..block_size]).into();
+            let length = content.len() as u64;
+            let manifest = IntegrityManifest {
+                version: crate::integrity_manifest::MANIFEST_VERSION,
+                algorithm: 1,
+                block_size: block_size as u64,
+                total_length: length,
+                blob_digest: digest.clone(),
+                block_hashes: vec![hash, hash],
+            };
+            let session = store
+                .open_read(&digest, ReadRequest::default())
+                .await
+                .unwrap();
+            let mut window = VerifiedWindowStream::new(
+                store.clone(),
+                digest,
+                length,
+                manifest.clone(),
+                0,
+                length,
+            );
+            window.pinned = Some(VerifiedBlockStream::new(session, manifest, length));
+            let first = window.the_next_chunk().await.unwrap().unwrap();
+            assert_eq!(first, content[..block_size]);
+            let retained = window.pinned.as_ref().unwrap().block.capacity();
+            assert_eq!(
+                retained, 0,
+                "the returned block must not coexist with a preallocated next block"
+            );
+            let second = window.the_next_chunk().await.unwrap().unwrap();
+            assert_eq!(second, content[block_size..]);
+            assert!(
+                second.capacity() <= block_size,
+                "block size {block_size}: returned payload capacity {} exceeds the block budget",
+                second.capacity()
+            );
+            assert!(window.the_next_chunk().await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

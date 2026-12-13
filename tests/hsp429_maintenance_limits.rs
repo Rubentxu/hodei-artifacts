@@ -2770,7 +2770,10 @@ impl BlobStore for VirtualStore {
         if !self.holds {
             return Err(BlobError::NotFound);
         }
-        if let Some(expected) = request.expected_length
+        // Whole reads deliberately expose their declared length so the
+        // located reader's own reconciliation remains under test.
+        if request.range.is_some()
+            && let Some(expected) = request.expected_length
             && expected != self.size
         {
             return Err(BlobError::LengthMismatch {
