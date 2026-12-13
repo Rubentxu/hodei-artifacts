@@ -11,8 +11,21 @@ import { PageHeader } from '@/components/layout/PageHeader';
 import { PackageDetailView } from '@/features/console/components/PackageDetailView';
 import { decodePackageRouteParams } from '@/features/console/lib/packageReference';
 
+// Only a query is carried in history state; the return destination stays fixed.
+const browseSearchOf = (state: unknown): string => {
+  if (!state || typeof state !== 'object' || !('browseSearch' in state)) {
+    return '';
+  }
+  const { browseSearch } = state;
+  return typeof browseSearch === 'string' &&
+    browseSearch.startsWith('?') &&
+    !browseSearch.includes('#')
+    ? browseSearch
+    : '';
+};
+
 const ConsolePackagePage = () => {
-  const { pathname } = useLocation();
+  const { pathname, state } = useLocation();
   const { repository: paramRepo = '', '*': paramPath = '' } = useParams();
   const { repository, path } = decodePackageRouteParams(
     pathname,
@@ -25,7 +38,10 @@ const ConsolePackagePage = () => {
       <PageHeader
         title="Asset"
         subtitle={
-          <Link to="/console/browse" className="text-blue-700 hover:underline">
+          <Link
+            to={{ pathname: '/console/browse', search: browseSearchOf(state) }}
+            className="text-blue-700 hover:underline"
+          >
             Back to the browser
           </Link>
         }
