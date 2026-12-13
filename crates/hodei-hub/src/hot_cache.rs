@@ -22,9 +22,15 @@
 //!   revoked grant never reaches it — with a hit or without one —
 //!   because the request is refused before the first byte of any store
 //!   is asked for.
-//! - The strict reader re-verifies every byte it serves anyway; the
-//!   cache cannot weaken that promise, it can only make the bytes
-//!   cheaper to obtain.
+//! - The strict reader verifies every byte it serves, or preserves the
+//!   underlying store's verified content and its original reservation.
+//!   A cold strict read therefore never reopens a located source to prove
+//!   it twice. Admission copies that verified content in bounded chunks
+//!   under separate cache quota; cache failure still degrades to cold.
+//! - Manifest windows use one pinned range, including on cache hits, and
+//!   authenticate complete blocks themselves without hashing the whole
+//!   entry first. Corruption after pinning is an explicit block error,
+//!   never a silent switch of source or admission of a fragment.
 //!
 //! # What is cached, and what is NEVER cached
 //!
@@ -95,6 +101,9 @@ use crate::blob::{
     ReadSessionInfo, WriteHashLedger,
 };
 use crate::reclaim::{BlobReclaim, ConditionalBlob};
+use crate::verified_read::{
+    TheReservation, VerifiedContent, VerifiedContentSource, VerifiedReadError, VerifiedRoute,
+};
 
 /// The directory, inside the cache root, where admissions in progress
 /// live. It is the cache's own staging: nothing here is ever an entry.
@@ -740,6 +749,20 @@ impl CachedFileSession {
     where
         F: FnOnce() + Send + 'static,
     {
+        Self::open_mode(digest, path, request, pin, opened, true).await
+    }
+
+    async fn open_mode<F>(
+        digest: ContentDigest,
+        path: PathBuf,
+        request: ReadRequest,
+        pin: CacheEntryPin,
+        opened: F,
+        verify_whole: bool,
+    ) -> Result<Self, BlobError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek};
             let mut file = std::fs::File::open(path).map_err(|error| {
@@ -778,30 +801,32 @@ impl CachedFileSession {
                 }
                 None => (0, size),
             };
-            let mut hasher = Sha256::new();
-            let mut buffer = vec![0u8; crate::blob::READ_CHUNK_BYTES];
-            let mut hashed = 0u64;
-            loop {
-                let count = file
-                    .read(&mut buffer)
-                    .map_err(|error| BlobError::Unavailable(error.to_string()))?;
-                if count == 0 {
-                    break;
+            if verify_whole {
+                let mut hasher = Sha256::new();
+                let mut buffer = vec![0u8; crate::blob::READ_CHUNK_BYTES];
+                let mut hashed = 0u64;
+                loop {
+                    let count = file
+                        .read(&mut buffer)
+                        .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+                    if count == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..count]);
+                    hashed = hashed.saturating_add(count as u64);
                 }
-                hasher.update(&buffer[..count]);
-                hashed = hashed.saturating_add(count as u64);
-            }
-            let found = the_hex_of(&hasher.finalize()[..]);
-            if hashed != size || found != digest.value {
-                let core = Arc::clone(&pin.core);
-                let value = pin.value.clone();
-                drop(file);
-                drop(pin);
-                core.the_evict(&value);
-                return Err(BlobError::Corrupted {
-                    expected: digest,
-                    found: ContentDigest::sha256(found),
-                });
+                let found = the_hex_of(&hasher.finalize()[..]);
+                if hashed != size || found != digest.value {
+                    let core = Arc::clone(&pin.core);
+                    let value = pin.value.clone();
+                    drop(file);
+                    drop(pin);
+                    core.the_evict(&value);
+                    return Err(BlobError::Corrupted {
+                        expected: digest,
+                        found: ContentDigest::sha256(found),
+                    });
+                }
             }
             file.seek(std::io::SeekFrom::Start(offset))
                 .map_err(|error| BlobError::Unavailable(error.to_string()))?;
@@ -829,6 +854,10 @@ impl CachedFileSession {
 
 #[async_trait::async_trait]
 impl BlobReadSession for CachedFileSession {
+    fn read_origin(&self) -> crate::blob::ReadOrigin {
+        crate::blob::ReadOrigin::HotCache
+    }
+
     fn the_info(&self) -> &ReadSessionInfo {
         &self.info
     }
@@ -1420,6 +1449,71 @@ impl HotBlobCache {
         }
     }
 
+    /// Admits from the original verified content, never by reopening its source.
+    /// A bounded copy pays only cache quota; the data-plane lease stays intact.
+    async fn the_admit_content(&self, digest: &ContentDigest, content: &Arc<VerifiedContent>) {
+        if !Self::the_digest_is_admissible(digest) {
+            return;
+        }
+        let size = content.the_length();
+        let Some(reservation) = self.core.the_reserve(&digest.value, size) else {
+            return;
+        };
+        let temp_path = the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        else {
+            return;
+        };
+        let mut staging = CacheStaging {
+            temp_path,
+            file: Some(file),
+            reservation: Some(reservation),
+            written: 0,
+            #[cfg(test)]
+            before_write: None,
+        };
+        let mut offset = 0;
+        let mut hasher = Sha256::new();
+        while offset < size {
+            let length = (size - offset).min(crate::blob::READ_CHUNK_BYTES as u64);
+            let Ok(bytes) = content.the_interval(offset, length).await else {
+                return;
+            };
+            hasher.update(&bytes);
+            let held = Arc::clone(content);
+            let Some(next) = the_write_staging(staging, move |file| {
+                let _held = held;
+                use std::io::Write;
+                file.write_all(&bytes)
+            })
+            .await
+            else {
+                return;
+            };
+            staging = next;
+            offset += length;
+        }
+        if the_hex_of(&hasher.finalize()[..]) != digest.value {
+            return;
+        }
+        staging.file.take();
+        let path = self.the_entry_path(digest);
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        if std::fs::rename(&staging.temp_path, path).is_err() {
+            return;
+        }
+        if let Some(reservation) = staging.reservation.take() {
+            reservation.the_publish();
+        }
+    }
+
     /// The local serve of a hit for the session routes: a native
     /// session over the local file, hashing what it serves so a copy
     /// that does not verify is evicted at the end of its stream.
@@ -1455,6 +1549,92 @@ impl HotBlobCache {
                 Err(error)
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl VerifiedContentSource for HotBlobCache {
+    fn the_read_ceiling(&self) -> Option<u64> {
+        self.inner
+            .the_verified_source()
+            .and_then(VerifiedContentSource::the_read_ceiling)
+    }
+
+    async fn the_verified_content(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+        route: &VerifiedRoute,
+    ) -> Result<VerifiedContent, VerifiedReadError> {
+        if self.the_entry_freshness(digest) == Some(false) && !self.the_revalidate(digest).await? {
+            return Err(BlobError::NotFound.into());
+        }
+        if Self::the_digest_is_admissible(digest)
+            && let Some(size) = self.core.the_entry_size(&digest.value)
+        {
+            let declared = expected_length.unwrap_or(size);
+            let ceiling = match (route.ceiling, self.the_read_ceiling()) {
+                (Some(caller), Some(source)) => Some(caller.min(source)),
+                (caller, source) => caller.or(source),
+            };
+            if ceiling.is_some_and(|max| declared > max) {
+                return Err(VerifiedReadError::SpoolExceeds);
+            }
+            let reservation = if declared <= route.small_limit {
+                TheReservation::of_the_buffer(declared, route).await?
+            } else {
+                TheReservation::of_the_spool(declared, route).await?
+            };
+            match self
+                .the_cached_session(
+                    digest,
+                    ReadRequest {
+                        range: None,
+                        expected_length,
+                    },
+                )
+                .await
+            {
+                Ok(session) => {
+                    return if declared <= route.small_limit {
+                        crate::verified_read::the_buffered_content(
+                            session,
+                            digest,
+                            declared,
+                            route,
+                            reservation,
+                        )
+                        .await
+                    } else {
+                        crate::verified_read::the_spooled_content(
+                            session,
+                            digest,
+                            declared,
+                            route,
+                            reservation,
+                        )
+                        .await
+                    };
+                }
+                Err(error @ BlobError::LengthMismatch { .. }) => return Err(error.into()),
+                Err(_) => {}
+            }
+        }
+        let source = self.inner.the_verified_source().ok_or_else(|| {
+            BlobError::Unavailable("the source lost its verified-content capability".into())
+        })?;
+        let content = Arc::new(
+            source
+                .the_verified_content(digest, expected_length, route)
+                .await?,
+        );
+        self.the_admit_content(digest, &content).await;
+        Arc::try_unwrap(content).map_err(|_| {
+            BlobError::Unavailable(
+                "cache admission retained verified content after completion".into(),
+            )
+            .into()
+        })
     }
 }
 
@@ -1657,6 +1837,52 @@ impl BlobStore for HotBlobCache {
         } else {
             Ok(inner)
         }
+    }
+
+    /// Preserves the inner proof and returns its original reservation on misses.
+    fn the_verified_source(&self) -> Option<&dyn VerifiedContentSource> {
+        self.inner
+            .the_verified_source()
+            .map(|_| self as &dyn VerifiedContentSource)
+    }
+
+    /// Manifest blocks authenticate a pinned local range themselves: no whole
+    /// cached-object proof, no admission of fragments, and the same lease check.
+    async fn open_manifest_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Option<Box<dyn BlobReadSession>>, BlobError> {
+        if self.the_entry_freshness(digest) == Some(false) && !self.the_revalidate(digest).await? {
+            return Err(BlobError::NotFound);
+        }
+        if Self::the_digest_is_admissible(digest)
+            && let Some(pin) = self.core.the_pin(&digest.value)
+        {
+            if self.the_read_ceiling().is_some_and(|max| pin.size > max) {
+                return Err(BlobError::Unavailable(
+                    "cached content exceeds the source read ceiling".into(),
+                ));
+            }
+            match CachedFileSession::open_mode(
+                digest.clone(),
+                self.the_entry_path(digest),
+                request,
+                pin,
+                || {},
+                false,
+            )
+            .await
+            {
+                Ok(session) => {
+                    self.core.the_touch(&digest.value, false);
+                    return Ok(Some(Box::new(session)));
+                }
+                Err(error @ BlobError::LengthMismatch { .. }) => return Err(error),
+                Err(_) => self.core.the_evict(&digest.value),
+            }
+        }
+        self.inner.open_manifest_read(digest, request).await
     }
 
     /// Checks that the content is still the one its digest says.

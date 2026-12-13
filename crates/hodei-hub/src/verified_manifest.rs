@@ -19,9 +19,11 @@
 //! - [`VerifiedBlockStream`] serves the WHOLE content block by block
 //!   through ONE native read session: the memory it holds is one block,
 //!   and the disk it uses is none.
-//! - [`VerifiedWindowStream`] serves a WINDOW block by block: it reads
-//!   only the blocks the window touches, each through its own native
-//!   range read, and the memory it holds is one block.
+//! - [`VerifiedWindowStream`] serves a WINDOW block by block: a
+//!   manifest-aware decorator pins ONE range covering the touched blocks,
+//!   without a whole-object proof. Plain stores retain one native range
+//!   per block. The verification buffer holds one block plus the bounded
+//!   native transport chunk; no whole-object buffer or spool is used.
 //!
 //! What it refuses to do:
 //!
@@ -135,11 +137,13 @@ impl VerifiedManifestSource {
 
     /// A window of the content, block by block.
     ///
-    /// Only the blocks the window touches are read, each through its own
-    /// native range read with the trusted length fixed at open, and each
-    /// verified WHOLE before any of its bytes are handed out. The memory
-    /// the stream holds is one block, and the bytes the source serves
-    /// are bounded by the window plus twice the block size.
+    /// Only the blocks the window touches are read, through a pinned
+    /// manifest-aware range when available, otherwise one range per block.
+    /// The trusted length is fixed at open and every block is verified WHOLE
+    /// before any of its bytes are handed out. No spool is created; one block
+    /// plus a bounded transport chunk is held and source bytes are bounded
+    /// by the window plus twice the block size. A pinned source is never
+    /// replaced after open: corruption or transport failure is explicit.
     pub async fn the_window(
         &self,
         offset: u64,
@@ -154,14 +158,42 @@ impl VerifiedManifestSource {
                 found: self.trusted_length.saturating_sub(offset),
             }));
         }
-        Ok(VerifiedWindowStream::new(
+        let mut window = VerifiedWindowStream::new(
             self.store.clone(),
             self.digest.clone(),
             self.trusted_length,
             self.evidence.clone(),
             offset,
             length,
-        ))
+        );
+        if length > 0 {
+            let start = u64::from(window.next) * self.evidence.block_size;
+            let end = (u64::from(window.last) + 1)
+                .saturating_mul(self.evidence.block_size)
+                .min(self.trusted_length);
+            if let Some(session) = self
+                .store
+                .open_manifest_read(
+                    &self.digest,
+                    ReadRequest {
+                        range: Some(ReadRange {
+                            offset: start,
+                            length: end - start,
+                        }),
+                        expected_length: Some(self.trusted_length),
+                    },
+                )
+                .await?
+            {
+                window.origin.observe(session.read_origin());
+                let mut blocks =
+                    VerifiedBlockStream::new(session, self.evidence.clone(), self.trusted_length);
+                blocks.index = window.next;
+                blocks.read = start;
+                window.pinned = Some(blocks);
+            }
+        }
+        Ok(window)
     }
 }
 
@@ -295,6 +327,11 @@ impl VerifiedBlockStream {
             }
             let room = (self.evidence.block_size - self.block.len() as u64) as usize;
             let take = room.min(self.pending.len());
+            if self.block.capacity() == 0 {
+                // Reserve on first use, without geometric growth past a
+                // non-power-of-two block's payload capacity budget.
+                self.block.reserve_exact(self.evidence.block_size as usize);
+            }
             self.hasher.update(&self.pending[..take]);
             self.block.extend_from_slice(&self.pending[..take]);
             self.read += take as u64;
@@ -352,8 +389,9 @@ impl VerifiedBlockStream {
             }
             return Err(IntegrityManifestError::BlockCorrupted { index });
         }
+        // The returned block owns its allocation. Allocate the next buffer
+        // only on demand, never while this completed block is being served.
         let bytes = std::mem::take(&mut self.block);
-        self.block = Vec::with_capacity(self.evidence.block_size as usize);
         self.index += 1;
         Ok(bytes)
     }
@@ -372,12 +410,18 @@ impl std::fmt::Debug for VerifiedBlockStream {
 
 /// A window of the content, verified block by block.
 ///
-/// The window is served from the blocks it touches: each block is read
-/// WHOLE through its own native range read, verified WHOLE against the
-/// sealed table, and only then does the window's part of it go out. The
-/// memory the stream holds is one block.
+/// The window is served from the blocks it touches, through a pinned
+/// manifest-aware range or one native range per block. Every block is
+/// verified WHOLE against the sealed table before its window bytes go out.
+/// The next block is allocated only on demand: a completed block never
+/// coexists with a preallocated successor. The payload budget bounds Vec
+/// capacity, not allocator bookkeeping or physical allocation granularity.
+/// Native transport chunks and the authenticated evidence table have their
+/// separate bounds; transport is capped by [`READ_CHUNK_CEILING_BYTES`].
 pub struct VerifiedWindowStream {
     origin: crate::blob::ReadOriginTracker,
+    /// A manifest-aware decorator pins one range session for the window.
+    pinned: Option<VerifiedBlockStream>,
     /// The store the content comes from.
     store: Arc<dyn BlobStore>,
     /// The digest the content is named by.
@@ -428,6 +472,7 @@ impl VerifiedWindowStream {
         };
         Self {
             origin: crate::blob::ReadOriginTracker::default(),
+            pinned: None,
             store,
             digest,
             trusted_length,
@@ -444,6 +489,19 @@ impl VerifiedWindowStream {
     /// The next chunk of the window, verified, or `None` when the window
     /// is over.
     pub async fn the_next_chunk(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
+        let result = self.the_read_chunk().await;
+        if result.is_err() {
+            self.failed = true;
+            if let Some(mut blocks) = self.pinned.take()
+                && let Some(session) = blocks.session.as_mut()
+            {
+                let _ = session.close().await;
+            }
+        }
+        result
+    }
+
+    async fn the_read_chunk(&mut self) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
         if self.failed || self.served >= self.length {
             return Ok(None);
         }
@@ -453,40 +511,92 @@ impl VerifiedWindowStream {
         }
         let block_start = u64::from(index) * self.evidence.block_size;
         let block_len = self.evidence.the_block_length(index);
-        // The WHOLE block, through a native range read with the trusted
-        // length fixed at open: a source that moved is a verdict before
-        // the block's bytes.
-        let mut session = self
-            .store
-            .open_read(
-                &self.digest,
-                ReadRequest {
-                    range: Some(ReadRange {
-                        offset: block_start,
-                        length: block_len,
-                    }),
-                    expected_length: Some(self.trusted_length),
-                },
-            )
-            .await?;
-        self.origin.observe(session.read_origin());
-        let mut hasher = Sha256::new();
-        let mut bytes: Vec<u8> = Vec::with_capacity(block_len as usize);
-        loop {
-            match session.next_chunk().await {
-                Ok(Some(chunk)) => {
-                    hasher.update(&chunk);
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = session.close().await;
+        let bytes = if let Some(blocks) = self.pinned.as_mut() {
+            match blocks.the_next_block().await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
                     self.failed = true;
-                    return Err(error.into());
+                    return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
+                        expected: block_len,
+                        found: 0,
+                    }));
+                }
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
                 }
             }
-        }
-        let _ = session.close().await;
+        } else {
+            // The WHOLE block, through a native range read with the trusted
+            // length fixed at open: a source that moved is a verdict before
+            // the block's bytes.
+            let mut session = self
+                .store
+                .open_read(
+                    &self.digest,
+                    ReadRequest {
+                        range: Some(ReadRange {
+                            offset: block_start,
+                            length: block_len,
+                        }),
+                        expected_length: Some(self.trusted_length),
+                    },
+                )
+                .await?;
+            self.origin.observe(session.read_origin());
+            let mut hasher = Sha256::new();
+            let mut bytes: Vec<u8> = Vec::with_capacity(block_len as usize);
+            loop {
+                match session.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.len() > READ_CHUNK_CEILING_BYTES
+                            || chunk.len() as u64 > block_len - bytes.len() as u64
+                        {
+                            let _ = session.close().await;
+                            return Err(BlobError::LengthMismatch {
+                                expected: block_len,
+                                found: bytes.len() as u64 + chunk.len() as u64,
+                            }
+                            .into());
+                        }
+                        hasher.update(&chunk);
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = session.close().await;
+                        self.failed = true;
+                        return Err(error.into());
+                    }
+                }
+            }
+            let _ = session.close().await;
+            if bytes.len() as u64 != block_len {
+                self.failed = true;
+                return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
+                    expected: block_len,
+                    found: bytes.len() as u64,
+                }));
+            }
+            // The COMPLETE block checks against the sealed table BEFORE any
+            // of its bytes is emitted.
+            let sealed: [u8; 32] = hasher.finalize().into();
+            let expected = self
+                .evidence
+                .block_hashes
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| {
+                    IntegrityManifestError::Corrupted(format!(
+                        "the window touches block {index} and the manifest does not name it"
+                    ))
+                })?;
+            if sealed != expected {
+                self.failed = true;
+                return Err(IntegrityManifestError::BlockCorrupted { index });
+            }
+            bytes
+        };
         if bytes.len() as u64 != block_len {
             self.failed = true;
             return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
@@ -494,22 +604,12 @@ impl VerifiedWindowStream {
                 found: bytes.len() as u64,
             }));
         }
-        // The COMPLETE block checks against the sealed table BEFORE any
-        // of its bytes is emitted.
-        let sealed: [u8; 32] = hasher.finalize().into();
-        let expected = self
-            .evidence
-            .block_hashes
-            .get(index as usize)
-            .copied()
-            .ok_or_else(|| {
-                IntegrityManifestError::Corrupted(format!(
-                    "the window touches block {index} and the manifest does not name it"
-                ))
-            })?;
-        if sealed != expected {
-            self.failed = true;
-            return Err(IntegrityManifestError::BlockCorrupted { index });
+        if index == self.last {
+            if let Some(mut blocks) = self.pinned.take()
+                && let Some(session) = blocks.session.as_mut()
+            {
+                session.close().await?;
+            }
         }
         self.next = index + 1;
         // The window's part of this verified block.
@@ -551,6 +651,7 @@ mod usage_origin_tests {
     struct OriginSession {
         inner: Box<dyn BlobReadSession>,
         origin: ReadOrigin,
+        fail_close: bool,
     }
 
     #[async_trait::async_trait]
@@ -568,7 +669,11 @@ mod usage_origin_tests {
             self.inner.bytes_read()
         }
         async fn close(&mut self) -> Result<(), BlobError> {
-            self.inner.close().await
+            self.inner.close().await?;
+            if self.fail_close {
+                return Err(BlobError::Unavailable("the pinned close failed".into()));
+            }
+            Ok(())
         }
     }
 
@@ -620,10 +725,100 @@ mod usage_origin_tests {
             } else {
                 ReadOrigin::Underlying
             };
-            Ok(Box::new(OriginSession { inner, origin }))
+            Ok(Box::new(OriginSession {
+                inner,
+                origin,
+                fail_close: false,
+            }))
         }
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
             self.inner.verify(digest).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_pinned_close_is_terminal_and_never_reopens_a_source() {
+        let store = Arc::new(AlternatingStore {
+            inner: InMemoryBlobStore::empty(),
+            opens: AtomicUsize::new(0),
+        });
+        let content = vec![7u8; 1024];
+        let digest = store.put(&content).await.unwrap();
+        let manifest = IntegrityManifest {
+            version: crate::integrity_manifest::MANIFEST_VERSION,
+            algorithm: 1,
+            block_size: 1024,
+            total_length: 1024,
+            blob_digest: digest.clone(),
+            block_hashes: vec![Sha256::digest(&content).into()],
+        };
+        let inner = store
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .unwrap();
+        let session = Box::new(OriginSession {
+            inner,
+            origin: ReadOrigin::Underlying,
+            fail_close: true,
+        });
+        let mut window =
+            VerifiedWindowStream::new(store.clone(), digest, 1024, manifest.clone(), 0, 1024);
+        window.pinned = Some(VerifiedBlockStream::new(session, manifest, 1024));
+        assert!(matches!(
+            window.the_next_chunk().await,
+            Err(IntegrityManifestError::Store(BlobError::Unavailable(_)))
+        ));
+        assert!(window.the_next_chunk().await.unwrap().is_none());
+        assert_eq!(store.opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_window_does_not_reserve_the_next_block_before_demand() {
+        for block_size in [1024usize, 80 * 1024] {
+            let store = Arc::new(AlternatingStore {
+                inner: InMemoryBlobStore::empty(),
+                opens: AtomicUsize::new(0),
+            });
+            let content = vec![7u8; block_size * 2];
+            let digest = store.put(&content).await.unwrap();
+            let hash: [u8; 32] = Sha256::digest(&content[..block_size]).into();
+            let length = content.len() as u64;
+            let manifest = IntegrityManifest {
+                version: crate::integrity_manifest::MANIFEST_VERSION,
+                algorithm: 1,
+                block_size: block_size as u64,
+                total_length: length,
+                blob_digest: digest.clone(),
+                block_hashes: vec![hash, hash],
+            };
+            let session = store
+                .open_read(&digest, ReadRequest::default())
+                .await
+                .unwrap();
+            let mut window = VerifiedWindowStream::new(
+                store.clone(),
+                digest,
+                length,
+                manifest.clone(),
+                0,
+                length,
+            );
+            window.pinned = Some(VerifiedBlockStream::new(session, manifest, length));
+            let first = window.the_next_chunk().await.unwrap().unwrap();
+            assert_eq!(first, content[..block_size]);
+            let retained = window.pinned.as_ref().unwrap().block.capacity();
+            assert_eq!(
+                retained, 0,
+                "the returned block must not coexist with a preallocated next block"
+            );
+            let second = window.the_next_chunk().await.unwrap().unwrap();
+            assert_eq!(second, content[block_size..]);
+            assert!(
+                second.capacity() <= block_size,
+                "block size {block_size}: returned payload capacity {} exceeds the block budget",
+                second.capacity()
+            );
+            assert!(window.the_next_chunk().await.unwrap().is_none());
         }
     }
 
