@@ -850,11 +850,94 @@ impl hodei_hub::verified_read::VerifiedReadGate for MemoryGate {
     }
 }
 
+#[derive(Default)]
+struct BlockingRead {
+    released: Mutex<bool>,
+    resume: std::sync::Condvar,
+    retained: AtomicUsize,
+    entered: AtomicUsize,
+    allocated_without_reservation: AtomicBool,
+}
+
+impl BlockingRead {
+    fn wait(&self, bytes: usize) {
+        self.retained.store(bytes, Ordering::SeqCst);
+        self.entered.store(1, Ordering::SeqCst);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.resume.wait(released).unwrap();
+        }
+        self.retained.store(0, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.resume.notify_all();
+    }
+}
+
+// Always unblock our own worker if an assertion fails, before runtime teardown.
+struct ReleaseWorker(Arc<BlockingRead>);
+impl Drop for ReleaseWorker {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct ObservedSession {
+    inner: Box<dyn BlobReadSession>,
+    pause_read: Arc<AtomicBool>,
+    fail_read: Arc<AtomicBool>,
+    worker: Arc<BlockingRead>,
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for ObservedSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+    fn read_origin(&self) -> hodei_hub::blob::ReadOrigin {
+        self.inner.read_origin()
+    }
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        let chunk = self.inner.next_chunk().await?;
+        if self.pause_read.load(Ordering::SeqCst) {
+            let worker = self.worker.clone();
+            // Exactly the cancellation shape of a native cached-file read:
+            // the blocking closure owns the allocated transport chunk.
+            let chunk = tokio::task::spawn_blocking(move || {
+                worker.wait(chunk.as_ref().map_or(0, |bytes| bytes.len()));
+                chunk
+            })
+            .await
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(BlobError::Unavailable(
+                    "the native read failed after cancellation".into(),
+                ));
+            }
+            return Ok(chunk);
+        }
+        Ok(chunk)
+    }
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
 struct ObservedStore {
     inner: hodei_hub::blob::InMemoryBlobStore,
     gate: Arc<MemoryGate>,
     pinned: bool,
     pause_open: AtomicBool,
+    fail_open: AtomicBool,
+    pause_before_allocation: AtomicBool,
+    pause_read: Arc<AtomicBool>,
+    fail_read: Arc<AtomicBool>,
+    worker: Arc<BlockingRead>,
 }
 
 #[async_trait::async_trait]
@@ -929,9 +1012,38 @@ impl BlobStore for ObservedStore {
             "transport reservation must precede opening the native session"
         );
         if self.pause_open.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+            let worker = self.worker.clone();
+            let used = self.gate.used.clone();
+            let before_allocation = self.pause_before_allocation.load(Ordering::SeqCst);
+            tokio::task::spawn_blocking(move || {
+                if before_allocation {
+                    worker.wait(0);
+                }
+                let buffer = vec![0u8; 4096];
+                if used.load(Ordering::SeqCst) < hodei_hub::blob::READ_CHUNK_CEILING_BYTES {
+                    worker
+                        .allocated_without_reservation
+                        .store(true, Ordering::SeqCst);
+                }
+                if !before_allocation {
+                    worker.wait(buffer.len());
+                }
+                buffer
+            })
+            .await
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            if self.fail_open.load(Ordering::SeqCst) {
+                return Err(BlobError::Unavailable(
+                    "the native open failed after cancellation".into(),
+                ));
+            }
         }
-        self.inner.open_read(digest, request).await
+        Ok(Box::new(ObservedSession {
+            inner: self.inner.open_read(digest, request).await?,
+            pause_read: self.pause_read.clone(),
+            fail_read: self.fail_read.clone(),
+            worker: self.worker.clone(),
+        }))
     }
     async fn open_manifest_read(
         &self,
@@ -973,6 +1085,11 @@ async fn observed_source(
         inner,
         pinned,
         pause_open: AtomicBool::new(false),
+        fail_open: AtomicBool::new(false),
+        pause_before_allocation: AtomicBool::new(false),
+        pause_read: Arc::new(AtomicBool::new(false)),
+        fail_read: Arc::new(AtomicBool::new(false)),
+        worker: Arc::new(BlockingRead::default()),
         gate: Arc::new(MemoryGate {
             used: Arc::new(AtomicUsize::new(0)),
             peak: AtomicUsize::new(0),
@@ -1038,46 +1155,138 @@ async fn global_fragment_reservations_precede_allocations_and_outlive_all_frame_
     }
 }
 
+async fn wait_for_counter(counter: &AtomicUsize, expected: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while counter.load(Ordering::SeqCst) != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn global_fragment_cancelling_native_open_releases_transport_and_keeps_source_evidence() {
+async fn global_fragment_cancelling_native_open_keeps_transport_until_worker_finishes() {
     let _guard = SEQUENTIAL.lock().await;
     let evidence = 4 * hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES;
     let transport = hodei_hub::blob::READ_CHUNK_CEILING_BYTES;
     for pinned in [false, true] {
-        let (store, authority, digest, content) =
-            observed_source(pinned, evidence + transport + TRACKED_BLOCK).await;
-        let source = VerifiedManifestSource::open_with_gate(
-            store.clone(),
-            &*authority,
-            &digest,
-            content.len() as u64,
-            store.gate.clone(),
-        )
-        .await
-        .unwrap();
-        store.pause_open.store(true, Ordering::SeqCst);
-        if pinned {
-            let mut opening = Box::pin(source.the_window(0, TRACKED_BLOCK as u64));
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
-                    .await
-                    .is_err()
+        for (fail, before_allocation) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (store, authority, digest, content) =
+                observed_source(pinned, evidence + transport + TRACKED_BLOCK).await;
+            let _release = ReleaseWorker(store.worker.clone());
+            let source = VerifiedManifestSource::open_with_gate(
+                store.clone(),
+                &*authority,
+                &digest,
+                content.len() as u64,
+                store.gate.clone(),
+            )
+            .await
+            .unwrap();
+            store.pause_open.store(true, Ordering::SeqCst);
+            store.fail_open.store(fail, Ordering::SeqCst);
+            store
+                .pause_before_allocation
+                .store(before_allocation, Ordering::SeqCst);
+            if pinned {
+                let mut opening = Box::pin(source.the_window(0, TRACKED_BLOCK as u64));
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
+                        .await
+                        .is_err()
+                );
+                wait_for_counter(&store.worker.entered, 1).await;
+                drop(opening);
+            } else {
+                let mut opening = Box::pin(source.the_whole());
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
+                        .await
+                        .is_err()
+                );
+                wait_for_counter(&store.worker.entered, 1).await;
+                drop(opening);
+            }
+            assert_eq!(
+                store.gate.used.load(Ordering::SeqCst),
+                evidence + transport,
+                "cancellation cannot return permits while native open is queued or running"
             );
-            assert_eq!(store.gate.used.load(Ordering::SeqCst), evidence + transport);
-            drop(opening);
-        } else {
-            let mut opening = Box::pin(source.the_whole());
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
-                    .await
-                    .is_err()
+            drop(source);
+            assert_eq!(
+                store.gate.used.load(Ordering::SeqCst),
+                transport,
+                "cancellation cannot return permits while the native open owns memory"
             );
-            assert_eq!(store.gate.used.load(Ordering::SeqCst), evidence + transport);
-            drop(opening);
+            assert_eq!(
+                store.worker.retained.load(Ordering::SeqCst),
+                if before_allocation { 0 } else { 4096 }
+            );
+            store.worker.release();
+            wait_for_counter(&store.gate.used, 0).await;
+            assert_eq!(store.worker.retained.load(Ordering::SeqCst), 0);
+            assert!(
+                !store
+                    .worker
+                    .allocated_without_reservation
+                    .load(Ordering::SeqCst),
+                "a queued native worker must retain admission before it allocates"
+            );
         }
-        assert_eq!(store.gate.used.load(Ordering::SeqCst), evidence);
-        drop(source);
-        assert_eq!(store.gate.used.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn global_fragment_cancelling_native_chunk_keeps_transport_until_worker_finishes() {
+    let _guard = SEQUENTIAL.lock().await;
+    let evidence = 4 * hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES;
+    let transport = hodei_hub::blob::READ_CHUNK_CEILING_BYTES;
+    for pinned in [false, true] {
+        for fail in [false, true] {
+            let (store, authority, digest, content) =
+                observed_source(pinned, evidence + transport + TRACKED_BLOCK).await;
+            let _release = ReleaseWorker(store.worker.clone());
+            let source = VerifiedManifestSource::open_with_gate(
+                store.clone(),
+                &*authority,
+                &digest,
+                content.len() as u64,
+                store.gate.clone(),
+            )
+            .await
+            .unwrap();
+            let mut window = source
+                .the_window(13, (TRACKED_BLOCK * 2) as u64)
+                .await
+                .unwrap();
+            store.pause_read.store(true, Ordering::SeqCst);
+            store.fail_read.store(fail, Ordering::SeqCst);
+            let mut reading = Box::pin(window.the_next_chunk());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(5), &mut reading)
+                    .await
+                    .is_err()
+            );
+            wait_for_counter(&store.worker.retained, hodei_hub::blob::READ_CHUNK_BYTES).await;
+            drop(reading);
+            drop(window);
+            drop(source);
+            assert_eq!(
+                store.worker.retained.load(Ordering::SeqCst),
+                hodei_hub::blob::READ_CHUNK_BYTES
+            );
+            assert_eq!(
+                store.gate.used.load(Ordering::SeqCst),
+                transport,
+                "cancellation cannot return permits while the native chunk is still allocated"
+            );
+            store.worker.release();
+            wait_for_counter(&store.gate.used, 0).await;
+            assert_eq!(store.worker.retained.load(Ordering::SeqCst), 0);
+        }
     }
 }
 

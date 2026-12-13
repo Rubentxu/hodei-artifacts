@@ -79,6 +79,26 @@ async fn reserve(
     }
 }
 
+// Native sessions may use non-cancellable blocking workers. A detached caller
+// must not return their transport permits while those workers still own bytes.
+// The owned task waits for the native operation and drops its output BEFORE
+// its lease if the caller disappeared. Ungated fixture reads keep their path.
+async fn with_transport_lease<T: Send + 'static>(
+    lease: Option<VerifiedLeaseHandle>,
+    operation: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, BlobError> {
+    if lease.is_none() {
+        return Ok(operation.await);
+    }
+    let (outcome, _lease) = tokio::spawn(async move {
+        let outcome = operation.await;
+        (outcome, lease)
+    })
+    .await
+    .map_err(|error| BlobError::Unavailable(format!("the native read task failed: {error}")))?;
+    Ok(outcome)
+}
+
 // Field order frees the allocation before returning its permits. Bytes shares
 // this owner across clones and slices, including frames that outlive the Body.
 struct ReservedBlock {
@@ -142,7 +162,10 @@ impl VerifiedManifestSource {
     /// session and a block before allocating it. Refusal is explicit, never a
     /// fallback. Reservations cover payload capacity, not allocator overhead,
     /// backend caches or RSS. Returned Bytes retain their block reservation
-    /// through the last clone or slice, independently of cancellation.
+    /// through the last clone or slice, independently of cancellation. Native
+    /// operations also keep transport admission until completion: cancelling a
+    /// caller does not abort a native blocking worker or release its memory.
+    /// A current Tokio runtime is required for these owned operations.
     pub async fn open_with_gate(
         store: Arc<dyn BlobStore>,
         authority: &dyn ManifestAuthority,
@@ -197,16 +220,16 @@ impl VerifiedManifestSource {
     /// and the content's digest is the one the evidence is anchored to.
     pub async fn the_whole(&self) -> Result<VerifiedBlockStream, IntegrityManifestError> {
         let transport_lease = reserve(&self.gate, READ_CHUNK_CEILING_BYTES as u64).await?;
-        let session = self
-            .store
-            .open_read(
-                &self.digest,
-                ReadRequest {
-                    range: None,
-                    expected_length: Some(self.trusted_length),
-                },
-            )
-            .await?;
+        let store = self.store.clone();
+        let digest = self.digest.clone();
+        let request = ReadRequest {
+            range: None,
+            expected_length: Some(self.trusted_length),
+        };
+        let session = with_transport_lease(transport_lease.clone(), async move {
+            store.open_read(&digest, request).await
+        })
+        .await??;
         let mut blocks =
             VerifiedBlockStream::new(session, self.evidence.clone(), self.trusted_length);
         blocks.gate = self.gate.clone();
@@ -254,19 +277,20 @@ impl VerifiedManifestSource {
             let end = (u64::from(window.last) + 1)
                 .saturating_mul(self.evidence.block_size)
                 .min(self.trusted_length);
-            if let Some(session) = self
-                .store
-                .open_manifest_read(
-                    &self.digest,
-                    ReadRequest {
-                        range: Some(ReadRange {
-                            offset: start,
-                            length: end - start,
-                        }),
-                        expected_length: Some(self.trusted_length),
-                    },
-                )
-                .await?
+            let store = self.store.clone();
+            let digest = self.digest.clone();
+            let request = ReadRequest {
+                range: Some(ReadRange {
+                    offset: start,
+                    length: end - start,
+                }),
+                expected_length: Some(self.trusted_length),
+            };
+            if let Some(session) =
+                with_transport_lease(window.transport_lease.clone(), async move {
+                    store.open_manifest_read(&digest, request).await
+                })
+                .await??
             {
                 window.origin.observe(session.read_origin());
                 let mut blocks =
@@ -394,10 +418,17 @@ impl VerifiedBlockStream {
                 // Drop it before the source can allocate the next one.
                 self.pending = bytes::Bytes::new();
                 let chunk = {
-                    let session = self.session.as_mut().ok_or_else(|| {
+                    let mut session = self.session.take().ok_or_else(|| {
                         IntegrityManifestError::Corrupted("the stream lost its session".to_owned())
                     })?;
-                    match session.next_chunk().await {
+                    let (session, result) =
+                        with_transport_lease(self.transport_lease.clone(), async move {
+                            let result = session.next_chunk().await;
+                            (session, result)
+                        })
+                        .await?;
+                    self.session = Some(session);
+                    match result {
                         Ok(Some(chunk)) => chunk,
                         Ok(None) => {
                             self.exhausted = true;
@@ -646,25 +677,32 @@ impl VerifiedWindowStream {
             // The WHOLE block, through a native range read with the trusted
             // length fixed at open: a source that moved is a verdict before
             // the block's bytes.
-            let mut session = self
-                .store
-                .open_read(
-                    &self.digest,
-                    ReadRequest {
-                        range: Some(ReadRange {
-                            offset: block_start,
-                            length: block_len,
-                        }),
-                        expected_length: Some(self.trusted_length),
-                    },
-                )
-                .await?;
+            let store = self.store.clone();
+            let digest = self.digest.clone();
+            let request = ReadRequest {
+                range: Some(ReadRange {
+                    offset: block_start,
+                    length: block_len,
+                }),
+                expected_length: Some(self.trusted_length),
+            };
+            let mut session = with_transport_lease(self.transport_lease.clone(), async move {
+                store.open_read(&digest, request).await
+            })
+            .await??;
             self.origin.observe(session.read_origin());
             let mut hasher = Sha256::new();
             let block_lease = reserve(&self.gate, block_len).await?;
             let mut bytes: Vec<u8> = Vec::with_capacity(block_len as usize);
             loop {
-                match session.next_chunk().await {
+                let (returned, result) =
+                    with_transport_lease(self.transport_lease.clone(), async move {
+                        let result = session.next_chunk().await;
+                        (session, result)
+                    })
+                    .await?;
+                session = returned;
+                match result {
                     Ok(Some(chunk)) => {
                         if chunk.len() > READ_CHUNK_CEILING_BYTES
                             || chunk.len() as u64 > block_len - bytes.len() as u64
