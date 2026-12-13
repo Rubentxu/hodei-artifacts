@@ -187,8 +187,12 @@ impl From<BlobError> for VerifiedReadError {
 /// verdict of the read -- never a reason to read without a bound.
 #[async_trait::async_trait]
 pub trait VerifiedReadGate: Send + Sync {
-    /// Reserves `bytes` of memory for the verified buffer of the small
-    /// route, or refuses.
+    /// Reserves `bytes` of memory before a verified read allocates it, or
+    /// refuses. Strict buffers and authenticated fragment evidence, native
+    /// transport and blocks draw from this same gate. A block-size limit is
+    /// per request, not a global memory reservation: retained frames and the
+    /// next block can coexist and must each keep their lease until freed.
+    /// Cancellation of a body does not cancel ownership of emitted bytes.
     async fn acquire_buffer(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal>;
 
     /// Reserves `bytes` of private spool on disk for the large route, or

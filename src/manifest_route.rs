@@ -26,6 +26,17 @@
 //!   not match the table. The answer is a refusal, never a fallback:
 //!   doubt never serves.
 //!
+//! # Memory admission
+//!
+//! The per-request block-size limit is not the global memory budget. The
+//! production route uses the SAME gate as strict reads. It reserves bounded
+//! authenticated evidence, a conservative native transport ceiling per serving,
+//! and each block before allocation. Retained/cloned frames and the next block
+//! can coexist: each allocation keeps its reservation until its last owner dies.
+//! Saturation waits for the configured deadline or refuses explicitly; before
+//! the body it is unavailability, during the body it cuts the transfer. No
+//! spool proportional to content is created, and no RSS ceiling is promised.
+//!
 //! # What the route does not change
 //!
 //! The identity of the content. The evidence is anchored to the full
@@ -113,12 +124,13 @@ pub(crate) async fn the_route(
     length: u64,
 ) -> Result<TheRoute, ResolutionError> {
     let store = crate::resolution::the_content_store(state)?;
-    the_route_with(
+    the_route_with_gate(
         state.manifest_route,
         state.manifest_authority.as_deref(),
         store,
         digest,
         length,
+        Some(Arc::clone(&state.upload_budget) as _),
     )
     .await
 }
@@ -129,12 +141,24 @@ pub(crate) async fn the_route(
 /// carries it: the contract of the route -- what it serves, what it
 /// refuses, and what it leaves to the strict route -- is exercised
 /// here without a whole deployment around it.
+#[cfg(test)]
 pub(crate) async fn the_route_with(
     route: ManifestRoute,
     authority: Option<&dyn ManifestAuthority>,
     store: &Arc<dyn BlobStore>,
     digest: &ContentDigest,
     length: u64,
+) -> Result<TheRoute, ResolutionError> {
+    the_route_with_gate(route, authority, store, digest, length, None).await
+}
+
+async fn the_route_with_gate(
+    route: ManifestRoute,
+    authority: Option<&dyn ManifestAuthority>,
+    store: &Arc<dyn BlobStore>,
+    digest: &ContentDigest,
+    length: u64,
+    gate: Option<Arc<dyn hodei_hub::verified_read::VerifiedReadGate>>,
 ) -> Result<TheRoute, ResolutionError> {
     if !route.enabled || length < route.min_bytes {
         return Ok(TheRoute::NotApplicable);
@@ -146,7 +170,20 @@ pub(crate) async fn the_route_with(
         // evidence.
         return Ok(TheRoute::NotApplicable);
     };
-    match VerifiedManifestSource::open(Arc::clone(store), authority, digest, length).await {
+    let opened = match gate {
+        Some(gate) => {
+            VerifiedManifestSource::open_with_gate(
+                Arc::clone(store),
+                authority,
+                digest,
+                length,
+                gate,
+            )
+            .await
+        }
+        None => VerifiedManifestSource::open(Arc::clone(store), authority, digest, length).await,
+    };
+    match opened {
         Ok(source) => Ok(TheRoute::Source(source)),
         // Absent or obsolete evidence: the conservative strict route,
         // which verifies the whole artifact and refuses it when it does
@@ -476,5 +513,330 @@ mod tests {
             laboratory.digest,
             "the bytes the client receives are the bytes the digest names"
         );
+    }
+}
+
+#[cfg(test)]
+mod global_fragment_tests {
+    use super::*;
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::{
+        BudgetProfile, DataPlaneLimits, UploadBudget, UploadBudgetLimits,
+        test_support::UploadTestHarness,
+    };
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use futures_util::StreamExt;
+    use hodei_catalog::RepositoryFormat;
+    use hodei_hub::integrity_manifest::{
+        InMemoryManifestAuthority, MAX_MANIFEST_BYTES, seal_registered,
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    const BLOCK: usize = 80 * 1024;
+    const EVIDENCE: usize = 4 * MAX_MANIFEST_BYTES;
+    const TRANSPORT: usize = hodei_hub::blob::READ_CHUNK_CEILING_BYTES;
+    const POOL: usize = EVIDENCE + TRANSPORT + BLOCK;
+    const REPOSITORY: &str = "hsp462";
+
+    struct FragmentLab {
+        harness: UploadTestHarness,
+        content: Vec<u8>,
+    }
+
+    impl FragmentLab {
+        async fn new(wait: Duration) -> Self {
+            let authority = Arc::new(InMemoryManifestAuthority::default());
+            let limits = UploadBudgetLimits {
+                max_in_flight_bytes: POOL,
+                max_concurrent_uploads: 32,
+                acquire_timeout: wait,
+                ..UploadBudgetLimits::for_body_limit(4 * 1024 * 1024)
+            };
+            let harness = UploadTestHarness::new_wired(
+                RepositoryFormat::Raw,
+                REPOSITORY,
+                serde_json::json!({}),
+                limits.clone(),
+                QuotaLimits::default(),
+                |state| {
+                    state
+                        .with_upload_budget(UploadBudget::the_joint_budget(
+                            limits,
+                            DataPlaneLimits {
+                                profile: BudgetProfile::Balanced,
+                                max_concurrent_validations: 1,
+                                max_multipart_sessions: 1,
+                                max_multipart_bytes: 1024,
+                                max_maintenance_transfers: 1,
+                                max_maintenance_bytes: 512,
+                                max_concurrent_per_account: 2,
+                                max_spool_bytes: 1,
+                                replicas: 1,
+                                per_replica_bytes: POOL,
+                            },
+                        ))
+                        .with_manifest_authority(authority.clone())
+                        .with_manifest_route(ManifestRoute {
+                            enabled: true,
+                            block_bytes: BLOCK as u64,
+                            min_bytes: BLOCK as u64,
+                        })
+                },
+            );
+            let content: Vec<u8> = (0..BLOCK * 3 + 17).map(|i| (i % 251) as u8).collect();
+            let lab = Self { harness, content };
+            lab.publish("fragment", &lab.content).await;
+            lab.publish("strict", &[19u8; 32]).await;
+            let digest = ContentDigest::of_bytes(&lab.content);
+            seal_registered(
+                &*lab.harness.store,
+                &*authority,
+                &digest,
+                lab.content.len() as u64,
+                BLOCK as u64,
+            )
+            .await
+            .unwrap();
+            assert_eq!(lab.budget().available_bytes(), POOL);
+            println!(
+                "test://hodei-artifacts/hsp462 pool={POOL} evidence={EVIDENCE} transport={TRANSPORT} block={BLOCK}"
+            );
+            lab
+        }
+
+        fn budget(&self) -> &Arc<UploadBudget> {
+            &self.harness.state.upload_budget
+        }
+
+        async fn publish(&self, name: &str, content: &[u8]) {
+            let response = self
+                .harness
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/repository/{REPOSITORY}/{name}"))
+                        .header(header::AUTHORIZATION, "Bearer alice")
+                        .body(Body::from(content.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+
+        async fn get(&self, name: &str, range: Option<&str>) -> axum::response::Response {
+            let mut request = Request::builder()
+                .uri(format!("/repository/{REPOSITORY}/{name}"))
+                .header(header::AUTHORIZATION, "Bearer alice");
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range);
+            }
+            self.harness
+                .router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn global_fragment_get_and_range_keep_hash_length_and_no_spool_with_slow_consumption() {
+        let lab = FragmentLab::new(Duration::from_millis(100)).await;
+        for range in [None, Some("bytes=13-163851")] {
+            let response = lab.get("fragment", range).await;
+            let (start, end) = if range.is_some() {
+                (13, 163852)
+            } else {
+                (0, lab.content.len())
+            };
+            assert_eq!(
+                response.status(),
+                if range.is_some() {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                }
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                (end - start).to_string()
+            );
+            assert_eq!(
+                response.headers()[header::ETAG],
+                format!("\"{}\"", ContentDigest::of_bytes(&lab.content))
+            );
+            if range.is_some() {
+                assert_eq!(
+                    response.headers()[header::CONTENT_RANGE],
+                    format!("bytes 13-163851/{}", lab.content.len())
+                );
+            }
+            let mut stream = response.into_body().into_data_stream();
+            let mut served = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let frame = frame.unwrap();
+                assert_eq!(lab.budget().available_bytes(), 0);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                served.extend_from_slice(&frame);
+                drop(frame);
+            }
+            drop(stream);
+            assert_eq!(
+                ContentDigest::of_bytes(&served),
+                ContentDigest::of_bytes(&lab.content[start..end])
+            );
+            assert_eq!(served.len(), end - start);
+            assert_eq!(lab.budget().available_bytes(), POOL);
+            assert_eq!(
+                std::fs::read_dir(lab.harness._spool.path())
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn global_fragment_cloned_frame_survives_body_cancellation_until_last_owner() {
+        let lab = FragmentLab::new(Duration::ZERO).await;
+        for range in [None, Some("bytes=13-163851")] {
+            let mut stream = lab
+                .get("fragment", range)
+                .await
+                .into_body()
+                .into_data_stream();
+            let first = stream.next().await.unwrap().unwrap();
+            let last_owner = first.clone();
+            assert_eq!(lab.budget().available_bytes(), 0);
+            drop(stream);
+            assert_eq!(lab.budget().available_bytes(), POOL - BLOCK);
+            drop(first);
+            assert_eq!(lab.budget().available_bytes(), POOL - BLOCK);
+            assert!(lab.budget().acquire(POOL - BLOCK + 1).await.is_err());
+            drop(last_owner);
+            assert_eq!(lab.budget().available_bytes(), POOL);
+            assert_eq!(lab.budget().available_slots(), 32);
+        }
+    }
+
+    #[tokio::test]
+    async fn global_fragment_retained_frame_refuses_successor_and_strict_reads_on_same_budget() {
+        let lab = FragmentLab::new(Duration::ZERO).await;
+        let mut stream = lab
+            .get("fragment", None)
+            .await
+            .into_body()
+            .into_data_stream();
+        let retained = stream.next().await.unwrap().unwrap();
+        assert_eq!(lab.budget().available_bytes(), 0);
+        let strict = lab.get("strict", None).await;
+        assert_eq!(strict.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(strict);
+        let error = stream.next().await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("reservation was refused"), "{error}");
+        assert!(
+            stream.next().await.is_none(),
+            "a refused stream must be terminal"
+        );
+        drop(stream);
+        assert_eq!(lab.budget().available_bytes(), POOL - BLOCK);
+        drop(retained);
+        let strict = lab.get("strict", None).await;
+        assert_eq!(strict.status(), StatusCode::OK);
+        assert_eq!(lab.budget().available_bytes(), POOL - 32);
+        drop(strict);
+        assert_eq!(lab.budget().available_bytes(), POOL);
+    }
+
+    #[tokio::test]
+    async fn global_fragment_concurrent_downloads_wait_or_refuse_without_exceeding_pool() {
+        let lab = FragmentLab::new(Duration::from_millis(20)).await;
+        let (first, second) = tokio::join!(lab.get("fragment", None), lab.get("fragment", None));
+        let statuses = [first.status(), second.status()];
+        assert!(statuses.contains(&StatusCode::OK), "{statuses:?}");
+        assert!(
+            statuses.contains(&StatusCode::SERVICE_UNAVAILABLE),
+            "{statuses:?}"
+        );
+        assert_eq!(lab.budget().available_bytes(), BLOCK);
+        drop((first, second));
+        assert_eq!(lab.budget().available_bytes(), POOL);
+    }
+
+    #[tokio::test]
+    async fn global_fragment_cancelling_a_pending_block_acquisition_returns_held_reservations() {
+        let lab = FragmentLab::new(Duration::from_secs(30)).await;
+        let mut stream = lab
+            .get("fragment", None)
+            .await
+            .into_body()
+            .into_data_stream();
+        let retained = stream.next().await.unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(lab.budget().available_bytes(), 0);
+        drop(stream);
+        assert_eq!(lab.budget().available_bytes(), POOL - BLOCK);
+        drop(retained);
+        assert_eq!(lab.budget().available_bytes(), POOL);
+        assert_eq!(lab.budget().available_slots(), 32);
+    }
+
+    #[tokio::test]
+    async fn global_fragment_waiting_successor_resumes_when_retained_clone_is_released() {
+        let lab = FragmentLab::new(Duration::from_millis(500)).await;
+        let mut stream = lab
+            .get("fragment", None)
+            .await
+            .into_body()
+            .into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        let retained = first.clone();
+        drop(first);
+        let mut next = Box::pin(stream.next());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut next)
+                .await
+                .is_err()
+        );
+        assert_eq!(lab.budget().available_bytes(), 0);
+        drop(retained);
+        let second = tokio::time::timeout(Duration::from_millis(250), &mut next)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(lab.budget().available_bytes(), 0);
+        drop(next);
+        drop(stream);
+        assert_eq!(lab.budget().available_bytes(), POOL - BLOCK);
+        drop(second);
+        assert_eq!(lab.budget().available_bytes(), POOL);
+    }
+
+    #[tokio::test]
+    async fn global_fragment_and_strict_compete_in_both_directions_on_the_joint_pool() {
+        let lab = FragmentLab::new(Duration::ZERO).await;
+        assert!(lab.budget().the_data_plane_limits().is_some());
+        let strict = lab.get("strict", None).await;
+        assert_eq!(strict.status(), StatusCode::OK);
+        assert_eq!(lab.budget().available_bytes(), POOL - 32);
+        let response = lab.get("fragment", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let error = stream.next().await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("reservation was refused"), "{error}");
+        drop(stream);
+        assert_eq!(lab.budget().available_bytes(), POOL - 32);
+        drop(strict);
+        assert_eq!(lab.budget().available_bytes(), POOL);
     }
 }
