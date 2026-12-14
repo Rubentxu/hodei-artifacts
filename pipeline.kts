@@ -219,6 +219,7 @@ pipeline {
                                     "--test planned_isolation",
                                     "--test architecture_fitness",
                                     "--test capsule_contract",
+                                    "--test hrn_schema_contract",
                                     "--test trust_policy_contract",
                                     "--test risk_contract",
                                     "--test reachability_contract",

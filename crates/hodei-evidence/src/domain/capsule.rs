@@ -44,12 +44,38 @@ use chrono::{DateTime, Utc};
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use utoipa::ToSchema;
+
+/// Documentation-only schema of the wire shape of a resource name.
+///
+/// This is not a runtime response type: the profile carries
+/// `kernel::Hrn`, and this schema replicates its serialization exactly
+/// (six fields; `region` omitted when empty). The serialization it
+/// replicates is pinned by the capsule contract; the generated schema
+/// itself is pinned by `hrn_schema_contract.rs`, which keeps the empty
+/// region optional.
+#[derive(ToSchema)]
+pub struct HrnSchema {
+    /// The partition of the name, always `hodei`.
+    pub partition: String,
+    /// The logical namespace of the service.
+    pub service: String,
+    /// The region. Absent for legacy v1 names and global resources.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    /// The account the resource belongs to.
+    pub account_id: String,
+    /// The kind of the resource.
+    pub resource_type: String,
+    /// The identity of the resource inside its kind.
+    pub resource_id: String,
+}
 
 /// The name of a dimension of the trust profile.
 ///
 /// The list is the one the plan names. A dimension this version does not
 /// know keeps its name instead of being forced into one of them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DimensionName {
     /// What is known about the integrity of the bytes.
@@ -125,7 +151,7 @@ impl fmt::Display for DimensionName {
 /// The states are explicit because a boolean cannot say what a policy needs
 /// to know: "there is no evidence" is not "the evidence is there and it
 /// holds", and neither of them is "the evidence is there but it is old".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum DimensionState {
     /// The evidence is there, it was checked, and it holds.
@@ -199,7 +225,7 @@ impl fmt::Display for DimensionState {
 /// evidence, how far its verification goes, and the version of the
 /// normalizer that read it --because the same document read by two
 /// normalizers is two pieces of evidence and not one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EvidenceLink {
     /// The identity of the evidence.
     pub evidence_id: EvidenceId,
@@ -241,7 +267,7 @@ impl EvidenceLink {
 /// A dimension always says which evidence holds it up, or says that there is
 /// none. The absence is a value and not a hole: a dimension with no
 /// evidence is `MISSING`, and the reason says so.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Dimension {
     /// The dimension.
     pub name: DimensionName,
@@ -291,9 +317,11 @@ impl Dimension {
 /// The profile is dimensional on purpose. A single number would hide which
 /// dimension holds and which does not, and a decision that needs the second
 /// one would have to guess.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TrustProfile {
     /// The subject the profile is about.
+    // Mirrors the serialization of kernel::Hrn (region omitted when empty).
+    #[schema(value_type = HrnSchema)]
     pub subject: Hrn,
     /// The dimensions.
     pub dimensions: Vec<Dimension>,

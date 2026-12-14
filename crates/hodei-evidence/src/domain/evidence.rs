@@ -20,13 +20,14 @@ use chrono::{DateTime, Utc};
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use utoipa::ToSchema;
 
 /// The identity of an accepted piece of evidence.
 ///
 /// The identifier is derived, not generated: the same evidence accepted
 /// twice has the same identity, which is what makes the acceptance
 /// idempotent without a table of lookups.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 pub struct EvidenceId(String);
 
 impl EvidenceId {
@@ -52,7 +53,7 @@ impl fmt::Display for EvidenceId {
 /// The list is the initial one of the plan. It is not closed forever: a new
 /// kind of evidence is a new value, and the reader that meets an unknown one
 /// says so rather than guessing.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceType {
     /// Metadata about the source: the repository, the branch, the commit.
@@ -149,7 +150,7 @@ impl Producer {
 }
 
 /// Where the evidence came from, outside Hodei.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SourceRef {
     /// The identifier the producer gave to the evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,7 +179,7 @@ impl SourceRef {
 }
 
 /// How far the verification of the evidence goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum VerificationStatus {
     /// The evidence was verified: its signature or its digest was checked
@@ -201,7 +202,7 @@ impl fmt::Display for VerificationStatus {
 }
 
 /// The verification of a piece of evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EvidenceVerification {
     /// How far the verification goes.
     pub status: VerificationStatus,
@@ -286,7 +287,7 @@ impl Normalization {
 ///
 /// These are producer assertions; verification of the bytes does not make
 /// the stated coverage true or complete.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InventoryScope {
     /// Subject reference as written in the inventory.
     pub subject_reference: String,

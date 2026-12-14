@@ -34,9 +34,10 @@
 //! verifies nothing of the other.
 
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 /// What kind of resource was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadKind {
     /// A piece of evidence, verified by the digest of its content.
@@ -49,7 +50,7 @@ pub enum ReadKind {
 
 /// The read of ONE resource, with the metadata that is enough to
 /// check its origin. It never carries the content: it carries the digest.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
 pub struct ReadStamp {
     /// What kind of resource it is.
     pub kind: ReadKind,
@@ -96,7 +97,7 @@ impl ReadStamp {
 /// single global cursor for everything that is read. The seals go
 /// in a stable order: the same set of reads gives the same
 /// manifest, whatever order it is read in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
 pub struct ReadSet {
     /// The version of each source at the time of reading, without clocks.
     pub generations: Vec<(String, u64)>,

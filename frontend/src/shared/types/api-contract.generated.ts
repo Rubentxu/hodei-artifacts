@@ -44,6 +44,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/capsules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/capsules?hrn=...` */
+        get: operations["get_capsule"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/catalog/repositories": {
         parameters: {
             query?: never;
@@ -347,6 +364,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/investigations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/investigations`
+         * @description The body names the subject and, optionally, the question. The answer is
+         *     the report of the investigator: the findings with their class and their
+         *     verification status, the coverage of what was read, and the manifest of
+         *     the reads with their digests.
+         *
+         *     The method is a `POST` because the question travels in the body, and the
+         *     body of a query is not the body of a command: **nothing is written**,
+         *     and the Cedar action of this surface is a read.
+         */
+        post: operations["investigate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/investigations/citations": {
         parameters: {
             query?: never;
@@ -365,6 +409,33 @@ export interface paths {
          *     rejected without entering the handler or reading evidence.
          */
         post: operations["resolve_citation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/investigations/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/investigations/freshness`
+         * @description The body names the subject and brings back the manifest of a report the
+         *     client holds. The answer says whether that report still rests on the
+         *     world: `current`, `stale` --with the references that moved--, or
+         *     `unknown` when a source could not be consulted.
+         *
+         *     It is a **read**, like the rest of the surface: it compares what the
+         *     client says it read with what the world says now, and it writes
+         *     nothing.
+         */
+        post: operations["freshness"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1412,6 +1483,22 @@ export interface components {
             /** @description The canonical public base URL declared by the deployment, when configured. */
             public_base_url?: string | null;
         };
+        /**
+         * @description The view of a capsule that the API returns.
+         *
+         *     It is the capsule and its profile: the profile says what each dimension
+         *     holds up, and every dimension links to the evidence that holds it up.
+         */
+        CapsuleView: {
+            /** @description The hash of the inputs the reading was made from. */
+            content_hash: string;
+            /** @description The profile, dimension by dimension. */
+            profile: components["schemas"]["TrustProfile"];
+            /** @description The subject the capsule is about. */
+            subject: string;
+            /** @description The version of the assembly. */
+            version: string;
+        };
         /** @description The observed conformance verdict for one declared case. */
         CaseConformance: {
             /** @description The test function of the case. */
@@ -1467,6 +1554,25 @@ export interface components {
          * @enum {string}
          */
         ChangeKind: "added" | "removed" | "digest_changed" | "coordinates_changed";
+        /**
+         * @description A reference of the world that moved.
+         *
+         *     It carries **the support that moved**, because the relation identity is not
+         *     enough: a relation may have several supports, and what stops being
+         *     supported is ONE support, not the whole relation.
+         */
+        ChangedReference: {
+            /** @description The support that moved: the evidence that supported it. */
+            evidence: string;
+            /** @description What kind of reference it is. */
+            kind: components["schemas"]["ReadKind"];
+            /** @description The identity of the reference. */
+            resource: string;
+            /** @description The source that moved. */
+            source: string;
+            /** @description What happened to it. */
+            what: components["schemas"]["InvestigationChangeKind"];
+        };
         /** @description Recorded document provenance, not a claim that its producer is trusted. */
         CitationProvenance: {
             /** @description The immutable content address. */
@@ -1548,6 +1654,22 @@ export interface components {
         Consistency: "approximate_non_transactional";
         /** @enum {string} */
         CounterLifetime: "retained_source_instance";
+        /**
+         * @description How much of what exists was delivered.
+         *
+         *     A partial retrieval is DECLARED: a known but incomplete scope
+         *     cannot be presented as an exhaustive answer.
+         */
+        Coverage: "complete" | {
+            /**
+             * @description A part was delivered. The count includes only authorized budget omissions;
+             *     zero may also mean that coverage is unknown without disclosing why.
+             */
+            partial: {
+                /** @description How many authorized facts were left out by the budget. */
+                omitted: number;
+            };
+        };
         /** @description The body of `POST /api/v1/freezes`. */
         CreateBody: {
             /** @description Only the paths that start with this prefix. Empty is everything. */
@@ -1811,6 +1933,45 @@ export interface components {
             /** @description Whether the store still holds the bytes. */
             availability: components["schemas"]["Availability"];
         };
+        /**
+         * @description One dimension of the trust profile.
+         *
+         *     A dimension always says which evidence holds it up, or says that there is
+         *     none. The absence is a value and not a hole: a dimension with no
+         *     evidence is `MISSING`, and the reason says so.
+         */
+        Dimension: {
+            /**
+             * @description The evidence that holds it up. It is empty only when the state is
+             *     `MISSING` or `NOT_APPLICABLE`.
+             */
+            evidence?: components["schemas"]["EvidenceLink"][];
+            /** @description The dimension. */
+            name: components["schemas"]["DimensionName"];
+            /** @description Why the state is what it is. */
+            reason?: string | null;
+            /** @description What the state of it is. */
+            state: components["schemas"]["DimensionState"];
+        };
+        /**
+         * @description The name of a dimension of the trust profile.
+         *
+         *     The list is the one the plan names. A dimension this version does not
+         *     know keeps its name instead of being forced into one of them.
+         */
+        DimensionName: "integrity" | "source_assurance" | "build_provenance" | "builder_trust" | "inventory_completeness" | "content_contradiction" | "signature_state" | "evidence_freshness" | "test_evidence" | "vulnerability_risk" | "security_evidence" | "reachable_risk" | "runtime_exposure" | "compliance_state" | "active_exceptions" | "policy_state" | {
+            /** @description A dimension this version of Hodei does not know. */
+            other: string;
+        };
+        /**
+         * @description The state of one dimension of the trust profile.
+         *
+         *     The states are explicit because a boolean cannot say what a policy needs
+         *     to know: "there is no evidence" is not "the evidence is there and it
+         *     holds", and neither of them is "the evidence is there but it is old".
+         * @enum {string}
+         */
+        DimensionState: "VERIFIED" | "UNVERIFIED" | "INVALID" | "CONTRADICTORY" | "STALE" | "FRESH" | "MISSING" | "UNKNOWN" | "COMPLETE" | "PARTIAL" | "NOT_APPLICABLE";
         /** @description The answer of a sweep that did not delete. */
         DryRunResponse: {
             /** @description Always `true`: nothing was deleted. */
@@ -1900,6 +2061,62 @@ export interface components {
             /** @description Warnings (if any) */
             warnings: string[];
         };
+        /**
+         * @description The identity of an accepted piece of evidence.
+         *
+         *     The identifier is derived, not generated: the same evidence accepted
+         *     twice has the same identity, which is what makes the acceptance
+         *     idempotent without a table of lookups.
+         */
+        EvidenceId: string;
+        /**
+         * @description A piece of evidence that holds up a dimension.
+         *
+         *     The link carries what a reader needs to go and look: the identity of the
+         *     evidence, how far its verification goes, and the version of the
+         *     normalizer that read it --because the same document read by two
+         *     normalizers is two pieces of evidence and not one.
+         */
+        EvidenceLink: {
+            /** @description The identity of the evidence. */
+            evidence_id: components["schemas"]["EvidenceId"];
+            /** @description What kind of evidence it is. */
+            evidence_type: components["schemas"]["EvidenceType"];
+            inventory_scope?: null | components["schemas"]["InventoryScope"];
+            /** @description The normalizer that read it. */
+            normalizer: string;
+            /** @description The version of that normalizer. */
+            normalizer_version: string;
+            /**
+             * Format: date-time
+             * @description When Hodei learned about it.
+             */
+            observed_at: string;
+            /** @description Where it came from, outside Hodei. */
+            source: components["schemas"]["SourceRef"];
+            /** @description How far the verification of it goes. */
+            verification: components["schemas"]["EvidenceVerification"];
+        };
+        /**
+         * @description The kind of evidence.
+         *
+         *     The list is the initial one of the plan. It is not closed forever: a new
+         *     kind of evidence is a new value, and the reader that meets an unknown one
+         *     says so rather than guessing.
+         */
+        EvidenceType: "source_metadata" | "build_metadata" | "artifact_integrity" | "sbom" | "provenance" | "signature_verification" | "test_result" | "scan_result" | "secret_finding" | "ia_c_finding" | "vulnerability_intelligence" | "vex" | "deployment_observation" | "runtime_exposure" | "human_approval" | "ai_claim" | {
+            /** @description A kind of evidence that this version does not know. */
+            other: string;
+        };
+        /** @description The verification of a piece of evidence. */
+        EvidenceVerification: {
+            /** @description How it was verified, when it was: signature, digest, attestation. */
+            method?: string | null;
+            /** @description How far the verification goes. */
+            status: components["schemas"]["VerificationStatus"];
+            /** @description Who verified it, when somebody did. */
+            verified_by?: string | null;
+        };
         /** @description The answer of a sweep that did delete. */
         ExecutedResponse: {
             /** @description Always `false`: this was a real pass. */
@@ -1951,6 +2168,13 @@ export interface components {
             /** @description What can be done. */
             repair: components["schemas"]["RepairAction"];
         };
+        /**
+         * @description The class of finding. The classes are not mixed: a model text
+         *     with a resolvable citation is NOT a verified fact, and an inference is NOT
+         *     a fact.
+         * @enum {string}
+         */
+        FindingKind: "verified_fact" | "evidence_backed_claim" | "inference" | "uncertainty" | "recommendation";
         /** @description What a format admits. */
         FormatCapability: {
             /**
@@ -2040,6 +2264,28 @@ export interface components {
             frozen: boolean;
             /** @description The repository. */
             repository: string;
+        };
+        /**
+         * @description What the client asks when it wants to know whether a report it holds
+         *     still rests on the world.
+         */
+        FreshnessRequest: {
+            /**
+             * @description The manifest of the report: the stamps of what was read and the
+             *     version of the world it was read at.
+             */
+            read_set: components["schemas"]["ReadSet"];
+            /** @description The subject the report is about. */
+            subject: string;
+        };
+        /** @description The answer to the freshness of a report. */
+        FreshnessView: {
+            /** @description The references that moved, when the report is stale. */
+            changed?: components["schemas"]["ChangedReference"][];
+            /** @description Why it could not be told, when it could not be told. */
+            reason?: string | null;
+            /** @description The verdict: `current`, `stale` or `unknown`. */
+            status: string;
         };
         /**
          * @description Documentation-only schema of the JSON a collection failure answers with.
@@ -2151,6 +2397,30 @@ export interface components {
             /** @description Every registered hold, active or lapsed. */
             holds: components["schemas"]["HoldView"][];
         };
+        /**
+         * @description Documentation-only schema of the wire shape of a resource name.
+         *
+         *     This is not a runtime response type: the profile carries
+         *     `kernel::Hrn`, and this schema replicates its serialization exactly
+         *     (six fields; `region` omitted when empty). The serialization it
+         *     replicates is pinned by the capsule contract; the generated schema
+         *     itself is pinned by `hrn_schema_contract.rs`, which keeps the empty
+         *     region optional.
+         */
+        HrnSchema: {
+            /** @description The account the resource belongs to. */
+            account_id: string;
+            /** @description The partition of the name, always `hodei`. */
+            partition: string;
+            /** @description The region. Absent for legacy v1 names and global resources. */
+            region?: string;
+            /** @description The identity of the resource inside its kind. */
+            resource_id: string;
+            /** @description The kind of the resource. */
+            resource_type: string;
+            /** @description The logical namespace of the service. */
+            service: string;
+        };
         /** @description The JSON payload serialized by IAM handler errors. */
         IamErrorBody: {
             /** @description The existing error message supplied by the handler. */
@@ -2161,6 +2431,110 @@ export interface components {
              */
             status: number;
         };
+        /** @description A producer-declared composition, scoped by references in its document. */
+        InventoryComposition: {
+            /** @description Aggregate value exactly as declared, not a verification verdict. */
+            aggregate: string;
+            /** @description Component references whose structural composition is described. */
+            assemblies: string[];
+            /** @description Component references whose dependency relationships are described. */
+            dependencies: string[];
+        };
+        /**
+         * @description The inventory's own subject reference and declared coverage scopes.
+         *
+         *     These are producer assertions; verification of the bytes does not make
+         *     the stated coverage true or complete.
+         */
+        InventoryScope: {
+            /** @description Compositions declared for references in the inventory. */
+            compositions: components["schemas"]["InventoryComposition"][];
+            /** @description Subject reference as written in the inventory. */
+            subject_reference: string;
+        };
+        /**
+         * @description What happened to a reference of the world.
+         *
+         *     The name in the served contract distinguishes itself from the other
+         *     change kind of the same document, the one of the freeze comparison.
+         * @enum {string}
+         */
+        InvestigationChangeKind: "added" | "removed" | "gone" | "changed";
+        /**
+         * @description A finding of the report.
+         *
+         *     The name in the served contract distinguishes itself from the other
+         *     finding of the same document, the one of the integrity scrub.
+         */
+        InvestigationFinding: {
+            /** @description What the state rests on: the origin and the limits of the finding. */
+            basis: string;
+            /** @description The evidence that is cited. */
+            citations: string[];
+            /** @description The class of the finding. */
+            kind: components["schemas"]["FindingKind"];
+            /** @description The statement, as stated by whoever said it. */
+            statement: string;
+            /** @description The verification state. */
+            status: components["schemas"]["InvestigationVerificationStatus"];
+        };
+        /**
+         * @description The report of an investigation.
+         *
+         *     It is serializable and VERSIONED: a consumer knows which contract
+         *     it is reading. It includes the finding types, the cited evidence,
+         *     the read-set with its versions and the coverage -- and it does NOT invent
+         *     authoritative decisions: the report describes, it does not decide.
+         */
+        InvestigationReport: {
+            /** @description How much of what exists was handed to the model. */
+            coverage: components["schemas"]["Coverage"];
+            /** @description The findings, in the order of the claims that produced them. */
+            findings: components["schemas"]["InvestigationFinding"][];
+            /** @description The manifest of the reads, with their versions. */
+            read_set: components["schemas"]["ReadSet"];
+            /** @description The version of the contract. */
+            schema_version: string;
+            /** @description The subject that was investigated. */
+            subject: string;
+        };
+        /** @description What the client asks for. */
+        InvestigationRequest: {
+            /**
+             * Format: int64
+             * @description How many bytes of evidence content may be read. It can only narrow.
+             */
+            max_bytes?: number | null;
+            /**
+             * @description How many evidence pieces may be read.
+             *
+             *     It can only **narrow** the limit of the deployment: a client that
+             *     asks for less gets less, and a client that asks for more gets the
+             *     limit of the deployment.
+             */
+            max_evidence?: number | null;
+            /** @description How many relations may be read. It can only narrow. */
+            max_relations?: number | null;
+            /**
+             * @description The question.
+             *
+             *     It is optional: without a model nobody answers it, and the report
+             *     declares it unanswered. It is kept in the trace, so that whoever
+             *     reads the report later knows what was asked.
+             */
+            question?: string | null;
+            /** @description The subject of the investigation: a canonical HRN of an artefact. */
+            subject: string;
+        };
+        /**
+         * @description The verification state of a finding.
+         *
+         *     The name in the served contract distinguishes itself from the other
+         *     verification status of the same document, the one of the accepted
+         *     evidence.
+         * @enum {string}
+         */
+        InvestigationVerificationStatus: "verified" | "unverified" | "contradicted" | "unverifiable";
         /** @description Query parameters for listing policies */
         ListPoliciesQueryParams: {
             limit?: number;
@@ -2570,6 +2944,46 @@ export interface components {
             counters: components["schemas"]["ProxyCounters"];
             /** @enum {string} */
             status: "configured";
+        };
+        /**
+         * @description What kind of resource was read.
+         * @enum {string}
+         */
+        ReadKind: "evidence" | "relation" | "policy";
+        /**
+         * @description The manifest of the reads.
+         *
+         *     The generations are a VECTOR --(source, version)-- because there may be no
+         *     single global cursor for everything that is read. The seals go
+         *     in a stable order: the same set of reads gives the same
+         *     manifest, whatever order it is read in.
+         */
+        ReadSet: {
+            /** @description The version of each source at the time of reading, without clocks. */
+            generations: [
+                string,
+                number
+            ][];
+            /** @description The seals of what was read. */
+            stamps: components["schemas"]["ReadStamp"][];
+        };
+        /**
+         * @description The read of ONE resource, with the metadata that is enough to
+         *     check its origin. It never carries the content: it carries the digest.
+         */
+        ReadStamp: {
+            /** @description What kind of resource it is. */
+            kind: components["schemas"]["ReadKind"];
+            /**
+             * @description The identifier of the resource: the evidence id, the identity
+             *     of the relation or the policy id.
+             */
+            resource: string;
+            /**
+             * @description What the origin is verified with: the content digest, the
+             *     identity of the relation or the version of the policy.
+             */
+            verified_by: string;
         };
         /**
          * @description Readiness response
@@ -3302,6 +3716,13 @@ export interface components {
          * @enum {string}
          */
         SourceKind: "nexus" | "artifactory";
+        /** @description Where the evidence came from, outside Hodei. */
+        SourceRef: {
+            /** @description The identifier the producer gave to the evidence. */
+            external_id?: string | null;
+            /** @description Where the evidence can be found, when it lives somewhere known. */
+            uri?: string | null;
+        };
         /**
          * @description Documentation-only schema of the JSON a studio failure answers with.
          *
@@ -3411,6 +3832,19 @@ export interface components {
             /** @description The text that explains the refusal. */
             message: string;
         };
+        /**
+         * @description The trust profile of a subject.
+         *
+         *     The profile is dimensional on purpose. A single number would hide which
+         *     dimension holds and which does not, and a decision that needs the second
+         *     one would have to guess.
+         */
+        TrustProfile: {
+            /** @description The dimensions. */
+            dimensions: components["schemas"]["Dimension"][];
+            /** @description The subject the profile is about. */
+            subject: components["schemas"]["HrnSchema"];
+        };
         Unmeasured: {
             /** @enum {string} */
             status: "not_measured";
@@ -3517,6 +3951,11 @@ export interface components {
             /** @enum {string} */
             verdict: "unknown";
         };
+        /**
+         * @description How far the verification of the evidence goes.
+         * @enum {string}
+         */
+        VerificationStatus: "VERIFIED" | "UNVERIFIED" | "INVALID";
     };
     responses: never;
     parameters: never;
@@ -3596,6 +4035,76 @@ export interface operations {
                 };
             };
             /** @description Authentication provider unavailable. The plain-text body contains JSON with error unavailable and message the capabilities are not available. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    get_capsule: {
+        parameters: {
+            query: {
+                /** @description HRN canónico del artefacto del que se pide la cápsula de confianza. Un HRN bien formado de otro servicio o tipo no se evalúa. */
+                hrn: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La cápsula del sujeto: su perfil dimensión a dimensión, con el estado de cada una y los enlaces a la evidencia que la sostiene. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapsuleView"];
+                };
+            };
+            /** @description Falta el parámetro hrn, aparece más de una vez o no es un HRN canónico, o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega leer la cápsula del sujeto; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El almacén de evidencia no respondió; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3836,7 +4345,7 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
-            /** @description Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano. */
+            /** @description Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano. */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -3924,7 +4433,7 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
-            /** @description Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano. */
+            /** @description Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano. */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -4822,6 +5331,122 @@ export interface operations {
             };
         };
     };
+    investigate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InvestigationRequest"];
+            };
+        };
+        responses: {
+            /** @description El informe versionado de la investigación: los hallazgos con su clase y su estado de verificación, la cobertura de lo leído y el manifiesto de lecturas con sus versiones. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvestigationReport"];
+                };
+            };
+            /** @description El sujeto no es un HRN canónico de artefacto, la pregunta excede el límite del deployment o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega investigar el sujeto, o el actor verificado no corresponde a la cuenta de la pregunta; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El mundo cambió mientras se leía y no queda instantánea coherente que presentar; pedir de nuevo la investigación; texto plano de la superficie compartida. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como InvestigationRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La retrieval salió del alcance autorizado: lo leído no es lo preguntado, y una lectura que se sale de su alcance no se arregla con una respuesta; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La investigación no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
     resolve_citation: {
         parameters: {
             query?: never;
@@ -4906,6 +5531,104 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    freshness: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FreshnessRequest"];
+            };
+        };
+        responses: {
+            /** @description El veredicto de frescura del informe: `current`, `stale` con las referencias que se movieron, o `unknown` con el motivo cuando una fuente no se pudo consultar. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreshnessView"];
+                };
+            };
+            /** @description El sujeto no es un HRN canónico de artefacto o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega investigar el sujeto, o el actor verificado no corresponde a la cuenta de la pregunta; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como FreshnessRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La comprobación de frescura no está disponible: la superficie está deshabilitada, el autenticador no respondió o el tenant del grafo no está configurado; los fallos de almacén no están aquí, entran en el veredicto unknown; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
             };
         };
     };

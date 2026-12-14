@@ -31,9 +31,10 @@ use crate::domain::standards::identity::ExternalIdentity;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use utoipa::ToSchema;
 
 /// A producer-declared composition, scoped by references in its document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InventoryComposition {
     /// Aggregate value exactly as declared, not a verification verdict.
     pub aggregate: String,

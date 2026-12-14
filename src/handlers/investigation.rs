@@ -108,7 +108,7 @@ impl IntoResponse for InvestigationApiError {
 }
 
 /// What the client asks for.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct InvestigationRequest {
     /// The subject of the investigation: a canonical HRN of an artefact.
     pub subject: String,
@@ -136,7 +136,7 @@ pub struct InvestigationRequest {
 
 /// What the client asks when it wants to know whether a report it holds
 /// still rests on the world.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct FreshnessRequest {
     /// The subject the report is about.
     pub subject: String,
@@ -146,7 +146,7 @@ pub struct FreshnessRequest {
 }
 
 /// The answer to the freshness of a report.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct FreshnessView {
     /// The verdict: `current`, `stale` or `unknown`.
     pub status: &'static str,
@@ -190,6 +190,26 @@ impl From<Freshness> for FreshnessView {
 /// The method is a `POST` because the question travels in the body, and the
 /// body of a query is not the body of a command: **nothing is written**,
 /// and the Cedar action of this surface is a read.
+#[utoipa::path(
+    post,
+    path = "/api/v1/investigations",
+    tag = "investigations",
+    request_body = InvestigationRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El informe versionado de la investigación: los hallazgos con su clase y su estado de verificación, la cobertura de lo leído y el manifiesto de lecturas con sus versiones.", body = InvestigationReport, content_type = "application/json"),
+        (status = 400, description = "El sujeto no es un HRN canónico de artefacto, la pregunta excede el límite del deployment o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega investigar el sujeto, o el actor verificado no corresponde a la cuenta de la pregunta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El mundo cambió mientras se leía y no queda instantánea coherente que presentar; pedir de nuevo la investigación; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como InvestigationRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "La retrieval salió del alcance autorizado: lo leído no es lo preguntado, y una lectura que se sale de su alcance no se arregla con una respuesta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "La investigación no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn investigate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -245,6 +265,24 @@ pub async fn investigate(
 /// It is a **read**, like the rest of the surface: it compares what the
 /// client says it read with what the world says now, and it writes
 /// nothing.
+#[utoipa::path(
+    post,
+    path = "/api/v1/investigations/freshness",
+    tag = "investigations",
+    request_body = FreshnessRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El veredicto de frescura del informe: `current`, `stale` con las referencias que se movieron, o `unknown` con el motivo cuando una fuente no se pudo consultar.", body = FreshnessView, content_type = "application/json"),
+        (status = 400, description = "El sujeto no es un HRN canónico de artefacto o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega investigar el sujeto, o el actor verificado no corresponde a la cuenta de la pregunta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como FreshnessRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "La comprobación de frescura no está disponible: la superficie está deshabilitada, el autenticador no respondió o el tenant del grafo no está configurado; los fallos de almacén no están aquí, entran en el veredicto unknown; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn freshness(
     State(state): State<AppState>,
     headers: HeaderMap,

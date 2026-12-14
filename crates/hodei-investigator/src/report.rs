@@ -19,6 +19,7 @@
 //! exist. A contradiction requires explicit evidence or a proven closed scope.
 
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::claim::{AIClaim, ClaimKind};
 use crate::read_set::{ReadKind, ReadSet};
@@ -31,7 +32,7 @@ pub const REPORT_SCHEMA_VERSION: &str = "1";
 /// The class of finding. The classes are not mixed: a model text
 /// with a resolvable citation is NOT a verified fact, and an inference is NOT
 /// a fact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     /// The deterministic verifier checked it against the current
@@ -51,7 +52,12 @@ pub enum FindingKind {
 }
 
 /// The verification state of a finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The name in the served contract distinguishes itself from the other
+/// verification status of the same document, the one of the accepted
+/// evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = InvestigationVerificationStatus)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
     /// The deterministic verifier checked it.
@@ -65,7 +71,11 @@ pub enum VerificationStatus {
 }
 
 /// A finding of the report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The name in the served contract distinguishes itself from the other
+/// finding of the same document, the one of the integrity scrub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = InvestigationFinding)]
 pub struct Finding {
     /// The class of the finding.
     pub kind: FindingKind,
@@ -85,7 +95,7 @@ pub struct Finding {
 /// it is reading. It includes the finding types, the cited evidence,
 /// the read-set with its versions and the coverage -- and it does NOT invent
 /// authoritative decisions: the report describes, it does not decide.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InvestigationReport {
     /// The version of the contract.
     pub schema_version: String,
