@@ -79,6 +79,26 @@ impl AdvisoryCatalog for MemoryCatalog {
     }
 }
 
+/// What the reading of the facts actually covered, said out loud.
+///
+/// The counts alone cannot tell a verified zero from a partial answer:
+/// the coverage can, and it names what was left out instead of letting
+/// a partial answer pass for a whole one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactsCoverage {
+    /// A current view and a known severity for everything that reaches
+    /// the subject: the counts are the whole answer.
+    Complete,
+    /// The view is behind the ledger: the counts cover only what was
+    /// materialized so far.
+    StaleView,
+    /// Some advisory that reaches the subject has no known severity, or
+    /// a row could not be read: the counts are not the whole answer.
+    SeverityUnknown,
+    /// Nothing was measured.
+    Unmeasured,
+}
+
 /// The risk facts of one subject, at one version of the ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubjectFacts {
@@ -90,11 +110,21 @@ pub struct SubjectFacts {
     pub critical_reachable: u32,
     /// How many advisories reach the subject at all.
     pub advisories_reaching: u32,
+    /// The advisories that reach the subject, named as the view said
+    /// them. A row whose advisory cannot be read is named here too, as
+    /// the raw text it carried: it reaches, and that is one of the
+    /// reasons an answer can be incomplete.
+    pub advisories_named: Vec<String>,
+    /// The critical advisories among them, named. Their count is the
+    /// count above: one list, one truth.
+    pub criticals_named: Vec<String>,
     /// The version of the ledger the answer is complete up to.
     pub version: u64,
     /// Whether these facts were established: a current view and a known
     /// severity for everything that reaches the subject.
     pub established: bool,
+    /// What the reading covered, with what was left out.
+    pub coverage: FactsCoverage,
 }
 
 impl SubjectFacts {
@@ -105,8 +135,11 @@ impl SubjectFacts {
             critical_known: 0,
             critical_reachable: 0,
             advisories_reaching: 0,
+            advisories_named: Vec::new(),
+            criticals_named: Vec::new(),
             version: 0,
             established: false,
+            coverage: FactsCoverage::Unmeasured,
         }
     }
 }
@@ -154,7 +187,13 @@ pub fn facts_from(
     let mut critical_known = 0;
     let mut critical_reachable = 0;
     let mut incomplete = false;
+    let mut named: Vec<String> = Vec::with_capacity(rows.len());
+    let mut criticals: Vec<String> = Vec::new();
     for row in rows {
+        // The advisory is named as the view said it, whether or not it
+        // can be read: what reaches the subject is named, and a row
+        // nobody can read is named as the text it carried.
+        named.push(row.advisory.clone());
         let Some(advisory) = Hrn::from_string(&row.advisory) else {
             // A row whose advisory is not a canonical HRN is a row whose
             // severity can never be looked up: the answer is incomplete.
@@ -165,17 +204,32 @@ pub fn facts_from(
             Some(AdvisorySeverity::Critical) => {
                 critical_known += 1;
                 critical_reachable += 1;
+                criticals.push(advisory.to_string());
             }
             Some(AdvisorySeverity::Other) => {}
             None => incomplete = true,
         }
     }
+    named.sort();
+    named.dedup();
+    criticals.sort();
+    criticals.dedup();
+    let coverage = if incomplete {
+        FactsCoverage::SeverityUnknown
+    } else if view_is_current {
+        FactsCoverage::Complete
+    } else {
+        FactsCoverage::StaleView
+    };
     SubjectFacts {
         critical_known,
         critical_reachable,
         advisories_reaching: rows.len() as u32,
+        advisories_named: named,
+        criticals_named: criticals,
         version: said,
         established: view_is_current && !incomplete,
+        coverage,
     }
 }
 
