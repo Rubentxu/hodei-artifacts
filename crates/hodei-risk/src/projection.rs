@@ -190,10 +190,14 @@ pub fn project(
 
         for affected in &advisory.affected {
             for component in &inventory.components {
-                if !crate::ingestion::matches_package(
+                // The same decision the ingestion makes, written once: the
+                // PURL of the advisory and the PURL of the component, when
+                // the component carries one, are read by the rule.
+                if !crate::ingestion::package_matches_component(
                     &affected.package.name,
-                    &component.name,
                     affected.package.purl.as_deref(),
+                    &component.name,
+                    component.purl(),
                 ) {
                     continue;
                 }
