@@ -199,7 +199,10 @@ async fn journaled_resumes_share_one_reservation_until_finish_and_expiry() {
     short.remove(&abandoned_id);
     clock.set(base + chrono::Duration::seconds(1131));
     second_authority.reconcile().await.unwrap();
-    second_authority.reconcile().await.unwrap();
+    // The second pass is a no-op: the reservation was already given back
+    // once, and re-reconciling the same abandonment must not release it
+    // again (a double release would answer 1 here).
+    assert_eq!(second_authority.reconcile().await.unwrap(), 0);
     let usage = first_gate
         .durable_usage("abandoned")
         .await
