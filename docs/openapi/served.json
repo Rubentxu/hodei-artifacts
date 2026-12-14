@@ -195,6 +195,58 @@
         ],
         "type": "object"
       },
+      "ActivateRequest": {
+        "description": "The activation of a saved revision — the real lifecycle CAS.",
+        "properties": {
+          "expected_head": {
+            "description": "The head the caller believes is current. The CAS: if the store has\nmoved, the activation is refused with a conflict naming the head\nthat was found, never applied on top of a head the caller never\nsaw.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "policy_id": {
+            "description": "The policy set. Defaults to the deployment's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why, in the words of the approver.",
+            "type": "string"
+          },
+          "sequence": {
+            "description": "The revision to put at the head.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sequence"
+        ],
+        "type": "object"
+      },
+      "ActivationResponse": {
+        "description": "The answer of an activation or a rollback.",
+        "properties": {
+          "applied": {
+            "description": "Always `true` when this body is returned: it is the only path in\nthe studio that changes what decides.",
+            "type": "boolean"
+          },
+          "head": {
+            "description": "The head after the operation."
+          }
+        },
+        "required": [
+          "head",
+          "applied"
+        ],
+        "type": "object"
+      },
       "AdmissionBucket": {
         "properties": {
           "count": {
@@ -428,6 +480,14 @@
             "type": "object"
           }
         ]
+      },
+      "Availability": {
+        "description": "Whether the bytes of a digest are in the content store today.",
+        "enum": [
+          "present",
+          "gone"
+        ],
+        "type": "string"
       },
       "Backend": {
         "enum": [
@@ -734,6 +794,56 @@
           "cases"
         ],
         "type": "object"
+      },
+      "Change": {
+        "description": "One difference, with the historical fact on each side.",
+        "properties": {
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FreezeEntry",
+                "description": "What the earlier freeze recorded for the path."
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ChangeKind",
+            "description": "What kind of difference it is."
+          },
+          "path": {
+            "description": "The path inside the repository.",
+            "type": "string"
+          },
+          "to": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FreezeEntry",
+                "description": "What the later freeze recorded for the path."
+              }
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ChangeKind": {
+        "description": "How one path differs between the two freezes.",
+        "enum": [
+          "added",
+          "removed",
+          "digest_changed",
+          "coordinates_changed"
+        ],
+        "type": "string"
       },
       "CitationProvenance": {
         "description": "Recorded document provenance, not a claim that its producer is trusted.",
@@ -1493,6 +1603,85 @@
         ],
         "type": "object"
       },
+      "DiffResponse": {
+        "description": "The answer.",
+        "properties": {
+          "changes": {
+            "description": "The differences, ordered by path, bounded.",
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            },
+            "type": "array"
+          },
+          "digests": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/DigestState"
+            },
+            "description": "Today's state of every digest cited in `changes`.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "from": {
+            "$ref": "#/components/schemas/Side",
+            "description": "The earlier freeze."
+          },
+          "repository": {
+            "description": "The repository both freezes were taken from.",
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Side",
+            "description": "The later freeze."
+          },
+          "total_changes": {
+            "description": "The exact number of differences.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "Whether `changes` is a prefix of the total.",
+            "type": "boolean"
+          },
+          "unchanged": {
+            "description": "Paths named identically by both.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "from",
+          "to",
+          "changes",
+          "total_changes",
+          "truncated",
+          "unchanged",
+          "digests"
+        ],
+        "type": "object"
+      },
+      "DigestState": {
+        "description": "What is true of a digest today, apart from what the manifests recorded.",
+        "properties": {
+          "admitted_now": {
+            "description": "Whether the trusted channel of the repository admits the digest now.\n`null` when the repository has no trusted channel to ask.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "availability": {
+            "$ref": "#/components/schemas/Availability",
+            "description": "Whether the store still holds the bytes."
+          }
+        },
+        "required": [
+          "availability"
+        ],
+        "type": "object"
+      },
       "DryRunResponse": {
         "description": "The answer of a sweep that did not delete.",
         "properties": {
@@ -2112,6 +2301,22 @@
         ],
         "type": "object"
       },
+      "HeadResponse": {
+        "description": "What the head of a policy set is, as the studio reads it.",
+        "properties": {
+          "exists": {
+            "description": "Whether the set has ever been activated.",
+            "type": "boolean"
+          },
+          "head": {
+            "description": "The head itself, when it exists."
+          }
+        },
+        "required": [
+          "exists"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "description": "Health check response\nAlias for HealthStatus to maintain backward compatibility",
         "example": {
@@ -2143,6 +2348,49 @@
           "version",
           "service",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "HistoryResponse": {
+        "description": "The history and events of a policy set.",
+        "properties": {
+          "events": {
+            "description": "Every lifecycle event, oldest first."
+          },
+          "events_truncated": {
+            "description": "Whether more events exist after this window.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "The window size that applied.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "The window skipped, in items.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_id": {
+            "description": "The policy set.",
+            "type": "string"
+          },
+          "revisions": {
+            "description": "Every revision still held, oldest first."
+          },
+          "revisions_truncated": {
+            "description": "Whether more revisions exist after this window.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "offset",
+          "limit",
+          "revisions_truncated",
+          "events_truncated",
+          "policy_id",
+          "revisions",
+          "events"
         ],
         "type": "object"
       },
@@ -2349,6 +2597,28 @@
           "no_active_schema"
         ],
         "type": "string"
+      },
+      "MigrationRequest": {
+        "properties": {
+          "destinations": {
+            "description": "Optional destination mapping: `[{\"source_repository\":\n\"releases\", \"repository\": \"maven-hosted\"}]`. Without an entry,\nthe origin repository maps onto the destination of the same key.",
+            "items": {},
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceConfig"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
       },
       "ModeCapability": {
         "description": "Operational status of one `(format, mode)` cell in this deployment.\n\nSeparates four distinct facts so clients never confuse them:\n- `dialect`: the wire protocol spoken by this `(format, mode)`;\n- `declarable`: whether this release admits creating this `(format, mode)`;\n- `served`: whether **this deployment** currently serves it (intersection of\n  release support and wired deployment dependencies);\n- `accreditation` / `accredited_with_native_client`: whether conformance\n  evidence includes a real native client (`native_client`), protocol-only\n  suites (`protocol_only`), or is unsupported (`not_supported`).",
@@ -3264,6 +3534,50 @@
         ],
         "type": "object"
       },
+      "RevisionResponse": {
+        "description": "A revision as the studio reads it.",
+        "properties": {
+          "active": {
+            "description": "Whether this revision is the one that decides right now.",
+            "type": "boolean"
+          },
+          "digest": {
+            "description": "The digest of the content, `sha256:<hex>`. The activation compares\nagainst the head's sequence; the digest is what binds a review to\nthe exact bytes it reviewed (AC2).",
+            "type": "string"
+          },
+          "policy": {
+            "description": "The policy the revision carries, in its own JSON shape."
+          },
+          "policy_id": {
+            "description": "The policy set the revision belongs to.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why this revision exists.",
+            "type": "string"
+          },
+          "saved_by": {
+            "description": "Who saved it.",
+            "type": "string"
+          },
+          "sequence": {
+            "description": "The position in the history, from 1.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "policy_id",
+          "sequence",
+          "digest",
+          "policy",
+          "saved_by",
+          "reason",
+          "active"
+        ],
+        "type": "object"
+      },
       "RevokeRequestBody": {
         "additionalProperties": false,
         "description": "Repository-scoped revocation; exactly one of digest and decision_id must be non-null.",
@@ -3309,6 +3623,41 @@
         },
         "required": [
           "revoked"
+        ],
+        "type": "object"
+      },
+      "RollbackRequest": {
+        "description": "The rollback of the head to an older revision. Like every activation\nit is a CAS over the head the caller saw.",
+        "properties": {
+          "expected_head": {
+            "description": "The head the caller believes is current.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "policy_id": {
+            "description": "The policy set. Defaults to the deployment's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why, in the words of the approver.",
+            "type": "string"
+          },
+          "target": {
+            "description": "The revision to go back to.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target"
         ],
         "type": "object"
       },
@@ -3583,6 +3932,39 @@
         ],
         "type": "object"
       },
+      "SaveRequest": {
+        "description": "A draft to store as a new immutable revision.",
+        "properties": {
+          "policy": {
+            "description": "The policy to save."
+          },
+          "reason": {
+            "description": "Why this revision exists, in the words of the editor.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy"
+        ],
+        "type": "object"
+      },
+      "SaveResponse": {
+        "description": "The answer of a save.",
+        "properties": {
+          "applied": {
+            "description": "Always `false`: saving does not activate — a draft never changes\nwhat decides (AC4).",
+            "type": "boolean"
+          },
+          "revision": {
+            "description": "The revision that now exists."
+          }
+        },
+        "required": [
+          "revision",
+          "applied"
+        ],
+        "type": "object"
+      },
       "Scope": {
         "enum": [
           "process"
@@ -3764,6 +4146,103 @@
         ],
         "type": "object"
       },
+      "Side": {
+        "description": "What a manifest says about itself.",
+        "properties": {
+          "created_at": {
+            "description": "When it was frozen.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "description": "Who froze it.",
+            "type": "string"
+          },
+          "entries": {
+            "description": "How many paths it names.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "The freeze id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "created_by",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "SimulateRequest": {
+        "description": "The candidate of a simulation: either a draft the caller is editing or\na revision already saved.",
+        "properties": {
+          "policy": {
+            "description": "The draft policy. Mutually exclusive with `sequence`."
+          },
+          "policy_id": {
+            "description": "The policy set. Defaults to the deployment's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence": {
+            "description": "The sequence of a saved candidate.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subjects": {
+            "description": "The subjects to measure, each with its evidence snapshot. Every\nsubject names a principal and carries the evidence snapshot the\ncandidate is measured against.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "subjects"
+        ],
+        "type": "object"
+      },
+      "SimulateResponse": {
+        "description": "What a simulation answered.",
+        "properties": {
+          "active_version": {
+            "description": "The version of the policy that decides right now, when the set has\never been activated. The baseline of the diff.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "applied": {
+            "description": "Always `false`: a simulation never changes what decides (AC4).",
+            "type": "boolean"
+          },
+          "candidate": {
+            "description": "The candidate that was measured, as the studio resolved it."
+          },
+          "changes": {
+            "description": "Where the candidate would change the answer, subject by subject."
+          },
+          "effects": {
+            "description": "One effect per subject, typed: `POLICY_DECISION`, `EVIDENCE_GAP` or\n`ENGINE_ERROR` (AC2)."
+          }
+        },
+        "required": [
+          "candidate",
+          "effects",
+          "changes",
+          "applied"
+        ],
+        "type": "object"
+      },
       "Snapshot": {
         "description": "The closed projection of the sources retained by this application state.",
         "properties": {
@@ -3818,6 +4297,69 @@
           "budget",
           "s3",
           "ledger"
+        ],
+        "type": "object"
+      },
+      "SourceConfig": {
+        "description": "How to reach the origin. Credentials are optional: an anonymous read\nsurface works too.",
+        "properties": {
+          "base_url": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SourceKind"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "base_url"
+        ],
+        "type": "object"
+      },
+      "SourceKind": {
+        "description": "What the origin is.",
+        "enum": [
+          "nexus",
+          "artifactory"
+        ],
+        "type": "string"
+      },
+      "StudioErrorBody": {
+        "description": "Documentation-only schema of the JSON a studio failure answers with.\n\nThis is not a runtime response type: `StudioError` builds the body with\n`serde_json::json!`. The `found_head` member only travels with a\nconflict, when the head moved under the caller.",
+        "properties": {
+          "error": {
+            "description": "The machine-readable kind of the failure: `invalid_policy`,\n`not_found`, `stale_head`, `rollback_to_head`, `history_full`,\n`forbidden`, `not_implemented` or `unavailable`.",
+            "type": "string"
+          },
+          "found_head": {
+            "description": "The head the store actually holds, when the failure is a stale-head\nconflict: the editor reloads and re-diffs instead of guessing.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The text that explains the failure.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
         ],
         "type": "object"
       },
@@ -4089,6 +4631,40 @@
         ],
         "type": "object"
       },
+      "ValidateRequest": {
+        "description": "A draft to validate.",
+        "properties": {
+          "policy": {
+            "description": "The policy candidate."
+          }
+        },
+        "type": "object"
+      },
+      "ValidateResponse": {
+        "description": "The answer of a validation.",
+        "properties": {
+          "applied": {
+            "description": "Always `false`: validating saves nothing.",
+            "type": "boolean"
+          },
+          "error": {
+            "description": "What is wrong, when it is not valid.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid": {
+            "description": "Whether the store would accept the candidate as a revision.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "applied"
+        ],
+        "type": "object"
+      },
       "Verdict": {
         "description": "What the plan says about a blob.",
         "oneOf": [
@@ -4207,7 +4783,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 34 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 45 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -4658,6 +5234,141 @@
           }
         ],
         "summary": "Crear una vista inmutable del contenido de un repositorio",
+        "tags": [
+          "freezes"
+        ]
+      }
+    },
+    "/api/v1/freezes/diff": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar `ExploreRepositoryHistory` sobre el repositorio origen, decidido ahora; la cuenta procede del principal verificado. Ambos freezes deben existir en la cuenta del llamador: el de otra cuenta es un 404, indistinguible de la ausencia. Es una operación de solo lectura que explica qué cambió entre los dos manifiestos, con el estado de hoy de cada digest citado: la disponibilidad en el almacén (`availability`) y lo que el canal de confianza admite hoy (`admitted_now`) van separados, porque la identidad histórica y el permiso presente nunca se mezclan. Los bytes reclamados por el recolector se reportan como `availability: gone` y nada se reconstruye. La lista de cambios acota a un máximo con `truncated` y los totales siguen exactos; cualquier fallo al establecer los hechos (almacén, canal de confianza) es un error, nunca una respuesta parcial que se lea como que nada cambió.",
+        "operationId": "diff_freezes",
+        "parameters": [
+          {
+            "description": "The earlier freeze (its id).",
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The later freeze (its id).",
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffResponse"
+                }
+              }
+            },
+            "description": "La comparación: repositorio común, la ficha de cada freeze (id, fecha, autor, cuántas rutas nombra), los cambios ordenados por ruta y acotados, el total exacto, cuántas rutas nombran igual y el estado de hoy de cada digest citado."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ExploreRepositoryHistory` sobre el repositorio origen; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Un id mal formado, un freeze sin hold registrado en la cuenta o un freeze de otra cuenta: ausencia, nunca fallback; texto plano."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "Un freeze está pasado su tiempo de vida y ya no protege ni sirve su contenido; objeto JSON con error E_FREEZE_EXPIRED."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "Los dos freezes pertenecen a repositorios distintos y no son comparables; objeto JSON con error E_FREEZE."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Un freeze registrado cuyo manifiesto no verifica, o un digest citado malformado; texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no ofrece la recolección que registra los freezes, o el repositorio origen no es hosted en esta entrega; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El almacén, el canal de confianza o el proveedor de autenticación no están disponibles; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Comparar dos freezes del mismo repositorio",
         "tags": [
           "freezes"
         ]
@@ -5566,6 +6277,262 @@
         ]
       }
     },
+    "/api/v1/migrations/import": {
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y egreso configurado. Ejecuta el plan en dos fases deliberadas: cada byte se descarga, se hashea en vuelo y se verifica contra todo checksum que el origen declaró antes de que una sola fila del catálogo se escriba, lo que hace la ejecución reanudable. Es idempotente: un asset cuyo destino ya guarda exactamente el sha256 declarado cuenta como presente sin mover bytes. Nunca reemplaza contenido publicado: un path que ya guarda otro contenido se reporta en `conflicts`, y el digest que el informe lleva es el que el destino almacena, nunca el que el origen ofreció. No pasa la puerta de admisión ni la de freeze: un destino que las declara se rechaza antes de leer nada. Con `dry_run` a true responde solo el plan, sin descargar ni publicar.",
+        "operationId": "migrations_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MigrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "El informe de la ejecución: `imported`, `already_present`, `conflicts` y `skipped` con su entrada por asset, y `totals` con planned, imported, already_present, conflicts y skipped. Con `dry_run`, `dry_run` a true, `planned`, `skipped` y el recuento de `already_present`."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es un pedido interpretable (rechazo del extractor), la configuración del origen no es válida o las credenciales del origen no se pueden codificar; texto plano."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La descarga acumulada supera el presupuesto de bytes por importación; texto plano."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo es JSON pero no encaja en el pedido de migración (rechazo del extractor); texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El descriptor de un destino desapareció a mitad de ejecución o el catálogo guarda datos que no puede leer; texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no tiene egreso configurado, o un destino declara admisión o freeze y la migración no escribe por la puerta trasera; texto plano."
+          },
+          "502": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El origen entregó contenido que no cuadra con los checksums que declaró, o no es legible (respuesta inútil, ruta inválida, destino prohibido por el egreso); texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El servicio está offline, el egreso está saturado, el proveedor de autenticación o el catálogo no están disponibles; texto plano."
+          },
+          "504": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El plazo global de la petición se agotó durante la descarga o la publicación; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Ejecutar el plan de migración",
+        "tags": [
+          "migrations"
+        ]
+      }
+    },
+    "/api/v1/migrations/inventory": {
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y egreso configurado en el deployment. Lee el origen solo por sus APIs públicas de lectura (búsqueda paginada de Nexus o árbol de storage de Artifactory) bajo presupuestos de bytes, items, páginas y un plazo global, y resuelve cada repositorio destino en la cuenta verificada: que exista, que se sirva en esta entrega y que admita escritura; el permiso de subida viaja en el informe aunque falte, como diferencia y no como fallo. No escribe nada en ningún lado: es el plan pre-vuelo, con totales, entrada por repositorio de origen, destino elegido, soporte de modalidades y la razón por la que se salta cada asset.",
+        "operationId": "migrations_inventory",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MigrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "El informe pre-vuelo: totales de assets y bytes, entrada por repositorio de origen (formato, modo, destino elegido, assets, bytes, planeados, bytes planeados y saltados) e incompatibilidades explícitas con su razón."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es un pedido interpretable (rechazo del extractor) o la configuración del origen no es válida: la URL base no es una URL http/https con host, embede credenciales o lleva query o fragmento; texto plano."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El inventario del origen supera el presupuesto de bytes por respuesta; texto plano."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo es JSON pero no encaja en el pedido de migración (rechazo del extractor); texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no tiene egreso configurado para migraciones; texto plano."
+          },
+          "502": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El origen no es legible: respuesta inútil, inventario fuera del presupuesto de items o páginas, ruta de storage inválida o destino prohibido por la política de egreso; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El servicio está offline, el egreso está saturado o el proveedor de autenticación no está disponible; texto plano."
+          },
+          "504": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El plazo global de la petición se agotó leyendo el origen o resolviendo los destinos; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Informe previo de una migración desde Nexus o Artifactory",
+        "tags": [
+          "migrations"
+        ]
+      }
+    },
     "/api/v1/playground/evaluate": {
       "post": {
         "description": "This endpoint allows ad-hoc evaluation of Cedar policies against\nauthorization requests in a playground environment, without requiring\npersistence of policies or schemas.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Playground evaluation request\n\n# Returns\n\nA JSON response with the evaluation result or an error\n\n# Example Request\n\nThe inline schema is the `cedar-schema-fragments-v1` envelope, the very\ncontent the persistence path stores. The example below declares the\nentity type `Iam::User`.\n\n```json\n{\n  \"inline_schema\": \"{\\\"format\\\":\\\"cedar-schema-fragments-v1\\\",\\\"fragments\\\":[{\\\"\\\":{\\\"entityTypes\\\":{},\\\"actions\\\":{}},\\\"Iam\\\":{\\\"entityTypes\\\":{\\\"User\\\":{\\\"shape\\\":{\\\"type\\\":\\\"Record\\\",\\\"attributes\\\":{}}}},\\\"actions\\\":{}}}]}\",\n  \"inline_policies\": [\n    \"permit(principal, action, resource);\"\n  ],\n  \"request\": {\n    \"principal\": \"hodei::iam::default::User::alice\",\n    \"action\": \"Api::Action::\\\"read\\\"\",\n    \"resource\": \"hodei::storage::default::Document::doc1\",\n    \"context\": {\n      \"ip\": {\n        \"type\": \"String\",\n        \"value\": \"192.168.1.1\"\n      }\n    }\n  }\n}\n```\n\n# Example Response\n\n```json\n{\n  \"decision\": \"ALLOW\",\n  \"determining_policies\": [\n    {\n      \"policy_id\": \"policy_0\",\n      \"effect\": \"permit\",\n      \"policy_text\": \"permit(principal, action, resource);\"\n    }\n  ],\n  \"diagnostics\": {\n    \"total_policies\": 1,\n    \"matched_policies\": 1,\n    \"schema_validated\": true,\n    \"validation_errors\": [],\n    \"warnings\": []\n  },\n  \"errors\": []\n}\n```",
@@ -5677,6 +6644,646 @@
         "summary": "Handler to validate a policy",
         "tags": [
           "policies"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/activate": {
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el aprobador es el principal verificado. Es la única ruta del studio que cambia lo que decide: compare-and-set sobre la cabeza, con `expected_head` como la cabeza que el llamador vio; si la store avanzó desde entonces responde 409 con la cabeza encontrada en `found_head`, jamás aplica sobre una cabeza no vista. Solo una revisión que la store aceptó y cuyo digest sigue cuadrando puede ponerse en la cabeza. La separación de editor y aprobador aplica: quien guardó la revisión no puede aprobarla (403).",
+        "operationId": "activate_policy_studio_revision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivationResponse"
+                }
+              }
+            },
+            "description": "La cabeza tras la activación (secuencia, digest, aprobador, editor, razón) con `applied` a true: es lo que la puerta de promoción leerá en cada decisión."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La revisión o su contexto no pasan la validación estricta, o su esquema no es el que esta lee (error `invalid_policy`); objeto JSON del studio."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Activar una revisión guardada (compare-and-set)",
+        "tags": [
+          "policy-studio"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/head": {
+      "get": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; la cuenta procede del principal verificado. Es el ancla del compare-and-set del editor: dice si el conjunto se activó alguna vez (`exists`) y cuál es la cabeza actual, para que una activación nombre la cabeza que vio y un conflicto sea detectable en lugar de un sobrescribe.",
+        "operationId": "get_policy_studio_head",
+        "parameters": [
+          {
+            "description": "The policy set. Defaults to the one the deployment declares.",
+            "in": "query",
+            "name": "policy_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The sequence to load. Without it the head's revision is loaded.",
+            "in": "query",
+            "name": "sequence",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HeadResponse"
+                }
+              }
+            },
+            "description": "El estado de la cabeza: `exists` a false si el conjunto nunca se activó; en caso contrario la cabeza con su secuencia, digest, aprobador, editor y razón."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta o la serialización de la cabeza falló (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Ver la cabeza del conjunto de políticas",
+        "tags": [
+          "policy-studio"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/history": {
+      "get": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; la cuenta procede del principal verificado. Devuelve la ventana pedida de revisiones y de eventos del ciclo de vida —quién guardó qué, quién activó, contra qué cabeza y por qué—, con indicadores de truncado que dicen si hay más después de la ventana sin necesidad de contar. El tamaño por lista es 50 por defecto, con tope de 200; el salto inicial (`offset`) es 0.",
+        "operationId": "get_policy_studio_history",
+        "parameters": [
+          {
+            "description": "The policy set. Defaults to the one the deployment declares.",
+            "in": "query",
+            "name": "policy_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "How many items to skip, oldest first. Default 0.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "How many items at most, per list. Default 50, capped at 200.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryResponse"
+                }
+              }
+            },
+            "description": "La ventana pedida: saltado, tamaño aplicado, truncados de revisiones y de eventos, conjunto, revisiones (de más antigua a más nueva) y eventos del ciclo de vida."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta o la serialización de la página falló (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Ver la historia de revisiones y eventos",
+        "tags": [
+          "policy-studio"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/revisions": {
+      "get": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida configurada; la cuenta procede del principal verificado y nunca del pedido. Sin `sequence` devuelve la revisión de la cabeza activa; si el conjunto nunca se activó responde 404. La revisión se verifica contra su digest antes de servirse: una guardada cuyo contenido no cuadra con su digest es un 400 de política inválida, nunca contenido dudoso.",
+        "operationId": "load_policy_studio_revision",
+        "parameters": [
+          {
+            "description": "The policy set. Defaults to the one the deployment declares.",
+            "in": "query",
+            "name": "policy_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The sequence to load. Without it the head's revision is loaded.",
+            "in": "query",
+            "name": "sequence",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionResponse"
+                }
+              }
+            },
+            "description": "La revisión pedida: conjunto, secuencia, digest, política completa, quién la guardó, por qué existe y si es la que decide ahora."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La revisión guardada no cuadra con su digest (error `invalid_policy`); objeto JSON del studio."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La secuencia pedida no existe o el conjunto nunca se activó (error `not_found`); objeto JSON del studio."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta o la lectura de lo guardado falló (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Leer una revisión del conjunto de políticas",
+        "tags": [
+          "policy-studio"
+        ]
+      },
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el actor es el principal verificado y la cuenta, su cuenta. Escribe historia, nunca la cabeza: la revisión guardada no cambia lo que decide hasta que una activación la ponga en la cabeza (`applied` es siempre false). La store valida la política con la misma puerta estricta que la validación y rechaza un actor anónimo; la historia del conjunto tiene un máximo de revisiones.",
+        "operationId": "save_policy_studio_revision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveResponse"
+                }
+              }
+            },
+            "description": "La revisión creada: conjunto, secuencia, digest, política completa, autor y razón. No está activada."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El borrador no se puede leer como política de confianza o la store la rechaza por estricta (error `invalid_policy`); objeto JSON del studio."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La historia del conjunto alcanzó el máximo de revisiones (error `history_full`); objeto JSON del studio."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta o la escritura no quedó verificada por su digest (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Guardar un borrador como revisión inmutable",
+        "tags": [
+          "policy-studio"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/rollback": {
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el llamador es el aprobador. Es una nueva activación de una revisión anterior byte a byte —la store la vuelve a guardar bajo una versión `-rb`—, nunca una edición de la historia, y usa el mismo compare-and-set (`expected_head`; un movimiento de la cabeza es 409 con `found_head`). El editor de la re-guardada es quien escribió aquel contenido, así que la separación de editor y aprobador aplica: el autor no puede aprobar su propio contenido (403). Volver a la revisión que ya decide es 409 (`rollback_to_head`).",
+        "operationId": "rollback_policy_studio_revision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivationResponse"
+                }
+              }
+            },
+            "description": "La cabeza tras la vuelta atrás, con `applied` a true: una nueva revisión con el contenido exacto del destino."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La revisión destino o su contexto no pasan la validación estricta (error `invalid_policy`); objeto JSON del studio."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La revisión destino no existe (error `not_found`); objeto JSON del studio."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`), el destino ya es la cabeza (error `rollback_to_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Volver a una revisión anterior",
+        "tags": [
+          "policy-studio"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/simulate": {
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida. El candidato es un borrador (`policy`) o una revisión guardada (`sequence`), jamás ambos ni ninguno; la vía guardada se relee de la store, de modo que una simulación de revisión mide siempre los bytes que su digest nombra. La respuesta tipifica un efecto por sujeto (`POLICY_DECISION`, `EVIDENCE_GAP` o `ENGINE_ERROR`) y confronta con la política que decide ahora; nunca cambia nada (`applied` es siempre false). Una política mal formada nunca dice «no»: es un error de motor.",
+        "operationId": "simulate_policy_studio",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulateResponse"
+                }
+              }
+            },
+            "description": "El candidato medido tal como el studio lo resolvió, la versión activa contra la que se difiere (si la hay), el efecto por sujeto y dónde cambiaría la respuesta. `applied` es siempre false."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El candidato es ambiguo (borrador y secuencia a la vez, o ninguno), el borrador no se puede leer o la revisión guardada está corrupta (error `invalid_policy`); objeto JSON del studio."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La secuencia guardada no existe o el conjunto nunca se activó (error `not_found`); objeto JSON del studio."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "La store del ciclo de vida no contesta o la respuesta no se pudo serializar (error `unavailable`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Medir un candidato contra instantáneas de evidencia",
+        "tags": [
+          "policy-studio"
+        ]
+      }
+    },
+    "/api/v1/policy-studio/validate": {
+      "post": {
+        "description": "Requiere Bearer verificado con el permiso de la superficie administrativa. Ejecuta la misma validación estricta del ciclo de vida que usa la guarda, sin escribir nada: un borrador que el studio llama válido es un borrador la store aceptará. Sin política en el cuerpo, o con una que no se puede leer como política de confianza, responde 400. `applied` es siempre false: validar no guarda nada.",
+        "operationId": "validate_policy_studio_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateResponse"
+                }
+              }
+            },
+            "description": "El veredicto: `valid` a true si la store aceptaría el candidato como revisión; en caso contrario `valid` a false con el texto del error. `applied` es siempre false."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioErrorBody"
+                }
+              }
+            },
+            "description": "Falta la política o el borrador no se puede leer como política de confianza (error `invalid_policy`); objeto JSON del studio."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Validar un borrador sin guardarlo",
+        "tags": [
+          "policy-studio"
         ]
       }
     },
@@ -6487,6 +8094,14 @@
     {
       "description": "Vistas inmutables de un repositorio y sus retenciones",
       "name": "freezes"
+    },
+    {
+      "description": "Edición, validación, simulación y activación de la política de confianza sobre su ciclo de vida durable",
+      "name": "policy-studio"
+    },
+    {
+      "description": "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen",
+      "name": "migrations"
     }
   ]
 }

@@ -34,12 +34,12 @@ use serde::{Deserialize, Serialize};
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::correlation_id;
-use crate::handlers::freezes::{FreezeFailure, audit, gate, load, registered, the_origin};
+use crate::handlers::freezes::{FreezeErrorBody, FreezeFailure, audit, gate, load, registered, the_origin};
 use crate::resolution::{ResolutionError, the_content_store, the_context};
 use crate::time_machine::{Availability, Change, explain};
 
 /// The query of `GET /api/v1/freezes/diff`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct DiffQuery {
     /// The earlier freeze (its id).
     pub from: String,
@@ -48,7 +48,7 @@ pub struct DiffQuery {
 }
 
 /// What a manifest says about itself.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Side {
     /// The freeze id.
     pub id: String,
@@ -61,7 +61,7 @@ pub struct Side {
 }
 
 /// What is true of a digest today, apart from what the manifests recorded.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DigestState {
     /// Whether the store still holds the bytes.
     pub availability: Availability,
@@ -71,7 +71,7 @@ pub struct DigestState {
 }
 
 /// The answer.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DiffResponse {
     /// The repository both freezes were taken from.
     pub repository: String,
@@ -101,6 +101,27 @@ fn side(id: &str, manifest: &crate::freeze::FreezeManifest) -> Side {
 }
 
 /// `GET /api/v1/freezes/diff?from=<id>&to=<id>`
+#[utoipa::path(
+    get,
+    path = "/api/v1/freezes/diff",
+    operation_id = "diff_freezes",
+    tag = "freezes",
+    summary = "Comparar dos freezes del mismo repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar `ExploreRepositoryHistory` sobre el repositorio origen, decidido ahora; la cuenta procede del principal verificado. Ambos freezes deben existir en la cuenta del llamador: el de otra cuenta es un 404, indistinguible de la ausencia. Es una operación de solo lectura que explica qué cambió entre los dos manifiestos, con el estado de hoy de cada digest citado: la disponibilidad en el almacén (`availability`) y lo que el canal de confianza admite hoy (`admitted_now`) van separados, porque la identidad histórica y el permiso presente nunca se mezclan. Los bytes reclamados por el recolector se reportan como `availability: gone` y nada se reconstruye. La lista de cambios acota a un máximo con `truncated` y los totales siguen exactos; cualquier fallo al establecer los hechos (almacén, canal de confianza) es un error, nunca una respuesta parcial que se lea como que nada cambió.",
+    security(("bearer_auth" = [])),
+    params(DiffQuery),
+    responses(
+        (status = 200, description = "La comparación: repositorio común, la ficha de cada freeze (id, fecha, autor, cuántas rutas nombra), los cambios ordenados por ruta y acotados, el total exacto, cuántas rutas nombran igual y el estado de hoy de cada digest citado.", body = DiffResponse, content_type = "application/json"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar deniega `ExploreRepositoryHistory` sobre el repositorio origen; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "Un id mal formado, un freeze sin hold registrado en la cuenta o un freeze de otra cuenta: ausencia, nunca fallback; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 410, description = "Un freeze está pasado su tiempo de vida y ya no protege ni sirve su contenido; objeto JSON con error E_FREEZE_EXPIRED.", body = FreezeErrorBody, content_type = "application/json"),
+        (status = 422, description = "Los dos freezes pertenecen a repositorios distintos y no son comparables; objeto JSON con error E_FREEZE.", body = FreezeErrorBody, content_type = "application/json"),
+        (status = 500, description = "Un freeze registrado cuyo manifiesto no verifica, o un digest citado malformado; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no ofrece la recolección que registra los freezes, o el repositorio origen no es hosted en esta entrega; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El almacén, el canal de confianza o el proveedor de autenticación no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn diff(
     State(state): State<AppState>,
     headers: HeaderMap,

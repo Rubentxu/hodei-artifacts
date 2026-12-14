@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Which revision of the studio's policy set the caller asks about.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct RevisionQuery {
     /// The policy set. Defaults to the one the deployment declares.
     #[serde(default)]
@@ -53,7 +53,7 @@ pub struct RevisionQuery {
 }
 
 /// A revision as the studio reads it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RevisionResponse {
     /// The policy set the revision belongs to.
     pub policy_id: String,
@@ -74,7 +74,7 @@ pub struct RevisionResponse {
 }
 
 /// What the head of a policy set is, as the studio reads it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct HeadResponse {
     /// Whether the set has ever been activated.
     pub exists: bool,
@@ -84,7 +84,7 @@ pub struct HeadResponse {
 }
 
 /// A draft to validate.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ValidateRequest {
     /// The policy candidate.
     #[serde(default)]
@@ -92,7 +92,7 @@ pub struct ValidateRequest {
 }
 
 /// The answer of a validation.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ValidateResponse {
     /// Whether the store would accept the candidate as a revision.
     pub valid: bool,
@@ -104,7 +104,7 @@ pub struct ValidateResponse {
 }
 
 /// A draft to store as a new immutable revision.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SaveRequest {
     /// The policy to save.
     pub policy: serde_json::Value,
@@ -114,7 +114,7 @@ pub struct SaveRequest {
 }
 
 /// The answer of a save.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SaveResponse {
     /// The revision that now exists.
     pub revision: serde_json::Value,
@@ -125,7 +125,7 @@ pub struct SaveResponse {
 
 /// The candidate of a simulation: either a draft the caller is editing or
 /// a revision already saved.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SimulateRequest {
     /// The draft policy. Mutually exclusive with `sequence`.
     #[serde(default)]
@@ -136,12 +136,15 @@ pub struct SimulateRequest {
     /// The sequence of a saved candidate.
     #[serde(default)]
     pub sequence: Option<u64>,
-    /// The subjects to measure, each with its evidence snapshot.
+    /// The subjects to measure, each with its evidence snapshot. Every
+    /// subject names a principal and carries the evidence snapshot the
+    /// candidate is measured against.
+    #[schema(value_type = Vec<Object>)]
     pub subjects: Vec<SimulatedSubject>,
 }
 
 /// What a simulation answered.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SimulateResponse {
     /// The candidate that was measured, as the studio resolved it.
     pub candidate: serde_json::Value,
@@ -159,7 +162,7 @@ pub struct SimulateResponse {
 }
 
 /// The activation of a saved revision — the real lifecycle CAS.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ActivateRequest {
     /// The policy set. Defaults to the deployment's.
     #[serde(default)]
@@ -179,7 +182,7 @@ pub struct ActivateRequest {
 
 /// The rollback of the head to an older revision. Like every activation
 /// it is a CAS over the head the caller saw.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct RollbackRequest {
     /// The policy set. Defaults to the deployment's.
     #[serde(default)]
@@ -195,7 +198,7 @@ pub struct RollbackRequest {
 }
 
 /// The answer of an activation or a rollback.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ActivationResponse {
     /// The head after the operation.
     pub head: serde_json::Value,
@@ -206,7 +209,7 @@ pub struct ActivationResponse {
 
 /// The window of the history a caller asks for. The default and the cap
 /// keep one request from reading an unbounded set.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct HistoryQuery {
     /// The policy set. Defaults to the one the deployment declares.
     #[serde(default)]
@@ -228,7 +231,7 @@ pub const MAX_HISTORY_LIMIT: usize = 200;
 pub const STUDIO_BODY_LIMIT: usize = 512 * 1024;
 
 /// The history and events of a policy set.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct HistoryResponse {
     /// The window skipped, in items.
     pub offset: usize,
@@ -343,6 +346,24 @@ impl IntoResponse for StudioError {
     }
 }
 
+/// Documentation-only schema of the JSON a studio failure answers with.
+///
+/// This is not a runtime response type: `StudioError` builds the body with
+/// `serde_json::json!`. The `found_head` member only travels with a
+/// conflict, when the head moved under the caller.
+#[derive(utoipa::ToSchema)]
+pub struct StudioErrorBody {
+    /// The machine-readable kind of the failure: `invalid_policy`,
+    /// `not_found`, `stale_head`, `rollback_to_head`, `history_full`,
+    /// `forbidden`, `not_implemented` or `unavailable`.
+    pub error: String,
+    /// The text that explains the failure.
+    pub message: String,
+    /// The head the store actually holds, when the failure is a stale-head
+    /// conflict: the editor reloads and re-diffs instead of guessing.
+    pub found_head: Option<u64>,
+}
+
 /// The lifecycle of the deployment, or the answer every studio route
 /// gives when the durable store is not there: like the other optional
 /// surfaces, a deployment without it answers `501`.
@@ -444,6 +465,23 @@ async fn active_policy(
 
 /// `GET /policy-studio/revisions` — load a revision, or the head's
 /// revision when none is named.
+#[utoipa::path(
+    get,
+    path = "/api/v1/policy-studio/revisions",
+    operation_id = "load_policy_studio_revision",
+    tag = "policy-studio",
+    summary = "Leer una revisión del conjunto de políticas",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida configurada; la cuenta procede del principal verificado y nunca del pedido. Sin `sequence` devuelve la revisión de la cabeza activa; si el conjunto nunca se activó responde 404. La revisión se verifica contra su digest antes de servirse: una guardada cuyo contenido no cuadra con su digest es un 400 de política inválida, nunca contenido dudoso.",
+    security(("bearer_auth" = [])),
+    params(RevisionQuery),
+    responses(
+        (status = 200, description = "La revisión pedida: conjunto, secuencia, digest, política completa, quién la guardó, por qué existe y si es la que decide ahora.", body = RevisionResponse, content_type = "application/json"),
+        (status = 400, description = "La revisión guardada no cuadra con su digest (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 404, description = "La secuencia pedida no existe o el conjunto nunca se activó (error `not_found`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta o la lectura de lo guardado falló (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn load_revision(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -489,6 +527,21 @@ pub async fn load_revision(
 /// `GET /policy-studio/head` — the compare-and-set anchor of the editor:
 /// the head a save was made against, so the activation can name what it
 /// saw.
+#[utoipa::path(
+    get,
+    path = "/api/v1/policy-studio/head",
+    operation_id = "get_policy_studio_head",
+    tag = "policy-studio",
+    summary = "Ver la cabeza del conjunto de políticas",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; la cuenta procede del principal verificado. Es el ancla del compare-and-set del editor: dice si el conjunto se activó alguna vez (`exists`) y cuál es la cabeza actual, para que una activación nombre la cabeza que vio y un conflicto sea detectable en lugar de un sobrescribe.",
+    security(("bearer_auth" = [])),
+    params(RevisionQuery),
+    responses(
+        (status = 200, description = "El estado de la cabeza: `exists` a false si el conjunto nunca se activó; en caso contrario la cabeza con su secuencia, digest, aprobador, editor y razón.", body = HeadResponse, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta o la serialización de la cabeza falló (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn head(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -511,6 +564,20 @@ pub async fn head(
 /// `POST /policy-studio/validate` — the strict lifecycle validation of a
 /// draft, without saving it. It is the same gate the save uses, so a
 /// draft the studio calls valid is a draft the store will accept.
+#[utoipa::path(
+    post,
+    path = "/api/v1/policy-studio/validate",
+    operation_id = "validate_policy_studio_draft",
+    tag = "policy-studio",
+    summary = "Validar un borrador sin guardarlo",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa. Ejecuta la misma validación estricta del ciclo de vida que usa la guarda, sin escribir nada: un borrador que el studio llama válido es un borrador la store aceptará. Sin política en el cuerpo, o con una que no se puede leer como política de confianza, responde 400. `applied` es siempre false: validar no guarda nada.",
+    security(("bearer_auth" = [])),
+    request_body(content = ValidateRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "El veredicto: `valid` a true si la store aceptaría el candidato como revisión; en caso contrario `valid` a false con el texto del error. `applied` es siempre false.", body = ValidateResponse, content_type = "application/json"),
+        (status = 400, description = "Falta la política o el borrador no se puede leer como política de confianza (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn validate(
     _: State<AppState>,
     _: Extension<VerifiedContext>,
@@ -532,6 +599,23 @@ pub async fn validate(
 /// `POST /policy-studio/revisions` — save a draft as a new immutable
 /// revision. This writes history, never the head: what decides does not
 /// change (AC4, `applied: false`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/policy-studio/revisions",
+    operation_id = "save_policy_studio_revision",
+    tag = "policy-studio",
+    summary = "Guardar un borrador como revisión inmutable",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el actor es el principal verificado y la cuenta, su cuenta. Escribe historia, nunca la cabeza: la revisión guardada no cambia lo que decide hasta que una activación la ponga en la cabeza (`applied` es siempre false). La store valida la política con la misma puerta estricta que la validación y rechaza un actor anónimo; la historia del conjunto tiene un máximo de revisiones.",
+    security(("bearer_auth" = [])),
+    request_body(content = SaveRequest, content_type = "application/json"),
+    responses(
+        (status = 201, description = "La revisión creada: conjunto, secuencia, digest, política completa, autor y razón. No está activada.", body = SaveResponse, content_type = "application/json"),
+        (status = 400, description = "El borrador no se puede leer como política de confianza o la store la rechaza por estricta (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 409, description = "La historia del conjunto alcanzó el máximo de revisiones (error `history_full`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta o la escritura no quedó verificada por su digest (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn save(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -575,6 +659,23 @@ pub async fn save(
 /// saved revision) against the evidence snapshots the caller brings, and
 /// diff its effects against the policy that decides right now. The
 /// answer is typed per subject (AC2) and never applied (AC4).
+#[utoipa::path(
+    post,
+    path = "/api/v1/policy-studio/simulate",
+    operation_id = "simulate_policy_studio",
+    tag = "policy-studio",
+    summary = "Medir un candidato contra instantáneas de evidencia",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida. El candidato es un borrador (`policy`) o una revisión guardada (`sequence`), jamás ambos ni ninguno; la vía guardada se relee de la store, de modo que una simulación de revisión mide siempre los bytes que su digest nombra. La respuesta tipifica un efecto por sujeto (`POLICY_DECISION`, `EVIDENCE_GAP` o `ENGINE_ERROR`) y confronta con la política que decide ahora; nunca cambia nada (`applied` es siempre false). Una política mal formada nunca dice «no»: es un error de motor.",
+    security(("bearer_auth" = [])),
+    request_body(content = SimulateRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "El candidato medido tal como el studio lo resolvió, la versión activa contra la que se difiere (si la hay), el efecto por sujeto y dónde cambiaría la respuesta. `applied` es siempre false.", body = SimulateResponse, content_type = "application/json"),
+        (status = 400, description = "El candidato es ambiguo (borrador y secuencia a la vez, o ninguno), el borrador no se puede leer o la revisión guardada está corrupta (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 404, description = "La secuencia guardada no existe o el conjunto nunca se activó (error `not_found`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta o la respuesta no se pudo serializar (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn simulate(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -594,6 +695,24 @@ pub async fn simulate(
 /// store accepted (and whose digest still holds) can become the head;
 /// there is no path from a draft or a simulation to this route that skips
 /// the save (AC1, AC3).
+#[utoipa::path(
+    post,
+    path = "/api/v1/policy-studio/activate",
+    operation_id = "activate_policy_studio_revision",
+    tag = "policy-studio",
+    summary = "Activar una revisión guardada (compare-and-set)",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el aprobador es el principal verificado. Es la única ruta del studio que cambia lo que decide: compare-and-set sobre la cabeza, con `expected_head` como la cabeza que el llamador vio; si la store avanzó desde entonces responde 409 con la cabeza encontrada en `found_head`, jamás aplica sobre una cabeza no vista. Solo una revisión que la store aceptó y cuyo digest sigue cuadrando puede ponerse en la cabeza. La separación de editor y aprobador aplica: quien guardó la revisión no puede aprobarla (403).",
+    security(("bearer_auth" = [])),
+    request_body(content = ActivateRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La cabeza tras la activación (secuencia, digest, aprobador, editor, razón) con `applied` a true: es lo que la puerta de promoción leerá en cada decisión.", body = ActivationResponse, content_type = "application/json"),
+        (status = 400, description = "La revisión o su contexto no pasan la validación estricta, o su esquema no es el que esta lee (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 403, description = "La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 409, description = "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn activate(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -655,6 +774,25 @@ pub async fn activate(
 /// new activation of an old byte-for-byte revision (the rollback saves it
 /// again under a `-rb` version), never an edit of history, and it is the
 /// same CAS.
+#[utoipa::path(
+    post,
+    path = "/api/v1/policy-studio/rollback",
+    operation_id = "rollback_policy_studio_revision",
+    tag = "policy-studio",
+    summary = "Volver a una revisión anterior",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el llamador es el aprobador. Es una nueva activación de una revisión anterior byte a byte —la store la vuelve a guardar bajo una versión `-rb`—, nunca una edición de la historia, y usa el mismo compare-and-set (`expected_head`; un movimiento de la cabeza es 409 con `found_head`). El editor de la re-guardada es quien escribió aquel contenido, así que la separación de editor y aprobador aplica: el autor no puede aprobar su propio contenido (403). Volver a la revisión que ya decide es 409 (`rollback_to_head`).",
+    security(("bearer_auth" = [])),
+    request_body(content = RollbackRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La cabeza tras la vuelta atrás, con `applied` a true: una nueva revisión con el contenido exacto del destino.", body = ActivationResponse, content_type = "application/json"),
+        (status = 400, description = "La revisión destino o su contexto no pasan la validación estricta (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 403, description = "La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 404, description = "La revisión destino no existe (error `not_found`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 409, description = "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`), el destino ya es la cabeza (error `rollback_to_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn rollback(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -708,6 +846,21 @@ pub async fn rollback(
 /// `GET /policy-studio/history` — the revisions and the events of a set:
 /// who saved what, who activated it, against which head, and why. The
 /// binding of every reason to a policy and a revision that AC2 asks for.
+#[utoipa::path(
+    get,
+    path = "/api/v1/policy-studio/history",
+    operation_id = "get_policy_studio_history",
+    tag = "policy-studio",
+    summary = "Ver la historia de revisiones y eventos",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; la cuenta procede del principal verificado. Devuelve la ventana pedida de revisiones y de eventos del ciclo de vida —quién guardó qué, quién activó, contra qué cabeza y por qué—, con indicadores de truncado que dicen si hay más después de la ventana sin necesidad de contar. El tamaño por lista es 50 por defecto, con tope de 200; el salto inicial (`offset`) es 0.",
+    security(("bearer_auth" = [])),
+    params(HistoryQuery),
+    responses(
+        (status = 200, description = "La ventana pedida: saltado, tamaño aplicado, truncados de revisiones y de eventos, conjunto, revisiones (de más antigua a más nueva) y eventos del ciclo de vida.", body = HistoryResponse, content_type = "application/json"),
+        (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 503, description = "La store del ciclo de vida no contesta o la serialización de la página falló (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn history(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,

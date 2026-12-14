@@ -42,7 +42,9 @@ use utoipa::OpenApi;
         (name = "playground", description = "Policy playground for ad-hoc testing"),
         (name = "garbage-collection", description = "Recolección del almacén de contenido: plan, barrido y retenciones"),
         (name = "scrub", description = "Verificación de integridad de solo lectura entre el catálogo y el almacén"),
-        (name = "freezes", description = "Vistas inmutables de un repositorio y sus retenciones")
+        (name = "freezes", description = "Vistas inmutables de un repositorio y sus retenciones"),
+        (name = "policy-studio", description = "Edición, validación, simulación y activación de la política de confianza sobre su ciclo de vida durable"),
+        (name = "migrations", description = "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen")
     ),
     paths(
         // Health endpoints
@@ -75,6 +77,23 @@ use utoipa::OpenApi;
         crate::handlers::freezes::create,
         crate::handlers::freezes::manifest,
         crate::handlers::freezes::unpin,
+
+        // Comparison of two freezes over the time machine
+        crate::handlers::time_machine::diff,
+
+        // Policy studio over the durable trust-policy lifecycle
+        crate::handlers::policy_studio::load_revision,
+        crate::handlers::policy_studio::save,
+        crate::handlers::policy_studio::head,
+        crate::handlers::policy_studio::validate,
+        crate::handlers::policy_studio::simulate,
+        crate::handlers::policy_studio::activate,
+        crate::handlers::policy_studio::rollback,
+        crate::handlers::policy_studio::history,
+
+        // Migration from Nexus and Artifactory
+        crate::handlers::migration::inventory,
+        crate::handlers::migration::import,
 
         // Schema management endpoints
         crate::handlers::schemas::build_schema,
@@ -210,6 +229,34 @@ use utoipa::OpenApi;
             crate::handlers::freezes::CreateResponse,
             crate::handlers::freezes::UnpinBody,
             crate::handlers::freezes::UnpinResponse,
+
+            // Freeze comparison schemas
+            crate::handlers::time_machine::DiffResponse,
+            crate::handlers::time_machine::Side,
+            crate::handlers::time_machine::DigestState,
+            crate::time_machine::Change,
+            crate::time_machine::ChangeKind,
+            crate::time_machine::Availability,
+
+            // Policy studio schemas
+            crate::handlers::policy_studio::RevisionResponse,
+            crate::handlers::policy_studio::HeadResponse,
+            crate::handlers::policy_studio::ValidateRequest,
+            crate::handlers::policy_studio::ValidateResponse,
+            crate::handlers::policy_studio::SaveRequest,
+            crate::handlers::policy_studio::SaveResponse,
+            crate::handlers::policy_studio::SimulateRequest,
+            crate::handlers::policy_studio::SimulateResponse,
+            crate::handlers::policy_studio::ActivateRequest,
+            crate::handlers::policy_studio::RollbackRequest,
+            crate::handlers::policy_studio::ActivationResponse,
+            crate::handlers::policy_studio::HistoryResponse,
+            crate::handlers::policy_studio::StudioErrorBody,
+
+            // Migration schemas
+            crate::handlers::migration::MigrationRequest,
+            crate::migration::SourceConfig,
+            crate::migration::SourceKind,
         )
     )
 )]

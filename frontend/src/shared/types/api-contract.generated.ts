@@ -88,6 +88,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/freezes/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Comparar dos freezes del mismo repositorio
+         * @description Requiere Bearer verificado y permiso Cedar `ExploreRepositoryHistory` sobre el repositorio origen, decidido ahora; la cuenta procede del principal verificado. Ambos freezes deben existir en la cuenta del llamador: el de otra cuenta es un 404, indistinguible de la ausencia. Es una operación de solo lectura que explica qué cambió entre los dos manifiestos, con el estado de hoy de cada digest citado: la disponibilidad en el almacén (`availability`) y lo que el canal de confianza admite hoy (`admitted_now`) van separados, porque la identidad histórica y el permiso presente nunca se mezclan. Los bytes reclamados por el recolector se reportan como `availability: gone` y nada se reconstruye. La lista de cambios acota a un máximo con `truncated` y los totales siguen exactos; cualquier fallo al establecer los hechos (almacén, canal de confianza) es un error, nunca una respuesta parcial que se lea como que nada cambió.
+         */
+        get: operations["diff_freezes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/freezes/unpin": {
         parameters: {
             query?: never;
@@ -364,6 +384,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/migrations/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ejecutar el plan de migración
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y egreso configurado. Ejecuta el plan en dos fases deliberadas: cada byte se descarga, se hashea en vuelo y se verifica contra todo checksum que el origen declaró antes de que una sola fila del catálogo se escriba, lo que hace la ejecución reanudable. Es idempotente: un asset cuyo destino ya guarda exactamente el sha256 declarado cuenta como presente sin mover bytes. Nunca reemplaza contenido publicado: un path que ya guarda otro contenido se reporta en `conflicts`, y el digest que el informe lleva es el que el destino almacena, nunca el que el origen ofreció. No pasa la puerta de admisión ni la de freeze: un destino que las declara se rechaza antes de leer nada. Con `dry_run` a true responde solo el plan, sin descargar ni publicar.
+         */
+        post: operations["migrations_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/migrations/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Informe previo de una migración desde Nexus o Artifactory
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y egreso configurado en el deployment. Lee el origen solo por sus APIs públicas de lectura (búsqueda paginada de Nexus o árbol de storage de Artifactory) bajo presupuestos de bytes, items, páginas y un plazo global, y resuelve cada repositorio destino en la cuenta verificada: que exista, que se sirva en esta entrega y que admita escritura; el permiso de subida viaja en el informe aunque falte, como diferencia y no como fallo. No escribe nada en ningún lado: es el plan pre-vuelo, con totales, entrada por repositorio de origen, destino elegido, soporte de modalidades y la razón por la que se salta cada asset.
+         */
+        post: operations["migrations_inventory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playground/evaluate": {
         parameters: {
             query?: never;
@@ -549,6 +609,150 @@ export interface paths {
          *     ```
          */
         post: operations["validate_policy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Activar una revisión guardada (compare-and-set)
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el aprobador es el principal verificado. Es la única ruta del studio que cambia lo que decide: compare-and-set sobre la cabeza, con `expected_head` como la cabeza que el llamador vio; si la store avanzó desde entonces responde 409 con la cabeza encontrada en `found_head`, jamás aplica sobre una cabeza no vista. Solo una revisión que la store aceptó y cuyo digest sigue cuadrando puede ponerse en la cabeza. La separación de editor y aprobador aplica: quien guardó la revisión no puede aprobarla (403).
+         */
+        post: operations["activate_policy_studio_revision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/head": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ver la cabeza del conjunto de políticas
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; la cuenta procede del principal verificado. Es el ancla del compare-and-set del editor: dice si el conjunto se activó alguna vez (`exists`) y cuál es la cabeza actual, para que una activación nombre la cabeza que vio y un conflicto sea detectable en lugar de un sobrescribe.
+         */
+        get: operations["get_policy_studio_head"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ver la historia de revisiones y eventos
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; la cuenta procede del principal verificado. Devuelve la ventana pedida de revisiones y de eventos del ciclo de vida —quién guardó qué, quién activó, contra qué cabeza y por qué—, con indicadores de truncado que dicen si hay más después de la ventana sin necesidad de contar. El tamaño por lista es 50 por defecto, con tope de 200; el salto inicial (`offset`) es 0.
+         */
+        get: operations["get_policy_studio_history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Leer una revisión del conjunto de políticas
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida configurada; la cuenta procede del principal verificado y nunca del pedido. Sin `sequence` devuelve la revisión de la cabeza activa; si el conjunto nunca se activó responde 404. La revisión se verifica contra su digest antes de servirse: una guardada cuyo contenido no cuadra con su digest es un 400 de política inválida, nunca contenido dudoso.
+         */
+        get: operations["load_policy_studio_revision"];
+        put?: never;
+        /**
+         * Guardar un borrador como revisión inmutable
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el actor es el principal verificado y la cuenta, su cuenta. Escribe historia, nunca la cabeza: la revisión guardada no cambia lo que decide hasta que una activación la ponga en la cabeza (`applied` es siempre false). La store valida la política con la misma puerta estricta que la validación y rechaza un actor anónimo; la historia del conjunto tiene un máximo de revisiones.
+         */
+        post: operations["save_policy_studio_revision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Volver a una revisión anterior
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida; el llamador es el aprobador. Es una nueva activación de una revisión anterior byte a byte —la store la vuelve a guardar bajo una versión `-rb`—, nunca una edición de la historia, y usa el mismo compare-and-set (`expected_head`; un movimiento de la cabeza es 409 con `found_head`). El editor de la re-guardada es quien escribió aquel contenido, así que la separación de editor y aprobador aplica: el autor no puede aprobar su propio contenido (403). Volver a la revisión que ya decide es 409 (`rollback_to_head`).
+         */
+        post: operations["rollback_policy_studio_revision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/simulate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Medir un candidato contra instantáneas de evidencia
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa y la store durable del ciclo de vida. El candidato es un borrador (`policy`) o una revisión guardada (`sequence`), jamás ambos ni ninguno; la vía guardada se relee de la store, de modo que una simulación de revisión mide siempre los bytes que su digest nombra. La respuesta tipifica un efecto por sujeto (`POLICY_DECISION`, `EVIDENCE_GAP` o `ENGINE_ERROR`) y confronta con la política que decide ahora; nunca cambia nada (`applied` es siempre false). Una política mal formada nunca dice «no»: es un error de motor.
+         */
+        post: operations["simulate_policy_studio"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/policy-studio/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Validar un borrador sin guardarlo
+         * @description Requiere Bearer verificado con el permiso de la superficie administrativa. Ejecuta la misma validación estricta del ciclo de vida que usa la guarda, sin escribir nada: un borrador que el studio llama válido es un borrador la store aceptará. Sin política en el cuerpo, o con una que no se puede leer como política de confianza, responde 400. `applied` es siempre false: validar no guarda nada.
+         */
+        post: operations["validate_policy_studio_draft"];
         delete?: never;
         options?: never;
         head?: never;
@@ -925,6 +1129,36 @@ export interface components {
              */
             retry_after_secs: number;
         };
+        /** @description The activation of a saved revision — the real lifecycle CAS. */
+        ActivateRequest: {
+            /**
+             * Format: int64
+             * @description The head the caller believes is current. The CAS: if the store has
+             *     moved, the activation is refused with a conflict naming the head
+             *     that was found, never applied on top of a head the caller never
+             *     saw.
+             */
+            expected_head?: number | null;
+            /** @description The policy set. Defaults to the deployment's. */
+            policy_id?: string | null;
+            /** @description Why, in the words of the approver. */
+            reason?: string;
+            /**
+             * Format: int64
+             * @description The revision to put at the head.
+             */
+            sequence: number;
+        };
+        /** @description The answer of an activation or a rollback. */
+        ActivationResponse: {
+            /**
+             * @description Always `true` when this body is returned: it is the only path in
+             *     the studio that changes what decides.
+             */
+            applied: boolean;
+            /** @description The head after the operation. */
+            head: unknown;
+        };
         AdmissionBucket: {
             /** Format: int64 */
             count: number;
@@ -997,6 +1231,11 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /**
+         * @description Whether the bytes of a digest are in the content store today.
+         * @enum {string}
+         */
+        Availability: "present" | "gone";
         /** @enum {string} */
         Backend: "proxy_plane" | "upload_admission";
         BudgetDeclared: {
@@ -1110,6 +1349,20 @@ export interface components {
              */
             verified: boolean;
         };
+        /** @description One difference, with the historical fact on each side. */
+        Change: {
+            from?: null | components["schemas"]["FreezeEntry"];
+            /** @description What kind of difference it is. */
+            kind: components["schemas"]["ChangeKind"];
+            /** @description The path inside the repository. */
+            path: string;
+            to?: null | components["schemas"]["FreezeEntry"];
+        };
+        /**
+         * @description How one path differs between the two freezes.
+         * @enum {string}
+         */
+        ChangeKind: "added" | "removed" | "digest_changed" | "coordinates_changed";
         /** @description Recorded document provenance, not a claim that its producer is trusted. */
         CitationProvenance: {
             /** @description The immutable content address. */
@@ -1423,6 +1676,37 @@ export interface components {
             /** @description Optional policy ID related to this diagnostic */
             policy_id?: string | null;
         };
+        /** @description The answer. */
+        DiffResponse: {
+            /** @description The differences, ordered by path, bounded. */
+            changes: components["schemas"]["Change"][];
+            /** @description Today's state of every digest cited in `changes`. */
+            digests: {
+                [key: string]: components["schemas"]["DigestState"];
+            };
+            /** @description The earlier freeze. */
+            from: components["schemas"]["Side"];
+            /** @description The repository both freezes were taken from. */
+            repository: string;
+            /** @description The later freeze. */
+            to: components["schemas"]["Side"];
+            /** @description The exact number of differences. */
+            total_changes: number;
+            /** @description Whether `changes` is a prefix of the total. */
+            truncated: boolean;
+            /** @description Paths named identically by both. */
+            unchanged: number;
+        };
+        /** @description What is true of a digest today, apart from what the manifests recorded. */
+        DigestState: {
+            /**
+             * @description Whether the trusted channel of the repository admits the digest now.
+             *     `null` when the repository has no trusted channel to ask.
+             */
+            admitted_now?: boolean | null;
+            /** @description Whether the store still holds the bytes. */
+            availability: components["schemas"]["Availability"];
+        };
         /** @description The answer of a sweep that did not delete. */
         DryRunResponse: {
             /** @description Always `true`: nothing was deleted. */
@@ -1682,6 +1966,13 @@ export interface components {
              */
             updated_at?: string | null;
         };
+        /** @description What the head of a policy set is, as the studio reads it. */
+        HeadResponse: {
+            /** @description Whether the set has ever been activated. */
+            exists: boolean;
+            /** @description The head itself, when it exists. */
+            head?: unknown;
+        };
         /**
          * @description Health check response
          *     Alias for HealthStatus to maintain backward compatibility
@@ -1701,6 +1992,23 @@ export interface components {
             timestamp: string;
             /** @description Service version */
             version: string;
+        };
+        /** @description The history and events of a policy set. */
+        HistoryResponse: {
+            /** @description Every lifecycle event, oldest first. */
+            events: unknown;
+            /** @description Whether more events exist after this window. */
+            events_truncated: boolean;
+            /** @description The window size that applied. */
+            limit: number;
+            /** @description The window skipped, in items. */
+            offset: number;
+            /** @description The policy set. */
+            policy_id: string;
+            /** @description Every revision still held, oldest first. */
+            revisions: unknown;
+            /** @description Whether more revisions exist after this window. */
+            revisions_truncated: boolean;
         };
         /** @description A hold, as the API says it. */
         HoldView: {
@@ -1799,6 +2107,16 @@ export interface components {
          * @enum {string}
          */
         LoadSchemaStatus: "active" | "no_active_schema";
+        MigrationRequest: {
+            /**
+             * @description Optional destination mapping: `[{"source_repository":
+             *     "releases", "repository": "maven-hosted"}]`. Without an entry,
+             *     the origin repository maps onto the destination of the same key.
+             */
+            destinations?: unknown[] | null;
+            dry_run?: boolean;
+            source: components["schemas"]["SourceConfig"];
+        };
         /**
          * @description Operational status of one `(format, mode)` cell in this deployment.
          *
@@ -2180,6 +2498,30 @@ export interface components {
             hrn: string;
             name: string;
         };
+        /** @description A revision as the studio reads it. */
+        RevisionResponse: {
+            /** @description Whether this revision is the one that decides right now. */
+            active: boolean;
+            /**
+             * @description The digest of the content, `sha256:<hex>`. The activation compares
+             *     against the head's sequence; the digest is what binds a review to
+             *     the exact bytes it reviewed (AC2).
+             */
+            digest: string;
+            /** @description The policy the revision carries, in its own JSON shape. */
+            policy: unknown;
+            /** @description The policy set the revision belongs to. */
+            policy_id: string;
+            /** @description Why this revision exists. */
+            reason: string;
+            /** @description Who saved it. */
+            saved_by: string;
+            /**
+             * Format: int64
+             * @description The position in the history, from 1.
+             */
+            sequence: number;
+        };
         /** @description Repository-scoped revocation; exactly one of digest and decision_id must be non-null. */
         RevokeRequestBody: {
             /** @description Decision identifier; mutually exclusive with digest. */
@@ -2198,6 +2540,26 @@ export interface components {
              * @description Actual ledger count, including zero when no grants were withdrawn.
              */
             revoked: number;
+        };
+        /**
+         * @description The rollback of the head to an older revision. Like every activation
+         *     it is a CAS over the head the caller saw.
+         */
+        RollbackRequest: {
+            /**
+             * Format: int64
+             * @description The head the caller believes is current.
+             */
+            expected_head?: number | null;
+            /** @description The policy set. Defaults to the deployment's. */
+            policy_id?: string | null;
+            /** @description Why, in the words of the approver. */
+            reason?: string;
+            /**
+             * Format: int64
+             * @description The revision to go back to.
+             */
+            target: number;
         };
         /** @description A catalog row that references a content. */
         RootRef: {
@@ -2310,6 +2672,23 @@ export interface components {
             /** Format: int64 */
             upload_part_copy: number;
         };
+        /** @description A draft to store as a new immutable revision. */
+        SaveRequest: {
+            /** @description The policy to save. */
+            policy: unknown;
+            /** @description Why this revision exists, in the words of the editor. */
+            reason?: string;
+        };
+        /** @description The answer of a save. */
+        SaveResponse: {
+            /**
+             * @description Always `false`: saving does not activate — a draft never changes
+             *     what decides (AC4).
+             */
+            applied: boolean;
+            /** @description The revision that now exists. */
+            revision: unknown;
+        };
         /** @enum {string} */
         Scope: "process";
         /**
@@ -2401,6 +2780,60 @@ export interface components {
              */
             orphans_in_grace: number;
         };
+        /** @description What a manifest says about itself. */
+        Side: {
+            /**
+             * Format: date-time
+             * @description When it was frozen.
+             */
+            created_at: string;
+            /** @description Who froze it. */
+            created_by: string;
+            /** @description How many paths it names. */
+            entries: number;
+            /** @description The freeze id. */
+            id: string;
+        };
+        /**
+         * @description The candidate of a simulation: either a draft the caller is editing or
+         *     a revision already saved.
+         */
+        SimulateRequest: {
+            /** @description The draft policy. Mutually exclusive with `sequence`. */
+            policy?: unknown;
+            /** @description The policy set. Defaults to the deployment's. */
+            policy_id?: string | null;
+            /**
+             * Format: int64
+             * @description The sequence of a saved candidate.
+             */
+            sequence?: number | null;
+            /**
+             * @description The subjects to measure, each with its evidence snapshot. Every
+             *     subject names a principal and carries the evidence snapshot the
+             *     candidate is measured against.
+             */
+            subjects: Record<string, never>[];
+        };
+        /** @description What a simulation answered. */
+        SimulateResponse: {
+            /**
+             * @description The version of the policy that decides right now, when the set has
+             *     ever been activated. The baseline of the diff.
+             */
+            active_version?: string | null;
+            /** @description Always `false`: a simulation never changes what decides (AC4). */
+            applied: boolean;
+            /** @description The candidate that was measured, as the studio resolved it. */
+            candidate: unknown;
+            /** @description Where the candidate would change the answer, subject by subject. */
+            changes: unknown;
+            /**
+             * @description One effect per subject, typed: `POLICY_DECISION`, `EVIDENCE_GAP` or
+             *     `ENGINE_ERROR` (AC2).
+             */
+            effects: unknown;
+        };
         /** @description The closed projection of the sources retained by this application state. */
         Snapshot: {
             /** @description Available gauges and configuration declarations occupy separate objects. */
@@ -2430,6 +2863,44 @@ export interface components {
             s3: components["schemas"]["S3Snapshot"];
             /** @description Process scope, not a tenant view or a deployment aggregate. */
             scope: components["schemas"]["Scope"];
+        };
+        /**
+         * @description How to reach the origin. Credentials are optional: an anonymous read
+         *     surface works too.
+         */
+        SourceConfig: {
+            base_url: string;
+            kind: components["schemas"]["SourceKind"];
+            password?: string | null;
+            username?: string | null;
+        };
+        /**
+         * @description What the origin is.
+         * @enum {string}
+         */
+        SourceKind: "nexus" | "artifactory";
+        /**
+         * @description Documentation-only schema of the JSON a studio failure answers with.
+         *
+         *     This is not a runtime response type: `StudioError` builds the body with
+         *     `serde_json::json!`. The `found_head` member only travels with a
+         *     conflict, when the head moved under the caller.
+         */
+        StudioErrorBody: {
+            /**
+             * @description The machine-readable kind of the failure: `invalid_policy`,
+             *     `not_found`, `stale_head`, `rollback_to_head`, `history_full`,
+             *     `forbidden`, `not_implemented` or `unavailable`.
+             */
+            error: string;
+            /**
+             * Format: int64
+             * @description The head the store actually holds, when the failure is a stale-head
+             *     conflict: the editor reloads and re-diffs instead of guessing.
+             */
+            found_head?: number | null;
+            /** @description The text that explains the failure. */
+            message: string;
         };
         /** @description The summary of a plan. */
         Summary: {
@@ -2561,6 +3032,20 @@ export interface components {
             errors: string[];
             /** @description Whether the policy is valid */
             is_valid: boolean;
+        };
+        /** @description A draft to validate. */
+        ValidateRequest: {
+            /** @description The policy candidate. */
+            policy?: unknown;
+        };
+        /** @description The answer of a validation. */
+        ValidateResponse: {
+            /** @description Always `false`: validating saves nothing. */
+            applied: boolean;
+            /** @description What is wrong, when it is not valid. */
+            error?: string | null;
+            /** @description Whether the store would accept the candidate as a revision. */
+            valid: boolean;
         };
         /** @description What the plan says about a blob. */
         Verdict: {
@@ -2947,6 +3432,105 @@ export interface operations {
                 };
             };
             /** @description Catálogo, almacén, ledger o canal de confianza no disponible; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    diff_freezes: {
+        parameters: {
+            query: {
+                /** @description The earlier freeze (its id). */
+                from: string;
+                /** @description The later freeze (its id). */
+                to: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La comparación: repositorio común, la ficha de cada freeze (id, fecha, autor, cuántas rutas nombra), los cambios ordenados por ruta y acotados, el total exacto, cuántas rutas nombran igual y el estado de hoy de cada digest citado. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiffResponse"];
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ExploreRepositoryHistory` sobre el repositorio origen; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Un id mal formado, un freeze sin hold registrado en la cuenta o un freeze de otra cuenta: ausencia, nunca fallback; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Un freeze está pasado su tiempo de vida y ya no protege ni sirve su contenido; objeto JSON con error E_FREEZE_EXPIRED. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeErrorBody"];
+                };
+            };
+            /** @description Los dos freezes pertenecen a repositorios distintos y no son comparables; objeto JSON con error E_FREEZE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeErrorBody"];
+                };
+            };
+            /** @description Un freeze registrado cuyo manifiesto no verifica, o un digest citado malformado; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no ofrece la recolección que registra los freezes, o el repositorio origen no es hosted en esta entrega; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El almacén, el canal de confianza o el proveedor de autenticación no están disponibles; texto plano. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3758,6 +4342,211 @@ export interface operations {
             };
         };
     };
+    migrations_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MigrationRequest"];
+            };
+        };
+        responses: {
+            /** @description El informe de la ejecución: `imported`, `already_present`, `conflicts` y `skipped` con su entrada por asset, y `totals` con planned, imported, already_present, conflicts y skipped. Con `dry_run`, `dry_run` a true, `planned`, `skipped` y el recuento de `already_present`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description El cuerpo no es un pedido interpretable (rechazo del extractor), la configuración del origen no es válida o las credenciales del origen no se pueden codificar; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La descarga acumulada supera el presupuesto de bytes por importación; texto plano. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo es JSON pero no encaja en el pedido de migración (rechazo del extractor); texto plano. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El descriptor de un destino desapareció a mitad de ejecución o el catálogo guarda datos que no puede leer; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no tiene egreso configurado, o un destino declara admisión o freeze y la migración no escribe por la puerta trasera; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El origen entregó contenido que no cuadra con los checksums que declaró, o no es legible (respuesta inútil, ruta inválida, destino prohibido por el egreso); texto plano. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El servicio está offline, el egreso está saturado, el proveedor de autenticación o el catálogo no están disponibles; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El plazo global de la petición se agotó durante la descarga o la publicación; texto plano. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    migrations_inventory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MigrationRequest"];
+            };
+        };
+        responses: {
+            /** @description El informe pre-vuelo: totales de assets y bytes, entrada por repositorio de origen (formato, modo, destino elegido, assets, bytes, planeados, bytes planeados y saltados) e incompatibilidades explícitas con su razón. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description El cuerpo no es un pedido interpretable (rechazo del extractor) o la configuración del origen no es válida: la URL base no es una URL http/https con host, embede credenciales o lleva query o fragmento; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El inventario del origen supera el presupuesto de bytes por respuesta; texto plano. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo es JSON pero no encaja en el pedido de migración (rechazo del extractor); texto plano. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no tiene egreso configurado para migraciones; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El origen no es legible: respuesta inútil, inventario fuera del presupuesto de items o páginas, ruta de storage inválida o destino prohibido por la política de egreso; texto plano. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El servicio está offline, el egreso está saturado o el proveedor de autenticación no está disponible; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El plazo global de la petición se agotó leyendo el origen o resolviendo los destinos; texto plano. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
     playground_evaluate: {
         parameters: {
             query?: never;
@@ -3869,6 +4658,455 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    activate_policy_studio_revision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActivateRequest"];
+            };
+        };
+        responses: {
+            /** @description La cabeza tras la activación (secuencia, digest, aprobador, editor, razón) con `applied` a true: es lo que la puerta de promoción leerá en cada decisión. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivationResponse"];
+                };
+            };
+            /** @description La revisión o su contexto no pasan la validación estricta, o su esquema no es el que esta lee (error `invalid_policy`); objeto JSON del studio. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    get_policy_studio_head: {
+        parameters: {
+            query?: {
+                /** @description The policy set. Defaults to the one the deployment declares. */
+                policy_id?: string | null;
+                /** @description The sequence to load. Without it the head's revision is loaded. */
+                sequence?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El estado de la cabeza: `exists` a false si el conjunto nunca se activó; en caso contrario la cabeza con su secuencia, digest, aprobador, editor y razón. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HeadResponse"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta o la serialización de la cabeza falló (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    get_policy_studio_history: {
+        parameters: {
+            query?: {
+                /** @description The policy set. Defaults to the one the deployment declares. */
+                policy_id?: string | null;
+                /** @description How many items to skip, oldest first. Default 0. */
+                offset?: number | null;
+                /** @description How many items at most, per list. Default 50, capped at 200. */
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La ventana pedida: saltado, tamaño aplicado, truncados de revisiones y de eventos, conjunto, revisiones (de más antigua a más nueva) y eventos del ciclo de vida. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryResponse"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta o la serialización de la página falló (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    load_policy_studio_revision: {
+        parameters: {
+            query?: {
+                /** @description The policy set. Defaults to the one the deployment declares. */
+                policy_id?: string | null;
+                /** @description The sequence to load. Without it the head's revision is loaded. */
+                sequence?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La revisión pedida: conjunto, secuencia, digest, política completa, quién la guardó, por qué existe y si es la que decide ahora. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevisionResponse"];
+                };
+            };
+            /** @description La revisión guardada no cuadra con su digest (error `invalid_policy`); objeto JSON del studio. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La secuencia pedida no existe o el conjunto nunca se activó (error `not_found`); objeto JSON del studio. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta o la lectura de lo guardado falló (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    save_policy_studio_revision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveRequest"];
+            };
+        };
+        responses: {
+            /** @description La revisión creada: conjunto, secuencia, digest, política completa, autor y razón. No está activada. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SaveResponse"];
+                };
+            };
+            /** @description El borrador no se puede leer como política de confianza o la store la rechaza por estricta (error `invalid_policy`); objeto JSON del studio. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La historia del conjunto alcanzó el máximo de revisiones (error `history_full`); objeto JSON del studio. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta o la escritura no quedó verificada por su digest (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    rollback_policy_studio_revision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description La cabeza tras la vuelta atrás, con `applied` a true: una nueva revisión con el contenido exacto del destino. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivationResponse"];
+                };
+            };
+            /** @description La revisión destino o su contexto no pasan la validación estricta (error `invalid_policy`); objeto JSON del studio. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La revisión destino no existe (error `not_found`); objeto JSON del studio. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`), el destino ya es la cabeza (error `rollback_to_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    simulate_policy_studio: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulateRequest"];
+            };
+        };
+        responses: {
+            /** @description El candidato medido tal como el studio lo resolvió, la versión activa contra la que se difiere (si la hay), el efecto por sujeto y dónde cambiaría la respuesta. `applied` es siempre false. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulateResponse"];
+                };
+            };
+            /** @description El candidato es ambiguo (borrador y secuencia a la vez, o ninguno), el borrador no se puede leer o la revisión guardada está corrupta (error `invalid_policy`); objeto JSON del studio. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La secuencia guardada no existe o el conjunto nunca se activó (error `not_found`); objeto JSON del studio. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+            /** @description La store del ciclo de vida no contesta o la respuesta no se pudo serializar (error `unavailable`); objeto JSON del studio. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
+            };
+        };
+    };
+    validate_policy_studio_draft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ValidateRequest"];
+            };
+        };
+        responses: {
+            /** @description El veredicto: `valid` a true si la store aceptaría el candidato como revisión; en caso contrario `valid` a false con el texto del error. `applied` es siempre false. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidateResponse"];
+                };
+            };
+            /** @description Falta la política o el borrador no se puede leer como política de confianza (error `invalid_policy`); objeto JSON del studio. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioErrorBody"];
+                };
             };
         };
     };
