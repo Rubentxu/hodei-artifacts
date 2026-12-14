@@ -5259,107 +5259,147 @@ fn the_media_type(content_type: &str) -> &str {
         .trim()
 }
 
-/// The states that the contract declares and that the catalogue of the
-/// failure modes does not name, and why.
+/// The failure answers of the MCP surface, frozen when the modular YAML
+/// was retired.
 ///
-/// - the success of the operation (`200` or `201`): it is not a failure
-///   mode;
-/// - the `408` of the timeout of the request: it is a property of the
-///   transport of the service and not of the operation, the same way the
-///   preflight of CORS is.
-fn the_states_that_are_not_failure_modes() -> BTreeSet<u16> {
-    BTreeSet::from([200, 201, 408])
-}
+/// The served contract does not announce the MCP dialect yet, and the two
+/// YAML fragments that described this surface were retired together with
+/// the modular documents. This table is the exact freezing of what those
+/// fragments declared on their last day: operation, status and media
+/// types are theirs verbatim, extracted by a one-pass reading of the
+/// fragments. The states that are not failure modes were left out at the
+/// extraction: the success of an operation (`200` or `201`) is not a
+/// failure mode, and the `408` of the request timeout is a property of
+/// the transport of the service, not of the operation.
+///
+/// The home of this contract is the annotation of the surface into the
+/// served contract. When that annotation exists, this table is re-derived
+/// from it and this suite compares against the served authority again;
+/// until then the freezing holds the guarantee of the tests below alive:
+/// what the code serves has to be declared, and what is declared has to
+/// be served.
+const THE_DECLARED_ANSWERS: &[(&str, &[(u16, &[&str])])] = &[
+    (
+        "mcpDescribeServerVersion",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (403, &["application/problem+json"]),
+            (404, &["application/problem+json"]),
+            (422, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpGetServerVersion",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (403, &["application/problem+json"]),
+            (404, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpListServerVersions",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (403, &["application/problem+json"]),
+            (404, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpListServers",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (403, &["application/problem+json"]),
+            (422, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpMirrorGetServerVersion",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (403, &["application/problem+json"]),
+            (404, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpMirrorListServers",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (403, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpMirrorReview",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["text/plain"]),
+            (403, &["text/plain"]),
+            (404, &["application/problem+json"]),
+            (500, &["text/plain"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpMirrorSync",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["text/plain"]),
+            (403, &["text/plain"]),
+            (500, &["text/plain"]),
+            (502, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpPublishServerVersion",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["text/plain"]),
+            (403, &["application/problem+json", "text/plain"]),
+            (404, &["application/problem+json"]),
+            (409, &["application/problem+json"]),
+            (422, &["application/problem+json"]),
+            (500, &["text/plain"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+    (
+        "mcpValidateServer",
+        &[
+            (400, &["application/problem+json"]),
+            (401, &["application/problem+json"]),
+            (503, &["application/problem+json"]),
+        ],
+    ),
+];
 
-/// The answers that the contract declares, by operation.
-///
-/// The two files of the MCP surface are the sources: `mcp.yaml` (the
-/// reading of the dialect) and `mcp-admin.yaml` (the publication and the
-/// resolution). What is read is what the OpenAPI declares: which states
-/// each operation declares and with what content type.
-///
-/// The states that are not failure modes are left out (see
-/// [`the_states_that_are_not_failure_modes`]): what is compared here are
-/// the failures, and they are compared in both directions.
+/// The answers that the MCP surface declares, by operation.
 fn the_declared_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
-    let mut declared: BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> = BTreeMap::new();
-    for file in [
-        "docs/openapi/paths/mcp.yaml",
-        "docs/openapi/paths/mcp-admin.yaml",
-    ] {
-        let text = std::fs::read_to_string(file).unwrap_or_else(|error| {
-            panic!("the contract {file} is readable: {error}");
-        });
-        let document: serde_yaml::Value = serde_yaml::from_str(&text).unwrap_or_else(|error| {
-            panic!("the contract {file} is yaml: {error}");
-        });
-        let serde_yaml::Value::Mapping(paths) = document else {
-            panic!("the contract {file} is a mapping of paths");
-        };
-        for (_, item) in paths {
-            let serde_yaml::Value::Mapping(item) = item else {
-                continue;
-            };
-            for (method, operation) in item {
-                let method = method.as_str().unwrap_or_default();
-                if !matches!(method, "get" | "put" | "post" | "delete" | "patch") {
-                    continue;
-                }
-                let serde_yaml::Value::Mapping(operation) = operation else {
-                    continue;
-                };
-                let mut operation_id = String::new();
-                let mut answers: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
-                for (key, value) in operation {
-                    match key.as_str() {
-                        Some("operationId") => {
-                            operation_id = value.as_str().unwrap_or_default().to_string();
-                        }
-                        Some("responses") => {
-                            let serde_yaml::Value::Mapping(responses) = value else {
-                                continue;
-                            };
-                            for (status, response) in responses {
-                                let Some(status) = status
-                                    .as_str()
-                                    .and_then(|status| status.parse::<u16>().ok())
-                                else {
-                                    continue;
-                                };
-                                let mut media = BTreeSet::new();
-                                if let serde_yaml::Value::Mapping(response) = response {
-                                    for (key, value) in response {
-                                        if key.as_str() != Some("content") {
-                                            continue;
-                                        }
-                                        let serde_yaml::Value::Mapping(content) = value else {
-                                            continue;
-                                        };
-                                        for (media_type, _) in content {
-                                            if let Some(media_type) = media_type.as_str() {
-                                                media.insert(media_type.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                                if !the_states_that_are_not_failure_modes().contains(&status) {
-                                    answers.insert(status, media);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                // An operation that declares no failure is not an
-                // operation with failures: the ping and the version
-                // only answer what they answer.
-                if !operation_id.is_empty() && !answers.is_empty() {
-                    declared.insert(operation_id, answers);
-                }
-            }
-        }
-    }
-    declared
+    THE_DECLARED_ANSWERS
+        .iter()
+        .map(|(operation, answers)| {
+            let answers = answers
+                .iter()
+                .map(|(status, media)| {
+                    let media: BTreeSet<String> =
+                        media.iter().map(|media_type| (*media_type).to_string()).collect();
+                    (*status, media)
+                })
+                .collect();
+            ((*operation).to_string(), answers)
+        })
+        .collect()
 }
 
 /// A method that is not the one of the route is a `405` of the **route**.
