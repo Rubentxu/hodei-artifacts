@@ -23,7 +23,9 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
 /// persistence or atomic snapshot guarantee. An unconfigured proxy has neither
 /// backend nor counters. Budget measurements are separate from configuration
 /// declarations; an unlimited spool is not measured, not zero available bytes.
-/// S3 and ledger are explicitly not measured, never fabricated zero counters.
+/// A content store that is not S3 has neither S3 route counters nor a backend;
+/// the ledger is explicitly not measured, and neither absence is ever a
+/// fabricated zero counter.
 #[utoipa::path(
     get,
     path = "/api/v1/metrics",
@@ -54,7 +56,12 @@ pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
             None => ProxySnapshot::NotConfigured,
         },
         budget: BudgetSnapshot::of(state.upload_budget.the_budget_pulse()),
-        s3: Unmeasured::NotMeasured,
+        s3: match state.s3_observability.as_deref() {
+            Some(observability) => S3Snapshot::Configured {
+                counters: S3Counters::of(observability),
+            },
+            None => S3Snapshot::NotConfigured,
+        },
         ledger: Unmeasured::NotMeasured,
     })
 }
@@ -76,8 +83,9 @@ pub(crate) struct Snapshot {
     proxy: ProxySnapshot,
     /// Available gauges and configuration declarations occupy separate objects.
     budget: BudgetSnapshot,
-    /// S3 telemetry is not measured by this endpoint.
-    s3: Unmeasured,
+    /// The retained S3 content store's route readings; no counters when
+    /// the content store is not S3.
+    s3: S3Snapshot,
     /// Ledger telemetry is not measured by this endpoint.
     ledger: Unmeasured,
 }
@@ -160,6 +168,146 @@ impl From<crate::proxy::cache::MetricsSnapshot> for ProxyCounters {
             coalesced: source.coalesced,
             upstream_requests: source.upstream_requests,
             upstream_errors: source.upstream_errors,
+        }
+    }
+}
+
+/// The S3 content store's route readings. The state follows the proxy's
+/// discipline: a store wired at composition publishes its four measured
+/// groups, and a deployment whose content store is not S3 has neither
+/// counters nor backend -- absence is `not_configured`, never a zero.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum S3Snapshot {
+    NotConfigured,
+    Configured {
+        counters: S3Counters,
+    },
+}
+
+/// The four measured groups the retained S3 store already publishes:
+/// the routes' object-store operations and bytes, the staging cleanups
+/// and the publication settlements. The counters travel verbatim from
+/// the store's own snapshots; this endpoint adds no instrumentation.
+#[derive(Serialize, utoipa::ToSchema)]
+struct S3Counters {
+    /// The write route's object-store operations, hash starts and
+    /// publication-barrier waits.
+    write_route: S3WriteRouteCounters,
+    /// The read route's wire operations, the bytes it served and the
+    /// integrity verdicts it raised.
+    read_route: S3ReadRouteCounters,
+    /// The staging objects dropped after terminal publications, and the
+    /// drops that failed.
+    staging_cleanup: S3StagingCleanupCounters,
+    /// The typed verdicts the publications ended in, and the refusal
+    /// kinds that fed them.
+    settlements: S3SettlementCounters,
+}
+
+impl S3Counters {
+    fn of(observability: &dyn crate::app_state::S3Observability) -> Self {
+        Self {
+            write_route: S3WriteRouteCounters::from(observability.the_write_route_snapshot()),
+            read_route: S3ReadRouteCounters::from(observability.the_read_route_snapshot()),
+            staging_cleanup: S3StagingCleanupCounters::from(
+                observability.the_staging_cleanup_snapshot(),
+            ),
+            settlements: S3SettlementCounters::from(observability.the_settlements()),
+        }
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct S3WriteRouteCounters {
+    put_object: u64,
+    create_multipart: u64,
+    upload_part: u64,
+    upload_part_copy: u64,
+    complete_multipart: u64,
+    copy_object: u64,
+    abort_multipart: u64,
+    hashers_started: u64,
+    gate_lock_waits: u64,
+    gate_lock_wait_nanos: u64,
+}
+
+impl From<hodei_hub_s3::WriteRouteSnapshot> for S3WriteRouteCounters {
+    fn from(source: hodei_hub_s3::WriteRouteSnapshot) -> Self {
+        Self {
+            put_object: source.put_object,
+            create_multipart: source.create_multipart,
+            upload_part: source.upload_part,
+            upload_part_copy: source.upload_part_copy,
+            complete_multipart: source.complete_multipart,
+            copy_object: source.copy_object,
+            abort_multipart: source.abort_multipart,
+            hashers_started: source.hashers_started,
+            gate_lock_waits: source.gate_lock_waits,
+            gate_lock_wait_nanos: source.gate_lock_wait_nanos,
+        }
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct S3ReadRouteCounters {
+    gets: u64,
+    range_gets: u64,
+    heads: u64,
+    bytes_served: u64,
+    integrity_failures: u64,
+}
+
+impl From<hodei_hub_s3::ReadRouteSnapshot> for S3ReadRouteCounters {
+    fn from(source: hodei_hub_s3::ReadRouteSnapshot) -> Self {
+        Self {
+            gets: source.gets,
+            range_gets: source.range_gets,
+            heads: source.heads,
+            bytes_served: source.bytes_served,
+            integrity_failures: source.integrity_failures,
+        }
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct S3StagingCleanupCounters {
+    dropped: u64,
+    failed: u64,
+}
+
+impl From<hodei_hub_s3::StagingCleanupSnapshot> for S3StagingCleanupCounters {
+    fn from(source: hodei_hub_s3::StagingCleanupSnapshot) -> Self {
+        Self {
+            dropped: source.dropped,
+            failed: source.failed,
+        }
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct S3SettlementCounters {
+    written_under_condition: u64,
+    written_verified: u64,
+    settled_deduplicated: u64,
+    settled_repaired: u64,
+    settled_unsettled: u64,
+    refused_precondition: u64,
+    refused_conflict: u64,
+    refused_lost_acks: u64,
+}
+
+impl From<hodei_hub_s3::PublicationSettlements> for S3SettlementCounters {
+    fn from(source: hodei_hub_s3::PublicationSettlements) -> Self {
+        Self {
+            written_under_condition: source.written_under_condition,
+            written_verified: source.written_verified,
+            settled_deduplicated: source.settled_deduplicated,
+            settled_repaired: source.settled_repaired,
+            settled_unsettled: source.settled_unsettled,
+            refused_precondition: source.refused_precondition,
+            refused_conflict: source.refused_conflict,
+            refused_lost_acks: source.refused_lost_acks,
         }
     }
 }
@@ -674,7 +822,7 @@ mod snapshot_pull_tests {
         assert_eq!(body["scope"], "process");
         assert_eq!(body["proxy"]["status"], "not_configured");
         assert!(body["proxy"].get("counters").is_none());
-        assert_eq!(body["s3"]["status"], "not_measured");
+        assert_eq!(body["s3"], json!({"status": "not_configured"}));
         assert_eq!(body["ledger"]["status"], "not_measured");
         assert_eq!(body["budget"]["mode"], "isolated");
         assert_eq!(
@@ -832,6 +980,131 @@ mod snapshot_pull_tests {
         for sample in [&before, &after, &other] {
             assert_snapshot_contract(&document, sample);
         }
+    }
+
+    /// An S3 store double: the four snapshot types are plain copyable
+    /// counters, so the fixture carries the exact instant it reports.
+    struct FixtureS3Store {
+        write_route: hodei_hub_s3::WriteRouteSnapshot,
+        read_route: hodei_hub_s3::ReadRouteSnapshot,
+        staging_cleanup: hodei_hub_s3::StagingCleanupSnapshot,
+        settlements: hodei_hub_s3::PublicationSettlements,
+    }
+
+    impl crate::app_state::S3Observability for FixtureS3Store {
+        fn the_write_route_snapshot(&self) -> hodei_hub_s3::WriteRouteSnapshot {
+            self.write_route
+        }
+
+        fn the_read_route_snapshot(&self) -> hodei_hub_s3::ReadRouteSnapshot {
+            self.read_route
+        }
+
+        fn the_staging_cleanup_snapshot(&self) -> hodei_hub_s3::StagingCleanupSnapshot {
+            self.staging_cleanup
+        }
+
+        fn the_settlements(&self) -> hodei_hub_s3::PublicationSettlements {
+            self.settlements
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connected_s3_store_publishes_its_route_counters_and_an_absent_one_reports_closed() {
+        use hodei_hub_s3::{PublicationSettlements, ReadRouteSnapshot, StagingCleanupSnapshot, WriteRouteSnapshot};
+
+        let fixture = FixtureS3Store {
+            write_route: WriteRouteSnapshot {
+                put_object: 3,
+                create_multipart: 1,
+                upload_part: 5,
+                upload_part_copy: 2,
+                complete_multipart: 1,
+                copy_object: 1,
+                abort_multipart: 1,
+                hashers_started: 4,
+                gate_lock_waits: 2,
+                gate_lock_wait_nanos: 125_000,
+            },
+            read_route: ReadRouteSnapshot {
+                gets: 7,
+                range_gets: 2,
+                heads: 4,
+                bytes_served: 65_536,
+                integrity_failures: 1,
+            },
+            staging_cleanup: StagingCleanupSnapshot {
+                dropped: 3,
+                failed: 1,
+            },
+            settlements: PublicationSettlements {
+                written_under_condition: 2,
+                written_verified: 1,
+                settled_deduplicated: 1,
+                settled_repaired: 1,
+                settled_unsettled: 0,
+                refused_precondition: 1,
+                refused_conflict: 0,
+                refused_lost_acks: 1,
+            },
+        };
+        let credential = token();
+        let (status, body) = request(
+            state(Some(EXACT)).with_s3_observability(Arc::new(fixture)),
+            true,
+            Some(&credential),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["s3"]["status"], "configured");
+        assert_eq!(body["s3"]["counters"]["write_route"]["put_object"], 3);
+        assert_eq!(body["s3"]["counters"]["write_route"]["gate_lock_wait_nanos"], 125_000);
+        assert_eq!(body["s3"]["counters"]["read_route"]["bytes_served"], 65_536);
+        assert_eq!(body["s3"]["counters"]["read_route"]["integrity_failures"], 1);
+        assert_eq!(body["s3"]["counters"]["staging_cleanup"]["dropped"], 3);
+        assert_eq!(body["s3"]["counters"]["staging_cleanup"]["failed"], 1);
+        assert_eq!(
+            body["s3"]["counters"]["settlements"]["settled_deduplicated"],
+            1
+        );
+        assert_eq!(
+            body["s3"]["counters"]["settlements"]["written_under_condition"],
+            2
+        );
+        assert_eq!(body["s3"]["counters"]["settlements"]["refused_lost_acks"], 1);
+        // The wire vocabulary is closed: exactly the four measured groups,
+        // each with exactly the fields its wrapper snapshot publishes.
+        let counters = body["s3"]["counters"]
+            .as_object()
+            .expect("a configured section carries its counters");
+        let mut groups: Vec<_> = counters.keys().map(String::as_str).collect();
+        groups.sort_unstable();
+        assert_eq!(
+            groups,
+            ["read_route", "settlements", "staging_cleanup", "write_route"]
+        );
+        for (group, expected) in [
+            ("write_route", 10),
+            ("read_route", 5),
+            ("staging_cleanup", 2),
+            ("settlements", 8),
+        ] {
+            assert_eq!(
+                counters[group].as_object().unwrap().len(),
+                expected,
+                "the {group} group must carry exactly its measured fields"
+            );
+        }
+        let document = served_metrics_document().await;
+        assert_snapshot_contract(&document, &body);
+
+        // The same composition without a store: the section closes and
+        // carries no counters, and a zero was never fabricated.
+        let (status, bare) = request(state(Some(EXACT)), true, Some(&credential)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bare["s3"], json!({"status": "not_configured"}));
+        assert!(bare["s3"].get("counters").is_none());
+        assert_snapshot_contract(&document, &bare);
     }
 
     fn process_instance_id(body: &Value) -> uuid::Uuid {

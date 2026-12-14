@@ -2700,6 +2700,249 @@
         ],
         "type": "object"
       },
+      "S3Counters": {
+        "description": "The four measured groups the retained S3 store already publishes:\nthe routes' object-store operations and bytes, the staging cleanups\nand the publication settlements. The counters travel verbatim from\nthe store's own snapshots; this endpoint adds no instrumentation.",
+        "properties": {
+          "read_route": {
+            "$ref": "#/components/schemas/S3ReadRouteCounters",
+            "description": "The read route's wire operations, the bytes it served and the\nintegrity verdicts it raised."
+          },
+          "settlements": {
+            "$ref": "#/components/schemas/S3SettlementCounters",
+            "description": "The typed verdicts the publications ended in, and the refusal\nkinds that fed them."
+          },
+          "staging_cleanup": {
+            "$ref": "#/components/schemas/S3StagingCleanupCounters",
+            "description": "The staging objects dropped after terminal publications, and the\ndrops that failed."
+          },
+          "write_route": {
+            "$ref": "#/components/schemas/S3WriteRouteCounters",
+            "description": "The write route's object-store operations, hash starts and\npublication-barrier waits."
+          }
+        },
+        "required": [
+          "write_route",
+          "read_route",
+          "staging_cleanup",
+          "settlements"
+        ],
+        "type": "object"
+      },
+      "S3ReadRouteCounters": {
+        "properties": {
+          "bytes_served": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "heads": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "integrity_failures": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "range_gets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "gets",
+          "range_gets",
+          "heads",
+          "bytes_served",
+          "integrity_failures"
+        ],
+        "type": "object"
+      },
+      "S3SettlementCounters": {
+        "properties": {
+          "refused_conflict": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused_lost_acks": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused_precondition": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settled_deduplicated": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settled_repaired": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settled_unsettled": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "written_under_condition": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "written_verified": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "written_under_condition",
+          "written_verified",
+          "settled_deduplicated",
+          "settled_repaired",
+          "settled_unsettled",
+          "refused_precondition",
+          "refused_conflict",
+          "refused_lost_acks"
+        ],
+        "type": "object"
+      },
+      "S3Snapshot": {
+        "description": "The S3 content store's route readings. The state follows the proxy's\ndiscipline: a store wired at composition publishes its four measured\ngroups, and a deployment whose content store is not S3 has neither\ncounters nor backend -- absence is `not_configured`, never a zero.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "counters": {
+                "$ref": "#/components/schemas/S3Counters"
+              },
+              "status": {
+                "enum": [
+                  "configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "counters",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "S3StagingCleanupCounters": {
+        "properties": {
+          "dropped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dropped",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "S3WriteRouteCounters": {
+        "properties": {
+          "abort_multipart": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete_multipart": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "copy_object": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "create_multipart": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gate_lock_wait_nanos": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gate_lock_waits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hashers_started": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "put_object": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upload_part": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upload_part_copy": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "put_object",
+          "create_multipart",
+          "upload_part",
+          "upload_part_copy",
+          "complete_multipart",
+          "copy_object",
+          "abort_multipart",
+          "hashers_started",
+          "gate_lock_waits",
+          "gate_lock_wait_nanos"
+        ],
+        "type": "object"
+      },
       "Scope": {
         "enum": [
           "process"
@@ -2741,8 +2984,8 @@
             "description": "No counters or backend are returned when the source is not configured."
           },
           "s3": {
-            "$ref": "#/components/schemas/Unmeasured",
-            "description": "S3 telemetry is not measured by this endpoint."
+            "$ref": "#/components/schemas/S3Snapshot",
+            "description": "The retained S3 content store's route readings; no counters when\nthe content store is not S3."
           },
           "scope": {
             "$ref": "#/components/schemas/Scope",
@@ -3523,7 +3766,7 @@
     },
     "/api/v1/metrics": {
       "get": {
-        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe process instance UUID is initialized on the first authorized snapshot\nand survives state recomposition. It is not a timestamp, PID, metric label\nor proof that the retained sources reset their counters.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nS3 and ledger are explicitly not measured, never fabricated zero counters.",
+        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe process instance UUID is initialized on the first authorized snapshot\nand survives state recomposition. It is not a timestamp, PID, metric label\nor proof that the retained sources reset their counters.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nA content store that is not S3 has neither S3 route counters nor a backend;\nthe ledger is explicitly not measured, and neither absence is ever a\nfabricated zero counter.",
         "operationId": "get_metrics",
         "responses": {
           "200": {

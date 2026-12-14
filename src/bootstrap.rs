@@ -142,11 +142,21 @@ async fn open_content_store(
     (
         Arc<dyn hodei_hub::blob::BlobStore>,
         crate::readiness::ContentCheck,
+        Option<Arc<dyn crate::app_state::S3Observability>>,
     ),
     BootstrapError,
 > {
     let (chosen, content_check) = the_content_store(config, upload_budget).await?;
     let content: Arc<dyn hodei_hub::blob::BlobStore> = chosen.as_blob();
+    // The S3 store's route readings travel next to the erased content
+    // store: the metrics endpoint reads them through the port while the
+    // rest of the service keeps its single `BlobStore` view. A
+    // filesystem deployment carries no handle, and the metrics section
+    // reports `not_configured` instead of counters nothing measured.
+    let s3_observability: Option<Arc<dyn crate::app_state::S3Observability>> = match &chosen {
+        ChosenContentStore::S3(store) => Some(store.clone()),
+        ChosenContentStore::Filesystem(_) => None,
+    };
     let margin = Duration::from_secs(the_staging_margin_secs(config));
     let cleanup = match chosen {
         ChosenContentStore::Filesystem(ref directory) => directory.clean_expired_staging(margin),
@@ -181,7 +191,7 @@ async fn open_content_store(
             );
         }
     }
-    Ok((content, content_check))
+    Ok((content, content_check, s3_observability))
 }
 
 /// The age past which the boot may remove an abandoned staging.
@@ -297,7 +307,8 @@ async fn bootstrap_graph_profile(
     // Step 2: the bytes. The content store decision and its readiness: an S3 deployment that
     // cannot reach its bucket does not boot, and never writes the
     // filesystem CAS on the side.
-    let (content, content_check) = open_content_store(config, &upload_budget).await?;
+    let (content, content_check, s3_observability) =
+        open_content_store(config, &upload_budget).await?;
 
     // Step 3: the use cases over the graph. The IAM ports of the
     // composition root are the Dgraph adapter's, and the schema provider is
@@ -337,6 +348,13 @@ async fn bootstrap_graph_profile(
         .with_conformance_evidence(
             crate::handlers::capabilities::ConformanceEvidence::from_environment(),
         );
+    // The S3 content store's route readings, wired where the store was
+    // opened: the metrics endpoint publishes them when the deployment
+    // chose S3, and a filesystem deployment leaves the section closed.
+    let app_state = match s3_observability {
+        Some(observability) => app_state.with_s3_observability(observability),
+        None => app_state,
+    };
 
     // Step 4: the vertical stores, all over the same client, with the
     // failure of any of them stopping the boot. The joint budget travels
