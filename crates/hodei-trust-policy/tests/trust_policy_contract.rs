@@ -103,9 +103,14 @@ fn production_policy() -> TrustPolicy {
                 dimension: DimensionName::Integrity,
                 accepts: vec![DimensionState::Verified],
             }),
+            // Since capsule version 2, the assembler never claims that an
+            // inventory is complete: checking an SBOM document does not
+            // measure what it covers, so every inventory with evidence reads
+            // as Unknown. The policy accepts that honest reading while an
+            // inventory with no evidence at all still denies below.
             Requirement::denying(RequirementKind::Dimension {
                 dimension: DimensionName::InventoryCompleteness,
-                accepts: vec![DimensionState::Complete],
+                accepts: vec![DimensionState::Complete, DimensionState::Unknown],
             }),
             Requirement::denying(RequirementKind::Dimension {
                 dimension: DimensionName::BuildProvenance,
