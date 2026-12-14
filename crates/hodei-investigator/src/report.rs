@@ -895,9 +895,15 @@ mod tests {
         assert_eq!(report.findings[0].kind, FindingKind::VerifiedFact);
 
         // A stamp whose end belongs to another account does not verify,
-        // even with a genuine citation: the account border holds.
+        // even with a genuine citation AND its own stamp in the manifest:
+        // the account border holds BEFORE the manifest is consulted, so
+        // without the gate this foreign stamp would read as verified.
         let foreign = "hrn:hodei:artifacts:eu-west-1:other:Component/secret";
         let across = format!("{from} affected_by {foreign}");
+        world.read(crate::read_set::ReadStamp::relation(
+            format!("affected_by|{from}|{foreign}"),
+            "evd-2",
+        ));
         assert_eq!(
             verify_statement_in_scope(
                 &across,
