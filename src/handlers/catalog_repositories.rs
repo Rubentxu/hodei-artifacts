@@ -535,7 +535,7 @@ async fn the_freeze_write(
         (status = 403, description = "Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
-        (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El lector o el escritor del catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -605,7 +605,7 @@ pub async fn put_freeze(
         (status = 403, description = "Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
-        (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El lector o el escritor del catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]

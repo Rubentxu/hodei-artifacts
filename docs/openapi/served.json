@@ -6138,7 +6138,7 @@
                 }
               }
             },
-            "description": "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano."
+            "description": "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano."
           },
           "503": {
             "content": {
@@ -6261,7 +6261,7 @@
                 }
               }
             },
-            "description": "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano."
+            "description": "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano."
           },
           "503": {
             "content": {
