@@ -208,6 +208,7 @@ hodei-graph-client = { path = "crates/hodei-graph-client" }
 # cion -> bloqueo se cablea en el arranque sobre ellos, sin motor nuevo
 # (HSP-137).
 hodei-risk = { path = "crates/hodei-risk" }
+hodei-reachability = { path = "crates/hodei-reachability" }
 hodei-reactive = { path = "crates/hodei-reactive" }
 # El almacén de contenido por digest: el CAS donde viven los bytes.
 hodei-hub = { path = "crates/hodei-hub" }
