@@ -2467,6 +2467,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn blocking_worker_events_stay_under_the_correlated_request_span() {
+        // The HTTP layer builds the request span once at the entrance and
+        // carries the normalized correlation id on it. The seam must keep the
+        // worker's events under that exact span and its scoped dispatcher, so
+        // a blocking worker of a request stays one correlated story.
+        use tracing::{Instrument, instrument::WithSubscriber};
+        use tracing_subscriber::prelude::*;
+
+        let events = WorkerEvents::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+        let span = tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info_span!(
+                "http_request",
+                method = "PUT",
+                uri = "/api/v1/apm/registry",
+                correlation_id = "normalized-once"
+            )
+        });
+        let expected = span.id().expect("enabled span").into_u64();
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(4).await.unwrap();
+        let (_, buffer, lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8, 2, 3, 4], move |buffer: &Vec<u8>| {
+                tracing::info!(target: "blocking_worker_context_test", "worker ran");
+                tracing::Span::current().id().map(|id| id.into_u64())
+            })
+            .instrument(span)
+            .with_subscriber(dispatch),
+        )
+        .await
+        .expect("worker finishes")
+        .expect("worker succeeds");
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            vec![vec![expected]],
+            "the worker's event must be attributed under the correlated request span"
+        );
+        assert_eq!(buffer, [1, 2, 3, 4]);
+        assert_eq!(lease.reserved_bytes(), 4);
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 16);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn aborted_caller_leaves_worker_and_lease_alive_until_worker_finishes() {
         #[derive(Debug)]
         struct ObservedBuffer(Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
