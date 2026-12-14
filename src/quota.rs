@@ -192,6 +192,19 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
         total_so_far: u64,
     ) -> Result<(), QuotaAuthorityFailure>;
 
+    /// Pins activity using the resumable protocol's declared idle TTL.
+    /// Existing authorities retain their pin behavior; durable adapters that
+    /// support resumable sessions override this to persist that exact TTL.
+    async fn renew_for(
+        &self,
+        account: &str,
+        ticket: &str,
+        total_so_far: u64,
+        _ttl: std::time::Duration,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        self.pin(account, ticket, total_so_far).await
+    }
+
     /// Settles the reservation into stored bytes, exactly once.
     ///
     /// The consumption carries its receipt: the re-delivery of the same
@@ -478,9 +491,26 @@ struct DurableReservation {
     authority: Arc<dyn StoredBytesAuthority>,
     account: String,
     ticket: String,
+    session_ttl: Option<std::time::Duration>,
+    release_on_drop: bool,
 }
 
 impl DurableReservation {
+    async fn pin(&self, total_so_far: u64) -> Result<(), QuotaAuthorityFailure> {
+        match self.session_ttl {
+            Some(ttl) => {
+                self.authority
+                    .renew_for(&self.account, &self.ticket, total_so_far, ttl)
+                    .await
+            }
+            None => {
+                self.authority
+                    .pin(&self.account, &self.ticket, total_so_far)
+                    .await
+            }
+        }
+    }
+
     /// Releases the reservation in the background.
     ///
     /// A destructor cannot wait, and a reservation that is not released
@@ -500,6 +530,17 @@ impl DurableReservation {
                 );
             }
         });
+    }
+}
+
+/// A renewal-only handle: it carries no independent counters or ownership.
+/// The registry can refresh a lease while the caller holds its session lock.
+#[derive(Clone)]
+pub(crate) struct SessionQuotaLease(DurableReservation);
+
+impl SessionQuotaLease {
+    pub(crate) async fn renew(&self, total_so_far: u64) -> Result<(), QuotaAuthorityFailure> {
+        self.0.pin(total_so_far).await
     }
 }
 
@@ -604,6 +645,37 @@ impl QuotaGate {
                 authority,
                 account: account.to_string(),
                 ticket,
+                session_ttl: None,
+                release_on_drop: true,
+            }),
+        })
+    }
+
+    /// Attaches a replica-local shaping handle to an existing durable ticket.
+    /// A failed attachment must never release the reservation owned by the session.
+    pub(crate) async fn resume_session(
+        &self,
+        account: &str,
+        ticket: &str,
+        offset: u64,
+        ttl: std::time::Duration,
+    ) -> Result<QuotaTicket, QuotaAdmission> {
+        let Some(authority) = self.authority.clone() else {
+            return self.begin(account, Some(offset)).await;
+        };
+        let shaping = self
+            .shaping
+            .begin(account, Some(offset))
+            .map_err(QuotaAdmission::Refused)?;
+        authority.renew_for(account, ticket, offset, ttl).await?;
+        Ok(QuotaTicket {
+            shaping,
+            durable: Some(DurableReservation {
+                authority,
+                account: account.to_owned(),
+                ticket: ticket.to_owned(),
+                session_ttl: Some(ttl),
+                release_on_drop: false,
             }),
         })
     }
@@ -649,9 +721,10 @@ impl QuotaGate {
 
 /// One admitted upload, from admission to its last byte.
 ///
-/// It holds the reservation of the shaping device and, when the
-/// deployment has one, the reservation of the authority: the two are
-/// settled together and released together.
+/// It holds a local shaping reservation and, when configured, a durable
+/// reservation. Request-owned tickets release both on drop. A journal-owned
+/// ticket releases only local shaping on eviction; explicit close or expiry
+/// decides the durable reservation's lifetime.
 #[derive(Debug)]
 pub struct QuotaTicket {
     /// The shaping device's reservation.
@@ -661,6 +734,42 @@ pub struct QuotaTicket {
 }
 
 impl QuotaTicket {
+    pub(crate) fn session_lease(&self) -> Option<SessionQuotaLease> {
+        self.durable.clone().map(SessionQuotaLease)
+    }
+
+    pub(crate) fn durable_identity(&self) -> Option<&str> {
+        self.durable
+            .as_ref()
+            .map(|reservation| reservation.ticket.as_str())
+    }
+
+    pub(crate) async fn renew_session(
+        &mut self,
+        ttl: std::time::Duration,
+    ) -> Result<(), QuotaAdmission> {
+        if let Some(reservation) = &mut self.durable {
+            reservation
+                .authority
+                .renew_for(
+                    &reservation.account,
+                    &reservation.ticket,
+                    self.shaping.reserved,
+                    ttl,
+                )
+                .await?;
+            reservation.session_ttl = Some(ttl);
+        }
+        Ok(())
+    }
+
+    /// The journal, not this cache handle, now owns the durable reservation.
+    pub(crate) fn retain_for_session(&mut self) {
+        if let Some(reservation) = &mut self.durable {
+            reservation.release_on_drop = false;
+        }
+    }
+
     /// Gives the reservations back: the upload did not land.
     ///
     /// The destructor does this too, but in the background: an abort
@@ -689,19 +798,19 @@ impl QuotaTicket {
         let Some(durable) = self.durable.as_mut() else {
             return Ok(());
         };
-        if let Err(error) = durable
-            .authority
-            .pin(&durable.account, &durable.ticket, total_so_far)
-            .await
-        {
-            // The authority refused what the shaping device admitted: the
-            // reservations both hold go back NOW, in the same step that
-            // refuses, so the room of the account comes back at once.
-            self.shaping.release();
-            if let Err(release) = durable
-                .authority
-                .release(&durable.account, &durable.ticket)
-                .await
+        if let Err(error) = durable.pin(total_so_far).await {
+            // An unavailable journal-owned reservation remains resumable;
+            // only a definitive refusal or a request-owned upload aborts it.
+            let abort =
+                durable.release_on_drop || matches!(&error, QuotaAuthorityFailure::Refused(_));
+            if abort {
+                self.shaping.release();
+            }
+            if abort
+                && let Err(release) = durable
+                    .authority
+                    .release(&durable.account, &durable.ticket)
+                    .await
             {
                 tracing::warn!(
                     %release,
@@ -736,10 +845,11 @@ impl Drop for QuotaTicket {
         // The shaping reservation comes back now: the in-memory device
         // forgets nothing that it can forget.
         self.shaping.release();
-        // The durable reservation cannot be awaited here, so it is
-        // released in the background; the lease of the ticket is the
-        // backstop when the runtime is already gone.
-        if let Some(durable) = self.durable.take() {
+        // Request-owned reservations release in the background. Journal-owned
+        // reservations outlive this cache handle and expire unless resumed.
+        if let Some(durable) = self.durable.take()
+            && durable.release_on_drop
+        {
             durable.release_in_background();
         }
     }
