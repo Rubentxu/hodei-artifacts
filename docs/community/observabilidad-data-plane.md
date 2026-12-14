@@ -266,10 +266,27 @@ Los nombres de backend son el vocabulario cerrado `proxy_plane` y
   Son latencias de **admisión exitosa** de permisos, no de validación,
   mantenimiento, transferencia, disco, red o backend completos. El detalle y
   los estados de pérdida se describen abajo.
-- `s3` y `ledger` dicen `not_measured`. Los snapshots S3 existen, pero no
-  son accesibles desde el puerto `BlobStore` borrado de tipo que esta
-  composición retiene; el ledger medido tampoco está compuesto aquí.
-  Esta ruta no presenta esos snapshots como conectados ni inventa ceros.
+- `s3.status: "configured"` publica los contadores que los wrappers del
+  store S3 **ya publican** (`hodei_hub_s3::observability`), leídos a
+  través de un puerto propio de la composición (`S3Observability`), que
+  el bootstrap cablea en el único sitio donde el store S3 se abre. Son
+  los cuatro grupos medidos del wrapper, sin métricas nuevas: `write_route`
+  (`put_object`, `create_multipart`, `upload_part`, `upload_part_copy`,
+  `complete_multipart`, `copy_object`, `abort_multipart`, `hashers_started`,
+  `gate_lock_waits`, `gate_lock_wait_nanos`), `read_route` (`gets`,
+  `range_gets`, `heads`, `bytes_served`, `integrity_failures`),
+  `staging_cleanup` (`dropped`, `failed`) y `settlements`
+  (`written_under_condition`, `written_verified`, `settled_deduplicated`,
+  `settled_repaired`, `settled_unsettled`, `refused_precondition`,
+  `refused_conflict`, `refused_lost_acks`). El vocabulario en el wire es
+  el del wrapper: cada grupo lleva exactamente los campos de su snapshot
+  y ningún nombre de cuenta, bucket, clave o digest puede entrar. Un cero
+  en un store configurado es una lectura real. Cuando el contenido no
+  vive en S3 (backend filesystem, o el puerto no compuesto), la sección
+  dice `not_configured` y **no hay contadores**, en vez de ceros
+  inventados.
+- `ledger` dice `not_measured`: el ledger medido no está compuesto en
+  esta ruta. Esta vía no lo presenta como conectado ni inventa ceros.
 
 ### Identidad de proceso, época y precisión de la observación
 
