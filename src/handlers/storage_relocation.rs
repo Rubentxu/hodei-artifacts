@@ -40,7 +40,7 @@ use crate::recovery::{RelocateError, RelocateOperation};
 use crate::resolution::{ResolutionError, the_context, the_repository_in};
 
 /// The body of `POST /api/v1/storage/relocate`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RelocateBody {
     /// The repository whose blobs are relocated.
@@ -49,6 +49,18 @@ pub struct RelocateBody {
     pub operation: RelocateOperation,
     /// The contents, each `sha256:<hex>`.
     pub digests: Vec<String>,
+}
+
+/// Documentation-only schema of the JSON a refused relocation answers with.
+///
+/// This is not a runtime response type: `refused` builds the body with
+/// `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+#[derive(utoipa::ToSchema)]
+pub struct RelocationRefusal {
+    /// The stable code of the refusal, e.g. `E_RELOCATE_BUSY`.
+    pub error: String,
+    /// The text that explains the refusal.
+    pub message: String,
 }
 
 fn parse_digest(text: &str) -> Option<ContentDigest> {
@@ -64,6 +76,30 @@ fn parse_digest(text: &str) -> Option<ContentDigest> {
 const REFERENCES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `POST /api/v1/storage/relocate`
+#[utoipa::path(
+    post,
+    path = "/api/v1/storage/relocate",
+    operation_id = "storage_relocate",
+    tag = "storage",
+    summary = "Conmutar las lecturas de un digest o retirar la copia de origen",
+    description = "Requiere Bearer verificado y permiso Cedar ManageStorageRelocation sobre el repositorio. La ubicación viaja por el diario de localizaciones: switch manda las lecturas al destino que el deployment configuró (la copia de origen queda intacta), retire aparta la copia de origen sin borrarla (solo cuando las lecturas ya van al destino), rollback devuelve las lecturas al origen. Todo fallo de cierre deja el origen exactamente como estaba: la copia de origen nunca se borra. Cada digest nombrado debe estar referenciado por una fila del propio repositorio; el trabajo corre en una tarea propia y auditada, todo falla cerrado y el coste queda acotado (digests por petición, bytes por blob, una operación por cuenta y un plazo global).",
+    security(("bearer_auth" = [])),
+    request_body(content = RelocateBody, content_type = "application/json", description = "Repositorio de la cuenta verificada, operación (switch, retire o rollback) y digests, cada uno como sha256:<64 hex>."),
+    responses(
+        (status = 200, description = "Todo lo pedido quedó donde la operación conduce; el cuerpo es el informe: operación, entrada por digest con su resultado (outcome), recuentos y origin_deleted siempre a false.", body = crate::recovery::RelocationReport, content_type = "application/json"),
+        (status = 207, description = "Algunos digests quedaron donde la operación conduce y otros no; el informe dice cuáles, entrada por entrada.", body = crate::recovery::RelocationReport, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es un pedido interpretable (rechazo del extractor), supera los 32 KiB, no nombra entre 1 y 64 digests, o algún digest no es sha256:<64 hex>; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar denegó ManageStorageRelocation sobre el repositorio; la denegación queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega, o algún digest no está referenciado por ninguna fila del repositorio: la ausencia es indistinguible y nada se toca; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Ningún digest quedó donde la operación conduce por una razón que no es un fallo de almacén (un hold, un destino que no verifica, un lease de otro escritor); el informe dice qué pasó con cada uno.", body = crate::recovery::RelocationReport, content_type = "application/json"),
+        (status = 429, description = "Ya corren las reubicaciones concurrentes máximas o la cuenta ya tiene una: se rechaza sin empezar nada.", body = RelocationRefusal, content_type = "application/json"),
+        (status = 500, description = "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no tiene destino configurado, diario de localizaciones ni catálogo durable; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Ningún digest quedó donde la operación conduce y un almacén, el diario o los holds fallaron; el informe dice qué quedó pendiente. Si el fallo es de la tarea o de la superficie compartida (autenticación o catálogo no disponibles), el cuerpo puede ser {error, message} o texto plano.", body = crate::recovery::RelocationReport, content_type = "application/json"),
+        (status = 504, description = "El plazo de la petición se agotó: lo hecho queda así y el resto se reporta deferred; el cuerpo es el informe.", body = crate::recovery::RelocationReport, content_type = "application/json")
+    )
+)]
 pub async fn relocate(
     State(state): State<AppState>,
     headers: HeaderMap,

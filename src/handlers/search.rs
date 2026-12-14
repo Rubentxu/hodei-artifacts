@@ -119,7 +119,7 @@ impl IntoResponse for SearchApiError {
 }
 
 /// The page of results that the API returns.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct SearchView {
     /// How many results there are in total, when they could be counted.
     ///
@@ -156,11 +156,12 @@ pub struct SearchView {
 }
 
 /// An asset found by the search.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct SearchHitView {
     /// The repository.
     pub repository: String,
     /// The format of the repository.
+    #[schema(value_type = String)]
     pub format: RepositoryFormat,
     /// The path of the asset inside the repository.
     pub asset_path: String,
@@ -169,13 +170,29 @@ pub struct SearchHitView {
     /// The package version.
     pub package_version: String,
     /// The digest of the content.
+    #[schema(value_type = SearchHitDigest)]
     pub digest: ContentDigest,
     /// The bytes the content has.
     pub size_bytes: u64,
     /// The trust state of the content in this repository.
+    #[schema(value_type = String)]
     pub trust_state: TrustState,
     /// When it moved last.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Documentation-only schema of the wire shape of a content digest.
+///
+/// This is not a runtime response type: the hit carries
+/// `hodei_evidence::ContentDigest`, and this schema replicates its
+/// serialization exactly (`{"algorithm": "sha256", "value": "<hex>"}`),
+/// pinned by `tests/hsp113_search_e2e.rs`.
+#[derive(utoipa::ToSchema)]
+pub struct SearchHitDigest {
+    /// The algorithm that produced the digest, e.g. `sha256`.
+    pub algorithm: String,
+    /// The digest value, in lowercase hexadecimal.
+    pub value: String,
 }
 
 impl SearchView {
@@ -227,6 +244,34 @@ impl SearchView {
 /// `mode=hosted`, `channel=trusted`). The cursor is the opaque key the
 /// page before was given, and it replaces the offset: with it the page
 /// starts after that key and cannot slide into a deep offset.
+#[utoipa::path(
+    get,
+    path = "/api/v1/search",
+    operation_id = "search_catalog",
+    tag = "search",
+    summary = "Buscar en el catálogo lo que el principal puede leer",
+    description = "Requiere Bearer verificado; la cuenta viene del principal verificado, nunca de la petición. El propio catálogo responde: no hay motor aparte que sincronizar. Cedar nombra los repositorios que el principal puede leer, uno por uno; los denegados no salen ni se cuentan en el total. Todos los filtros son opcionales y se combinan con and; cada uno se nombra una vez y un filtro que no existe es un 400. El texto libre va contra el índice de trigramas nativo del catálogo sobre nombre de paquete y ruta de asset: una consulta con menos de 3 caracteres recortados se rechaza con 400. El cursor es la clave opaca que la página anterior entregó y sustituye al offset: con cursor y offset a la vez la petición se rechaza, y una página pedida por cursor que el motor no sirvió como tal se rechaza por su nombre en vez de deslizarse a un offset.",
+    security(("bearer_auth" = [])),
+    params(
+        ("repository" = Option<String>, Query, description = "Filtra por el nombre del repositorio."),
+        ("package" = Option<String>, Query, description = "Filtra por el nombre del paquete."),
+        ("version" = Option<String>, Query, description = "Filtra por la versión del paquete."),
+        ("digest" = Option<String>, Query, description = "Filtra por digest, con su algoritmo: sha256:<hexadecimal>."),
+        ("tag" = Option<String>, Query, description = "Filtra por la etiqueta del asset."),
+        ("attribute" = Option<String>, Query, description = "Filtra por atributo nombre=valor: format=pypi, mode=hosted o channel=trusted."),
+        ("text" = Option<String>, Query, description = "Búsqueda libre de texto por nombre de paquete y ruta de asset; al menos 3 caracteres recortados."),
+        ("limit" = Option<usize>, Query, description = "Tamaño máximo de la página."),
+        ("offset" = Option<usize>, Query, description = "Resultados que se saltan; no va con cursor."),
+        ("cursor" = Option<String>, Query, description = "Clave opaca de la página anterior: la página empieza después de esa clave y sustituye al offset.")
+    ),
+    responses(
+        (status = 200, description = "La página de resultados: total (null cuando contar costaría recorrer todo el catálogo), more, limit, offset, el cursor pedido (si lo fue), next_cursor cuando hay más resultados y los aciertos con repositorio, formato, ruta, paquete, versión, digest, bytes, estado de confianza y última actualización.", body = SearchView, content_type = "application/json"),
+        (status = 400, description = "La consulta no dice lo que dice: filtro repetido o inexistente, digest, cursor, limit u offset ilegibles, cursor con offset, texto más corto que el mínimo, o el motor no sirvió la página de clave; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 500, description = "Una fila del catálogo no se puede leer (corrupción), o Cedar no pudo decidir y la búsqueda no rellena el silencio con una página vacía; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo no está disponible para responder, o un repositorio del canal confiado no tiene libro mayor de grants; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn get_search(
     State(state): State<AppState>,
     headers: HeaderMap,

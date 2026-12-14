@@ -45,7 +45,7 @@ use crate::resolution::{ResolutionError, the_context, the_repository_in};
 use crate::tiering::{Facts, advice_entry, advice_envelope};
 
 /// The query of `GET /api/v1/storage/tiering/advice`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceQuery {
     /// The repository to advise on.
@@ -54,6 +54,18 @@ pub struct AdviceQuery {
     pub after: Option<String>,
     /// At most this many digests (never above the configured bound).
     pub limit: Option<usize>,
+}
+
+/// Documentation-only schema of the JSON a refused advice answers with.
+///
+/// This is not a runtime response type: `refusal` builds the body with
+/// `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+#[derive(utoipa::ToSchema)]
+pub struct TieringRefusal {
+    /// The stable code of the refusal, e.g. `E_TIERING_BUSY`.
+    pub error: String,
+    /// The text that explains the refusal.
+    pub message: String,
 }
 
 fn parse_digest(text: &str) -> Option<ContentDigest> {
@@ -70,6 +82,29 @@ fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 /// `GET /api/v1/storage/tiering/advice`
+#[utoipa::path(
+    get,
+    path = "/api/v1/storage/tiering/advice",
+    operation_id = "storage_tiering_advice",
+    tag = "storage",
+    summary = "Consejo de asignación de niveles, de solo lectura",
+    description = "Requiere Bearer verificado y permiso Cedar ExploreStorageTiering sobre el repositorio, decidido antes de leer el diario o el almacén. Para cada digest que el repositorio referencia recomienda el nivel de la escalera que el deployment configuró y cita todo hecho usado (tamaño, edad, referencias y coste). Las observaciones de uso locales del proceso se citan aparte con cobertura parcial; la frecuencia global de acceso y la recencia siguen faltando (missing_facts). Un guard de uso configurado explícitamente puede diferir el consejo frío o declararlo desconocido; sin él, las reglas de elegibilidad legacy no cambian. Nada se coloca. La escalera, el catálogo durable y el almacén tienen que estar configurados; el coste queda acotado (digests por respuesta, filas por petición, bytes de la respuesta y plazo).",
+    security(("bearer_auth" = [])),
+    params(AdviceQuery),
+    responses(
+        (status = 200, description = "El sobre del consejo: repositorio, escalera de niveles con su unidad de coste, entrada por digest con el nivel recomendado y los hechos citados (read_facts, observed_usage), truncated y su causa, next_after para reanudar, rows_read y missing_facts; una entrada cuyo blob falta en el almacén se reporta blob_missing en vez de un nivel.", body = Value, content_type = "application/json"),
+        (status = 400, description = "El after no es sha256:<64 hex> o el limit es 0; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar denegó ExploreStorageTiering sobre el repositorio; la denegación queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "Una sola entrada no cabe en el max_response_bytes configurado.", body = TieringRefusal, content_type = "application/json"),
+        (status = 429, description = "Ya corren los consejos concurrentes máximos; se rechaza sin leer nada.", body = TieringRefusal, content_type = "application/json"),
+        (status = 500, description = "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no tiene escalera de niveles, catálogo durable y almacén configurados, o el diario no se puede leer página a página.", body = TieringRefusal, content_type = "application/json"),
+        (status = 503, description = "Las referencias, el almacén o la escalera fallaron y el consejo no se puede dar.", body = TieringRefusal, content_type = "application/json"),
+        (status = 504, description = "El consejo no terminó dentro de su plazo configurado.", body = TieringRefusal, content_type = "application/json")
+    )
+)]
 pub async fn advice(
     State(state): State<AppState>,
     headers: HeaderMap,
