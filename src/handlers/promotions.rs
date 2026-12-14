@@ -316,6 +316,15 @@ pub async fn promote(
 
     // The subject's HRN: the one that the evidence and the capsule use.
     let subject = artifact_hrn(repository.hrn.region(), &account, &body.repository, &digest);
+    // The fence is captured before the evidence and the risk are read: a
+    // revision observed after those reads would bless a snapshot that
+    // predates an invalidation. The commit below refuses unless the digest
+    // aggregate still sits at this revision, so an invalidation that lands
+    // while the decision reads cannot be outrun by the grant.
+    let fence = ledger
+        .grant_fence(&account, &body.repository, &digest)
+        .await
+        .map_err(|_| PromotionApiError::Unavailable)?;
     let evidence = state
         .evidence_reader
         .evidence_of_subject(&account, &subject)
@@ -471,7 +480,12 @@ pub async fn promote(
             valid_until: Some(valid_until),
         })
         .collect();
-    if ledger.grant(&grants).await.is_err() {
+    // The grants commit only over the fence captured before the reads: if
+    // the aggregate moved (a revocation, an advisory publication, a
+    // snapshot invalidation), the decision answered a snapshot that no
+    // longer holds and nothing is published. The caller retries against
+    // the world as it is now.
+    if ledger.grant_fenced(&grants, &fence).await.is_err() {
         audit(AuditResult::Failed);
         return Err(PromotionApiError::Unavailable);
     }
@@ -1038,6 +1052,30 @@ mod tests {
             self.0.lock().unwrap().extend_from_slice(grants);
             Ok(())
         }
+        async fn grant_fence(
+            &self,
+            account: &str,
+            repository: &str,
+            digest: &ContentDigest,
+        ) -> Result<hodei_catalog::trust::GrantFence, CatalogError> {
+            Ok(hodei_catalog::trust::GrantFence {
+                account: account.into(),
+                repository: repository.into(),
+                digest: digest.clone(),
+                revision: 0,
+            })
+        }
+        async fn grant_fenced(
+            &self,
+            grants: &[TrustGrant],
+            fence: &hodei_catalog::trust::GrantFence,
+        ) -> Result<(), CatalogError> {
+            if fence.revision != 0 {
+                return Err(CatalogError::unavailable("the grant snapshot fence is stale"));
+            }
+            self.0.lock().unwrap().extend_from_slice(grants);
+            Ok(())
+        }
         async fn revoke_decision(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
         async fn revoke_decision_for_account(&self, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
         async fn revoke_digest(&self, _: &str, _: &str, _: &ContentDigest, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
@@ -1045,20 +1083,30 @@ mod tests {
         async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> { panic!("promotion must not list grants") }
     }
 
-    async fn promotion_fixture(cedar_policy_text: &str, require_risk: bool) -> (UploadTestHarness, Arc<PromotionDecisions>, Arc<PromotionGrants>, ContentDigest) {
+    async fn promotion_fixture_on(
+        cedar_policy_text: &str,
+        require_risk: bool,
+        ledger: Arc<dyn TrustLedger>,
+        evidence: Arc<dyn crate::evidence::EvidenceReader>,
+    ) -> (UploadTestHarness, Arc<PromotionDecisions>, ContentDigest) {
         use hodei_catalog::{CatalogWriter, PackageCoordinates, Publication};
         use hodei_trust_policy::{Requirement, RequirementKind, TrustPolicy};
         let decisions = Arc::new(PromotionDecisions::default());
-        let grants = Arc::new(PromotionGrants::default());
         let registry = PolicyRegistry::empty();
         let requirements = if require_risk { vec![Requirement::denying(RequirementKind::RiskEstablished)] } else { Vec::new() };
         registry.activate(TrustPolicy::new("fixture", "1", requirements), "operator", "fixture", Utc::now());
         let plane = crate::trust::promotion::TrustPlane::new(decisions.clone(), registry, "fixture", chrono::Duration::hours(1));
         let cedar = hodei_authz::cedar::CedarAuthorizer::from_policies(cedar_policy_text, cedar_policy::Entities::empty(), Arc::new(hodei_authz::hrn_mapper::HrnCedarMapper), cedar_policy::Schema::from_json_str(include_str!("../../config/examples/schema.json")).unwrap()).unwrap();
         let auth = crate::auth::JwtAuthenticator::new(TEST_KEY, "revoke-fixture".into(), "revoke-contract".into()).unwrap();
-        let harness = UploadTestHarness::new_wired(hodei_catalog::RepositoryFormat::Raw, "releases", json!({}), UploadBudgetLimits::for_body_limit(1024), crate::quota::QuotaLimits::default(), |state| state.with_authenticator(Arc::new(auth)).with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(Arc::new(cedar)))).with_trust_plane(Arc::new(plane)).with_trust_ledger(grants.clone()));
+        let harness = UploadTestHarness::new_wired(hodei_catalog::RepositoryFormat::Raw, "releases", json!({}), UploadBudgetLimits::for_body_limit(1024), crate::quota::QuotaLimits::default(), |state| state.with_authenticator(Arc::new(auth)).with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(Arc::new(cedar)))).with_trust_plane(Arc::new(plane)).with_trust_ledger(ledger).with_evidence_store(evidence));
         let digest = ContentDigest::sha256("a".repeat(64));
         harness.catalog.publish("acme", Publication { repository: "releases".into(), asset_path: "blobs/example".into(), coordinates: PackageCoordinates { package_name: "example".into(), package_version: "1".into() }, digest: digest.clone(), size_bytes: 10, tags: vec![], actor: "seeder".into(), correlation_id: "seed".into(), overwrite: false, precondition: None, subject: None }).await.unwrap();
+        (harness, decisions, digest)
+    }
+
+    async fn promotion_fixture(cedar_policy_text: &str, require_risk: bool) -> (UploadTestHarness, Arc<PromotionDecisions>, Arc<PromotionGrants>, ContentDigest) {
+        let grants = Arc::new(PromotionGrants::default());
+        let (harness, decisions, digest) = promotion_fixture_on(cedar_policy_text, require_risk, grants.clone(), Arc::new(crate::evidence::EmptyEvidenceReader)).await;
         (harness, decisions, grants, digest)
     }
 
@@ -1066,6 +1114,118 @@ mod tests {
         let mut request = Request::builder().method("POST").uri("/api/v1/promotions").header(header::CONTENT_TYPE, "application/json").header("x-account-id", "untrusted-account").header("x-actor", "untrusted-actor");
         if let Some(token) = token { request = request.header(header::AUTHORIZATION, format!("Bearer {token}")); }
         harness.router.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap()
+    }
+
+    /// The ledger of the window test: a revision the promotion fences on,
+    /// and an invalidation that commits right after the capture. Whatever
+    /// the handler does between the capture and the commit, the revision
+    /// the fence holds is no longer the one the aggregate has.
+    struct FencedPromotionGrants {
+        rows: Mutex<Vec<TrustGrant>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        revision: std::sync::atomic::AtomicU64,
+        invalidate_after_capture: std::sync::atomic::AtomicBool,
+        invalidation_landed: std::sync::atomic::AtomicBool,
+        fence_calls: AtomicUsize,
+        fenced_commits: AtomicUsize,
+        plain_commits: AtomicUsize,
+    }
+
+    impl FencedPromotionGrants {
+        fn with_events(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                rows: Mutex::new(Vec::new()),
+                events,
+                revision: std::sync::atomic::AtomicU64::new(0),
+                invalidate_after_capture: std::sync::atomic::AtomicBool::new(true),
+                invalidation_landed: std::sync::atomic::AtomicBool::new(false),
+                fence_calls: AtomicUsize::new(0),
+                fenced_commits: AtomicUsize::new(0),
+                plain_commits: AtomicUsize::new(0),
+            }
+        }
+
+        fn racing(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self::with_events(events)
+        }
+
+        fn quiet(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                invalidate_after_capture: std::sync::atomic::AtomicBool::new(false),
+                ..Self::with_events(events)
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrustLedger for FencedPromotionGrants {
+        async fn grant_fence(
+            &self,
+            account: &str,
+            repository: &str,
+            digest: &ContentDigest,
+        ) -> Result<hodei_catalog::trust::GrantFence, CatalogError> {
+            self.fence_calls.fetch_add(1, Ordering::SeqCst);
+            self.events.lock().unwrap().push("fence");
+            let revision = self.revision.load(Ordering::SeqCst);
+            // The invalidation lands after the capture: this is the race
+            // the promotion must lose.
+            if self.invalidate_after_capture.load(Ordering::SeqCst)
+                && !self.invalidation_landed.swap(true, Ordering::SeqCst)
+            {
+                self.revision.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(hodei_catalog::trust::GrantFence {
+                account: account.into(),
+                repository: repository.into(),
+                digest: digest.clone(),
+                revision,
+            })
+        }
+
+        async fn grant_fenced(
+            &self,
+            grants: &[TrustGrant],
+            fence: &hodei_catalog::trust::GrantFence,
+        ) -> Result<(), CatalogError> {
+            self.fenced_commits.fetch_add(1, Ordering::SeqCst);
+            if self.revision.load(Ordering::SeqCst) != fence.revision {
+                return Err(CatalogError::unavailable("the grant snapshot fence is stale"));
+            }
+            self.rows.lock().unwrap().extend_from_slice(grants);
+            Ok(())
+        }
+
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            self.plain_commits.fetch_add(1, Ordering::SeqCst);
+            self.rows.lock().unwrap().extend_from_slice(grants);
+            Ok(())
+        }
+
+        async fn revoke_decision(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn revoke_decision_for_account(&self, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn revoke_digest(&self, _: &str, _: &str, _: &ContentDigest, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn active_grant(&self, _: &str, _: &str, _: &ContentDigest, _: chrono::DateTime<Utc>) -> Result<Option<TrustGrant>, CatalogError> { panic!("promotion must not query grants") }
+        async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> { panic!("promotion must not list grants") }
+    }
+
+    /// The reader that records when the evidence was read, next to the
+    /// fence capture, so the order of the reads is asserted and not
+    /// assumed.
+    struct RecordingEvidenceReader {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::evidence::EvidenceReader for RecordingEvidenceReader {
+        async fn evidence_of_subject(
+            &self,
+            _: &str,
+            _: &kernel::Hrn,
+        ) -> Result<Vec<hodei_evidence::domain::evidence::EvidenceRecord>, crate::evidence::EvidenceStoreError> {
+            self.events.lock().unwrap().push("evidence");
+            Ok(Vec::new())
+        }
     }
 
     #[tokio::test]
@@ -1142,6 +1302,66 @@ mod tests {
         }
         for status in ["400", "401", "403", "404", "409", "500", "501", "503"] { assert!(operation["responses"][status]["content"]["text/plain; charset=utf-8"].is_object()); }
         assert!(operation["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+    }
+
+    /// The window the fence closes: an invalidation commits after the
+    /// fence was captured and before the grants commit. The promotion must
+    /// capture the fence before the evidence is read, refuse the stale
+    /// commit with 503 and publish nothing.
+    #[tokio::test]
+    async fn promotion_refuses_to_grant_over_a_fence_the_invalidation_moved() {
+        let token = revoke_token();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let grants = Arc::new(FencedPromotionGrants::racing(events.clone()));
+        let (harness, decisions, digest) = promotion_fixture_on(
+            OTHER_ACTION,
+            false,
+            grants.clone(),
+            Arc::new(RecordingEvidenceReader { events: events.clone() }),
+        )
+        .await;
+        let body = json!({"repository":"releases", "path":"blobs/example", "digest":format!("sha256:{}", digest.value)}).to_string();
+        let response = promotion_call(&harness, Some(&token), body).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The fence was captured before the evidence was read: a revision
+        // observed after those reads would bless a snapshot that predates
+        // the invalidation.
+        assert_eq!(*events.lock().unwrap(), vec!["fence", "evidence"]);
+        assert_eq!(grants.fence_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(grants.fenced_commits.load(Ordering::SeqCst), 1);
+        assert_eq!(grants.plain_commits.load(Ordering::SeqCst), 0);
+        assert!(grants.rows.lock().unwrap().is_empty());
+        // The decision is on record: the promotion happened and lost, and
+        // what it did not publish is a grant nobody can serve.
+        assert_eq!(decisions.0.lock().unwrap().len(), 1);
+    }
+
+    /// Without a race the fenced commit is the happy path: the fence is
+    /// captured, the aggregate stays at its revision and the grants land
+    /// through the fenced commit, never through the unfenced one.
+    #[tokio::test]
+    async fn promotion_grants_through_the_fenced_commit_when_nothing_moves() {
+        let token = revoke_token();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let grants = Arc::new(FencedPromotionGrants::quiet(events.clone()));
+        let (harness, decisions, digest) = promotion_fixture_on(
+            OTHER_ACTION,
+            false,
+            grants.clone(),
+            Arc::new(RecordingEvidenceReader { events: events.clone() }),
+        )
+        .await;
+        let body = json!({"repository":"releases", "path":"blobs/example", "digest":format!("sha256:{}", digest.value)}).to_string();
+        let response = promotion_call(&harness, Some(&token), body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*events.lock().unwrap(), vec!["fence", "evidence"]);
+        assert_eq!(grants.plain_commits.load(Ordering::SeqCst), 0);
+        let rows = grants.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].account, "acme");
+        assert_eq!(rows[0].repository, "releases");
+        assert_eq!(rows[0].digest, digest);
+        assert_eq!(rows[0].decision_id, decisions.0.lock().unwrap()[0].id.as_str());
     }
 
     #[test]
