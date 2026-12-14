@@ -25,15 +25,28 @@
 //!   that was not confirmed is a hint that may not be used as a verdict.
 //! - S8 The version of the normalizer is part of the facts, so a document
 //!   read by two versions is two pieces of evidence and not one.
+//! - S9 A PURL is read by the grammar of its ecosystem: pypi names are PEP
+//!   503 normalized, npm and maven names keep their case, golang and deb
+//!   names are lowercased, rpm names keep their case and their namespace is
+//!   lowercased, and a namespace may have several segments.
+//! - S10 The qualifiers and the subpath keep their meaning, and a PURL this
+//!   version cannot read stays an explicit unsupported identity: it is
+//!   never truncated into a name that would be false.
+//! - S11 The correlation carries the version of the rule it compared with,
+//!   the original evidence is never rewritten by a change of rule, and the
+//!   collisions of the projection are deterministic and versioned.
 
 use hodei_evidence::domain::standards::attestation::{
     AttestationVerification, SLSA_PROVENANCE_PREDICATE_TYPE, SignatureFailure,
 };
-use hodei_evidence::domain::standards::identity::{IdentityNamespace, MappingConfidence};
+use hodei_evidence::domain::standards::identity::{
+    ExternalIdentity, IdentityNamespace, MappingConfidence,
+};
 use hodei_evidence::domain::standards::sbom::SbomFormat;
 use hodei_evidence::standards::attestation::{bind_to_subject, read_attestation};
 use hodei_evidence::standards::correlation::{
-    correlate_identities, correlate_inventory, gather_identities,
+    correlate_identities, correlate_inventory, gather_identities, read_purl, CorrelationBasis,
+    PurlError, PURL_CANONICALIZATION_VERSION,
 };
 use hodei_evidence::standards::dsse::{KeyRing, VerificationKey, pae, verify_envelope};
 use hodei_evidence::standards::inventory::{read_cyclonedx_17, read_spdx_30};
@@ -443,13 +456,17 @@ fn s6_an_attestation_about_another_artefact_is_refused() {
 }
 
 /// S7 The correlation of identities carries a confidence.
+///
+/// Two spellings of the same Maven coordinates differ only in the slashes
+/// the grammar does not read; the case of the group id and of the artifact
+/// id is part of what the coordinates are.
 #[test]
 fn s7_two_spellings_of_the_same_purl_are_correlated_with_certainty() {
     use hodei_evidence::domain::standards::identity::ExternalIdentity;
 
     let one = ExternalIdentity::confirmed(
         IdentityNamespace::Purl,
-        "pkg:Maven/Org.Example/Lib-A@1.2.3",
+        "pkg://maven/org.example/lib-a@1.2.3",
         "ev-1",
     );
     let other = ExternalIdentity::confirmed(
@@ -462,6 +479,12 @@ fn s7_two_spellings_of_the_same_purl_are_correlated_with_certainty() {
     assert!(correlation.same);
     assert_eq!(correlation.confidence, MappingConfidence::Deterministic);
     assert!(correlation.is_verdict());
+    assert_eq!(
+        correlation.basis,
+        CorrelationBasis::CanonicalRule {
+            rule: PURL_CANONICALIZATION_VERSION.to_string()
+        }
+    );
 }
 
 /// S7 A mapping that was not confirmed is a hint, and not a verdict.
@@ -560,6 +583,331 @@ fn s8_the_version_of_the_normalizer_is_part_of_the_facts() {
     );
     assert_eq!(cyclonedx.normalizer_version, "2.0.0");
     assert_eq!(spdx.normalizer_version, "1.0.0");
+}
+
+/// S9 Each ecosystem is read by its own rule.
+///
+/// The table is the corpus the conformance suite relies on: the canonical
+/// form is what two PURLs of the same ecosystem are compared by, and it
+/// carries every part that names the thing.
+#[test]
+fn s9_the_purl_grammar_reads_each_ecosystem_by_its_own_rules() {
+    let corpus: &[(&str, &str)] = &[
+        // The extra slashes after the scheme are not significant.
+        (
+            "pkg://maven/org.example/lib-a@1.2.3",
+            "pkg:maven/org.example/lib-a@1.2.3",
+        ),
+        // Maven keeps the case of the group id and of the artifact id.
+        (
+            "pkg:Maven/Org.Example/Lib-A@1.2.3",
+            "pkg:maven/Org.Example/Lib-A@1.2.3",
+        ),
+        // A Maven group may arrive as several namespace segments.
+        (
+            "pkg:maven/org/apache/commons/commons-lang3@3.12.0",
+            "pkg:maven/org/apache/commons/commons-lang3@3.12.0",
+        ),
+        // PyPI has no namespace, and its name is PEP 503 normalized.
+        ("pkg:pypi/Django_Util@1.0", "pkg:pypi/django-util@1.0"),
+        ("pkg:pypi/django..util@1.0", "pkg:pypi/django-util@1.0"),
+        // npm keeps the case, and the `@` of a scope is always encoded.
+        (
+            "pkg:npm/%40Angular/Animation@12.3.1",
+            "pkg:npm/%40Angular/Animation@12.3.1",
+        ),
+        (
+            "pkg:npm/@Angular/Animation@12.3.1",
+            "pkg:npm/%40Angular/Animation@12.3.1",
+        ),
+        // A Go module path is lowercase.
+        (
+            "pkg:golang/github.com/pkg/Errors@v0.9.1",
+            "pkg:golang/github.com/pkg/errors@v0.9.1",
+        ),
+        // A Go major version suffix is a segment of the module path.
+        (
+            "pkg:golang/github.com/example/lib-c/v2@v2.1.0",
+            "pkg:golang/github.com/example/lib-c/v2@v2.1.0",
+        ),
+        // The Debian vendor and the name are lowercase, the qualifiers are
+        // sorted by key, and the epoch stays inside the version.
+        (
+            "pkg:deb/Debian/curl@7.50.3-1?distro=jessie&arch=i386",
+            "pkg:deb/debian/curl@7.50.3-1?arch=i386&distro=jessie",
+        ),
+        (
+            "pkg:deb/debian/attr@1:2.4.47-2?arch=source",
+            "pkg:deb/debian/attr@1:2.4.47-2?arch=source",
+        ),
+        // An RPM names its vendor in lowercase and keeps the case of the
+        // name; the epoch is a qualifier of its own.
+        (
+            "pkg:rpm/Fedora/CenterIM@4.22.10-1.el6?epoch=1&arch=i686",
+            "pkg:rpm/fedora/CenterIM@4.22.10-1.el6?arch=i686&epoch=1",
+        ),
+        // A qualifier value keeps what it says, encoded or not.
+        (
+            "pkg:maven/org.example/lib-a@1.2.3?repository_url=https:%2F%2Fmaven.google.com",
+            "pkg:maven/org.example/lib-a@1.2.3?repository_url=https:%2F%2Fmaven.google.com",
+        ),
+        // The subpath keeps its meaning.
+        (
+            "pkg:golang/google.golang.org/genproto#googleapis/api/annotations",
+            "pkg:golang/google.golang.org/genproto#googleapis/api/annotations",
+        ),
+        ("pkg:pypi/django@1.11.1#egg=django", "pkg:pypi/django@1.11.1#egg=django"),
+    ];
+    for (input, expected) in corpus {
+        let projection =
+            read_purl(input).unwrap_or_else(|error| panic!("{input} is read: {error}"));
+        assert_eq!(projection.canonical, *expected, "the canonical form of {input}");
+        assert_eq!(projection.rule_version, PURL_CANONICALIZATION_VERSION);
+    }
+}
+
+/// S9 Two npm names that differ in case are two packages, and the
+/// correlation says so under the rule instead of merging them.
+#[test]
+fn s9_two_npm_names_that_differ_in_case_are_not_the_same_package() {
+    let one = ExternalIdentity::confirmed(IdentityNamespace::Purl, "pkg:npm/Foo@1.0.0", "ev-1");
+    let other = ExternalIdentity::confirmed(IdentityNamespace::Purl, "pkg:npm/foo@1.0.0", "ev-2");
+
+    let correlation = correlate_identities(&one, &other).expect("the correlation");
+    assert!(!correlation.same);
+    assert!(!correlation.is_verdict());
+    assert_eq!(
+        correlation.basis,
+        CorrelationBasis::CanonicalRule {
+            rule: PURL_CANONICALIZATION_VERSION.to_string()
+        }
+    );
+}
+
+/// S10 Two PURLs of the same ecosystem are the same thing when their rule
+/// folds them into one canonical form, and they are two things when it does
+/// not. A qualifier that carries a value is never dropped.
+#[test]
+fn s10_equivalent_purls_fold_together_and_different_purls_stay_apart() {
+    let same: &[(&str, &str)] = &[
+        // PEP 503 folds the case and the separators of a PyPI name.
+        ("pkg:pypi/Django.Util@1.0", "pkg:pypi/django_util@1.0"),
+        // The `@` of an npm scope may arrive raw or encoded.
+        (
+            "pkg:npm/@angular/animation@12.3.1",
+            "pkg:npm/%40angular/animation@12.3.1",
+        ),
+        // The qualifiers are sorted by key, and an empty value is absent.
+        (
+            "pkg:deb/debian/curl@7.50.3-1?arch=i386&distro=jessie",
+            "pkg:deb/debian/curl@7.50.3-1?distro=jessie&arch=i386",
+        ),
+        (
+            "pkg:maven/org.example/lib-a@1.2.3",
+            "pkg:maven/org.example/lib-a@1.2.3?classifier=",
+        ),
+        // A qualifier value may arrive encoded or raw.
+        (
+            "pkg:maven/groovy/groovy@1.0?repository_url=https:%2F%2Fmaven.google.com",
+            "pkg:maven/groovy/groovy@1.0?repository_url=https://maven.google.com",
+        ),
+    ];
+    for (one, other) in same {
+        assert_eq!(
+            read_purl(one).expect(one).canonical,
+            read_purl(other).expect(other).canonical,
+            "{one} and {other} are the same package"
+        );
+    }
+
+    let different: &[(&str, &str)] = &[
+        // npm names are case sensitive: case alone is not a fold.
+        ("pkg:npm/Foo@1.0.0", "pkg:npm/foo@1.0.0"),
+        // Maven group ids and artifact ids are case sensitive.
+        (
+            "pkg:Maven/Org.Example/Lib-A@1.2.3",
+            "pkg:maven/org.example/lib-a@1.2.3",
+        ),
+        // An architecture is part of what a Debian package is.
+        (
+            "pkg:deb/debian/curl@7.50.3-1?arch=i386",
+            "pkg:deb/debian/curl@7.50.3-1?arch=amd64",
+        ),
+        // A version carries the epoch it carries.
+        ("pkg:deb/debian/attr@1:2.4.47-2", "pkg:deb/debian/attr@2.4.47-2"),
+        // The `debian/-` namespace is its own namespace, not no namespace.
+        (
+            "pkg:deb/debian/-/curl@7.50.3-1?arch=i386",
+            "pkg:deb/debian/curl@7.50.3-1?arch=i386",
+        ),
+        // A Go major version suffix is part of the module path.
+        (
+            "pkg:golang/github.com/example/lib-c/v2@v2.1.0",
+            "pkg:golang/github.com/example/lib-c@v2.1.0",
+        ),
+        // A subpath points somewhere else.
+        ("pkg:pypi/django@1.11.1#egg=django", "pkg:pypi/django@1.11.1"),
+    ];
+    for (one, other) in different {
+        assert_ne!(
+            read_purl(one).expect(one).canonical,
+            read_purl(other).expect(other).canonical,
+            "{one} and {other} are two different packages"
+        );
+    }
+}
+
+/// S10 A name this version cannot read stays an explicit unsupported
+/// identity: the parser says why, and nothing is truncated into a name that
+/// would be false.
+#[test]
+fn s10_a_purl_this_version_cannot_read_stays_explicit() {
+    let unreadable: &[(&str, PurlError)] = &[
+        (
+            "notapurl",
+            PurlError::MissingScheme("notapurl".to_string()),
+        ),
+        ("pkg:", PurlError::MissingType("pkg:".to_string())),
+        ("pkg:npm", PurlError::MissingName("pkg:npm".to_string())),
+        (
+            "pkg:maven/g/a@",
+            PurlError::EmptyVersion("pkg:maven/g/a@".to_string()),
+        ),
+        (
+            "pkg:maven/g//a@1",
+            PurlError::EmptyNamespaceSegment("pkg:maven/g//a@1".to_string()),
+        ),
+        (
+            "pkg:maven/lib-a@1.2.3",
+            PurlError::NamespaceRequired("pkg:maven/lib-a@1.2.3".to_string()),
+        ),
+        (
+            "pkg:golang/lib-c@v1.4.2",
+            PurlError::NamespaceRequired("pkg:golang/lib-c@v1.4.2".to_string()),
+        ),
+        (
+            "pkg:pypi/some/django@1.11.1",
+            PurlError::NamespaceNotAllowed("pkg:pypi/some/django@1.11.1".to_string()),
+        ),
+        (
+            "pkg:maven/g/a@1?=x",
+            PurlError::InvalidQualifierKey("pkg:maven/g/a@1?=x".to_string()),
+        ),
+        (
+            "pkg:maven/g/a@1?arch",
+            PurlError::InvalidQualifier("pkg:maven/g/a@1?arch".to_string()),
+        ),
+        (
+            "pkg:maven/g/a@1?arch=i386&arch=amd64",
+            PurlError::InvalidQualifier("pkg:maven/g/a@1?arch=i386&arch=amd64".to_string()),
+        ),
+        (
+            "pkg:golang/github.com/g/n#../etc",
+            PurlError::InvalidSubpathSegment("pkg:golang/github.com/g/n#../etc".to_string()),
+        ),
+        (
+            "pkg:npm/%zz/name",
+            PurlError::InvalidPercentEncoding("pkg:npm/%zz/name".to_string()),
+        ),
+    ];
+    for (input, expected) in unreadable {
+        assert_eq!(read_purl(input), Err(expected.clone()), "{input} is not read");
+    }
+}
+
+/// S11 The correlation carries the rule it compared with, and the evidence
+/// of both sides is kept as the sources said it.
+#[test]
+fn s11_the_correlation_carries_the_rule_and_keeps_the_evidence() {
+    let one = ExternalIdentity::confirmed(
+        IdentityNamespace::Purl,
+        "pkg:pypi/Django_Util@1.0",
+        "sbom-document-1",
+    );
+    let other = ExternalIdentity::confirmed(
+        IdentityNamespace::Purl,
+        "pkg:pypi/django-util@1.0",
+        "registry-feed-2",
+    );
+
+    let correlation = correlate_identities(&one, &other).expect("the correlation");
+    assert!(correlation.same);
+    assert!(correlation.is_verdict());
+    assert_eq!(
+        correlation.basis,
+        CorrelationBasis::CanonicalRule {
+            rule: PURL_CANONICALIZATION_VERSION.to_string()
+        }
+    );
+    assert!(
+        correlation.reason.contains(PURL_CANONICALIZATION_VERSION),
+        "the reason names the rule: {}",
+        correlation.reason
+    );
+
+    // The evidence of both sides is the evidence the sources gave: the
+    // correlation reads, and never rewrites.
+    assert_eq!(correlation.left.value, "pkg:pypi/Django_Util@1.0");
+    assert_eq!(
+        correlation.left.source_evidence.as_deref(),
+        Some("sbom-document-1")
+    );
+    assert_eq!(correlation.right.value, "pkg:pypi/django-util@1.0");
+    assert_eq!(
+        correlation.right.source_evidence.as_deref(),
+        Some("registry-feed-2")
+    );
+    // The identities the caller gave are untouched as well.
+    assert_eq!(one.value, "pkg:pypi/Django_Util@1.0");
+    assert_eq!(other.value, "pkg:pypi/django-util@1.0");
+}
+
+/// S11 A name the rule does not read is an explicit unsupported identity:
+/// it is never merged, and never a verdict.
+#[test]
+fn s11_an_unreadable_purl_is_explicit_and_merges_with_nothing() {
+    let broken =
+        ExternalIdentity::confirmed(IdentityNamespace::Purl, "pkg:maven/g//a@1.2.3", "ev-broken");
+    let good =
+        ExternalIdentity::confirmed(IdentityNamespace::Purl, "pkg:maven/g/a@1.2.3", "ev-good");
+
+    let correlation = correlate_identities(&broken, &good).expect("the correlation");
+    assert!(!correlation.same);
+    assert!(!correlation.is_verdict());
+    assert_eq!(correlation.confidence, MappingConfidence::Unconfirmed);
+    match &correlation.basis {
+        CorrelationBasis::UnsupportedIdentity { reasons } => {
+            assert_eq!(reasons.len(), 1, "one of the two names is unreadable");
+            assert!(
+                reasons[0].contains("empty namespace segment"),
+                "the reason says what is wrong: {}",
+                reasons[0]
+            );
+        }
+        other => panic!("the basis says what happened: {other:?}"),
+    }
+}
+
+/// S11 The projection is versioned, so a collision is a fact of its rule.
+///
+/// Two spellings the rule folds into one name collide deterministically and
+/// carry the version that folded them; two spellings the rule does not fold
+/// stay two names under the same version.
+#[test]
+fn s11_the_projection_collisions_are_deterministic_and_versioned() {
+    let folded = read_purl("pkg:pypi/Django.Util@1.0").expect("the projection");
+    let same = read_purl("pkg:pypi/django_util@1.0").expect("the projection");
+    assert_eq!(folded.canonical, same.canonical, "PEP 503 folds both into one");
+    assert_eq!(folded.rule_version, PURL_CANONICALIZATION_VERSION);
+    assert_eq!(same.rule_version, folded.rule_version);
+
+    let npm_upper = read_purl("pkg:npm/Foo@1.0.0").expect("the projection");
+    let npm_lower = read_purl("pkg:npm/foo@1.0.0").expect("the projection");
+    assert_ne!(
+        npm_upper.canonical, npm_lower.canonical,
+        "npm keeps the two names apart"
+    );
+    assert_eq!(npm_upper.rule_version, npm_lower.rule_version);
 }
 
 fn inventory_document(dependencies: serde_json::Value) -> String {
