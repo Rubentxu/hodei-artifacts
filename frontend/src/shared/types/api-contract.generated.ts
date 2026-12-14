@@ -207,7 +207,9 @@ export interface paths {
          *     persistence or atomic snapshot guarantee. An unconfigured proxy has neither
          *     backend nor counters. Budget measurements are separate from configuration
          *     declarations; an unlimited spool is not measured, not zero available bytes.
-         *     S3 and ledger are explicitly not measured, never fabricated zero counters.
+         *     A content store that is not S3 has neither S3 route counters nor a backend;
+         *     the ledger is explicitly not measured, and neither absence is ever a
+         *     fabricated zero counter.
          */
         get: operations["get_metrics"];
         put?: never;
@@ -1768,6 +1770,106 @@ export interface components {
              */
             revoked: number;
         };
+        /**
+         * @description The four measured groups the retained S3 store already publishes:
+         *     the routes' object-store operations and bytes, the staging cleanups
+         *     and the publication settlements. The counters travel verbatim from
+         *     the store's own snapshots; this endpoint adds no instrumentation.
+         */
+        S3Counters: {
+            /**
+             * @description The read route's wire operations, the bytes it served and the
+             *     integrity verdicts it raised.
+             */
+            read_route: components["schemas"]["S3ReadRouteCounters"];
+            /**
+             * @description The typed verdicts the publications ended in, and the refusal
+             *     kinds that fed them.
+             */
+            settlements: components["schemas"]["S3SettlementCounters"];
+            /**
+             * @description The staging objects dropped after terminal publications, and the
+             *     drops that failed.
+             */
+            staging_cleanup: components["schemas"]["S3StagingCleanupCounters"];
+            /**
+             * @description The write route's object-store operations, hash starts and
+             *     publication-barrier waits.
+             */
+            write_route: components["schemas"]["S3WriteRouteCounters"];
+        };
+        S3ReadRouteCounters: {
+            /** Format: int64 */
+            bytes_served: number;
+            /** Format: int64 */
+            gets: number;
+            /** Format: int64 */
+            heads: number;
+            /** Format: int64 */
+            integrity_failures: number;
+            /** Format: int64 */
+            range_gets: number;
+        };
+        S3SettlementCounters: {
+            /** Format: int64 */
+            refused_conflict: number;
+            /** Format: int64 */
+            refused_lost_acks: number;
+            /** Format: int64 */
+            refused_precondition: number;
+            /** Format: int64 */
+            settled_deduplicated: number;
+            /** Format: int64 */
+            settled_repaired: number;
+            /** Format: int64 */
+            settled_unsettled: number;
+            /** Format: int64 */
+            written_under_condition: number;
+            /** Format: int64 */
+            written_verified: number;
+        };
+        /**
+         * @description The S3 content store's route readings. The state follows the proxy's
+         *     discipline: a store wired at composition publishes its four measured
+         *     groups, and a deployment whose content store is not S3 has neither
+         *     counters nor backend -- absence is `not_configured`, never a zero.
+         */
+        S3Snapshot: {
+            /** @enum {string} */
+            status: "not_configured";
+        } | {
+            counters: components["schemas"]["S3Counters"];
+            /** @enum {string} */
+            status: "configured";
+        };
+        S3StagingCleanupCounters: {
+            /** Format: int64 */
+            dropped: number;
+            /** Format: int64 */
+            failed: number;
+        };
+        S3WriteRouteCounters: {
+            /** Format: int64 */
+            abort_multipart: number;
+            /** Format: int64 */
+            complete_multipart: number;
+            /** Format: int64 */
+            copy_object: number;
+            /** Format: int64 */
+            create_multipart: number;
+            /** Format: int64 */
+            gate_lock_wait_nanos: number;
+            /** Format: int64 */
+            gate_lock_waits: number;
+            /** Format: int64 */
+            hashers_started: number;
+            /** Format: int64 */
+            put_object: number;
+            /** Format: int64 */
+            upload_part: number;
+            /** Format: int64 */
+            upload_part_copy: number;
+        };
         /** @enum {string} */
         Scope: "process";
         /** @description The closed projection of the sources retained by this application state. */
@@ -1792,8 +1894,11 @@ export interface components {
             process_instance_id: string;
             /** @description No counters or backend are returned when the source is not configured. */
             proxy: components["schemas"]["ProxySnapshot"];
-            /** @description S3 telemetry is not measured by this endpoint. */
-            s3: components["schemas"]["Unmeasured"];
+            /**
+             * @description The retained S3 content store's route readings; no counters when
+             *     the content store is not S3.
+             */
+            s3: components["schemas"]["S3Snapshot"];
             /** @description Process scope, not a tenant view or a deployment aggregate. */
             scope: components["schemas"]["Scope"];
         };
