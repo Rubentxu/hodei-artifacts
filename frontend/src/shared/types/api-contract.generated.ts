@@ -44,6 +44,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/capsules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/capsules?hrn=...` */
+        get: operations["get_capsule"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/catalog/repositories": {
         parameters: {
             query?: never;
@@ -1466,6 +1483,22 @@ export interface components {
             /** @description The canonical public base URL declared by the deployment, when configured. */
             public_base_url?: string | null;
         };
+        /**
+         * @description The view of a capsule that the API returns.
+         *
+         *     It is the capsule and its profile: the profile says what each dimension
+         *     holds up, and every dimension links to the evidence that holds it up.
+         */
+        CapsuleView: {
+            /** @description The hash of the inputs the reading was made from. */
+            content_hash: string;
+            /** @description The profile, dimension by dimension. */
+            profile: components["schemas"]["TrustProfile"];
+            /** @description The subject the capsule is about. */
+            subject: string;
+            /** @description The version of the assembly. */
+            version: string;
+        };
         /** @description The observed conformance verdict for one declared case. */
         CaseConformance: {
             /** @description The test function of the case. */
@@ -1900,6 +1933,45 @@ export interface components {
             /** @description Whether the store still holds the bytes. */
             availability: components["schemas"]["Availability"];
         };
+        /**
+         * @description One dimension of the trust profile.
+         *
+         *     A dimension always says which evidence holds it up, or says that there is
+         *     none. The absence is a value and not a hole: a dimension with no
+         *     evidence is `MISSING`, and the reason says so.
+         */
+        Dimension: {
+            /**
+             * @description The evidence that holds it up. It is empty only when the state is
+             *     `MISSING` or `NOT_APPLICABLE`.
+             */
+            evidence?: components["schemas"]["EvidenceLink"][];
+            /** @description The dimension. */
+            name: components["schemas"]["DimensionName"];
+            /** @description Why the state is what it is. */
+            reason?: string | null;
+            /** @description What the state of it is. */
+            state: components["schemas"]["DimensionState"];
+        };
+        /**
+         * @description The name of a dimension of the trust profile.
+         *
+         *     The list is the one the plan names. A dimension this version does not
+         *     know keeps its name instead of being forced into one of them.
+         */
+        DimensionName: "integrity" | "source_assurance" | "build_provenance" | "builder_trust" | "inventory_completeness" | "content_contradiction" | "signature_state" | "evidence_freshness" | "test_evidence" | "vulnerability_risk" | "security_evidence" | "reachable_risk" | "runtime_exposure" | "compliance_state" | "active_exceptions" | "policy_state" | {
+            /** @description A dimension this version of Hodei does not know. */
+            other: string;
+        };
+        /**
+         * @description The state of one dimension of the trust profile.
+         *
+         *     The states are explicit because a boolean cannot say what a policy needs
+         *     to know: "there is no evidence" is not "the evidence is there and it
+         *     holds", and neither of them is "the evidence is there but it is old".
+         * @enum {string}
+         */
+        DimensionState: "VERIFIED" | "UNVERIFIED" | "INVALID" | "CONTRADICTORY" | "STALE" | "FRESH" | "MISSING" | "UNKNOWN" | "COMPLETE" | "PARTIAL" | "NOT_APPLICABLE";
         /** @description The answer of a sweep that did not delete. */
         DryRunResponse: {
             /** @description Always `true`: nothing was deleted. */
@@ -1988,6 +2060,62 @@ export interface components {
             validation_errors: string[];
             /** @description Warnings (if any) */
             warnings: string[];
+        };
+        /**
+         * @description The identity of an accepted piece of evidence.
+         *
+         *     The identifier is derived, not generated: the same evidence accepted
+         *     twice has the same identity, which is what makes the acceptance
+         *     idempotent without a table of lookups.
+         */
+        EvidenceId: string;
+        /**
+         * @description A piece of evidence that holds up a dimension.
+         *
+         *     The link carries what a reader needs to go and look: the identity of the
+         *     evidence, how far its verification goes, and the version of the
+         *     normalizer that read it --because the same document read by two
+         *     normalizers is two pieces of evidence and not one.
+         */
+        EvidenceLink: {
+            /** @description The identity of the evidence. */
+            evidence_id: components["schemas"]["EvidenceId"];
+            /** @description What kind of evidence it is. */
+            evidence_type: components["schemas"]["EvidenceType"];
+            inventory_scope?: null | components["schemas"]["InventoryScope"];
+            /** @description The normalizer that read it. */
+            normalizer: string;
+            /** @description The version of that normalizer. */
+            normalizer_version: string;
+            /**
+             * Format: date-time
+             * @description When Hodei learned about it.
+             */
+            observed_at: string;
+            /** @description Where it came from, outside Hodei. */
+            source: components["schemas"]["SourceRef"];
+            /** @description How far the verification of it goes. */
+            verification: components["schemas"]["EvidenceVerification"];
+        };
+        /**
+         * @description The kind of evidence.
+         *
+         *     The list is the initial one of the plan. It is not closed forever: a new
+         *     kind of evidence is a new value, and the reader that meets an unknown one
+         *     says so rather than guessing.
+         */
+        EvidenceType: "source_metadata" | "build_metadata" | "artifact_integrity" | "sbom" | "provenance" | "signature_verification" | "test_result" | "scan_result" | "secret_finding" | "ia_c_finding" | "vulnerability_intelligence" | "vex" | "deployment_observation" | "runtime_exposure" | "human_approval" | "ai_claim" | {
+            /** @description A kind of evidence that this version does not know. */
+            other: string;
+        };
+        /** @description The verification of a piece of evidence. */
+        EvidenceVerification: {
+            /** @description How it was verified, when it was: signature, digest, attestation. */
+            method?: string | null;
+            /** @description How far the verification goes. */
+            status: components["schemas"]["VerificationStatus"];
+            /** @description Who verified it, when somebody did. */
+            verified_by?: string | null;
         };
         /** @description The answer of a sweep that did delete. */
         ExecutedResponse: {
@@ -2269,6 +2397,28 @@ export interface components {
             /** @description Every registered hold, active or lapsed. */
             holds: components["schemas"]["HoldView"][];
         };
+        /**
+         * @description Documentation-only schema of the wire shape of a resource name.
+         *
+         *     This is not a runtime response type: the profile carries
+         *     `kernel::Hrn`, and this schema replicates its serialization exactly
+         *     (six fields; `region` omitted when empty), pinned by
+         *     `crates/hodei-evidence/tests/capsule_contract.rs`.
+         */
+        HrnSchema: {
+            /** @description The account the resource belongs to. */
+            account_id: string;
+            /** @description The partition of the name, always `hodei`. */
+            partition: string;
+            /** @description The region. Absent for legacy v1 names and global resources. */
+            region?: string;
+            /** @description The identity of the resource inside its kind. */
+            resource_id: string;
+            /** @description The kind of the resource. */
+            resource_type: string;
+            /** @description The logical namespace of the service. */
+            service: string;
+        };
         /** @description The JSON payload serialized by IAM handler errors. */
         IamErrorBody: {
             /** @description The existing error message supplied by the handler. */
@@ -2278,6 +2428,27 @@ export interface components {
              * @description The numeric HTTP status of the response carrying this body.
              */
             status: number;
+        };
+        /** @description A producer-declared composition, scoped by references in its document. */
+        InventoryComposition: {
+            /** @description Aggregate value exactly as declared, not a verification verdict. */
+            aggregate: string;
+            /** @description Component references whose structural composition is described. */
+            assemblies: string[];
+            /** @description Component references whose dependency relationships are described. */
+            dependencies: string[];
+        };
+        /**
+         * @description The inventory's own subject reference and declared coverage scopes.
+         *
+         *     These are producer assertions; verification of the bytes does not make
+         *     the stated coverage true or complete.
+         */
+        InventoryScope: {
+            /** @description Compositions declared for references in the inventory. */
+            compositions: components["schemas"]["InventoryComposition"][];
+            /** @description Subject reference as written in the inventory. */
+            subject_reference: string;
         };
         /**
          * @description What happened to a reference of the world.
@@ -2303,7 +2474,7 @@ export interface components {
             /** @description The statement, as stated by whoever said it. */
             statement: string;
             /** @description The verification state. */
-            status: components["schemas"]["VerificationStatus"];
+            status: components["schemas"]["InvestigationVerificationStatus"];
         };
         /**
          * @description The report of an investigation.
@@ -2353,6 +2524,15 @@ export interface components {
             /** @description The subject of the investigation: a canonical HRN of an artefact. */
             subject: string;
         };
+        /**
+         * @description The verification state of a finding.
+         *
+         *     The name in the served contract distinguishes itself from the other
+         *     verification status of the same document, the one of the accepted
+         *     evidence.
+         * @enum {string}
+         */
+        InvestigationVerificationStatus: "verified" | "unverified" | "contradicted" | "unverifiable";
         /** @description Query parameters for listing policies */
         ListPoliciesQueryParams: {
             limit?: number;
@@ -3534,6 +3714,13 @@ export interface components {
          * @enum {string}
          */
         SourceKind: "nexus" | "artifactory";
+        /** @description Where the evidence came from, outside Hodei. */
+        SourceRef: {
+            /** @description The identifier the producer gave to the evidence. */
+            external_id?: string | null;
+            /** @description Where the evidence can be found, when it lives somewhere known. */
+            uri?: string | null;
+        };
         /**
          * @description Documentation-only schema of the JSON a studio failure answers with.
          *
@@ -3643,6 +3830,19 @@ export interface components {
             /** @description The text that explains the refusal. */
             message: string;
         };
+        /**
+         * @description The trust profile of a subject.
+         *
+         *     The profile is dimensional on purpose. A single number would hide which
+         *     dimension holds and which does not, and a decision that needs the second
+         *     one would have to guess.
+         */
+        TrustProfile: {
+            /** @description The dimensions. */
+            dimensions: components["schemas"]["Dimension"][];
+            /** @description The subject the profile is about. */
+            subject: components["schemas"]["HrnSchema"];
+        };
         Unmeasured: {
             /** @enum {string} */
             status: "not_measured";
@@ -3750,10 +3950,10 @@ export interface components {
             verdict: "unknown";
         };
         /**
-         * @description The verification state of a finding.
+         * @description How far the verification of the evidence goes.
          * @enum {string}
          */
-        VerificationStatus: "verified" | "unverified" | "contradicted" | "unverifiable";
+        VerificationStatus: "VERIFIED" | "UNVERIFIED" | "INVALID";
     };
     responses: never;
     parameters: never;
@@ -3833,6 +4033,76 @@ export interface operations {
                 };
             };
             /** @description Authentication provider unavailable. The plain-text body contains JSON with error unavailable and message the capabilities are not available. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    get_capsule: {
+        parameters: {
+            query: {
+                /** @description HRN canónico del artefacto del que se pide la cápsula de confianza. Un HRN bien formado de otro servicio o tipo no se evalúa. */
+                hrn: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La cápsula del sujeto: su perfil dimensión a dimensión, con el estado de cada una y los enlaces a la evidencia que la sostiene. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapsuleView"];
+                };
+            };
+            /** @description Falta el parámetro hrn, aparece más de una vez o no es un HRN canónico, o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega leer la cápsula del sujeto; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El almacén de evidencia no respondió; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -69,6 +69,7 @@ use utoipa::OpenApi;
         crate::handlers::investigation::resolve_citation,
         crate::handlers::investigation::investigate,
         crate::handlers::investigation::freshness,
+        crate::handlers::capsules::get_capsule,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
 
@@ -155,6 +156,24 @@ use utoipa::OpenApi;
             hodei_evidence::domain::read_set::ReadKind,
             hodei_investigator::freshness::ChangedReference,
             hodei_investigator::freshness::ChangeKind,
+
+            // The trust capsule of a release, over the domain types of the
+            // evidence crate; the resource name inside the profile is said
+            // by its documentation-only mirror of the real wire shape
+            crate::handlers::capsules::CapsuleView,
+            hodei_evidence::domain::capsule::TrustProfile,
+            hodei_evidence::domain::capsule::HrnSchema,
+            hodei_evidence::domain::capsule::Dimension,
+            hodei_evidence::domain::capsule::DimensionName,
+            hodei_evidence::domain::capsule::DimensionState,
+            hodei_evidence::domain::capsule::EvidenceLink,
+            hodei_evidence::domain::evidence::EvidenceId,
+            hodei_evidence::domain::evidence::EvidenceType,
+            hodei_evidence::domain::evidence::EvidenceVerification,
+            hodei_evidence::domain::evidence::VerificationStatus,
+            hodei_evidence::domain::evidence::SourceRef,
+            hodei_evidence::domain::evidence::InventoryScope,
+            hodei_evidence::domain::standards::sbom::InventoryComposition,
             // Health schemas
             crate::handlers::health::HealthResponse,
             crate::handlers::health::LivenessResponse,

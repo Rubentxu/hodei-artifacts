@@ -52,7 +52,12 @@ pub enum FindingKind {
 }
 
 /// The verification state of a finding.
+///
+/// The name in the served contract distinguishes itself from the other
+/// verification status of the same document, the one of the accepted
+/// evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = InvestigationVerificationStatus)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationStatus {
     /// The deterministic verifier checked it.

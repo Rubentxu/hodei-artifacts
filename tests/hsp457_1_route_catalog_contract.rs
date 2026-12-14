@@ -97,7 +97,6 @@ const OCI_PROTOCOL: &str = "the OCI distribution protocol: container clients spe
 const MCP_DIALECT: &str = "the descriptor registry dialect: the upstream contract of the MCP registry, which a client written for it expects verbatim";
 const WELL_KNOWN_CONTRACT: &str = "a well-known document of its own contract, read by clients that never consult this catalog";
 const PENDING_DERIVATION: &str = "not yet documented by the derived catalog: the gap stays visible and is closed by the following batches";
-const CRATES_DOMAIN_TYPES: &str = "not yet documented by the derived catalog: the typed DTOs of the answer live in core crates (hodei-investigator, hodei-evidence), and documenting them demands a dedicated decision on how those domain types get schemas (derives in the crate, wire-faithful mirror DTOs, or free-form only where the JSON is free)";
 
 /// A route the router serves and the derived document does not announce,
 /// with the written justification for the absence.
@@ -294,11 +293,6 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         path: "/api/v1/reactions/intents",
         methods: &["get"],
         reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/capsules",
-        methods: &["get"],
-        reason: CRATES_DOMAIN_TYPES,
     },
     UnannouncedRoute {
         path: "/api/v1/publishers/exchange",

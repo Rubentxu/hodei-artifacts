@@ -701,6 +701,34 @@
         ],
         "type": "object"
       },
+      "CapsuleView": {
+        "description": "The view of a capsule that the API returns.\n\nIt is the capsule and its profile: the profile says what each dimension\nholds up, and every dimension links to the evidence that holds it up.",
+        "properties": {
+          "content_hash": {
+            "description": "The hash of the inputs the reading was made from.",
+            "type": "string"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/TrustProfile",
+            "description": "The profile, dimension by dimension."
+          },
+          "subject": {
+            "description": "The subject the capsule is about.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The version of the assembly.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "version",
+          "content_hash",
+          "profile"
+        ],
+        "type": "object"
+      },
       "CaseConformance": {
         "description": "The observed conformance verdict for one declared case.",
         "properties": {
@@ -1750,6 +1778,185 @@
         ],
         "type": "object"
       },
+      "Dimension": {
+        "description": "One dimension of the trust profile.\n\nA dimension always says which evidence holds it up, or says that there is\nnone. The absence is a value and not a hole: a dimension with no\nevidence is `MISSING`, and the reason says so.",
+        "properties": {
+          "evidence": {
+            "description": "The evidence that holds it up. It is empty only when the state is\n`MISSING` or `NOT_APPLICABLE`.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceLink"
+            },
+            "type": "array"
+          },
+          "name": {
+            "$ref": "#/components/schemas/DimensionName",
+            "description": "The dimension."
+          },
+          "reason": {
+            "description": "Why the state is what it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/DimensionState",
+            "description": "What the state of it is."
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "DimensionName": {
+        "description": "The name of a dimension of the trust profile.\n\nThe list is the one the plan names. A dimension this version does not\nknow keeps its name instead of being forced into one of them.",
+        "oneOf": [
+          {
+            "description": "What is known about the integrity of the bytes.",
+            "enum": [
+              "integrity"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the source the artefact came from.",
+            "enum": [
+              "source_assurance"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the provenance of the build.",
+            "enum": [
+              "build_provenance"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the builder that built it.",
+            "enum": [
+              "builder_trust"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "How complete the inventory is.",
+            "enum": [
+              "inventory_completeness"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Whether content claims have been checked for contradiction.",
+            "enum": [
+              "content_contradiction"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the signatures.",
+            "enum": [
+              "signature_state"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "How old the evidence is.",
+            "enum": [
+              "evidence_freshness"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the tests.",
+            "enum": [
+              "test_evidence"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the known vulnerabilities.",
+            "enum": [
+              "vulnerability_risk"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the security findings.",
+            "enum": [
+              "security_evidence"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the reachable vulnerabilities.",
+            "enum": [
+              "reachable_risk"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the exposure at runtime.",
+            "enum": [
+              "runtime_exposure"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What is known about the controls.",
+            "enum": [
+              "compliance_state"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What exceptions are in force.",
+            "enum": [
+              "active_exceptions"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "What the policy decided.",
+            "enum": [
+              "policy_state"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A dimension this version of Hodei does not know.",
+            "properties": {
+              "other": {
+                "description": "A dimension this version of Hodei does not know.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "other"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "DimensionState": {
+        "description": "The state of one dimension of the trust profile.\n\nThe states are explicit because a boolean cannot say what a policy needs\nto know: \"there is no evidence\" is not \"the evidence is there and it\nholds\", and neither of them is \"the evidence is there but it is old\".",
+        "enum": [
+          "VERIFIED",
+          "UNVERIFIED",
+          "INVALID",
+          "CONTRADICTORY",
+          "STALE",
+          "FRESH",
+          "MISSING",
+          "UNKNOWN",
+          "COMPLETE",
+          "PARTIAL",
+          "NOT_APPLICABLE"
+        ],
+        "type": "string"
+      },
       "DryRunResponse": {
         "description": "The answer of a sweep that did not delete.",
         "properties": {
@@ -2001,6 +2208,222 @@
           "schema_validated",
           "validation_errors",
           "warnings"
+        ],
+        "type": "object"
+      },
+      "EvidenceId": {
+        "description": "The identity of an accepted piece of evidence.\n\nThe identifier is derived, not generated: the same evidence accepted\ntwice has the same identity, which is what makes the acceptance\nidempotent without a table of lookups.",
+        "type": "string"
+      },
+      "EvidenceLink": {
+        "description": "A piece of evidence that holds up a dimension.\n\nThe link carries what a reader needs to go and look: the identity of the\nevidence, how far its verification goes, and the version of the\nnormalizer that read it --because the same document read by two\nnormalizers is two pieces of evidence and not one.",
+        "properties": {
+          "evidence_id": {
+            "$ref": "#/components/schemas/EvidenceId",
+            "description": "The identity of the evidence."
+          },
+          "evidence_type": {
+            "$ref": "#/components/schemas/EvidenceType",
+            "description": "What kind of evidence it is."
+          },
+          "inventory_scope": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InventoryScope",
+                "description": "Producer-declared inventory scope, if available."
+              }
+            ]
+          },
+          "normalizer": {
+            "description": "The normalizer that read it.",
+            "type": "string"
+          },
+          "normalizer_version": {
+            "description": "The version of that normalizer.",
+            "type": "string"
+          },
+          "observed_at": {
+            "description": "When Hodei learned about it.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceRef",
+            "description": "Where it came from, outside Hodei."
+          },
+          "verification": {
+            "$ref": "#/components/schemas/EvidenceVerification",
+            "description": "How far the verification of it goes."
+          }
+        },
+        "required": [
+          "evidence_id",
+          "evidence_type",
+          "verification",
+          "normalizer",
+          "normalizer_version",
+          "source",
+          "observed_at"
+        ],
+        "type": "object"
+      },
+      "EvidenceType": {
+        "description": "The kind of evidence.\n\nThe list is the initial one of the plan. It is not closed forever: a new\nkind of evidence is a new value, and the reader that meets an unknown one\nsays so rather than guessing.",
+        "oneOf": [
+          {
+            "description": "Metadata about the source: the repository, the branch, the commit.",
+            "enum": [
+              "source_metadata"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Metadata about the build: the pipeline, the runner, the environment.",
+            "enum": [
+              "build_metadata"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The digest and the integrity of an artifact.",
+            "enum": [
+              "artifact_integrity"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A software bill of materials.",
+            "enum": [
+              "sbom"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A provenance or attestation document.",
+            "enum": [
+              "provenance"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The verification of a signature.",
+            "enum": [
+              "signature_verification"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The result of a test.",
+            "enum": [
+              "test_result"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The result of a static or dynamic analysis.",
+            "enum": [
+              "scan_result"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A secret found by a scanner.",
+            "enum": [
+              "secret_finding"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A finding about infrastructure as code.",
+            "enum": [
+              "ia_c_finding"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Intelligence about a vulnerability.",
+            "enum": [
+              "vulnerability_intelligence"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A statement that a vulnerability does or does not affect a product.",
+            "enum": [
+              "vex"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The observation of a deployment.",
+            "enum": [
+              "deployment_observation"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The exposure of a workload at runtime.",
+            "enum": [
+              "runtime_exposure"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A human approval or exception.",
+            "enum": [
+              "human_approval"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A claim produced by a model.",
+            "enum": [
+              "ai_claim"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A kind of evidence that this version does not know.",
+            "properties": {
+              "other": {
+                "description": "A kind of evidence that this version does not know.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "other"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EvidenceVerification": {
+        "description": "The verification of a piece of evidence.",
+        "properties": {
+          "method": {
+            "description": "How it was verified, when it was: signature, digest, attestation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/VerificationStatus",
+            "description": "How far the verification goes."
+          },
+          "verified_by": {
+            "description": "Who verified it, when somebody did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status"
         ],
         "type": "object"
       },
@@ -2604,6 +3027,43 @@
         ],
         "type": "object"
       },
+      "HrnSchema": {
+        "description": "Documentation-only schema of the wire shape of a resource name.\n\nThis is not a runtime response type: the profile carries\n`kernel::Hrn`, and this schema replicates its serialization exactly\n(six fields; `region` omitted when empty), pinned by\n`crates/hodei-evidence/tests/capsule_contract.rs`.",
+        "properties": {
+          "account_id": {
+            "description": "The account the resource belongs to.",
+            "type": "string"
+          },
+          "partition": {
+            "description": "The partition of the name, always `hodei`.",
+            "type": "string"
+          },
+          "region": {
+            "description": "The region. Absent for legacy v1 names and global resources.",
+            "type": "string"
+          },
+          "resource_id": {
+            "description": "The identity of the resource inside its kind.",
+            "type": "string"
+          },
+          "resource_type": {
+            "description": "The kind of the resource.",
+            "type": "string"
+          },
+          "service": {
+            "description": "The logical namespace of the service.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "partition",
+          "service",
+          "account_id",
+          "resource_type",
+          "resource_id"
+        ],
+        "type": "object"
+      },
       "IamErrorBody": {
         "description": "The JSON payload serialized by IAM handler errors.",
         "properties": {
@@ -2621,6 +3081,56 @@
         "required": [
           "error",
           "status"
+        ],
+        "type": "object"
+      },
+      "InventoryComposition": {
+        "description": "A producer-declared composition, scoped by references in its document.",
+        "properties": {
+          "aggregate": {
+            "description": "Aggregate value exactly as declared, not a verification verdict.",
+            "type": "string"
+          },
+          "assemblies": {
+            "description": "Component references whose structural composition is described.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dependencies": {
+            "description": "Component references whose dependency relationships are described.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "aggregate",
+          "assemblies",
+          "dependencies"
+        ],
+        "type": "object"
+      },
+      "InventoryScope": {
+        "description": "The inventory's own subject reference and declared coverage scopes.\n\nThese are producer assertions; verification of the bytes does not make\nthe stated coverage true or complete.",
+        "properties": {
+          "compositions": {
+            "description": "Compositions declared for references in the inventory.",
+            "items": {
+              "$ref": "#/components/schemas/InventoryComposition"
+            },
+            "type": "array"
+          },
+          "subject_reference": {
+            "description": "Subject reference as written in the inventory.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject_reference",
+          "compositions"
         ],
         "type": "object"
       },
@@ -2657,7 +3167,7 @@
             "type": "string"
           },
           "status": {
-            "$ref": "#/components/schemas/VerificationStatus",
+            "$ref": "#/components/schemas/InvestigationVerificationStatus",
             "description": "The verification state."
           }
         },
@@ -2750,6 +3260,16 @@
           "subject"
         ],
         "type": "object"
+      },
+      "InvestigationVerificationStatus": {
+        "description": "The verification state of a finding.\n\nThe name in the served contract distinguishes itself from the other\nverification status of the same document, the one of the accepted\nevidence.",
+        "enum": [
+          "verified",
+          "unverified",
+          "contradicted",
+          "unverifiable"
+        ],
+        "type": "string"
       },
       "ListPoliciesQueryParams": {
         "description": "Query parameters for listing policies",
@@ -5580,6 +6100,26 @@
         ],
         "type": "string"
       },
+      "SourceRef": {
+        "description": "Where the evidence came from, outside Hodei.",
+        "properties": {
+          "external_id": {
+            "description": "The identifier the producer gave to the evidence.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uri": {
+            "description": "Where the evidence can be found, when it lives somewhere known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "StudioErrorBody": {
         "description": "Documentation-only schema of the JSON a studio failure answers with.\n\nThis is not a runtime response type: `StudioError` builds the body with\n`serde_json::json!`. The `found_head` member only travels with a\nconflict, when the head moved under the caller.",
         "properties": {
@@ -5741,6 +6281,27 @@
         "required": [
           "error",
           "message"
+        ],
+        "type": "object"
+      },
+      "TrustProfile": {
+        "description": "The trust profile of a subject.\n\nThe profile is dimensional on purpose. A single number would hide which\ndimension holds and which does not, and a decision that needs the second\none would have to guess.",
+        "properties": {
+          "dimensions": {
+            "description": "The dimensions.",
+            "items": {
+              "$ref": "#/components/schemas/Dimension"
+            },
+            "type": "array"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The subject the profile is about."
+          }
+        },
+        "required": [
+          "subject",
+          "dimensions"
         ],
         "type": "object"
       },
@@ -6033,12 +6594,11 @@
         ]
       },
       "VerificationStatus": {
-        "description": "The verification state of a finding.",
+        "description": "How far the verification of the evidence goes.",
         "enum": [
-          "verified",
-          "unverified",
-          "contradicted",
-          "unverifiable"
+          "VERIFIED",
+          "UNVERIFIED",
+          "INVALID"
         ],
         "type": "string"
       }
@@ -6055,7 +6615,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 53 currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 54 currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -6172,6 +6732,101 @@
         "summary": "Discover deployment capabilities",
         "tags": [
           "capabilities"
+        ]
+      }
+    },
+    "/api/v1/capsules": {
+      "get": {
+        "operationId": "get_capsule",
+        "parameters": [
+          {
+            "description": "HRN canónico del artefacto del que se pide la cápsula de confianza. Un HRN bien formado de otro servicio o tipo no se evalúa.",
+            "in": "query",
+            "name": "hrn",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapsuleView"
+                }
+              }
+            },
+            "description": "La cápsula del sujeto: su perfil dimensión a dimensión, con el estado de cada una y los enlaces a la evidencia que la sostiene."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el parámetro hrn, aparece más de una vez o no es un HRN canónico, o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega leer la cápsula del sujeto; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El almacén de evidencia no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`GET /api/v1/capsules?hrn=...`",
+        "tags": [
+          "capsules"
         ]
       }
     },

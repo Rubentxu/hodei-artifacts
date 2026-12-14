@@ -53,7 +53,7 @@ impl IntoResponse for CapsuleApiError {
 ///
 /// It is the capsule and its profile: the profile says what each dimension
 /// holds up, and every dimension links to the evidence that holds it up.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct CapsuleView {
     /// The subject the capsule is about.
     pub subject: String,
@@ -77,6 +77,23 @@ impl From<TrustCapsule> for CapsuleView {
 }
 
 /// `GET /api/v1/capsules?hrn=...`
+#[utoipa::path(
+    get,
+    path = "/api/v1/capsules",
+    tag = "capsules",
+    security(("bearer_auth" = [])),
+    params(
+        ("hrn" = String, Query, description = "HRN canónico del artefacto del que se pide la cápsula de confianza. Un HRN bien formado de otro servicio o tipo no se evalúa.")
+    ),
+    responses(
+        (status = 200, description = "La cápsula del sujeto: su perfil dimensión a dimensión, con el estado de cada una y los enlaces a la evidencia que la sostiene.", body = CapsuleView, content_type = "application/json"),
+        (status = 400, description = "Falta el parámetro hrn, aparece más de una vez o no es un HRN canónico, o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega leer la cápsula del sujeto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El almacén de evidencia no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn get_capsule(
     State(state): State<AppState>,
     headers: HeaderMap,
