@@ -538,6 +538,20 @@ async fn an_accepted_advisory_opens_the_case_measures_the_facts_and_takes_back_t
         return;
     };
     let stack = stack(connect_to(&endpoint).await, "acc").await;
+    // The admission carries an inventory document, so the durable
+    // evidence writer must be wired: an inventory that is admitted is
+    // persisted, not only projected.
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(blobs_dir.path()).unwrap());
+    let stack = Stack {
+        reactor: stack.reactor.with_inventory_writer(records, blobs),
+        ..stack
+    };
     let promoted = promote(&stack, "releases", false, None).await;
     assert!(
         active(&stack, &promoted).await.is_some(),
@@ -1277,6 +1291,20 @@ async fn a_new_cve_writes_a_deny_that_supersedes_the_prior_allow_and_keeps_it() 
         return;
     };
     let stack = stack(connect_to(&endpoint).await, "sup").await;
+    // The admission carries an inventory document, so the durable
+    // evidence writer must be wired: an inventory that is admitted is
+    // persisted, not only projected.
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(blobs_dir.path()).unwrap());
+    let stack = Stack {
+        reactor: stack.reactor.with_inventory_writer(records, blobs),
+        ..stack
+    };
     let promoted = promote(&stack, "releases", false, None).await;
     let prior_id = promoted.grant.decision_id.clone();
 

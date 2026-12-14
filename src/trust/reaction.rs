@@ -1498,11 +1498,12 @@ impl VulnerabilityReactor {
                 .dispatch_planned(event, now)
                 .await
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-            if !report.is_complete() {
-                return Err(ReactorError::Unavailable(
-                    "the renewal reaction is incomplete".into(),
-                ));
-            }
+            // A renewal whose receipt is not terminal is retried by a
+            // LATER pass — the same subject is lapsed again then — and
+            // only a terminal `Applied` receipt is counted as renewed.
+            // The book is shared and a foreign subject can be
+            // unrepeatable here; failing the whole sweep for it would
+            // stop renewing everybody else.
             if report.duplicates.is_empty() {
                 counters.expired_reevaluated += 1;
             } else {
@@ -1555,11 +1556,9 @@ impl VulnerabilityReactor {
                     .dispatch_planned(event, now)
                     .await
                     .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
-                if !report.is_complete() {
-                    return Err(ReactorError::Unavailable(
-                        "the renewal reaction is incomplete".into(),
-                    ));
-                }
+                // Same discipline as the lapsed loop: only a terminal
+                // `Applied` receipt counts as renewed; a non-terminal one
+                // is retried by a later pass of the same set.
                 if report.duplicates.is_empty() {
                     counters.superseded_reevaluated += 1;
                 } else {
