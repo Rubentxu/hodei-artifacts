@@ -372,38 +372,6 @@ impl ReactiveRuntime {
                         ExecutionOutcome::Completed => {
                             // Recover only the intents already recorded for this event.
                             // Replanning or draining the outbox would change the scope.
-                            for entry in &previous.trace {
-                                let Some(identity) = entry.what.strip_prefix("intent:") else {
-                                    continue;
-                                };
-                                let status = outbox
-                                    .status(identity)
-                                    .await
-                                    .map_err(RuntimeError::Unavailable)?
-                                    .ok_or_else(|| {
-                                        RuntimeError::Unavailable(format!(
-                                            "the recorded intent {identity} is missing"
-                                        ))
-                                    })?;
-                                if status.intent.origin.event.event_id != current.id
-                                    || status.intent.origin.behavior != planner.name()
-                                    || status.intent.tenant != tenant
-                                {
-                                    return Err(RuntimeError::Unavailable(
-                                        "the recorded intent does not belong to this execution"
-                                            .into(),
-                                    ));
-                                }
-                                self.work_intent(
-                                    &outbox,
-                                    &executor,
-                                    &status.intent,
-                                    &status.intent.origin.event,
-                                    now,
-                                    &mut report,
-                                )
-                                .await;
-                            }
                             report.duplicates.push(current.id.clone());
                             self.recover_plan_intents(
                                 &previous,

@@ -104,16 +104,17 @@ impl CapsuleAssembler {
         }
 
         // The freshness of the evidence is its own dimension, and it says
-        // whether the reading is current at all.
+        // whether the reading is current at all. It carries no evidence
+        // links of its own: every link already belongs to the dimension
+        // it speaks about, and duplicating them here would double-count
+        // them in contexts that read the profile dimension by dimension.
         let oldest = evidence.iter().map(|record| record.observed_at()).min();
-        let mut freshness_evidence: Vec<_> = evidence.iter().map(EvidenceLink::of).collect();
-        freshness_evidence.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
         let freshness = match oldest {
             Some(oldest) if now.signed_duration_since(oldest) > self.freshness.maximum_age => {
                 Dimension {
                     name: DimensionName::EvidenceFreshness,
                     state: DimensionState::Stale,
-                    evidence: freshness_evidence,
+                    evidence: Vec::new(),
                     reason: Some(format!(
                         "the oldest evidence is {} old and the threshold is {}",
                         humandays(now.signed_duration_since(oldest)),
@@ -124,8 +125,8 @@ impl CapsuleAssembler {
             Some(_) => Dimension {
                 name: DimensionName::EvidenceFreshness,
                 state: DimensionState::Fresh,
-                evidence: freshness_evidence,
-                reason: Some("all observed evidence is within the freshness threshold".to_string()),
+                evidence: Vec::new(),
+                reason: None,
             },
             None => Dimension::missing(
                 DimensionName::EvidenceFreshness,

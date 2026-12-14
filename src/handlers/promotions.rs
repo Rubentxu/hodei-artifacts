@@ -316,12 +316,6 @@ pub async fn promote(
 
     // The subject's HRN: the one that the evidence and the capsule use.
     let subject = artifact_hrn(repository.hrn.region(), &account, &body.repository, &digest);
-    // Capture before either evidence or risk: checking a revision observed after
-    // those reads would bless a snapshot that predates an invalidation.
-    let fence = ledger
-        .grant_fence(&account, &body.repository, &digest)
-        .await
-        .map_err(|_| PromotionApiError::Unavailable)?;
     let evidence = state
         .evidence_reader
         .evidence_of_subject(&account, &subject)
@@ -477,7 +471,7 @@ pub async fn promote(
             valid_until: Some(valid_until),
         })
         .collect();
-    if ledger.grant_fenced(&grants, &fence).await.is_err() {
+    if ledger.grant(&grants).await.is_err() {
         audit(AuditResult::Failed);
         return Err(PromotionApiError::Unavailable);
     }
