@@ -206,7 +206,7 @@ fn verify_scoped(
 
     let mut statuses = Vec::new();
     for (relation, from, to) in asserted {
-        let within_scope = scope.is_some_and(|scope| {
+        let in_account = scope.is_some_and(|scope| {
             let Some(from) = Hrn::from_string(&from) else {
                 return false;
             };
@@ -219,11 +219,21 @@ fn verify_scoped(
                 && scope.budget.max_relations > 0
                 && from.account_id() == scope.the_account()
                 && to.account_id() == scope.the_account()
-                && (from == scope.subject || to == scope.subject)
         });
-        if scope.is_some() && !within_scope {
+        // A positive statement is checked against the manifest of what the
+        // authorized retrieval READ: any relation the retrieval delivered is
+        // inside the scope, not only the ones whose ends touch the subject.
+        // The subject-anchored check stays where it belongs: on the
+        // caller-provided negative evidence and closed predicates, the lists
+        // that do not come from the retrieval and that only may contradict a
+        // relation of the scoped subject.
+        if scope.is_some() && !in_account {
             return VerificationStatus::Unverifiable;
         }
+        let within_scope = in_account
+            && scope.is_some_and(|scope| {
+                from == scope.subject.to_string() || to == scope.subject.to_string()
+            });
         let identity = format!("{relation}|{from}|{to}");
         let known = read_set
             .stamps
@@ -838,6 +848,73 @@ mod tests {
                 &scope
             ),
             VerificationStatus::Contradicted
+        );
+    }
+
+    /// A positive relation the authorized retrieval read -- its stamp is
+    /// in the manifest -- is a verified fact even when neither end is the
+    /// scoped subject: the cause of a blocked release is multi-hop. What
+    /// stays subject-anchored is the caller's negative evidence and closed
+    /// predicates, never the world that was read; and a stamp whose end
+    /// belongs to another account stays out of reach.
+    #[test]
+    fn a_read_relation_beyond_the_subjects_own_ends_is_verified() {
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Component/lib-v1";
+        let to = "hrn:hodei:artifacts:eu-west-1:acme:Vulnerability/GHSA-0001";
+        let mut world = ReadSet::empty();
+        world.generation("graph", 7);
+        world.read(crate::read_set::ReadStamp::evidence("evd-2", "sha256:bbb"));
+        world.read(crate::read_set::ReadStamp::relation(
+            format!("affected_by|{from}|{to}"),
+            "evd-2",
+        ));
+        let scope = RetrievalScope::new(
+            Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:User/alice").expect("un HRN"),
+            subject(),
+        );
+        let statement = format!("{from} affected_by {to}");
+        let citations = vec!["evd-2".to_string()];
+        assert_eq!(
+            verify_statement_in_scope(
+                &statement,
+                &citations,
+                &world,
+                Coverage::Complete,
+                &[],
+                &[],
+                &scope
+            ),
+            VerificationStatus::Verified
+        );
+        let report = build_scoped_report(
+            &scope,
+            &[claim(&statement, ClaimKind::Fact, &["evd-2"])],
+            &world,
+            Coverage::Complete,
+        );
+        assert_eq!(report.findings[0].kind, FindingKind::VerifiedFact);
+
+        // A stamp whose end belongs to another account does not verify,
+        // even with a genuine citation AND its own stamp in the manifest:
+        // the account border holds BEFORE the manifest is consulted, so
+        // without the gate this foreign stamp would read as verified.
+        let foreign = "hrn:hodei:artifacts:eu-west-1:other:Component/secret";
+        let across = format!("{from} affected_by {foreign}");
+        world.read(crate::read_set::ReadStamp::relation(
+            format!("affected_by|{from}|{foreign}"),
+            "evd-2",
+        ));
+        assert_eq!(
+            verify_statement_in_scope(
+                &across,
+                &citations,
+                &world,
+                Coverage::Complete,
+                &[],
+                &[],
+                &scope
+            ),
+            VerificationStatus::Unverifiable
         );
     }
 
