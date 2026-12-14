@@ -16,3 +16,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# The focal IT of the selective reevaluation runs over the real graph
+# lane: the frontier that says what changed and the delta ledger it is
+# read back from. Dev only: the domain stays free of storage.
+hodei-evidence-storage = { path = "../hodei-evidence-storage" }
+hodei-graph-client = { path = "../hodei-graph-client" }
