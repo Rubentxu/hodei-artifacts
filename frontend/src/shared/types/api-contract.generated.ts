@@ -68,6 +68,150 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/freezes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Crear una vista inmutable del contenido de un repositorio
+         * @description Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze.
+         */
+        post: operations["create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/freezes/unpin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Liberar un freeze y sus retenciones
+         * @description Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.
+         */
+        post: operations["unpin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/freezes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Leer el manifiesto de un freeze
+         * @description Requiere Bearer verificado y permiso Cedar `DownloadAsset` sobre el repositorio origen del freeze. El freeze solo existe para quien su retención de registro nombra en su propia cuenta: el de otra cuenta no se distingue de su ausencia (404). El manifiesto es la vista `(path, package, version) -> digest` que el freeze fijó, y no cambia jamás: leerlo nunca resuelve contra el catálogo vivo ni contra latest. Un freeze vencido es 410 y no sirve ni su manifiesto.
+         */
+        get: operations["manifest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/gc/holds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Listar las retenciones registradas
+         * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Responde todas las retenciones registradas en el ledger, activas o vencidas, con su alcance (digest, repositorio o cuenta), su motivo y su actor. Es lectura del ledger, sin censo.
+         */
+        get: operations["list_holds"];
+        put?: never;
+        /**
+         * Colocar una retención de contenido
+         * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; cada ruta de la recolección es un recurso propio para el gate. El cuerpo nombra el alcance (un digest `sha256:<hex>`, un repositorio o una cuenta), un motivo no vacío y una caducidad opcional; sin caducidad la retención dura hasta que alguien la libere. El actor queda registrado del principal verificado. Un motivo vacío o una caducidad en el pasado son 400.
+         */
+        post: operations["place_hold"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/gc/holds/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Liberar una retención de contenido
+         * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Libera la retención nombrada por su identificador; una retención que no existe es 404 y no se distingue de otra cuenta: la liberación es de plataforma. La liberación deja de proteger el contenido en la siguiente pasada del censo, no borra nada por sí misma.
+         */
+        post: operations["release_hold"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/gc/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ver el plan de recolección sin ejecutarla
+         * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; la recolección es de plataforma, no de cuenta. Nunca escribe ni borra: responde el veredicto de cada blob del almacén con su causa, ordenado por digest. El plan se comparte en una ventana de frescura corta y solo un censo se calcula a la vez. Un blob cuyo estado no se pudo determinar se declara unknown y nunca es reclaimable.
+         */
+        get: operations["plan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/gc/sweep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ejecutar una barrido del almacén de contenido
+         * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; es la única superficie que borra bytes y es de plataforma. Sin `execute: true` (o sin cuerpo) responde el mismo plan que el dry-run sin borrar nada; con `execute: true` marca y borra lo reclaimable y responde el informe del pase. El pase corre en su propia tarea: un corte de conexión no deja la barrera del almacén abierta. Solo un pase a la vez: un segundo barrido simultáneo es 409. Cada borrado re-verifica la edad y el estado bajo la barrera del almacén.
+         */
+        post: operations["sweep"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/evaluate": {
         parameters: {
             query?: never;
@@ -573,6 +717,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/scrub": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ejecutar la verificación de integridad del registro
+         * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Lee cada blob del almacén y cada referencia del catálogo y responde los hallazgos: blob corrupto, referencia sin blob y blob sin referencias, cada uno con su causa y con lo que se puede hacer. Nunca escribe ni repara. Solo un scrub a la vez: un segundo simultáneo es 409. Un hallazgo corrupt o broken_reference es daño de datos; un orphan es solo espacio y lo recoge la recolección.
+         */
+        get: operations["report"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -1027,6 +1191,18 @@ export interface components {
         Consistency: "approximate_non_transactional";
         /** @enum {string} */
         CounterLifetime: "retained_source_instance";
+        /** @description The body of `POST /api/v1/freezes`. */
+        CreateBody: {
+            /** @description Only the paths that start with this prefix. Empty is everything. */
+            prefix?: string;
+            /** @description The origin repository. */
+            repository: string;
+            /**
+             * Format: int64
+             * @description How long the freeze pins its blobs. Without it, until released.
+             */
+            ttl_secs?: number | null;
+        };
         /** @description Request to create a new IAM policy */
         CreatePolicyRequest: {
             /**
@@ -1110,6 +1286,20 @@ export interface components {
              *     letters, digits or hyphens; unlike the name, this value is not trimmed.
              */
             region?: string | null;
+        };
+        /** @description The answer of a creation. */
+        CreateResponse: {
+            /** @description How many paths it names. */
+            entries: number;
+            /**
+             * Format: date-time
+             * @description When it stops pinning, if it does.
+             */
+            expires_at?: string | null;
+            /** @description The identity of the freeze (digest of its manifest). */
+            id: string;
+            /** @description How many distinct contents it pins. */
+            pinned_digests: number;
         };
         /** @description A configuration declaration, not a measured gauge or a durability promise. */
         Declaration_Profile: {
@@ -1233,6 +1423,23 @@ export interface components {
             /** @description Optional policy ID related to this diagnostic */
             policy_id?: string | null;
         };
+        /** @description The answer of a sweep that did not delete. */
+        DryRunResponse: {
+            /** @description Always `true`: nothing was deleted. */
+            dry_run: boolean;
+            /** @description What a sweep would do now. Shared with the plan endpoint's cache. */
+            plan: components["schemas"]["Plan"];
+        };
+        /** @description The verdict of a blob. */
+        Entry: components["schemas"]["Verdict"] & {
+            /** @description The content, as `sha256:<hex>`. */
+            digest: string;
+            /**
+             * Format: int64
+             * @description The bytes it occupies.
+             */
+            length: number;
+        };
         /** @enum {string} */
         EpochSemantics: "state_composition";
         /** @description Request to evaluate the IAM policies of a principal */
@@ -1305,6 +1512,57 @@ export interface components {
             /** @description Warnings (if any) */
             warnings: string[];
         };
+        /** @description The answer of a sweep that did delete. */
+        ExecutedResponse: {
+            /** @description Always `false`: this was a real pass. */
+            dry_run: boolean;
+            /** @description What the pass did. */
+            report: components["schemas"]["SweepReport"];
+        };
+        /** @description A scrub finding. */
+        Finding: {
+            /** @description The content that was expected, `sha256:<hex>`. */
+            digest: string;
+            /** @description The content that the existing bytes have. */
+            found: string;
+            /** @enum {string} */
+            kind: "corrupt";
+            /**
+             * Format: int64
+             * @description The bytes it occupies.
+             */
+            length: number;
+            /** @description Which rows reference it: if empty, nobody uses it. */
+            referenced_by: components["schemas"]["RootRef"][];
+            /** @description What can be done. */
+            repair: components["schemas"]["RepairAction"];
+        } | {
+            /** @description The missing content, `sha256:<hex>`. */
+            digest: string;
+            /** @enum {string} */
+            kind: "broken_reference";
+            /** @description Which rows reference it. */
+            referenced_by: components["schemas"]["RootRef"][];
+            /** @description What can be done. */
+            repair: components["schemas"]["RepairAction"];
+        } | {
+            /** @description The content, `sha256:<hex>`. */
+            digest: string;
+            /**
+             * @description Whether it is still within the grace period: a recently
+             *     uploaded content that has not been published yet is a legitimate orphan.
+             */
+            in_grace: boolean;
+            /** @enum {string} */
+            kind: "orphan";
+            /**
+             * Format: int64
+             * @description The bytes it occupies.
+             */
+            length: number;
+            /** @description What can be done. */
+            repair: components["schemas"]["RepairAction"];
+        };
         /** @description What a format admits. */
         FormatCapability: {
             /**
@@ -1324,6 +1582,82 @@ export interface components {
              *     served, native-client accreditation, and deployment prerequisites).
              */
             operations: components["schemas"]["ModeCapability"][];
+        };
+        /** @description One resolved path of the freeze. */
+        FreezeEntry: {
+            /** @description The content, as `sha256:<hex>`. */
+            digest: string;
+            /** @description The package name the catalog records for the path. */
+            package: string;
+            /** @description The path inside the origin repository. */
+            path: string;
+            /**
+             * Format: int64
+             * @description The bytes of the content.
+             */
+            size_bytes: number;
+            /** @description The version the catalog records for the path. */
+            version: string;
+        };
+        /**
+         * @description Documentation-only schema of the JSON the freeze-specific failures answer with.
+         *
+         *     This is not a runtime response type: `FreezeFailure` builds the body with
+         *     `serde_json::json!` as `{ "error": <code>, "message": <text> }`. The errors
+         *     of the shared surface (`FreezeFailure::Surface`) answer with plain text
+         *     instead, and the annotations describe them as such.
+         */
+        FreezeErrorBody: {
+            /**
+             * @description The stable code of the failure, e.g. `E_MISSING_DEPENDENCY`,
+             *     `E_WITHHELD`, `E_FREEZE_EXPIRED`, `E_FREEZE_LIMIT` or `E_FREEZE`.
+             */
+            error: string;
+            /** @description The text that explains the failure. */
+            message: string;
+        };
+        /** @description The immutable manifest of a freeze. */
+        FreezeManifest: {
+            /** @description The account that owns the origin repository. */
+            account: string;
+            /**
+             * Format: date-time
+             * @description When it was frozen.
+             */
+            created_at: string;
+            /** @description Who froze it. */
+            created_by: string;
+            /** @description The resolved paths, ordered by path and without repetitions. */
+            entries: components["schemas"]["FreezeEntry"][];
+            /**
+             * Format: date-time
+             * @description Until when it pins its blobs. `None` is until somebody releases it.
+             */
+            expires_at?: string | null;
+            /** @description The path prefix the freeze was taken over (empty for everything). */
+            prefix: string;
+            /** @description The origin repository. */
+            repository: string;
+            /**
+             * Format: int32
+             * @description The format version.
+             */
+            version: number;
+        };
+        /**
+         * @description Documentation-only schema of the JSON a collection failure answers with.
+         *
+         *     This is not a runtime response type: `GcApiError` builds the body with
+         *     `serde_json::json!`. The fields are the ones that response carries.
+         */
+        GcErrorBody: {
+            /** @description The message of the failure. */
+            error: string;
+            /**
+             * Format: int32
+             * @description The numeric HTTP status of the response carrying this body.
+             */
+            status: number;
         };
         /** @description Request to get a policy by HRN */
         GetPolicyRequest: {
@@ -1367,6 +1701,34 @@ export interface components {
             timestamp: string;
             /** @description Service version */
             version: string;
+        };
+        /** @description A hold, as the API says it. */
+        HoldView: {
+            /** @description Whether it holds right now. */
+            active: boolean;
+            /** @description Who placed it. */
+            actor: string;
+            /**
+             * Format: date-time
+             * @description When it was placed.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it lapses; without a date it lasts until someone releases it.
+             */
+            expires_at?: string | null;
+            /** @description The identifier. */
+            id: string;
+            /** @description Why it was placed. */
+            reason: string;
+            /** @description What it keeps. */
+            scope: components["schemas"]["ScopeView"];
+        };
+        /** @description The list of holds. */
+        HoldsResponse: {
+            /** @description Every registered hold, active or lapsed. */
+            holds: components["schemas"]["HoldView"][];
         };
         /** @description The JSON payload serialized by IAM handler errors. */
         IamErrorBody: {
@@ -1483,6 +1845,30 @@ export interface components {
             has_next_page: boolean;
             has_previous_page: boolean;
             total_count: number;
+        };
+        /** @description The body that places a hold. */
+        PlaceHoldRequest: {
+            /**
+             * Format: date-time
+             * @description When it lapses. Without a date it lasts until someone releases it.
+             */
+            expires_at?: string | null;
+            /** @description Why. It cannot be empty. */
+            reason: string;
+            /** @description What the hold keeps. */
+            scope: components["schemas"]["ScopeView"];
+        };
+        /** @description The complete plan. */
+        Plan: {
+            /** @description The verdict of each blob, sorted by digest. */
+            entries: components["schemas"]["Entry"][];
+            /**
+             * Format: int64
+             * @description The grace period it was computed with, in seconds.
+             */
+            grace_secs: number;
+            /** @description The totals. */
+            summary: components["schemas"]["Summary"];
         };
         /** @description Authorization request DTO for playground evaluation */
         PlaygroundAuthorizationRequestDto: {
@@ -1692,6 +2078,31 @@ export interface components {
             /** @enum {string} */
             status: "not_measured";
         };
+        /** @description Why a blob is kept. */
+        Reason: {
+            /** @description The account. */
+            account: string;
+            /** @enum {string} */
+            kind: "root";
+            /** @description The repository. */
+            repository: string;
+            /** @description Which row: asset, reference, version or subject. */
+            root: string;
+            /** @description The path or the version. */
+            subject: string;
+        } | {
+            /** @enum {string} */
+            kind: "referenced_by";
+            /** @description The manifest that names it. */
+            manifest: string;
+        } | {
+            /** @description The retention. */
+            id: string;
+            /** @enum {string} */
+            kind: "hold";
+            /** @description Why it was placed. */
+            reason: string;
+        };
         /** @description Request to register IAM schema */
         RegisterIamSchemaRequest: {
             /** @description Whether to validate the schema after building */
@@ -1712,6 +2123,24 @@ export interface components {
             /** @description Whether the schema was validated */
             validated: boolean;
         };
+        /** @description The body that releases a hold. */
+        ReleaseHoldRequest: {
+            /** @description The hold to release. */
+            id: string;
+        };
+        /** @description The answer of a release. */
+        ReleaseHoldResponse: {
+            /** @description The hold that was released. */
+            id: string;
+        };
+        /**
+         * @description What can be done with a finding.
+         *
+         *     It is a suggestion for the person operating, not an action that the scrub
+         *     executes.
+         * @enum {string}
+         */
+        RepairAction: "restore_from_backup" | "republish_or_retire" | "reclaim_with_gc";
         /** @description The repositories of the account. */
         RepositoryList: {
             /** @description The repositories the principal may read. */
@@ -1769,6 +2198,17 @@ export interface components {
              * @description Actual ledger count, including zero when no grants were withdrawn.
              */
             revoked: number;
+        };
+        /** @description A catalog row that references a content. */
+        RootRef: {
+            /** @description The account. */
+            account: string;
+            /** @description The repository. */
+            repository: string;
+            /** @description Which row: asset, reference, version or subject. */
+            root: string;
+            /** @description The path or the version. */
+            subject: string;
         };
         /**
          * @description The four measured groups the retained S3 store already publishes:
@@ -1872,6 +2312,95 @@ export interface components {
         };
         /** @enum {string} */
         Scope: "process";
+        /**
+         * @description What a hold keeps, as the API says it.
+         *
+         *     The digest travels as `sha256:<hex>`, the same way the plan and the
+         *     registry name it, and not as the internal record of the catalog.
+         */
+        ScopeView: {
+            /** @description `sha256:<hex>`. */
+            digest: string;
+            /** @enum {string} */
+            kind: "digest";
+        } | {
+            /** @description The account. */
+            account: string;
+            /** @enum {string} */
+            kind: "repository";
+            /** @description The repository. */
+            repository: string;
+        } | {
+            /** @description The account. */
+            account: string;
+            /** @enum {string} */
+            kind: "account";
+        };
+        /**
+         * @description Documentation-only schema of the JSON a scrub failure answers with.
+         *
+         *     This is not a runtime response type: `ScrubApiError` builds the body with
+         *     `serde_json::json!`. The fields are the ones that response carries.
+         */
+        ScrubErrorBody: {
+            /** @description The message of the failure. */
+            error: string;
+            /**
+             * Format: int32
+             * @description The numeric HTTP status of the response carrying this body.
+             */
+            status: number;
+        };
+        /** @description The report of a scrub. */
+        ScrubReport: {
+            /**
+             * Format: int64
+             * @description How many blobs were read and checked.
+             */
+            blobs_checked: number;
+            /**
+             * Format: int64
+             * @description How many bytes were read.
+             */
+            bytes_checked: number;
+            /**
+             * Format: int64
+             * @description How long it took, in milliseconds.
+             */
+            elapsed_ms: number;
+            /** @description What was found, sorted by digest. */
+            findings: components["schemas"]["Finding"][];
+            /**
+             * Format: int64
+             * @description How many catalog rows were checked.
+             */
+            roots_checked: number;
+            /** @description The totals. */
+            summary: components["schemas"]["ScrubSummary"];
+        };
+        /** @description The totals of a scrub. */
+        ScrubSummary: {
+            /**
+             * Format: int64
+             * @description References to content that is not there.
+             */
+            broken_references: number;
+            /**
+             * Format: int64
+             * @description Blobs with changed bytes.
+             */
+            corrupt: number;
+            /**
+             * Format: int64
+             * @description Blobs that nobody references and are no longer in grace.
+             */
+            orphans: number;
+            /**
+             * Format: int64
+             * @description Blobs that nobody references and are still in grace.
+             */
+            orphans_in_grace: number;
+        };
         /** @description The closed projection of the sources retained by this application state. */
         Snapshot: {
             /** @description Available gauges and configuration declarations occupy separate objects. */
@@ -1902,9 +2431,95 @@ export interface components {
             /** @description Process scope, not a tenant view or a deployment aggregate. */
             scope: components["schemas"]["Scope"];
         };
+        /** @description The summary of a plan. */
+        Summary: {
+            /**
+             * Format: int64
+             * @description How many are in grace.
+             */
+            in_grace: number;
+            /**
+             * Format: int64
+             * @description How many are reclaimable.
+             */
+            reclaimable: number;
+            /**
+             * Format: int64
+             * @description The bytes that would be freed.
+             */
+            reclaimable_bytes: number;
+            /**
+             * Format: int64
+             * @description How many are kept.
+             */
+            retained: number;
+            /**
+             * Format: int64
+             * @description How many blobs are in the store.
+             */
+            total: number;
+            /**
+             * Format: int64
+             * @description How many remain in unknown state: they are **never** deleted.
+             */
+            unknown: number;
+        };
+        /** @description The result of a sweep. */
+        SweepReport: {
+            /**
+             * Format: int64
+             * @description The bytes freed.
+             */
+            bytes_freed: number;
+            /**
+             * Format: int64
+             * @description How many were deleted in this pass.
+             */
+            deleted: number;
+            /**
+             * Format: int64
+             * @description How many blobs were marked.
+             */
+            marked: number;
+            /** @description Whether it is a pass marked earlier and resumed now. */
+            resumed: boolean;
+            /** @description The pass. */
+            run_id: string;
+            /**
+             * Format: int64
+             * @description How many were left undeleted because they stopped being reclaimable.
+             */
+            skipped: number;
+        };
+        /** @description The body of a sweep. */
+        SweepRequest: {
+            /** @description Delete for real. Anything else is a dry-run. */
+            execute?: boolean;
+        };
+        /**
+         * @description Documentation-only schema of the two bodies a sweep can answer with.
+         *
+         *     This is not a runtime response type: the handler returns `DryRunResponse`
+         *     when the body does not say `execute: true` and `ExecutedResponse` when it
+         *     does, both with status 200. The untagged wrapper describes that choice
+         *     without touching the handler.
+         */
+        SweepResponseContract: components["schemas"]["DryRunResponse"] | components["schemas"]["ExecutedResponse"];
         Unmeasured: {
             /** @enum {string} */
             status: "not_measured";
+        };
+        /** @description The body of `POST /api/v1/freezes/unpin`. */
+        UnpinBody: {
+            /** @description The freeze to release. */
+            id: string;
+        };
+        /** @description The answer of a release. */
+        UnpinResponse: {
+            /** @description The freeze released. */
+            id: string;
+            /** @description How many holds were removed. */
+            released_holds: number;
         };
         /** @description Request to update an existing policy */
         UpdatePolicyRequest: {
@@ -1946,6 +2561,41 @@ export interface components {
             errors: string[];
             /** @description Whether the policy is valid */
             is_valid: boolean;
+        };
+        /** @description What the plan says about a blob. */
+        Verdict: {
+            /** @description How many more causes there are that are not listed. */
+            omitted: number;
+            /** @description The causes, bounded by [`MAX_REASONS`]. */
+            reasons: components["schemas"]["Reason"][];
+            /** @enum {string} */
+            verdict: "retained";
+        } | {
+            /**
+             * Format: int64
+             * @description How long it has been in the store, in seconds.
+             */
+            age_secs: number;
+            /**
+             * Format: int64
+             * @description How long until it becomes reclaimable, in seconds.
+             */
+            remaining_secs: number;
+            /** @enum {string} */
+            verdict: "in_grace";
+        } | {
+            /**
+             * Format: int64
+             * @description How long it has been in the store, in seconds.
+             */
+            age_secs: number;
+            /** @enum {string} */
+            verdict: "reclaimable";
+        } | {
+            /** @description Why it is not known, said quietly but said. */
+            reason: string;
+            /** @enum {string} */
+            verdict: "unknown";
         };
     };
     responses: never;
@@ -2189,6 +2839,540 @@ export interface operations {
                 };
                 content: {
                     "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateBody"];
+            };
+        };
+        responses: {
+            /** @description El freeze creado: su identificador (el digest del manifiesto), cuántas rutas nombra, cuántos contenidos fija y cuándo expira. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateResponse"];
+                };
+            };
+            /** @description El cuerpo supera 16 KiB, no es un pedido de freeze válido o el TTL no es una vida utilizable; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageDependencyFreeze` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, no es servible en esta entrega, o un digest nombrado no está en el almacén al verificar: este último caso es el objeto JSON con error E_MISSING_DEPENDENCY; los demás, texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La cuenta ya tiene el máximo de freezes activos; objeto JSON con error E_FREEZE_LIMIT. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeErrorBody"];
+                };
+            };
+            /** @description El freeze nombraría demasiadas rutas: congela un prefijo más estrecho; puede ser el objeto JSON con error E_FREEZE o el texto plano de la superficie compartida. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no tiene nada bajo ese prefijo, o guarda contenido que no es sha256 y no se puede congelar; objeto JSON con error E_FREEZE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeErrorBody"];
+                };
+            };
+            /** @description Error interno de la superficie compartida o del manifiesto; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Solo se congelan repositorios hosted en esta entrega, o el deployment no ofrece la recolección que un freeze necesita; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Catálogo, almacén, ledger o canal de confianza no disponible; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    unpin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UnpinBody"];
+            };
+        };
+        responses: {
+            /** @description El freeze liberado y cuántas retenciones se retiraron. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnpinResponse"];
+                };
+            };
+            /** @description El cuerpo supera 4 KiB o no es un pedido de liberación válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageDependencyFreeze`, o el freeze quedó huérfano y el solicitante no es quien lo creó; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no ofrece la recolección que registra los freezes; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Catálogo, almacén o ledger no disponible; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    manifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El digest del manifiesto del freeze, tal como lo devolvió la creación. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El manifiesto completo: version del formato, cuenta, repositorio, prefijo, autor, fechas y rutas resueltas. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeManifest"];
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `DownloadAsset` sobre el repositorio origen; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El freeze pasó su vida y ya no protege ni sirve su contenido; objeto JSON con error E_FREEZE_EXPIRED. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeErrorBody"];
+                };
+            };
+            /** @description Una retención registrada tiene un manifiesto que no verifica; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no ofrece la recolección que registra los freezes; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Catálogo, almacén o ledger no disponible; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    list_holds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Todas las retenciones, activas o vencidas. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HoldsResponse"];
+                };
+            };
+            /** @description El ledger de retenciones falló. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+        };
+    };
+    place_hold: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlaceHoldRequest"];
+            };
+        };
+        responses: {
+            /** @description La retención colocada, con su identificador, alcance y estado. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HoldView"];
+                };
+            };
+            /** @description El digest no es `sha256:` más 64 dígitos hexadecimales en minúsculas, el motivo está vacío o la caducidad es pasada: objeto JSON del error de la recolección. Si el cuerpo no es JSON interpretable responde el texto plano del extractor del cuerpo. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description El ledger de retenciones falló al colocar o al leer. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+        };
+    };
+    release_hold: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReleaseHoldRequest"];
+            };
+        };
+        responses: {
+            /** @description El identificador de la retención liberada. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseHoldResponse"];
+                };
+            };
+            /** @description El cuerpo no es JSON interpretable; la respuesta la genera el extractor del cuerpo y es texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description No existe tal retención. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description El ledger de retenciones falló al liberar. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+        };
+    };
+    plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El plan completo: periodo de gracia, totales y veredicto de cada blob. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Plan"];
+                };
+            };
+            /** @description La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description El estado del contenido es desconocido (el almacén, las raíces, las retenciones o los manifiestos no se pudieron leer); nada se borra. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+        };
+    };
+    sweep: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SweepRequest"];
+            };
+        };
+        responses: {
+            /** @description Sin `execute: true`, el plan compartido con dry_run igual a true; con `execute: true`, el informe del pase con dry_run igual a false. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SweepResponseContract"];
+                };
+            };
+            /** @description Cuerpo presente pero no interpretable como SweepRequest; la respuesta la genera el extractor del cuerpo y es texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Ya hay una recolección en curso. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description El catálogo o el almacén fallaron durante el pase, o la tarea del pase no terminó. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description El almacén no soporta reclamación o el deployment no ofrece recolección. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+            /** @description El estado del contenido es desconocido: el censo no se pudo completar y nada se borra. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcErrorBody"];
                 };
             };
         };
@@ -3142,6 +4326,71 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    report: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El informe del scrub: blobs, bytes y raíces verificadas, hallazgos ordenados por digest y totales. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScrubReport"];
+                };
+            };
+            /** @description La verificación encontró una entrada que no puede interpretar. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScrubErrorBody"];
+                };
+            };
+            /** @description Ya hay un scrub en curso. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScrubErrorBody"];
+                };
+            };
+            /** @description El almacén o el catálogo fallaron durante la verificación. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScrubErrorBody"];
+                };
+            };
+            /** @description El scrub necesita catálogo durable y un almacén que pueda listar sus blobs; el deployment no lo ofrece. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScrubErrorBody"];
+                };
+            };
+            /** @description La verificación fue diferida por la capacidad de mantenimiento configurada. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScrubErrorBody"];
+                };
             };
         };
     };

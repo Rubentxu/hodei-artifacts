@@ -39,7 +39,10 @@ use utoipa::OpenApi;
         (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
         (name = "promotions", description = "Promoción y revocación de grants de confianza del repositorio autenticado"),
-        (name = "playground", description = "Policy playground for ad-hoc testing")
+        (name = "playground", description = "Policy playground for ad-hoc testing"),
+        (name = "garbage-collection", description = "Recolección del almacén de contenido: plan, barrido y retenciones"),
+        (name = "scrub", description = "Verificación de integridad de solo lectura entre el catálogo y el almacén"),
+        (name = "freezes", description = "Vistas inmutables de un repositorio y sus retenciones")
     ),
     paths(
         // Health endpoints
@@ -57,6 +60,21 @@ use utoipa::OpenApi;
         crate::handlers::investigation::resolve_citation,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
+
+        // Garbage collection of the store of content
+        crate::handlers::gc::plan,
+        crate::handlers::gc::sweep,
+        crate::handlers::gc::list_holds,
+        crate::handlers::gc::place_hold,
+        crate::handlers::gc::release_hold,
+
+        // Integrity scrub of the registry
+        crate::handlers::scrub::report,
+
+        // Dependency freezes
+        crate::handlers::freezes::create,
+        crate::handlers::freezes::manifest,
+        crate::handlers::freezes::unpin,
 
         // Schema management endpoints
         crate::handlers::schemas::build_schema,
@@ -156,6 +174,42 @@ use utoipa::OpenApi;
             crate::handlers::playground::AttributeValueDto,
             crate::handlers::playground::DeterminingPolicyDto,
             crate::handlers::playground::EvaluationDiagnosticsDto,
+
+            // Garbage collection schemas
+            crate::gc::Plan,
+            crate::gc::plan::Summary,
+            crate::gc::plan::Entry,
+            crate::gc::plan::Verdict,
+            crate::gc::plan::Reason,
+            crate::gc::SweepReport,
+            crate::handlers::gc::SweepRequest,
+            crate::handlers::gc::DryRunResponse,
+            crate::handlers::gc::ExecutedResponse,
+            crate::handlers::gc::SweepResponseContract,
+            crate::handlers::gc::GcErrorBody,
+            crate::handlers::gc::ScopeView,
+            crate::handlers::gc::HoldView,
+            crate::handlers::gc::PlaceHoldRequest,
+            crate::handlers::gc::ReleaseHoldRequest,
+            crate::handlers::gc::ReleaseHoldResponse,
+            crate::handlers::gc::HoldsResponse,
+
+            // Scrub schemas
+            crate::recovery::ScrubReport,
+            crate::recovery::scrub::ScrubSummary,
+            crate::recovery::scrub::Finding,
+            crate::recovery::scrub::RootRef,
+            crate::recovery::scrub::RepairAction,
+            crate::handlers::scrub::ScrubErrorBody,
+
+            // Freeze schemas
+            crate::freeze::FreezeManifest,
+            crate::freeze::FreezeEntry,
+            crate::handlers::freezes::FreezeErrorBody,
+            crate::handlers::freezes::CreateBody,
+            crate::handlers::freezes::CreateResponse,
+            crate::handlers::freezes::UnpinBody,
+            crate::handlers::freezes::UnpinResponse,
         )
     )
 )]

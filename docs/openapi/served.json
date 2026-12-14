@@ -949,6 +949,32 @@
         ],
         "type": "string"
       },
+      "CreateBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/freezes`.",
+        "properties": {
+          "prefix": {
+            "description": "Only the paths that start with this prefix. Empty is everything.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "The origin repository.",
+            "type": "string"
+          },
+          "ttl_secs": {
+            "description": "How long the freeze pins its blobs. Without it, until released.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repository"
+        ],
+        "type": "object"
+      },
       "CreatePolicyRequest": {
         "description": "Request to create a new IAM policy",
         "properties": {
@@ -1082,6 +1108,39 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "CreateResponse": {
+        "description": "The answer of a creation.",
+        "properties": {
+          "entries": {
+            "description": "How many paths it names.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at": {
+            "description": "When it stops pinning, if it does.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The identity of the freeze (digest of its manifest).",
+            "type": "string"
+          },
+          "pinned_digests": {
+            "description": "How many distinct contents it pins.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "entries",
+          "pinned_digests"
         ],
         "type": "object"
       },
@@ -1434,6 +1493,52 @@
         ],
         "type": "object"
       },
+      "DryRunResponse": {
+        "description": "The answer of a sweep that did not delete.",
+        "properties": {
+          "dry_run": {
+            "description": "Always `true`: nothing was deleted.",
+            "type": "boolean"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan",
+            "description": "What a sweep would do now. Shared with the plan endpoint's cache."
+          }
+        },
+        "required": [
+          "dry_run",
+          "plan"
+        ],
+        "type": "object"
+      },
+      "Entry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Verdict",
+            "description": "What the plan says."
+          },
+          {
+            "properties": {
+              "digest": {
+                "description": "The content, as `sha256:<hex>`.",
+                "type": "string"
+              },
+              "length": {
+                "description": "The bytes it occupies.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "digest",
+              "length"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "The verdict of a blob."
+      },
       "EpochSemantics": {
         "enum": [
           "state_composition"
@@ -1642,6 +1747,144 @@
         ],
         "type": "object"
       },
+      "ExecutedResponse": {
+        "description": "The answer of a sweep that did delete.",
+        "properties": {
+          "dry_run": {
+            "description": "Always `false`: this was a real pass.",
+            "type": "boolean"
+          },
+          "report": {
+            "$ref": "#/components/schemas/SweepReport",
+            "description": "What the pass did."
+          }
+        },
+        "required": [
+          "dry_run",
+          "report"
+        ],
+        "type": "object"
+      },
+      "Finding": {
+        "description": "A scrub finding.",
+        "oneOf": [
+          {
+            "description": "The bytes do not have the digest of their name.",
+            "properties": {
+              "digest": {
+                "description": "The content that was expected, `sha256:<hex>`.",
+                "type": "string"
+              },
+              "found": {
+                "description": "The content that the existing bytes have.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "corrupt"
+                ],
+                "type": "string"
+              },
+              "length": {
+                "description": "The bytes it occupies.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "referenced_by": {
+                "description": "Which rows reference it: if empty, nobody uses it.",
+                "items": {
+                  "$ref": "#/components/schemas/RootRef"
+                },
+                "type": "array"
+              },
+              "repair": {
+                "$ref": "#/components/schemas/RepairAction",
+                "description": "What can be done."
+              }
+            },
+            "required": [
+              "digest",
+              "found",
+              "length",
+              "referenced_by",
+              "repair",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A catalog row points to a content that is not there.",
+            "properties": {
+              "digest": {
+                "description": "The missing content, `sha256:<hex>`.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "broken_reference"
+                ],
+                "type": "string"
+              },
+              "referenced_by": {
+                "description": "Which rows reference it.",
+                "items": {
+                  "$ref": "#/components/schemas/RootRef"
+                },
+                "type": "array"
+              },
+              "repair": {
+                "$ref": "#/components/schemas/RepairAction",
+                "description": "What can be done."
+              }
+            },
+            "required": [
+              "digest",
+              "referenced_by",
+              "repair",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A blob that nobody references.",
+            "properties": {
+              "digest": {
+                "description": "The content, `sha256:<hex>`.",
+                "type": "string"
+              },
+              "in_grace": {
+                "description": "Whether it is still within the grace period: a recently\nuploaded content that has not been published yet is a legitimate orphan.",
+                "type": "boolean"
+              },
+              "kind": {
+                "enum": [
+                  "orphan"
+                ],
+                "type": "string"
+              },
+              "length": {
+                "description": "The bytes it occupies.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "repair": {
+                "$ref": "#/components/schemas/RepairAction",
+                "description": "What can be done."
+              }
+            },
+            "required": [
+              "digest",
+              "length",
+              "in_grace",
+              "repair",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "FormatCapability": {
         "description": "What a format admits.",
         "properties": {
@@ -1672,6 +1915,138 @@
           "name",
           "modes",
           "operations"
+        ],
+        "type": "object"
+      },
+      "FreezeEntry": {
+        "additionalProperties": false,
+        "description": "One resolved path of the freeze.",
+        "properties": {
+          "digest": {
+            "description": "The content, as `sha256:<hex>`.",
+            "type": "string"
+          },
+          "package": {
+            "description": "The package name the catalog records for the path.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path inside the origin repository.",
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "The bytes of the content.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "The version the catalog records for the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "package",
+          "version",
+          "digest",
+          "size_bytes"
+        ],
+        "type": "object"
+      },
+      "FreezeErrorBody": {
+        "description": "Documentation-only schema of the JSON the freeze-specific failures answer with.\n\nThis is not a runtime response type: `FreezeFailure` builds the body with\n`serde_json::json!` as `{ \"error\": <code>, \"message\": <text> }`. The errors\nof the shared surface (`FreezeFailure::Surface`) answer with plain text\ninstead, and the annotations describe them as such.",
+        "properties": {
+          "error": {
+            "description": "The stable code of the failure, e.g. `E_MISSING_DEPENDENCY`,\n`E_WITHHELD`, `E_FREEZE_EXPIRED`, `E_FREEZE_LIMIT` or `E_FREEZE`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The text that explains the failure.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "type": "object"
+      },
+      "FreezeManifest": {
+        "additionalProperties": false,
+        "description": "The immutable manifest of a freeze.",
+        "properties": {
+          "account": {
+            "description": "The account that owns the origin repository.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When it was frozen.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "description": "Who froze it.",
+            "type": "string"
+          },
+          "entries": {
+            "description": "The resolved paths, ordered by path and without repetitions.",
+            "items": {
+              "$ref": "#/components/schemas/FreezeEntry"
+            },
+            "type": "array"
+          },
+          "expires_at": {
+            "description": "Until when it pins its blobs. `None` is until somebody releases it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prefix": {
+            "description": "The path prefix the freeze was taken over (empty for everything).",
+            "type": "string"
+          },
+          "repository": {
+            "description": "The origin repository.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The format version.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "account",
+          "repository",
+          "prefix",
+          "created_by",
+          "created_at",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "GcErrorBody": {
+        "description": "Documentation-only schema of the JSON a collection failure answers with.\n\nThis is not a runtime response type: `GcApiError` builds the body with\n`serde_json::json!`. The fields are the ones that response carries.",
+        "properties": {
+          "error": {
+            "description": "The message of the failure.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The numeric HTTP status of the response carrying this body.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "status"
         ],
         "type": "object"
       },
@@ -1768,6 +2143,69 @@
           "version",
           "service",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "HoldView": {
+        "description": "A hold, as the API says it.",
+        "properties": {
+          "active": {
+            "description": "Whether it holds right now.",
+            "type": "boolean"
+          },
+          "actor": {
+            "description": "Who placed it.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When it was placed.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When it lapses; without a date it lasts until someone releases it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The identifier.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it was placed.",
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeView",
+            "description": "What it keeps."
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "reason",
+          "actor",
+          "created_at",
+          "active"
+        ],
+        "type": "object"
+      },
+      "HoldsResponse": {
+        "description": "The list of holds.",
+        "properties": {
+          "holds": {
+            "description": "Every registered hold, active or lapsed.",
+            "items": {
+              "$ref": "#/components/schemas/HoldView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "holds"
         ],
         "type": "object"
       },
@@ -2004,6 +2442,60 @@
           "total_count",
           "has_next_page",
           "has_previous_page"
+        ],
+        "type": "object"
+      },
+      "PlaceHoldRequest": {
+        "description": "The body that places a hold.",
+        "properties": {
+          "expires_at": {
+            "description": "When it lapses. Without a date it lasts until someone releases it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why. It cannot be empty.",
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeView",
+            "description": "What the hold keeps."
+          }
+        },
+        "required": [
+          "scope",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "Plan": {
+        "description": "The complete plan.",
+        "properties": {
+          "entries": {
+            "description": "The verdict of each blob, sorted by digest.",
+            "items": {
+              "$ref": "#/components/schemas/Entry"
+            },
+            "type": "array"
+          },
+          "grace_secs": {
+            "description": "The grace period it was computed with, in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary",
+            "description": "The totals."
+          }
+        },
+        "required": [
+          "grace_secs",
+          "summary",
+          "entries"
         ],
         "type": "object"
       },
@@ -2496,6 +2988,91 @@
           }
         ]
       },
+      "Reason": {
+        "description": "Why a blob is kept.",
+        "oneOf": [
+          {
+            "description": "A catalog row references it.",
+            "properties": {
+              "account": {
+                "description": "The account.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "root"
+                ],
+                "type": "string"
+              },
+              "repository": {
+                "description": "The repository.",
+                "type": "string"
+              },
+              "root": {
+                "description": "Which row: asset, reference, version or subject.",
+                "type": "string"
+              },
+              "subject": {
+                "description": "The path or the version.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "root",
+              "account",
+              "repository",
+              "subject",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A live manifest names it: it is its config, a layer or a\nchild manifest.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "referenced_by"
+                ],
+                "type": "string"
+              },
+              "manifest": {
+                "description": "The manifest that names it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "manifest",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A current retention covers it.",
+            "properties": {
+              "id": {
+                "description": "The retention.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "hold"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why it was placed.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "RegisterIamSchemaRequest": {
         "description": "Request to register IAM schema",
         "properties": {
@@ -2547,6 +3124,41 @@
           "validated"
         ],
         "type": "object"
+      },
+      "ReleaseHoldRequest": {
+        "description": "The body that releases a hold.",
+        "properties": {
+          "id": {
+            "description": "The hold to release.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "ReleaseHoldResponse": {
+        "description": "The answer of a release.",
+        "properties": {
+          "id": {
+            "description": "The hold that was released.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "RepairAction": {
+        "description": "What can be done with a finding.\n\nIt is a suggestion for the person operating, not an action that the scrub\nexecutes.",
+        "enum": [
+          "restore_from_backup",
+          "republish_or_retire",
+          "reclaim_with_gc"
+        ],
+        "type": "string"
       },
       "RepositoryList": {
         "description": "The repositories of the account.",
@@ -2697,6 +3309,34 @@
         },
         "required": [
           "revoked"
+        ],
+        "type": "object"
+      },
+      "RootRef": {
+        "description": "A catalog row that references a content.",
+        "properties": {
+          "account": {
+            "description": "The account.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "The repository.",
+            "type": "string"
+          },
+          "root": {
+            "description": "Which row: asset, reference, version or subject.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The path or the version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root",
+          "account",
+          "repository",
+          "subject"
         ],
         "type": "object"
       },
@@ -2949,6 +3589,181 @@
         ],
         "type": "string"
       },
+      "ScopeView": {
+        "description": "What a hold keeps, as the API says it.\n\nThe digest travels as `sha256:<hex>`, the same way the plan and the\nregistry name it, and not as the internal record of the catalog.",
+        "oneOf": [
+          {
+            "description": "One blob.",
+            "properties": {
+              "digest": {
+                "description": "`sha256:<hex>`.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "digest"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "digest",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Everything a repository references.",
+            "properties": {
+              "account": {
+                "description": "The account.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "repository"
+                ],
+                "type": "string"
+              },
+              "repository": {
+                "description": "The repository.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "account",
+              "repository",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Everything an account references.",
+            "properties": {
+              "account": {
+                "description": "The account.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "account"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "account",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ScrubErrorBody": {
+        "description": "Documentation-only schema of the JSON a scrub failure answers with.\n\nThis is not a runtime response type: `ScrubApiError` builds the body with\n`serde_json::json!`. The fields are the ones that response carries.",
+        "properties": {
+          "error": {
+            "description": "The message of the failure.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The numeric HTTP status of the response carrying this body.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ScrubReport": {
+        "description": "The report of a scrub.",
+        "properties": {
+          "blobs_checked": {
+            "description": "How many blobs were read and checked.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes_checked": {
+            "description": "How many bytes were read.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "elapsed_ms": {
+            "description": "How long it took, in milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "What was found, sorted by digest.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "roots_checked": {
+            "description": "How many catalog rows were checked.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ScrubSummary",
+            "description": "The totals."
+          }
+        },
+        "required": [
+          "blobs_checked",
+          "bytes_checked",
+          "roots_checked",
+          "findings",
+          "summary",
+          "elapsed_ms"
+        ],
+        "type": "object"
+      },
+      "ScrubSummary": {
+        "description": "The totals of a scrub.",
+        "properties": {
+          "broken_references": {
+            "description": "References to content that is not there.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "corrupt": {
+            "description": "Blobs with changed bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "orphans": {
+            "description": "Blobs that nobody references and are no longer in grace.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "orphans_in_grace": {
+            "description": "Blobs that nobody references and are still in grace.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "corrupt",
+          "broken_references",
+          "orphans",
+          "orphans_in_grace"
+        ],
+        "type": "object"
+      },
       "Snapshot": {
         "description": "The closed projection of the sources retained by this application state.",
         "properties": {
@@ -3006,6 +3821,125 @@
         ],
         "type": "object"
       },
+      "Summary": {
+        "description": "The summary of a plan.",
+        "properties": {
+          "in_grace": {
+            "description": "How many are in grace.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reclaimable": {
+            "description": "How many are reclaimable.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reclaimable_bytes": {
+            "description": "The bytes that would be freed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retained": {
+            "description": "How many are kept.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "How many blobs are in the store.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown": {
+            "description": "How many remain in unknown state: they are **never** deleted.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "retained",
+          "in_grace",
+          "reclaimable",
+          "reclaimable_bytes",
+          "unknown"
+        ],
+        "type": "object"
+      },
+      "SweepReport": {
+        "description": "The result of a sweep.",
+        "properties": {
+          "bytes_freed": {
+            "description": "The bytes freed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted": {
+            "description": "How many were deleted in this pass.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "marked": {
+            "description": "How many blobs were marked.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resumed": {
+            "description": "Whether it is a pass marked earlier and resumed now.",
+            "type": "boolean"
+          },
+          "run_id": {
+            "description": "The pass.",
+            "type": "string"
+          },
+          "skipped": {
+            "description": "How many were left undeleted because they stopped being reclaimable.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "resumed",
+          "marked",
+          "deleted",
+          "bytes_freed",
+          "skipped"
+        ],
+        "type": "object"
+      },
+      "SweepRequest": {
+        "description": "The body of a sweep.",
+        "properties": {
+          "execute": {
+            "description": "Delete for real. Anything else is a dry-run.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "SweepResponseContract": {
+        "description": "Documentation-only schema of the two bodies a sweep can answer with.\n\nThis is not a runtime response type: the handler returns `DryRunResponse`\nwhen the body does not say `execute: true` and `ExecutedResponse` when it\ndoes, both with status 200. The untagged wrapper describes that choice\nwithout touching the handler.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DryRunResponse",
+            "description": "The body of a sweep that did not delete."
+          },
+          {
+            "$ref": "#/components/schemas/ExecutedResponse",
+            "description": "The body of a sweep that deleted."
+          }
+        ]
+      },
       "Unmeasured": {
         "oneOf": [
           {
@@ -3023,6 +3957,39 @@
             "type": "object"
           }
         ]
+      },
+      "UnpinBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/freezes/unpin`.",
+        "properties": {
+          "id": {
+            "description": "The freeze to release.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "UnpinResponse": {
+        "description": "The answer of a release.",
+        "properties": {
+          "id": {
+            "description": "The freeze released.",
+            "type": "string"
+          },
+          "released_holds": {
+            "description": "How many holds were removed.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "released_holds"
+        ],
+        "type": "object"
       },
       "UpdatePolicyRequest": {
         "description": "Request to update an existing policy",
@@ -3121,6 +4088,111 @@
           "errors"
         ],
         "type": "object"
+      },
+      "Verdict": {
+        "description": "What the plan says about a blob.",
+        "oneOf": [
+          {
+            "description": "It is kept.",
+            "properties": {
+              "omitted": {
+                "description": "How many more causes there are that are not listed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reasons": {
+                "description": "The causes, bounded by [`MAX_REASONS`].",
+                "items": {
+                  "$ref": "#/components/schemas/Reason"
+                },
+                "type": "array"
+              },
+              "verdict": {
+                "enum": [
+                  "retained"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reasons",
+              "omitted",
+              "verdict"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Orphaned, but within the grace period.",
+            "properties": {
+              "age_secs": {
+                "description": "How long it has been in the store, in seconds.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remaining_secs": {
+                "description": "How long until it becomes reclaimable, in seconds.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verdict": {
+                "enum": [
+                  "in_grace"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "age_secs",
+              "remaining_secs",
+              "verdict"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Orphaned and outside the grace period.",
+            "properties": {
+              "age_secs": {
+                "description": "How long it has been in the store, in seconds.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verdict": {
+                "enum": [
+                  "reclaimable"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "age_secs",
+              "verdict"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It could not be determined whether it is alive: the census did not cover its scope, the\nread of a root failed, or the graph said \"let's paginate and not\nfinish\". **Never reclaimable** (HSP-192, AC3): when in doubt\nnothing is deleted, and the verdict says so in the type so that no\npass can interpret it as orphaned.",
+            "properties": {
+              "reason": {
+                "description": "Why it is not known, said quietly but said.",
+                "type": "string"
+              },
+              "verdict": {
+                "enum": [
+                  "unknown"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "verdict"
+            ],
+            "type": "object"
+          }
+        ]
       }
     },
     "securitySchemes": {
@@ -3135,7 +4207,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 25 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 34 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -3451,6 +4523,671 @@
         "summary": "Create a catalog repository",
         "tags": [
           "catalog-repositories"
+        ]
+      }
+    },
+    "/api/v1/freezes": {
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateResponse"
+                }
+              }
+            },
+            "description": "El freeze creado: su identificador (el digest del manifiesto), cuántas rutas nombra, cuántos contenidos fija y cuándo expira."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo supera 16 KiB, no es un pedido de freeze válido o el TTL no es una vida utilizable; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida."
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageDependencyFreeze` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, no es servible en esta entrega, o un digest nombrado no está en el almacén al verificar: este último caso es el objeto JSON con error E_MISSING_DEPENDENCY; los demás, texto plano."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "La cuenta ya tiene el máximo de freezes activos; objeto JSON con error E_FREEZE_LIMIT."
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El freeze nombraría demasiadas rutas: congela un prefijo más estrecho; puede ser el objeto JSON con error E_FREEZE o el texto plano de la superficie compartida."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "El repositorio no tiene nada bajo ese prefijo, o guarda contenido que no es sha256 y no se puede congelar; objeto JSON con error E_FREEZE."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Error interno de la superficie compartida o del manifiesto; texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Solo se congelan repositorios hosted en esta entrega, o el deployment no ofrece la recolección que un freeze necesita; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Catálogo, almacén, ledger o canal de confianza no disponible; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Crear una vista inmutable del contenido de un repositorio",
+        "tags": [
+          "freezes"
+        ]
+      }
+    },
+    "/api/v1/freezes/unpin": {
+      "post": {
+        "description": "Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.",
+        "operationId": "unpin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnpinBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnpinResponse"
+                }
+              }
+            },
+            "description": "El freeze liberado y cuántas retenciones se retiraron."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo supera 4 KiB o no es un pedido de liberación válido; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida."
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageDependencyFreeze`, o el freeze quedó huérfano y el solicitante no es quien lo creó; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no ofrece la recolección que registra los freezes; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Catálogo, almacén o ledger no disponible; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Liberar un freeze y sus retenciones",
+        "tags": [
+          "freezes"
+        ]
+      }
+    },
+    "/api/v1/freezes/{id}": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar `DownloadAsset` sobre el repositorio origen del freeze. El freeze solo existe para quien su retención de registro nombra en su propia cuenta: el de otra cuenta no se distingue de su ausencia (404). El manifiesto es la vista `(path, package, version) -> digest` que el freeze fijó, y no cambia jamás: leerlo nunca resuelve contra el catálogo vivo ni contra latest. Un freeze vencido es 410 y no sirve ni su manifiesto.",
+        "operationId": "manifest",
+        "parameters": [
+          {
+            "description": "El digest del manifiesto del freeze, tal como lo devolvió la creación.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeManifest"
+                }
+              }
+            },
+            "description": "El manifiesto completo: version del formato, cuenta, repositorio, prefijo, autor, fechas y rutas resueltas."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida."
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `DownloadAsset` sobre el repositorio origen; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "El freeze pasó su vida y ya no protege ni sirve su contenido; objeto JSON con error E_FREEZE_EXPIRED."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Una retención registrada tiene un manifiesto que no verifica; texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no ofrece la recolección que registra los freezes; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Catálogo, almacén o ledger no disponible; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Leer el manifiesto de un freeze",
+        "tags": [
+          "freezes"
+        ]
+      }
+    },
+    "/api/v1/gc/holds": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Responde todas las retenciones registradas en el ledger, activas o vencidas, con su alcance (digest, repositorio o cuenta), su motivo y su actor. Es lectura del ledger, sin censo.",
+        "operationId": "list_holds",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoldsResponse"
+                }
+              }
+            },
+            "description": "Todas las retenciones, activas o vencidas."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El ledger de retenciones falló."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Listar las retenciones registradas",
+        "tags": [
+          "garbage-collection"
+        ]
+      },
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; cada ruta de la recolección es un recurso propio para el gate. El cuerpo nombra el alcance (un digest `sha256:<hex>`, un repositorio o una cuenta), un motivo no vacío y una caducidad opcional; sin caducidad la retención dura hasta que alguien la libere. El actor queda registrado del principal verificado. Un motivo vacío o una caducidad en el pasado son 400.",
+        "operationId": "place_hold",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaceHoldRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoldView"
+                }
+              }
+            },
+            "description": "La retención colocada, con su identificador, alcance y estado."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El digest no es `sha256:` más 64 dígitos hexadecimales en minúsculas, el motivo está vacío o la caducidad es pasada: objeto JSON del error de la recolección. Si el cuerpo no es JSON interpretable responde el texto plano del extractor del cuerpo."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El ledger de retenciones falló al colocar o al leer."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Colocar una retención de contenido",
+        "tags": [
+          "garbage-collection"
+        ]
+      }
+    },
+    "/api/v1/gc/holds/release": {
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Libera la retención nombrada por su identificador; una retención que no existe es 404 y no se distingue de otra cuenta: la liberación es de plataforma. La liberación deja de proteger el contenido en la siguiente pasada del censo, no borra nada por sí misma.",
+        "operationId": "release_hold",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseHoldRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseHoldResponse"
+                }
+              }
+            },
+            "description": "El identificador de la retención liberada."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es JSON interpretable; la respuesta la genera el extractor del cuerpo y es texto plano."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "No existe tal retención."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El ledger de retenciones falló al liberar."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Liberar una retención de contenido",
+        "tags": [
+          "garbage-collection"
+        ]
+      }
+    },
+    "/api/v1/gc/plan": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; la recolección es de plataforma, no de cuenta. Nunca escribe ni borra: responde el veredicto de cada blob del almacén con su causa, ordenado por digest. El plan se comparte en una ventana de frescura corta y solo un censo se calcula a la vez. Un blob cuyo estado no se pudo determinar se declara unknown y nunca es reclaimable.",
+        "operationId": "plan",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Plan"
+                }
+              }
+            },
+            "description": "El plan completo: periodo de gracia, totales y veredicto de cada blob."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El estado del contenido es desconocido (el almacén, las raíces, las retenciones o los manifiestos no se pudieron leer); nada se borra."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Ver el plan de recolección sin ejecutarla",
+        "tags": [
+          "garbage-collection"
+        ]
+      }
+    },
+    "/api/v1/gc/sweep": {
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; es la única superficie que borra bytes y es de plataforma. Sin `execute: true` (o sin cuerpo) responde el mismo plan que el dry-run sin borrar nada; con `execute: true` marca y borra lo reclaimable y responde el informe del pase. El pase corre en su propia tarea: un corte de conexión no deja la barrera del almacén abierta. Solo un pase a la vez: un segundo barrido simultáneo es 409. Cada borrado re-verifica la edad y el estado bajo la barrera del almacén.",
+        "operationId": "sweep",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SweepRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SweepResponseContract"
+                }
+              }
+            },
+            "description": "Sin `execute: true`, el plan compartido con dry_run igual a true; con `execute: true`, el informe del pase con dry_run igual a false."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cuerpo presente pero no interpretable como SweepRequest; la respuesta la genera el extractor del cuerpo y es texto plano."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "Ya hay una recolección en curso."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El catálogo o el almacén fallaron durante el pase, o la tarea del pase no terminó."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El almacén no soporta reclamación o el deployment no ofrece recolección."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GcErrorBody"
+                }
+              }
+            },
+            "description": "El estado del contenido es desconocido: el censo no se pudo completar y nada se borra."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Ejecutar una barrido del almacén de contenido",
+        "tags": [
+          "garbage-collection"
         ]
       }
     },
@@ -4526,6 +6263,83 @@
         ]
       }
     },
+    "/api/v1/scrub": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Lee cada blob del almacén y cada referencia del catálogo y responde los hallazgos: blob corrupto, referencia sin blob y blob sin referencias, cada uno con su causa y con lo que se puede hacer. Nunca escribe ni repara. Solo un scrub a la vez: un segundo simultáneo es 409. Un hallazgo corrupt o broken_reference es daño de datos; un orphan es solo espacio y lo recoge la recolección.",
+        "operationId": "report",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrubReport"
+                }
+              }
+            },
+            "description": "El informe del scrub: blobs, bytes y raíces verificadas, hallazgos ordenados por digest y totales."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrubErrorBody"
+                }
+              }
+            },
+            "description": "La verificación encontró una entrada que no puede interpretar."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrubErrorBody"
+                }
+              }
+            },
+            "description": "Ya hay un scrub en curso."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrubErrorBody"
+                }
+              }
+            },
+            "description": "El almacén o el catálogo fallaron durante la verificación."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrubErrorBody"
+                }
+              }
+            },
+            "description": "El scrub necesita catálogo durable y un almacén que pueda listar sus blobs; el deployment no lo ofrece."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrubErrorBody"
+                }
+              }
+            },
+            "description": "La verificación fue diferida por la capacidad de mantenimiento configurada."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Ejecutar la verificación de integridad del registro",
+        "tags": [
+          "scrub"
+        ]
+      }
+    },
     "/health": {
       "get": {
         "description": "This endpoint returns a simple health status indicating that the service\nis running and responsive. It's used for basic liveness probes.\n\n# Returns\n\nA JSON response with health status\n\n# Example Response\n\n```json\n{\n  \"status\": \"healthy\",\n  \"version\": \"0.1.0\",\n  \"service\": \"hodei-artifacts-api\",\n  \"timestamp\": \"2024-01-15T10:30:00Z\"\n}\n```",
@@ -4661,6 +6475,18 @@
     {
       "description": "Policy playground for ad-hoc testing",
       "name": "playground"
+    },
+    {
+      "description": "Recolección del almacén de contenido: plan, barrido y retenciones",
+      "name": "garbage-collection"
+    },
+    {
+      "description": "Verificación de integridad de solo lectura entre el catálogo y el almacén",
+      "name": "scrub"
+    },
+    {
+      "description": "Vistas inmutables de un repositorio y sus retenciones",
+      "name": "freezes"
     }
   ]
 }

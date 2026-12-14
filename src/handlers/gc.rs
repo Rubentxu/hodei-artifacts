@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// The body of a sweep.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 pub struct SweepRequest {
     /// Delete for real. Anything else is a dry-run.
     #[serde(default)]
@@ -39,16 +39,17 @@ pub struct SweepRequest {
 }
 
 /// The answer of a sweep that did not delete.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DryRunResponse {
     /// Always `true`: nothing was deleted.
     pub dry_run: bool,
     /// What a sweep would do now. Shared with the plan endpoint's cache.
+    #[schema(value_type = Plan)]
     pub plan: Arc<Plan>,
 }
 
 /// The answer of a sweep that did delete.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ExecutedResponse {
     /// Always `false`: this was a real pass.
     pub dry_run: bool,
@@ -56,11 +57,26 @@ pub struct ExecutedResponse {
     pub report: SweepReport,
 }
 
+/// Documentation-only schema of the two bodies a sweep can answer with.
+///
+/// This is not a runtime response type: the handler returns `DryRunResponse`
+/// when the body does not say `execute: true` and `ExecutedResponse` when it
+/// does, both with status 200. The untagged wrapper describes that choice
+/// without touching the handler.
+#[derive(utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum SweepResponseContract {
+    /// The body of a sweep that did not delete.
+    DryRun(DryRunResponse),
+    /// The body of a sweep that deleted.
+    Executed(ExecutedResponse),
+}
+
 /// What a hold keeps, as the API says it.
 ///
 /// The digest travels as `sha256:<hex>`, the same way the plan and the
 /// registry name it, and not as the internal record of the catalog.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScopeView {
     /// One blob.
@@ -133,7 +149,7 @@ impl ScopeView {
 }
 
 /// A hold, as the API says it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct HoldView {
     /// The identifier.
     pub id: String,
@@ -166,7 +182,7 @@ impl From<&ContentHold> for HoldView {
 }
 
 /// The body that places a hold.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PlaceHoldRequest {
     /// What the hold keeps.
     pub scope: ScopeView,
@@ -178,24 +194,36 @@ pub struct PlaceHoldRequest {
 }
 
 /// The body that releases a hold.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ReleaseHoldRequest {
     /// The hold to release.
     pub id: String,
 }
 
 /// The answer of a release.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ReleaseHoldResponse {
     /// The hold that was released.
     pub id: String,
 }
 
 /// The list of holds.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct HoldsResponse {
     /// Every registered hold, active or lapsed.
     pub holds: Vec<HoldView>,
+}
+
+/// Documentation-only schema of the JSON a collection failure answers with.
+///
+/// This is not a runtime response type: `GcApiError` builds the body with
+/// `serde_json::json!`. The fields are the ones that response carries.
+#[derive(utoipa::ToSchema)]
+pub struct GcErrorBody {
+    /// The message of the failure.
+    pub error: String,
+    /// The numeric HTTP status of the response carrying this body.
+    pub status: u16,
 }
 
 /// How a failure of the collection reaches the client.
@@ -280,6 +308,19 @@ fn audit(
 }
 
 /// The dry-run: what a sweep would do now. Never writes.
+#[utoipa::path(
+    get,
+    path = "/api/v1/gc/plan",
+    tag = "garbage-collection",
+    summary = "Ver el plan de recolección sin ejecutarla",
+    description = "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; la recolección es de plataforma, no de cuenta. Nunca escribe ni borra: responde el veredicto de cada blob del almacén con su causa, ordenado por digest. El plan se comparte en una ventana de frescura corta y solo un censo se calcula a la vez. Un blob cuyo estado no se pudo determinar se declara unknown y nunca es reclaimable.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El plan completo: periodo de gracia, totales y veredicto de cada blob.", body = Plan, content_type = "application/json"),
+        (status = 501, description = "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece.", body = GcErrorBody, content_type = "application/json"),
+        (status = 503, description = "El estado del contenido es desconocido (el almacén, las raíces, las retenciones o los manifiestos no se pudieron leer); nada se borra.", body = GcErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn plan(
     State(state): State<AppState>,
     Extension(_context): Extension<VerifiedContext>,
@@ -289,6 +330,23 @@ pub async fn plan(
 }
 
 /// A sweep. Without `execute: true` it is the dry-run.
+#[utoipa::path(
+    post,
+    path = "/api/v1/gc/sweep",
+    tag = "garbage-collection",
+    summary = "Ejecutar una barrido del almacén de contenido",
+    description = "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; es la única superficie que borra bytes y es de plataforma. Sin `execute: true` (o sin cuerpo) responde el mismo plan que el dry-run sin borrar nada; con `execute: true` marca y borra lo reclaimable y responde el informe del pase. El pase corre en su propia tarea: un corte de conexión no deja la barrera del almacén abierta. Solo un pase a la vez: un segundo barrido simultáneo es 409. Cada borrado re-verifica la edad y el estado bajo la barrera del almacén.",
+    security(("bearer_auth" = [])),
+    request_body(content = SweepRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Sin `execute: true`, el plan compartido con dry_run igual a true; con `execute: true`, el informe del pase con dry_run igual a false.", body = SweepResponseContract, content_type = "application/json"),
+        (status = 400, description = "Cuerpo presente pero no interpretable como SweepRequest; la respuesta la genera el extractor del cuerpo y es texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Ya hay una recolección en curso.", body = GcErrorBody, content_type = "application/json"),
+        (status = 500, description = "El catálogo o el almacén fallaron durante el pase, o la tarea del pase no terminó.", body = GcErrorBody, content_type = "application/json"),
+        (status = 501, description = "El almacén no soporta reclamación o el deployment no ofrece recolección.", body = GcErrorBody, content_type = "application/json"),
+        (status = 503, description = "El estado del contenido es desconocido: el censo no se pudo completar y nada se borra.", body = GcErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn sweep(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -362,6 +420,19 @@ pub async fn sweep(
 }
 
 /// The registered holds.
+#[utoipa::path(
+    get,
+    path = "/api/v1/gc/holds",
+    tag = "garbage-collection",
+    summary = "Listar las retenciones registradas",
+    description = "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Responde todas las retenciones registradas en el ledger, activas o vencidas, con su alcance (digest, repositorio o cuenta), su motivo y su actor. Es lectura del ledger, sin censo.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Todas las retenciones, activas o vencidas.", body = HoldsResponse, content_type = "application/json"),
+        (status = 500, description = "El ledger de retenciones falló.", body = GcErrorBody, content_type = "application/json"),
+        (status = 501, description = "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece.", body = GcErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn list_holds(
     State(state): State<AppState>,
     Extension(_context): Extension<VerifiedContext>,
@@ -373,6 +444,21 @@ pub async fn list_holds(
 }
 
 /// Places a hold.
+#[utoipa::path(
+    post,
+    path = "/api/v1/gc/holds",
+    tag = "garbage-collection",
+    summary = "Colocar una retención de contenido",
+    description = "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta; cada ruta de la recolección es un recurso propio para el gate. El cuerpo nombra el alcance (un digest `sha256:<hex>`, un repositorio o una cuenta), un motivo no vacío y una caducidad opcional; sin caducidad la retención dura hasta que alguien la libere. El actor queda registrado del principal verificado. Un motivo vacío o una caducidad en el pasado son 400.",
+    security(("bearer_auth" = [])),
+    request_body(content = PlaceHoldRequest, content_type = "application/json"),
+    responses(
+        (status = 201, description = "La retención colocada, con su identificador, alcance y estado.", body = HoldView, content_type = "application/json"),
+        (status = 400, description = "El digest no es `sha256:` más 64 dígitos hexadecimales en minúsculas, el motivo está vacío o la caducidad es pasada: objeto JSON del error de la recolección. Si el cuerpo no es JSON interpretable responde el texto plano del extractor del cuerpo.", body = GcErrorBody, content_type = "application/json"),
+        (status = 500, description = "El ledger de retenciones falló al colocar o al leer.", body = GcErrorBody, content_type = "application/json"),
+        (status = 501, description = "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece.", body = GcErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn place_hold(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -414,6 +500,22 @@ pub async fn place_hold(
 }
 
 /// Releases a hold.
+#[utoipa::path(
+    post,
+    path = "/api/v1/gc/holds/release",
+    tag = "garbage-collection",
+    summary = "Liberar una retención de contenido",
+    description = "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Libera la retención nombrada por su identificador; una retención que no existe es 404 y no se distingue de otra cuenta: la liberación es de plataforma. La liberación deja de proteger el contenido en la siguiente pasada del censo, no borra nada por sí misma.",
+    security(("bearer_auth" = [])),
+    request_body(content = ReleaseHoldRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "El identificador de la retención liberada.", body = ReleaseHoldResponse, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es JSON interpretable; la respuesta la genera el extractor del cuerpo y es texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "No existe tal retención.", body = GcErrorBody, content_type = "application/json"),
+        (status = 500, description = "El ledger de retenciones falló al liberar.", body = GcErrorBody, content_type = "application/json"),
+        (status = 501, description = "La recolección necesita catálogo durable y un almacén que pueda reclamar; el deployment no la ofrece.", body = GcErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn release_hold(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,

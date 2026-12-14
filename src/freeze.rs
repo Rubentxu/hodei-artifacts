@@ -24,6 +24,7 @@ use chrono::{DateTime, Duration, Utc};
 use hodei_catalog::{AssetRecord, ContentHold, HoldScope};
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 /// The version of the manifest format.
 pub const FREEZE_VERSION: u32 = 1;
@@ -48,7 +49,7 @@ pub const CODE_MISSING_DEPENDENCY: &str = "E_MISSING_DEPENDENCY";
 const HOLD_PREFIX: &str = "freeze-";
 
 /// One resolved path of the freeze.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FreezeEntry {
     /// The path inside the origin repository.
@@ -64,7 +65,7 @@ pub struct FreezeEntry {
 }
 
 /// The immutable manifest of a freeze.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FreezeManifest {
     /// The format version.
