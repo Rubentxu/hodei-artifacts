@@ -439,7 +439,7 @@ pipeline {
                         )
                     }
                     branch("contract (openapi)") {
-                        // Pinned local lint, legacy bundle sync, and exact served-byte contract.
+                        // Pinned local lint of the served contract and its exact byte identity.
                         sh(measureCmd("contract (openapi)", "execution", "bash scripts/check-openapi.sh"))
                     }
                     branch("contract (helm chart)") {

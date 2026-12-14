@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Validate the partial preview derived from Rust and served by this build.
+# Validate the contract derived from the code annotations and served by this
+# build: the one and only authority of the OpenAPI surface.
 set -euo pipefail
 export REDOCLY_TELEMETRY=off
 
@@ -58,8 +59,8 @@ for warning in warnings:
 PY
 }
 
-# The legacy YAML files remain historical reference material, not another
-# authority for this preview. This gate neither validates nor synchronizes them.
+# The derived document is the only authority of this contract: there is no
+# other source for the gate to validate or to synchronize with.
 
 # This gate checks schema, references and operation identity, not hypothetical
 # completeness or authentication changes to the partial existing catalog.
@@ -87,4 +88,4 @@ for log in "$RUN_DIR/catalog-tests.log" "$RUN_DIR/http-tests.log"; do
     fi
 done
 sha256sum "$SERVED" "$RUN_DIR/served.generated.json" > "$RUN_DIR/served.sha256"
-printf 'The partial Rust preview is validated, exported, embedded and served byte-identically; legacy YAML remains non-authoritative reference material, not validated by this gate\n'
+printf 'The derived contract is validated, exported, embedded and served byte-identically\n'

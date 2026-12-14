@@ -1,8 +1,11 @@
 //! OpenAPI Documentation for Hodei Artifacts API
 //!
-//! This module derives the partial, unstable catalog currently exposed by Swagger.
-//! It does not describe the complete API. The modular YAML remains a separate
-//! reference pending reconciliation; this derived artifact does not replace it.
+//! This module derives the served contract: the one and only authority of the
+//! API documentation. The code annotations are its source, the exported
+//! document is embedded and served byte-identically, and no other document
+//! competes with it. The catalog stays partial and unstable: operations
+//! without an annotation yet are not described, and the route catalog
+//! contract keeps their gap visible. It does not describe the complete API.
 
 use utoipa::OpenApi;
 
@@ -336,7 +339,7 @@ pub fn create_api_doc() -> utoipa::openapi::OpenApi {
     document.info.version = CONTRACT_VERSION.to_owned();
     let operations = documented_operation_count(&document);
     let description = document.info.description.get_or_insert_default();
-    description.insert_str(0, &format!("Partial, unstable catalog: only the {operations} currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\n"));
+    description.insert_str(0, &format!("Partial, unstable catalog: only the {operations} currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\n"));
     document
 }
 
