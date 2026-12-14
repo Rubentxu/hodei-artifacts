@@ -369,6 +369,7 @@ async fn promote_in(
             vex_accepted: 0,
             established: true,
             risk_version: 0,
+            contextual: None,
         })
         .assembled_at(now)
         .build();

@@ -2181,8 +2181,11 @@ mod renewal_tests {
                 critical_known: critical,
                 critical_reachable: critical,
                 advisories_reaching: critical,
+                advisories_named: Vec::new(),
+                criticals_named: Vec::new(),
                 version: 7,
                 established: true,
+                coverage: hodei_risk_storage::subject_risk::FactsCoverage::Complete,
             })
         }
     }

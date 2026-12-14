@@ -56,4 +56,7 @@ pub use ports::{RiskRelationError, RiskRelationSource};
 pub use projection::{component_hrn, project, vulnerability_hrn};
 pub use traversal::{AffectedPath, Edge, affected_paths, blast_radius};
 pub use version::{Match, explain, match_version};
-pub use vex::{VexError, VexJustification, VexStatement, VexStatus, read_vex};
+pub use vex::{
+    VexAcceptance, VexError, VexJustification, VexStatement, VexStatus, VexValidity, accept_vex,
+    read_vex,
+};

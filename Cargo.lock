@@ -2467,6 +2467,7 @@ dependencies = [
  "hodei-investigator",
  "hodei-investigator-storage",
  "hodei-policies",
+ "hodei-reachability",
  "hodei-reactive",
  "hodei-risk",
  "hodei-risk-storage",

@@ -66,6 +66,7 @@ fn risk(critical_reachable: u32, established: bool, version: u64) -> RiskFacts {
         vex_accepted: 0,
         established,
         risk_version: version,
+        contextual: None,
     }
 }
 

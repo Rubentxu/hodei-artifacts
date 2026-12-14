@@ -136,6 +136,7 @@ fn complete_context() -> TrustContext {
             vex_accepted: 0,
             established: true,
             risk_version: 0,
+            contextual: None,
         })
         .build()
 }
@@ -253,6 +254,7 @@ fn the_context_is_versioned_and_the_evaluation_is_deterministic() {
             vex_accepted: 0,
             established: true,
             risk_version: 0,
+            contextual: None,
         })
         .build();
     assert_eq!(
