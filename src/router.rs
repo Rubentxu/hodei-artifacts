@@ -13,7 +13,7 @@
 use crate::app_state::AppState;
 use crate::config::AppConfig;
 use crate::handlers::health::{health_check, liveness, readiness};
-use crate::openapi::create_api_doc;
+use crate::openapi::{CONTRACT_VERSION, DOCUMENT_URL, SERVED_DOCUMENT, served_document_sha256};
 use axum::{
     Router,
     body::Body,
@@ -25,6 +25,7 @@ use axum::{
 };
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use kernel::Hrn;
+use kernel::application::ports::clock::Identity;
 use std::time::Duration;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -44,7 +45,9 @@ use utoipa_swagger_ui::SwaggerUi;
 const MULTIPART_ENVELOPE_SLACK: usize = 256 * 1024;
 
 /// Build the Axum router with all routes and middleware.
-pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
+pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
+    let identity = app_state.identity.clone();
+    app_state.content_routes_enabled = config.security.raw_api_enabled;
     // The administrative surface is closed unless it is explicitly enabled.
     // This service does not authenticate requests yet, so the default must
     // deny before any handler runs.
@@ -59,7 +62,7 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
     // under `/api/v1`: the administrative API and the endpoint that serves
     // packages are different things, and a client that talks to one has
     // no reason to believe it is talking to the other.
-    let raw = if config.security.raw_api_enabled {
+    let raw = if app_state.content_routes_enabled {
         raw_routes(app_state.clone())
     } else {
         Router::new()
@@ -132,7 +135,77 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
         // The OCI distribution pull surface.
         .merge(oci)
         // Swagger UI - serve at /swagger-ui
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", create_api_doc()))
+        .merge(documentation_routes());
+    router = with_http_layers(router, config);
+
+    // The web console: the paths that belong to no surface of the service
+    // are answered by the build of the console, and the routes of the
+    // application are answered by the document that opens it. The paths
+    // of the service keep their own answers: the console never captures
+    // them.
+    match crate::console::ConsoleAssets::the_console(&config.console) {
+        Ok(Some(assets)) => {
+            tracing::info!(
+                base_path = %assets.base_path(),
+                api_base_url = %assets.api_base_url(),
+                "the web console is served by this service"
+            );
+            router = router.fallback_service(crate::console::ConsoleFallback::new(assets));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            // The boot refuses a deployment that declares a console and
+            // does not have one; this is the path of a service that was
+            // wired without the boot, and it says what is wrong instead
+            // of answering as if there were no console.
+            tracing::error!(%error, "the console was declared but cannot be served");
+        }
+    }
+
+    with_request_correlation(router, identity)
+}
+
+fn with_request_correlation(router: Router, identity: Identity) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        identity,
+        normalize_request_id,
+    ))
+}
+
+async fn normalize_request_id(
+    State(identity): State<Identity>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    // Use the audit contract before tracing sees the request. Inserting the
+    // selected value also collapses repeated headers, so all later readers
+    // observe the same ID without allocating another one.
+    let correlation_id = crate::handlers::correlation_id(request.headers(), &identity);
+    let value = match HeaderValue::from_str(&correlation_id) {
+        Ok(value)
+            if !correlation_id.is_empty()
+                && correlation_id.len() <= 128
+                && correlation_id.bytes().all(|byte| byte.is_ascii_graphic()) =>
+        {
+            value
+        }
+        _ => {
+            use sha2::{Digest, Sha256};
+
+            // Identity is a general String port, not an HTTP-safe ID port.
+            // Canonicalize an unsafe generated value without allocating another
+            // identity. Valid client IDs have already passed the audit contract
+            // and never take this branch. SHA-256 hex is always 64 ASCII bytes.
+            let canonical = format!("{:x}", Sha256::digest(correlation_id.as_bytes()));
+            HeaderValue::from_str(&canonical).expect("SHA-256 hex is an HTTP header value")
+        }
+    };
+    request.headers_mut().insert("x-request-id", value);
+    next.run(request).await
+}
+
+fn with_http_layers(router: Router, config: &AppConfig) -> Router {
+    router
         // Middleware layers (applied in reverse order)
         .layer(
             TraceLayer::new_for_http()
@@ -165,33 +238,1081 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(config.server.request_timeout_secs),
         ))
-        .layer(cors_layer(config));
+        .layer(cors_layer(config))
+}
 
-    // The web console: the paths that belong to no surface of the service
-    // are answered by the build of the console, and the routes of the
-    // application are answered by the document that opens it. The paths
-    // of the service keep their own answers: the console never captures
-    // them.
-    match crate::console::ConsoleAssets::the_console(&config.console) {
-        Ok(Some(assets)) => {
-            tracing::info!(
-                base_path = %assets.base_path(),
-                api_base_url = %assets.api_base_url(),
-                "the web console is served by this service"
-            );
-            router = router.fallback_service(crate::console::ConsoleFallback::new(assets));
-        }
-        Ok(None) => {}
-        Err(error) => {
-            // The boot refuses a deployment that declares a console and
-            // does not have one; this is the path of a service that was
-            // wired without the boot, and it says what is wrong instead
-            // of answering as if there were no console.
-            tracing::error!(%error, "the console was declared but cannot be served");
+fn documentation_routes() -> Router {
+    Router::new()
+        .route(DOCUMENT_URL, get(served_document))
+        .merge(SwaggerUi::new("/swagger-ui").config(utoipa_swagger_ui::Config::new([DOCUMENT_URL])))
+}
+
+async fn served_document() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE.as_str(), "application/json"),
+            ("x-openapi-contract-version", CONTRACT_VERSION),
+            ("x-openapi-sha256", served_document_sha256()),
+            ("x-binary-version", env!("CARGO_PKG_VERSION")),
+        ],
+        SERVED_DOCUMENT,
+    )
+}
+
+#[cfg(test)]
+mod http_correlation_tests {
+    use super::*;
+    use crate::audit::{AuditContext, AuditEvent, AuditResult, AuditSink, InMemoryAuditSink};
+    use kernel::application::ports::clock::{IdGenerator, SystemClock};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tower::ServiceExt;
+    use tracing::{
+        field::{Field, Visit},
+        instrument::WithSubscriber,
+    };
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    #[derive(Default)]
+    struct CountingIds(AtomicUsize, String);
+
+    impl IdGenerator for CountingIds {
+        fn new_id(&self) -> String {
+            format!(
+                "{}generated-{}",
+                self.1,
+                self.0.fetch_add(1, Ordering::SeqCst)
+            )
         }
     }
 
-    router
+    #[derive(Clone, Default)]
+    struct SpanCorrelations(Arc<Mutex<Vec<String>>>);
+
+    struct CorrelationVisitor(Option<String>);
+
+    impl Visit for CorrelationVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "correlation_id" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "correlation_id" {
+                self.0 = Some(value.to_owned());
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for SpanCorrelations {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: Context<'_, S>,
+        ) {
+            if attributes.metadata().name() == "http_request" {
+                let mut visitor = CorrelationVisitor(None);
+                attributes.record(&mut visitor);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(visitor.0.expect("real span correlation field"));
+            }
+        }
+    }
+
+    struct Observation {
+        header: Option<HeaderValue>,
+        header_count: usize,
+        first: String,
+        second: String,
+        generated_before_audit: usize,
+    }
+
+    struct Fixture {
+        router: Router,
+        ids: Arc<CountingIds>,
+        observations: Arc<Mutex<Vec<Observation>>>,
+        sink: Arc<InMemoryAuditSink>,
+        spans: SpanCorrelations,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::with_generated_prefix("")
+        }
+
+        fn with_generated_prefix(prefix: &str) -> Self {
+            let ids = Arc::new(CountingIds(AtomicUsize::new(0), prefix.to_owned()));
+            let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::new(InMemoryAuditSink::new());
+            // This fixture checks the production HTTP stack and audit context, not
+            // authentication, an authenticated handler, or durable audit delivery.
+            let router = Router::new().route(
+                "/operation",
+                get({
+                    let identity = identity.clone();
+                    let ids = ids.clone();
+                    let observations = observations.clone();
+                    let sink = sink.clone();
+                    move |headers: axum::http::HeaderMap| {
+                        let identity = identity.clone();
+                        let ids = ids.clone();
+                        let observations = observations.clone();
+                        let sink = sink.clone();
+                        async move {
+                            let first = crate::handlers::correlation_id(&headers, &identity);
+                            let second = crate::handlers::correlation_id(&headers, &identity);
+                            observations.lock().unwrap().push(Observation {
+                                header: headers.get("x-request-id").cloned(),
+                                header_count: headers.get_all("x-request-id").iter().count(),
+                                first: first.clone(),
+                                second,
+                                generated_before_audit: ids.0.load(Ordering::SeqCst),
+                            });
+                            sink.record(&AuditEvent::new(
+                                identity.new_id(),
+                                AuditContext::new("fixture-actor", "fixture-account", first),
+                                identity.now(),
+                                "read",
+                                "fixture-resource",
+                                None,
+                                AuditResult::Allowed,
+                            ))
+                            .unwrap();
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                }),
+            );
+            let router =
+                with_request_correlation(with_http_layers(router, &AppConfig::default()), identity);
+            Self {
+                router,
+                ids,
+                observations,
+                sink,
+                spans: SpanCorrelations::default(),
+            }
+        }
+
+        async fn request(&self, values: &[HeaderValue]) {
+            let mut request = Request::builder()
+                .uri("/operation?secret=not-in-span")
+                .body(Body::empty())
+                .unwrap();
+            for value in values {
+                request.headers_mut().append("x-request-id", value.clone());
+            }
+            let subscriber = tracing_subscriber::registry().with(self.spans.clone());
+            let response = self
+                .router
+                .clone()
+                .oneshot(request)
+                .with_subscriber(subscriber)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(
+                !response.headers().contains_key("x-request-id"),
+                "no new response echo"
+            );
+        }
+
+        fn assert_request(&self, index: usize, expected: &str, generated_before_audit: usize) {
+            let observations = self.observations.lock().unwrap();
+            let observed = &observations[index];
+            assert_eq!(
+                self.spans.0.lock().unwrap()[index],
+                expected,
+                "real span must see normalized header before it is constructed"
+            );
+            assert_eq!(
+                observed.header.as_ref().unwrap().as_bytes(),
+                expected.as_bytes()
+            );
+            assert_eq!(observed.header_count, 1);
+            assert_eq!(observed.first, expected);
+            assert_eq!(
+                observed.second, expected,
+                "repeated helper reads must not generate IDs"
+            );
+            assert_eq!(observed.generated_before_audit, generated_before_audit);
+            let event = &self.sink.events()[index];
+            assert_eq!(event.correlation_id(), expected);
+            assert_ne!(
+                event.event_id, expected,
+                "audit event identity stays independent"
+            );
+            assert_eq!(event.actor(), "fixture-actor");
+            assert_eq!(event.tenant(), "fixture-account");
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_request_ids_are_preserved_without_correlation_generation() {
+        for value in [
+            HeaderValue::from_static("Client-ID_42:abc"),
+            HeaderValue::from_str(&"a".repeat(128)).unwrap(),
+        ] {
+            let fixture = Fixture::new();
+            fixture
+                .request(&[value.clone(), HeaderValue::from_static("ignored-second")])
+                .await;
+            fixture.assert_request(0, value.to_str().unwrap(), 0);
+            assert_eq!(
+                fixture.ids.0.load(Ordering::SeqCst),
+                1,
+                "only the audit event allocates an ID"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_or_invalid_request_ids_generate_once_before_span_and_audit() {
+        for value in [
+            None,
+            Some(HeaderValue::from_static("")),
+            Some(HeaderValue::from_static("has space")),
+            Some(HeaderValue::from_static("has\ttab")),
+            Some(HeaderValue::from_str(&"a".repeat(129)).unwrap()),
+            Some(HeaderValue::from_bytes(&[0xff]).unwrap()),
+        ] {
+            let fixture = Fixture::new();
+            fixture
+                .request(&value.into_iter().collect::<Vec<_>>())
+                .await;
+            fixture.assert_request(0, "generated-0", 1);
+            assert_eq!(
+                fixture.ids.0.load(Ordering::SeqCst),
+                2,
+                "one correlation and one independent event ID"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn separate_requests_do_not_share_generated_correlation() {
+        let fixture = Fixture::new();
+        fixture.request(&[]).await;
+        fixture.request(&[]).await;
+        fixture.assert_request(0, "generated-0", 1);
+        fixture.assert_request(1, "generated-2", 3);
+        assert_eq!(fixture.ids.0.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn unsafe_generated_ids_are_canonicalized_without_another_allocation() {
+        use sha2::{Digest, Sha256};
+
+        for prefix in [
+            "has space".to_owned(),
+            "line\nbreak".to_owned(),
+            "á".to_owned(),
+            "x".repeat(129),
+        ] {
+            let fixture = Fixture::with_generated_prefix(&prefix);
+            fixture.request(&[]).await;
+            let expected = format!("{:x}", Sha256::digest(format!("{prefix}generated-0")));
+            fixture.assert_request(0, &expected, 1);
+            assert_eq!(fixture.ids.0.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[derive(Default)]
+    struct FailingReferenceLedger(AtomicUsize, bool, AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::ContentLedger for FailingReferenceLedger {
+        fn supports_fenced_pass(&self) -> bool {
+            self.1
+        }
+
+        async fn root_page(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<hodei_catalog::RootPage, hodei_catalog::CatalogError> {
+            assert!(self.1, "only the paged fixture may read root pages");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.2.fetch_add(1, Ordering::SeqCst);
+            Err(hodei_catalog::CatalogError::unavailable(
+                "reference page unavailable",
+            ))
+        }
+
+        async fn content_roots(
+            &self,
+        ) -> Result<Vec<hodei_catalog::ContentRoot>, hodei_catalog::CatalogError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(hodei_catalog::CatalogError::unavailable(
+                "reference probe unavailable",
+            ))
+        }
+
+        async fn holds(
+            &self,
+        ) -> Result<Vec<hodei_catalog::ContentHold>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede hold reads")
+        }
+
+        async fn place_hold(
+            &self,
+            _: &hodei_catalog::ContentHold,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede hold writes")
+        }
+
+        async fn release_hold(&self, _: &str) -> Result<bool, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede hold release")
+        }
+
+        async fn pending_run(
+            &self,
+        ) -> Result<Option<hodei_catalog::GcRun>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal reads")
+        }
+
+        async fn last_swept_run(
+            &self,
+        ) -> Result<Option<hodei_catalog::GcRun>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal reads")
+        }
+
+        async fn open_run(
+            &self,
+            _: &hodei_catalog::GcRun,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal writes")
+        }
+
+        async fn complete_run(
+            &self,
+            _: &str,
+            _: u64,
+            _: u64,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede journal completion")
+        }
+
+        async fn record_deletion(
+            &self,
+            _: &hodei_catalog::GcDeletion,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede deletion writes")
+        }
+
+        async fn deletion_of(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<Option<hodei_catalog::GcDeletion>, hodei_catalog::CatalogError> {
+            panic!("the reference failure must precede deletion reads")
+        }
+    }
+
+    struct NoMigrationData;
+
+    #[async_trait::async_trait]
+    impl hodei_hub::BlobStore for NoMigrationData {
+        fn reclaimer(&self) -> Option<&dyn hodei_hub::reclaim::BlobReclaim> {
+            Some(self)
+        }
+
+        async fn put(
+            &self,
+            _: &[u8],
+        ) -> Result<hodei_evidence::ContentDigest, hodei_hub::BlobError> {
+            panic!("no migration data may be written")
+        }
+
+        async fn get(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<Vec<u8>, hodei_hub::BlobError> {
+            panic!("no migration data may be read")
+        }
+
+        async fn exists(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<bool, hodei_hub::BlobError> {
+            panic!("no migration data may be probed")
+        }
+
+        async fn begin(
+            &self,
+        ) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, hodei_hub::BlobError> {
+            panic!("no migration write session may open")
+        }
+
+        async fn get_with(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: hodei_hub::blob::ReadPolicy,
+        ) -> Result<Vec<u8>, hodei_hub::BlobError> {
+            panic!("no migration data may be read")
+        }
+
+        async fn length(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<u64, hodei_hub::BlobError> {
+            panic!("no migration data metadata may be probed")
+        }
+
+        async fn read_range(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: u64,
+            _: u64,
+        ) -> Result<Vec<u8>, hodei_hub::BlobError> {
+            panic!("no migration range may be read")
+        }
+
+        async fn open_read(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: hodei_hub::blob::ReadRequest,
+        ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, hodei_hub::BlobError> {
+            panic!("no migration read session may open")
+        }
+
+        async fn verify(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<(), hodei_hub::BlobError> {
+            panic!("no migration data may be verified")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_hub::reclaim::BlobReclaim for NoMigrationData {
+        async fn list_blobs(
+            &self,
+        ) -> Result<Vec<hodei_hub::reclaim::StoredBlob>, hodei_hub::BlobError> {
+            panic!("no content may be listed")
+        }
+
+        async fn delete_if_older_than(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: Duration,
+        ) -> Result<hodei_hub::reclaim::Reclaimed, hodei_hub::BlobError> {
+            panic!("no content may be reclaimed")
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MigrationFailureScopes(Arc<Mutex<Vec<Vec<String>>>>);
+
+    struct MessageVisitor(bool, &'static str);
+
+    impl Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}") == self.1;
+            }
+        }
+    }
+
+    impl<S> Layer<S> for MigrationFailureScopes
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            context: Context<'_, S>,
+        ) {
+            if attributes.metadata().name() == "http_request" {
+                let mut visitor = CorrelationVisitor(None);
+                attributes.record(&mut visitor);
+                context
+                    .span(id)
+                    .unwrap()
+                    .extensions_mut()
+                    .insert(visitor.0.unwrap());
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+            let mut message = MessageVisitor(false, "the migration could not read the references");
+            event.record(&mut message);
+            if event.metadata().target() == "hodei_artifacts_api::handlers::storage_migration"
+                && *event.metadata().level() == Level::ERROR
+                && message.0
+            {
+                let correlations = context
+                    .event_scope(event)
+                    .into_iter()
+                    .flatten()
+                    .filter(|span| span.metadata().name() == "http_request")
+                    .map(|span| span.extensions().get::<String>().unwrap().clone())
+                    .collect();
+                self.0.lock().unwrap().push(correlations);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn migration_reference_failure_retains_http_span_across_spawn() {
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+        let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
+        let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+        let ledger = Arc::new(FailingReferenceLedger::default());
+        let sink = Arc::new(InMemoryAuditSink::new());
+        // The existing harness uses an in-memory catalog, authenticator and permit-all
+        // authorizer, not GraphData. Its owned temporary directories only prepare
+        // local metadata; the migrator has panic-only source and destination stores.
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "migration-origin",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                let gc = crate::gc::GcService::new(
+                    ledger.clone(),
+                    state.content_store.clone().unwrap(),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+                state
+                    .with_gc(Arc::new(gc))
+                    .with_migrator(Arc::new(crate::recovery::Migrator::new(
+                        Arc::new(NoMigrationData),
+                        Arc::new(NoMigrationData),
+                        1024,
+                        1024,
+                    )))
+                    .with_identity(identity)
+                    .with_audit_sink(sink.clone())
+            },
+        );
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        let router = build_router(harness.state.clone(), &config);
+        let spans = SpanCorrelations::default();
+        let failures = MigrationFailureScopes::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(spans.clone())
+            .with(failures.clone());
+        // A thread-local root on this single-thread runtime captures the baseline
+        // spawned event even without its parent. Missing dispatch is not the oracle.
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/storage/migrate")
+                    .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-request-id", "invalid request id")
+                    .header("x-account-id", "untrusted-account")
+                    .header("x-actor", "untrusted-actor")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "repository": "migration-origin",
+                            "digests": [format!("sha256:{}", "a".repeat(64))],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            1,
+            "the failure must come from the reference ledger, not the admin gate"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("the surface is not available")
+        );
+        // The production TraceLayer reads this field from the normalized request
+        // header before entering the handler; no response-header echo is introduced.
+        assert_eq!(*spans.0.lock().unwrap(), ["generated-0"]);
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].correlation_id(), "generated-0");
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+        assert_eq!(events[0].result, AuditResult::Failed);
+        assert_eq!(
+            ids.0.load(Ordering::SeqCst),
+            2,
+            "one correlation and one independent audit event identity"
+        );
+        let failures = failures.0.lock().unwrap();
+        assert_eq!(
+            failures.len(),
+            1,
+            "the existing error event must be positively captured even in the baseline"
+        );
+        assert_eq!(
+            failures[0],
+            ["generated-0"],
+            "the captured migration error must inherit the HTTP span across spawn"
+        );
+    }
+
+    #[derive(Clone)]
+    struct ReferenceFailureScopes(Arc<Mutex<Vec<Vec<String>>>>, &'static str, &'static str);
+
+    impl ReferenceFailureScopes {
+        fn new(target: &'static str, message: &'static str) -> Self {
+            Self(Arc::default(), target, message)
+        }
+    }
+
+    impl<S> Layer<S> for ReferenceFailureScopes
+    where
+        S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            context: Context<'_, S>,
+        ) {
+            if attributes.metadata().name() == "http_request" {
+                let mut visitor = CorrelationVisitor(None);
+                attributes.record(&mut visitor);
+                context
+                    .span(id)
+                    .unwrap()
+                    .extensions_mut()
+                    .insert(visitor.0.unwrap());
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+            if event.metadata().target() != self.1 {
+                return;
+            }
+            let mut message = MessageVisitor(false, self.2);
+            event.record(&mut message);
+            if *event.metadata().level() == Level::ERROR && message.0 {
+                let correlations = context
+                    .event_scope(event)
+                    .into_iter()
+                    .flatten()
+                    .filter(|span| span.metadata().name() == "http_request")
+                    .map(|span| span.extensions().get::<String>().unwrap().clone())
+                    .collect();
+                self.0.lock().unwrap().push(correlations);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tiering_reference_failure_retains_request_dispatcher_and_http_span_across_spawn() {
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+        let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
+        let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+        let ledger = Arc::new(FailingReferenceLedger(
+            AtomicUsize::new(0),
+            true,
+            AtomicUsize::new(0),
+        ));
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let config: crate::tiering::TieringConfig = serde_json::from_value(serde_json::json!({
+            "tiers": [{"name": "hot", "monthly_cost_micro_per_gib": 1}],
+            "placement_enabled": false
+        }))
+        .unwrap();
+        let advisor = crate::tiering::TieringAdvisor::new(config).unwrap();
+        assert!(!advisor.placement_enabled());
+        assert!(advisor.config().usage_guard.is_none());
+        // StaticAuth and PermitAll are harness doubles, not JWT or Cedar validation.
+        // The paged ledger fails before blob facts or recommendations are read.
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "tiering-origin",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                let gc = crate::gc::GcService::new(
+                    ledger.clone(),
+                    state.content_store.clone().unwrap(),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+                state
+                    .with_content_store(Arc::new(NoMigrationData))
+                    .with_gc(Arc::new(gc))
+                    .with_tiering(Arc::new(advisor))
+                    .with_identity(identity)
+                    .with_audit_sink(sink.clone())
+            },
+        );
+        let router = build_router(harness.state.clone(), &AppConfig::default());
+        let spans = SpanCorrelations::default();
+        let request_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_tiering",
+            "the tiering advice could not read the references",
+        );
+        let outer_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_tiering",
+            "the tiering advice could not read the references",
+        );
+        let outer = tracing_subscriber::registry().with(outer_failures.clone());
+        let request_subscriber = tracing_subscriber::registry()
+            .with(spans.clone())
+            .with(request_failures.clone());
+        // Spawn drops a request-local dispatcher unless the task explicitly carries it.
+        // The outer dispatcher positively captures the uninstrumented baseline event.
+        let _outer = tracing::subscriber::set_default(outer);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/storage/tiering/advice?repository=tiering-origin")
+                    .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                    .header("x-request-id", "invalid request id")
+                    .header("x-account-id", "untrusted-account")
+                    .header("x-actor", "untrusted-actor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .with_subscriber(request_subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            1,
+            "one real root_page failure"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "E_TIERING_FAILED");
+        assert_eq!(body["message"], "the references could not be read");
+        assert_eq!(*spans.0.lock().unwrap(), ["generated-0"]);
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+        assert_eq!(events[0].correlation_id(), "generated-0");
+        assert_eq!(events[0].result, AuditResult::Failed);
+        assert_ne!(events[0].event_id, events[0].correlation_id());
+        assert_eq!(ids.0.load(Ordering::SeqCst), events.len() + 1);
+        let request = request_failures.0.lock().unwrap();
+        let outer = outer_failures.0.lock().unwrap();
+        assert_eq!(
+            request.len() + outer.len(),
+            1,
+            "positively capture the production error"
+        );
+        if request.is_empty() {
+            assert_eq!(
+                outer.as_slice(),
+                [Vec::<String>::new()],
+                "baseline loses HTTP scope"
+            );
+        }
+        eprintln!("tiering error: request_scopes={request:?}, outer_scopes={outer:?}");
+        assert_eq!(
+            request.as_slice(),
+            [vec!["generated-0".to_owned()]],
+            "the error must retain both the request dispatcher and HTTP span"
+        );
+    }
+
+    #[derive(Default)]
+    struct NoRelocationJournal(AtomicUsize);
+
+    impl NoRelocationJournal {
+        fn accessed(&self) -> ! {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("the reference failure must precede location journal access")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::LocationJournal for NoRelocationJournal {
+        async fn location_of(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<Option<hodei_catalog::LocationEntry>, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn acquire_location(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+            _: &str,
+            _: Duration,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<hodei_catalog::LocationLease, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn advance_location(
+            &self,
+            _: &hodei_catalog::LocationLease,
+            _: hodei_catalog::Phase,
+            _: hodei_catalog::Phase,
+        ) -> Result<hodei_catalog::LocationEntry, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn release_location(
+            &self,
+            _: &hodei_catalog::LocationLease,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn digest_owners(
+            &self,
+            _: &hodei_evidence::ContentDigest,
+        ) -> Result<Vec<(String, String)>, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn destination_of(&self) -> Result<Option<String>, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn bind_destination(
+            &self,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+
+        async fn has_live_placements(&self) -> Result<bool, hodei_catalog::CatalogError> {
+            self.accessed()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relocation_reference_failure_retains_request_dispatcher_and_http_span_across_spawn() {
+        use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+        let ids = Arc::new(CountingIds(AtomicUsize::new(0), String::new()));
+        let identity = Identity::new(Arc::new(SystemClock), ids.clone());
+        let ledger = Arc::new(FailingReferenceLedger(
+            AtomicUsize::new(0),
+            true,
+            AtomicUsize::new(0),
+        ));
+        let journal = Arc::new(NoRelocationJournal::default());
+        let sink = Arc::new(InMemoryAuditSink::new());
+        // StaticAuth, PermitAll and the in-memory catalog are harness doubles.
+        // The reference page fails before either blob store or the journal is used.
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "relocation-origin",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                let store = Arc::new(NoMigrationData);
+                let gc = crate::gc::GcService::new(
+                    ledger.clone(),
+                    store.clone(),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+                let relocator = crate::recovery::Relocator::new(
+                    store.clone(),
+                    store.clone(),
+                    journal.clone(),
+                    ledger.clone(),
+                    1024,
+                );
+                state
+                    .with_content_store(store)
+                    .with_gc(Arc::new(gc))
+                    .with_relocator(Arc::new(relocator))
+                    .with_identity(identity)
+                    .with_audit_sink(sink.clone())
+            },
+        );
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        let router = build_router(harness.state.clone(), &config);
+        let spans = SpanCorrelations::default();
+        let request_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_relocation",
+            "the relocation could not read the references",
+        );
+        let outer_failures = ReferenceFailureScopes::new(
+            "hodei_artifacts_api::handlers::storage_relocation",
+            "the relocation could not read the references",
+        );
+        let outer = tracing_subscriber::registry().with(outer_failures.clone());
+        let request_subscriber = tracing_subscriber::registry()
+            .with(spans.clone())
+            .with(request_failures.clone());
+        // Distinct dispatchers distinguish losing context from missing capture.
+        let _outer = tracing::subscriber::set_default(outer);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/storage/relocate")
+                    .header(header::AUTHORIZATION, "Bearer fixture-credential")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-request-id", "invalid request id")
+                    .header("x-account-id", "untrusted-account")
+                    .header("x-actor", "untrusted-actor")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "repository": "relocation-origin",
+                            "operation": "switch",
+                            "digests": [format!("sha256:{}", "a".repeat(64))],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .with_subscriber(request_subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ledger.2.load(Ordering::SeqCst), 1, "one root_page failure");
+        assert_eq!(
+            ledger.0.load(Ordering::SeqCst),
+            1,
+            "no content_roots fallback"
+        );
+        assert_eq!(journal.0.load(Ordering::SeqCst), 0, "no journal access");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "the surface is not available"
+        );
+        assert_eq!(*spans.0.lock().unwrap(), ["generated-0"]);
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+        assert_eq!(events[0].correlation_id(), "generated-0");
+        assert_eq!(events[0].result, AuditResult::Failed);
+        assert_ne!(events[0].event_id, events[0].correlation_id());
+        assert_eq!(ids.0.load(Ordering::SeqCst), events.len() + 1);
+        let request = request_failures.0.lock().unwrap();
+        let outer = outer_failures.0.lock().unwrap();
+        assert_eq!(
+            request.len() + outer.len(),
+            1,
+            "capture the production error"
+        );
+        eprintln!("relocation error: request_scopes={request:?}, outer_scopes={outer:?}");
+        assert_eq!(
+            request.as_slice(),
+            [vec!["generated-0".to_owned()]],
+            "the error must retain both the request dispatcher and HTTP span"
+        );
+        assert!(
+            outer.is_empty(),
+            "the error belongs to the request dispatcher"
+        );
+    }
+
+    #[test]
+    fn final_router_keeps_correlation_outside_existing_layers_and_console_fallback() {
+        let source = include_str!("router.rs");
+        let build = source
+            .split("pub fn build_router")
+            .nth(1)
+            .unwrap()
+            .split("fn with_request_correlation")
+            .next()
+            .unwrap();
+        let stack = build
+            .find("router = with_http_layers(router, config)")
+            .unwrap();
+        let fallback = build.find("router.fallback_service(").unwrap();
+        let correlation = build
+            .find("with_request_correlation(router, identity)")
+            .unwrap();
+        assert!(stack < fallback && fallback < correlation);
+    }
+}
+
+#[cfg(test)]
+mod openapi_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn served_document_is_exact_embedded_and_exported_contract() {
+        let response = documentation_routes()
+            .oneshot(
+                Request::builder()
+                    .uri(DOCUMENT_URL)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            response.headers()["x-openapi-contract-version"],
+            CONTRACT_VERSION
+        );
+        assert_eq!(
+            response.headers()["x-binary-version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        let digest = response.headers()["x-openapi-sha256"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), SERVED_DOCUMENT);
+        assert_eq!(body.as_ref(), crate::openapi::export_api_doc().unwrap());
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&body)));
+    }
+
+    #[tokio::test]
+    async fn swagger_fetches_the_same_document_resource() {
+        let response = documentation_routes()
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui/swagger-initializer.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let initializer = std::str::from_utf8(&body).unwrap();
+        assert!(initializer.contains(DOCUMENT_URL));
+        assert!(!initializer.contains("petstore.swagger.io"));
+    }
 }
 
 /// Fail closed on the administrative surface.
@@ -367,12 +1488,14 @@ fn cors_layer(config: &AppConfig) -> CorsLayer {
             Method::HEAD,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
         ])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::HeaderName::from_static("x-request-id"),
+            header::HeaderName::from_static("idempotency-key"),
             // The headers that the raw content surface needs to do what it
             // promises: without them, a browser cannot ask for a range,
             // nor write conditionally, nor declare the digest of what it
@@ -382,11 +1505,228 @@ fn cors_layer(config: &AppConfig) -> CorsLayer {
             header::IF_NONE_MATCH,
             header::HeaderName::from_static("x-checksum-sha256"),
         ])
+        .expose_headers([header::ETAG, header::LOCATION])
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    const ALLOWED_ORIGIN: &str = "https://console.example.com";
+
+    fn config(origins: &[&str]) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.security.cors_allowed_origins =
+            origins.iter().map(|origin| (*origin).to_string()).collect();
+        config
+    }
+
+    fn app(config: &AppConfig) -> Router {
+        Router::new()
+            .route(
+                "/artifact",
+                get(|| async {
+                    (
+                        [
+                            (header::ETAG, "\"digest\""),
+                            (header::LOCATION, "/artifact/version"),
+                        ],
+                        "artifact",
+                    )
+                }),
+            )
+            .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/denied", get(|| async { StatusCode::FORBIDDEN }))
+            .layer(cors_layer(config))
+    }
+
+    async fn preflight(config: &AppConfig, origin: &str, method: &str, headers: &str) -> Response {
+        app(config)
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/artifact")
+                    .header(header::ORIGIN, origin)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, method)
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, headers)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn tokens(response: &Response, name: header::HeaderName) -> Vec<String> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_patch() {
+        let response = preflight(
+            &config(&[ALLOWED_ORIGIN]),
+            ALLOWED_ORIGIN,
+            "PATCH",
+            "content-type",
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ALLOWED_ORIGIN
+        );
+        assert!(tokens(&response, header::ACCESS_CONTROL_ALLOW_METHODS).contains(&"patch".into()));
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_idempotency_key() {
+        let response = preflight(
+            &config(&[ALLOWED_ORIGIN]),
+            ALLOWED_ORIGIN,
+            "POST",
+            "Idempotency-Key",
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ALLOWED_ORIGIN
+        );
+        assert!(
+            tokens(&response, header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .contains(&"idempotency-key".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_exposes_response_metadata_without_fabricating_it() {
+        let app = app(&config(&[ALLOWED_ORIGIN]));
+        for path in ["/artifact", "/empty", "/denied"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::ORIGIN, ALLOWED_ORIGIN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                ALLOWED_ORIGIN
+            );
+            let exposed = tokens(&response, header::ACCESS_CONTROL_EXPOSE_HEADERS);
+            assert!(exposed.contains(&"etag".into()));
+            assert!(exposed.contains(&"location".into()));
+            assert!(!exposed.contains(&"*".into()));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            );
+            if path == "/artifact" {
+                assert_eq!(response.headers()[header::ETAG], "\"digest\"");
+                assert_eq!(response.headers()[header::LOCATION], "/artifact/version");
+            } else {
+                assert!(!response.headers().contains_key(header::ETAG));
+                assert!(!response.headers().contains_key(header::LOCATION));
+                assert_eq!(
+                    response.status(),
+                    if path == "/empty" {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_keeps_existing_methods_and_headers_explicit() {
+        let response = preflight(
+            &config(&[ALLOWED_ORIGIN]),
+            ALLOWED_ORIGIN,
+            "PATCH",
+            "authorization,content-type,idempotency-key",
+        )
+        .await;
+        let methods = tokens(&response, header::ACCESS_CONTROL_ALLOW_METHODS);
+        for method in ["get", "head", "post", "put", "delete"] {
+            assert!(methods.contains(&method.into()), "missing {method}");
+        }
+        assert!(!methods.contains(&"*".into()));
+        assert!(!methods.contains(&"trace".into()));
+        let headers = tokens(&response, header::ACCESS_CONTROL_ALLOW_HEADERS);
+        for name in [
+            "authorization",
+            "content-type",
+            "x-request-id",
+            "range",
+            "if-match",
+            "if-none-match",
+            "x-checksum-sha256",
+        ] {
+            assert!(headers.contains(&name.into()), "missing {name}");
+        }
+        assert!(!headers.contains(&"*".into()));
+        assert!(!headers.contains(&"x-untrusted".into()));
+    }
+
+    #[tokio::test]
+    async fn cors_rejects_foreign_origins_empty_config_and_wildcards() {
+        for (origins, origin) in [
+            (vec![ALLOWED_ORIGIN], "https://foreign.example.com"),
+            (vec![], ALLOWED_ORIGIN),
+            (vec!["*"], ALLOWED_ORIGIN),
+            (vec![ALLOWED_ORIGIN, "*/"], ALLOWED_ORIGIN),
+        ] {
+            let config = config(&origins);
+            let response = preflight(&config, origin, "PATCH", "idempotency-key").await;
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+            let response = app(&config)
+                .oneshot(
+                    Request::builder()
+                        .uri("/artifact")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            );
+        }
+    }
 }
 
 /// API v1 routes
 fn admin_v1_routes(app_state: AppState) -> Router {
     Router::new()
+        .route("/metrics", get(crate::handlers::metrics::snapshot))
         // Schema management
         .route(
             "/schemas/build",
@@ -985,6 +2325,10 @@ fn investigation_route(app_state: AppState, enabled: bool) -> axum::Router {
             .route(
                 "/investigations",
                 post(crate::handlers::investigation::investigate),
+            )
+            .route(
+                "/investigations/citations",
+                post(crate::handlers::investigation::resolve_citation),
             )
             .route(
                 "/investigations/freshness",

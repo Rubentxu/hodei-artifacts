@@ -41,6 +41,11 @@ pub const GRAPH_SOURCE: &str = "graph";
 /// says it read.
 pub const EVIDENCE_SOURCE: &str = "evidence";
 
+/// Reserved manifest marker: at least one delivered content read could not be
+/// established. Its numeric value is not a source version. A fresh retrieval
+/// is required; even a matching world generation cannot make it current.
+pub const INCOMPLETE_CONTENT_SOURCE: &str = "incomplete_evidence_content";
+
 /// What happened to a reference of the world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,6 +168,12 @@ pub fn judge(report: &ReadSet, world: &CurrentWorld) -> Freshness {
     // The manifest's sources: each says in which version it was read, and
     // each is contrasted with the current version.
     for (source, expected) in &report.generations {
+        if source == INCOMPLETE_CONTENT_SOURCE {
+            unknown.get_or_insert_with(|| {
+                "content was not available during the original read".to_string()
+            });
+            continue;
+        }
         if world
             .unreachable
             .iter()

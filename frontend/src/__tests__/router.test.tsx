@@ -1,9 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+vi.hoisted(async () => {
+  // Browser navigation uses Node's Request, so its signals must share that realm.
+  const { transferableAbortController } = await import('node:util');
+  const controller = transferableAbortController();
+  vi.stubGlobal('AbortController', controller.constructor);
+  vi.stubGlobal('AbortSignal', controller.signal.constructor);
+  Object.assign(globalThis, {
+    __HODEI_CONSOLE_CONFIG__: {
+      basePath: '/portal/tools',
+      apiBaseUrl: '/api/v1',
+    },
+  });
+  window.history.replaceState(null, '', '/portal/tools/');
+});
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
-import { MemoryRouter, useLocation, useRoutes } from 'react-router-dom';
-import { routeConfig } from '@/router';
+import {
+  MemoryRouter,
+  RouterProvider,
+  useLocation,
+  useRoutes,
+} from 'react-router-dom';
+import { routeConfig, router } from '@/router';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import type { User } from '@/shared/types';
@@ -206,7 +227,7 @@ describe('Canonical product routing & legacy aliases', () => {
     const skipLink = await screen.findByRole('link', {
       name: 'Skip to main content',
     });
-    expect(skipLink).toHaveAttribute('href', '#main-content');
+    expect(skipLink).toHaveAttribute('href', '/#main-content');
     const main = screen.getByRole('main');
     expect(main).toHaveAttribute('id', 'main-content');
     expect(main).toHaveAttribute('tabindex', '-1');
@@ -279,5 +300,220 @@ describe('Route authentication guard', () => {
       screen.queryByRole('heading', { name: /Sign in to Hodei Artifacts/i })
     ).not.toBeInTheDocument();
     notFoundView.unmount();
+  });
+});
+
+describe('Published browser router', () => {
+  it('keeps real repository detail breadcrumbs and logout inside the published prefix', async () => {
+    act(() => useAuthStore.getState().login(authenticatedUser, 'token-router'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    );
+    try {
+      await act(async () => {
+        await router.navigate('/repositories/repo-1');
+      });
+      // This legacy page still uses its production OpenAPI adapter's canned data.
+      // The page, its breadcrumb anchors and its adapter are not replaced here.
+      expect(
+        await screen.findByRole('heading', { name: 'example-repo' })
+      ).toBeInTheDocument();
+      const home = screen.getByRole('link', { name: 'Home' });
+      const repositories = screen
+        .getAllByRole('link', { name: 'Repositories' })
+        .find(link => link.closest('nav') === home.closest('nav'))!;
+      expect(
+        new URL(home.getAttribute('href')!, window.location.href).pathname
+      ).toMatch(/^\/portal\/tools\/?$/);
+      expect(
+        new URL(repositories.getAttribute('href')!, window.location.href)
+          .pathname
+      ).toBe('/portal/tools/repositories');
+      await userEvent.click(repositories);
+      expect(
+        await screen.findByTestId('registry-repositories-page')
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/repositories');
+      await userEvent.click(
+        screen.getAllByRole('button', { name: 'Logout' })[0]
+      );
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/login');
+    } finally {
+      view.unmount();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
+  it('keeps an expired session redirect and reauthentication return under the runtime prefix', async () => {
+    const errors = vi.spyOn(console, 'error');
+    let policyRequests = 0;
+    server.use(
+      http.get('/api/v1/iam/policies', () => {
+        policyRequests += 1;
+        return policyRequests === 1
+          ? HttpResponse.json({ message: 'Expired session' }, { status: 401 })
+          : HttpResponse.json({ policies: [] });
+      }),
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json({ account: 'acme' })
+      )
+    );
+    try {
+      act(() =>
+        useAuthStore.getState().login(authenticatedUser, 'expired-token')
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      );
+      await act(async () => {
+        await router.navigate('/settings/policies?view=mine#selected');
+      });
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      expect(policyRequests).toBe(1);
+      expect(useAuthStore.getState().isAuthenticated).toBe(false);
+      expect(window.location.pathname).toBe('/portal/tools/login');
+      expect(router.state.location.state?.from).toMatchObject({
+        pathname: '/settings/policies',
+        search: '?view=mine',
+        hash: '#selected',
+      });
+      const encode = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString('base64url');
+      const credential = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: 'alice', account: 'acme' })}.signature`;
+      await userEvent.type(screen.getByLabelText('Access token'), credential);
+      await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Access Policies',
+          level: 1,
+        })
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          window.location.pathname +
+            window.location.search +
+            window.location.hash
+        ).toBe('/portal/tools/settings/policies?view=mine#selected')
+      );
+      // jsdom reports real cross-document assignments instead of committing them.
+      // Observe that seam without replacing the client's production redirect port.
+      expect(
+        errors.mock.calls
+          .flat()
+          .map(String)
+          .filter(message => /Not implemented: navigation/.test(message))
+      ).toEqual([]);
+    } finally {
+      errors.mockRestore();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
+  it('keeps the native skip link on the current document despite the runtime base', async () => {
+    const base = document.createElement('base');
+    base.href = '/portal/tools/';
+    document.head.prepend(base);
+    try {
+      act(() =>
+        useAuthStore.getState().login(authenticatedUser, 'token-router')
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      );
+      await act(async () => {
+        await router.navigate('/console/browse?sort=name#selected');
+      });
+      expect(
+        await screen.findByTestId('catalog-browse-page')
+      ).toBeInTheDocument();
+      const link = screen.getByRole('link', { name: 'Skip to main content' });
+      const target = new URL(link.getAttribute('href')!, document.baseURI);
+      expect(target.pathname + target.search + target.hash).toBe(
+        '/portal/tools/console/browse?sort=name#main-content'
+      );
+      await userEvent.click(link);
+      await waitFor(() =>
+        expect(
+          window.location.pathname +
+            window.location.search +
+            window.location.hash
+        ).toBe('/portal/tools/console/browse?sort=name#main-content')
+      );
+      expect(screen.getByRole('main')).toHaveAttribute('id', 'main-content');
+      expect(screen.getByRole('main')).toHaveAttribute('tabindex', '-1');
+    } finally {
+      base.remove();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
+  it('keeps sign-in, return destination and navigation links under the runtime prefix', async () => {
+    useAuthStore.getState().logout();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    server.use(
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json({ account: 'acme' })
+      )
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      await router.navigate('/console/browse?sort=name#selected');
+    });
+    expect(
+      await screen.findByRole('heading', {
+        name: /Sign in to Hodei Artifacts/i,
+      })
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/portal/tools/login');
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value)).toString('base64url');
+    const credential = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: 'alice', account: 'acme' })}.signature`;
+    await userEvent.type(screen.getByLabelText('Access token'), credential);
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(
+      await screen.findByTestId('catalog-browse-page')
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        window.location.pathname + window.location.search + window.location.hash
+      ).toBe('/portal/tools/console/browse?sort=name#selected')
+    );
+    const links = screen
+      .getAllByRole('link')
+      .map(link => link.getAttribute('href'))
+      .filter((href): href is string => !!href && !href.startsWith('#'));
+    expect(links.length).toBeGreaterThan(0);
+    for (const href of links) expect(href).toMatch(/^\/portal\/tools(?:\/|$)/);
+    act(() => useAuthStore.getState().logout());
   });
 });

@@ -251,13 +251,41 @@ impl Sbom {
             .find(|component| component.reference == reference)
     }
 
-    /// What a component depends on, by reference.
+    /// The first nonempty dependency list for a reference, or an empty list.
+    ///
+    /// Empty declarations do not hide an existing edge. This preserves the
+    /// traversal semantics of normalized inventories that omitted empty rows.
     pub fn dependencies_of(&self, reference: &str) -> Vec<String> {
         self.dependencies
             .iter()
-            .find(|dependency| dependency.reference == reference)
+            .find(|dependency| {
+                dependency.reference == reference && !dependency.depends_on.is_empty()
+            })
             .map(|dependency| dependency.depends_on.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the single retained dependency declaration for a reference.
+    ///
+    /// `Some(&[])` is an explicit empty declaration, not a coverage proof for
+    /// the inventory. Missing references and duplicate declarations return
+    /// `None`: ambiguity is not resolved by choosing or combining rows.
+    /// Older normalized inventories that discarded empty declarations keep
+    /// returning `None` for those references; this query does not reingest them.
+    /// The normalizer defines which source declarations it can interpret.
+    pub fn dependency_declaration(&self, reference: &str) -> Option<&[String]> {
+        if reference.is_empty() {
+            return None;
+        }
+        let mut declarations = self
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.reference == reference);
+        let declaration = declarations.next()?;
+        if declarations.next().is_some() {
+            return None;
+        }
+        Some(declaration.depends_on.as_slice())
     }
 
     /// Every component the given one reaches, directly or through others.

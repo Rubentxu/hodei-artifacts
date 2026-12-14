@@ -15,7 +15,7 @@
 //!   benchmark of a provider.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hodei_evidence::ContentDigest;
@@ -45,6 +45,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe {
             let pointer = System.alloc(layout);
             if !pointer.is_null() {
+                observe_block_allocation(layout.size());
                 let current = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
                 PEAK.fetch_max(current, Ordering::Relaxed);
             }
@@ -54,6 +55,9 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe {
+            if TRACK_BLOCK_ORDER.load(Ordering::SeqCst) && layout.size() == TRACKED_BLOCK {
+                LIVE_BLOCK_ALLOCATIONS.fetch_sub(1, Ordering::SeqCst);
+            }
             CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
             System.dealloc(pointer, layout)
         }
@@ -750,4 +754,637 @@ async fn the_block_hash_at(laboratory: &TheLaboratory, at: u64) -> [u8; 32] {
         hasher.update(&chunk);
     }
     hasher.finalize().into()
+}
+
+// These probes observe actual allocator calls, not just frame lengths. The
+// sequential guard isolates the size-specific witness from unrelated tests.
+const TRACKED_BLOCK: usize = 80 * 1024;
+static TRACK_BLOCK_ORDER: AtomicBool = AtomicBool::new(false);
+static LIVE_BLOCK_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_BLOCK_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_ORDER_BROKEN: AtomicBool = AtomicBool::new(false);
+
+fn observe_block_allocation(size: usize) {
+    if TRACK_BLOCK_ORDER.load(Ordering::SeqCst) && size == TRACKED_BLOCK {
+        let live = LIVE_BLOCK_ALLOCATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+        if live > LIVE_BLOCK_RESERVATIONS.load(Ordering::SeqCst) {
+            BLOCK_ORDER_BROKEN.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MemoryGate {
+    used: Arc<AtomicUsize>,
+    peak: AtomicUsize,
+    ceiling: usize,
+}
+
+#[derive(Debug)]
+struct MemoryLease {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for MemoryLease {
+    fn drop(&mut self) {
+        if TRACK_BLOCK_ORDER.load(Ordering::SeqCst) && self.bytes == TRACKED_BLOCK {
+            let remaining = LIVE_BLOCK_RESERVATIONS.fetch_sub(1, Ordering::SeqCst) - 1;
+            if LIVE_BLOCK_ALLOCATIONS.load(Ordering::SeqCst) > remaining {
+                BLOCK_ORDER_BROKEN.store(true, Ordering::SeqCst);
+            }
+        }
+        self.used.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+impl hodei_hub::verified_read::VerifiedLease for MemoryLease {}
+
+#[async_trait::async_trait]
+impl hodei_hub::verified_read::VerifiedReadGate for MemoryGate {
+    async fn acquire_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<
+        Box<dyn hodei_hub::verified_read::VerifiedLease>,
+        hodei_hub::verified_read::SpoolRefusal,
+    > {
+        use hodei_hub::verified_read::SpoolRefusal;
+        let bytes = usize::try_from(bytes).map_err(|_| SpoolRefusal::Exceeds)?;
+        if bytes > self.ceiling {
+            return Err(SpoolRefusal::Exceeds);
+        }
+        let mut old = self.used.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = old.checked_add(bytes).filter(|sum| *sum <= self.ceiling) else {
+                return Err(SpoolRefusal::Saturated {
+                    retry_after_secs: None,
+                });
+            };
+            match self
+                .used
+                .compare_exchange_weak(old, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => old = actual,
+            }
+        }
+        self.peak.fetch_max(old + bytes, Ordering::SeqCst);
+        if TRACK_BLOCK_ORDER.load(Ordering::SeqCst) && bytes == TRACKED_BLOCK {
+            LIVE_BLOCK_RESERVATIONS.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Box::new(MemoryLease {
+            used: self.used.clone(),
+            bytes,
+        }))
+    }
+
+    async fn acquire_spool(
+        &self,
+        _: u64,
+    ) -> Result<
+        Box<dyn hodei_hub::verified_read::VerifiedLease>,
+        hodei_hub::verified_read::SpoolRefusal,
+    > {
+        panic!("the fragment route must not reserve a spool")
+    }
+}
+
+#[derive(Default)]
+struct BlockingRead {
+    released: Mutex<bool>,
+    resume: std::sync::Condvar,
+    retained: AtomicUsize,
+    entered: AtomicUsize,
+    allocated_without_reservation: AtomicBool,
+}
+
+impl BlockingRead {
+    fn wait(&self, bytes: usize) {
+        self.retained.store(bytes, Ordering::SeqCst);
+        self.entered.store(1, Ordering::SeqCst);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.resume.wait(released).unwrap();
+        }
+        self.retained.store(0, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.resume.notify_all();
+    }
+}
+
+// Always unblock our own worker if an assertion fails, before runtime teardown.
+struct ReleaseWorker(Arc<BlockingRead>);
+impl Drop for ReleaseWorker {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct ObservedSession {
+    inner: Box<dyn BlobReadSession>,
+    pause_read: Arc<AtomicBool>,
+    fail_read: Arc<AtomicBool>,
+    worker: Arc<BlockingRead>,
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for ObservedSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+    fn read_origin(&self) -> hodei_hub::blob::ReadOrigin {
+        self.inner.read_origin()
+    }
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        let chunk = self.inner.next_chunk().await?;
+        if self.pause_read.load(Ordering::SeqCst) {
+            let worker = self.worker.clone();
+            // Exactly the cancellation shape of a native cached-file read:
+            // the blocking closure owns the allocated transport chunk.
+            let chunk = tokio::task::spawn_blocking(move || {
+                worker.wait(chunk.as_ref().map_or(0, |bytes| bytes.len()));
+                chunk
+            })
+            .await
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(BlobError::Unavailable(
+                    "the native read failed after cancellation".into(),
+                ));
+            }
+            return Ok(chunk);
+        }
+        Ok(chunk)
+    }
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
+struct ObservedStore {
+    inner: hodei_hub::blob::InMemoryBlobStore,
+    gate: Arc<MemoryGate>,
+    pinned: bool,
+    pause_open: AtomicBool,
+    fail_open: AtomicBool,
+    pause_before_allocation: AtomicBool,
+    pause_read: Arc<AtomicBool>,
+    fail_read: Arc<AtomicBool>,
+    worker: Arc<BlockingRead>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ObservedStore {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(digest).await
+    }
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+    async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_with(digest, policy).await
+    }
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        self.inner.length(digest).await
+    }
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        self.inner.verify(digest).await
+    }
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        self.inner.put_sidecar(name, bytes).await
+    }
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        assert!(
+            self.gate.used.load(Ordering::SeqCst) >= 4 * max_bytes,
+            "evidence reservation must precede its allocation"
+        );
+        // Model the file reader's geometric growth: capacity can be twice
+        // the bounded wire length while the parsed table is also live.
+        self.inner
+            .get_sidecar_bounded(name, max_bytes)
+            .await
+            .map(|answer| {
+                answer.map(|bytes| {
+                    let mut grown = Vec::with_capacity(2 * max_bytes);
+                    grown.extend_from_slice(&bytes);
+                    grown
+                })
+            })
+    }
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        assert!(
+            self.gate.used.load(Ordering::SeqCst)
+                >= 4 * hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES
+                    + hodei_hub::blob::READ_CHUNK_CEILING_BYTES,
+            "transport reservation must precede opening the native session"
+        );
+        if self.pause_open.load(Ordering::SeqCst) {
+            let worker = self.worker.clone();
+            let used = self.gate.used.clone();
+            let before_allocation = self.pause_before_allocation.load(Ordering::SeqCst);
+            tokio::task::spawn_blocking(move || {
+                if before_allocation {
+                    worker.wait(0);
+                }
+                let buffer = vec![0u8; 4096];
+                if used.load(Ordering::SeqCst) < hodei_hub::blob::READ_CHUNK_CEILING_BYTES {
+                    worker
+                        .allocated_without_reservation
+                        .store(true, Ordering::SeqCst);
+                }
+                if !before_allocation {
+                    worker.wait(buffer.len());
+                }
+                buffer
+            })
+            .await
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            if self.fail_open.load(Ordering::SeqCst) {
+                return Err(BlobError::Unavailable(
+                    "the native open failed after cancellation".into(),
+                ));
+            }
+        }
+        Ok(Box::new(ObservedSession {
+            inner: self.inner.open_read(digest, request).await?,
+            pause_read: self.pause_read.clone(),
+            fail_read: self.fail_read.clone(),
+            worker: self.worker.clone(),
+        }))
+    }
+    async fn open_manifest_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Option<Box<dyn BlobReadSession>>, BlobError> {
+        if self.pinned {
+            self.open_read(digest, request).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+async fn observed_source(
+    pinned: bool,
+    ceiling: usize,
+) -> (
+    Arc<ObservedStore>,
+    Arc<InMemoryManifestAuthority>,
+    ContentDigest,
+    Vec<u8>,
+) {
+    let content = vec![7u8; TRACKED_BLOCK * 3 + 17];
+    let inner = hodei_hub::blob::InMemoryBlobStore::empty();
+    let digest = inner.put(&content).await.unwrap();
+    let authority = Arc::new(InMemoryManifestAuthority::default());
+    // Seal with the ordinary store before enabling the observation probes.
+    seal_registered(
+        &inner,
+        &*authority,
+        &digest,
+        content.len() as u64,
+        TRACKED_BLOCK as u64,
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(ObservedStore {
+        inner,
+        pinned,
+        pause_open: AtomicBool::new(false),
+        fail_open: AtomicBool::new(false),
+        pause_before_allocation: AtomicBool::new(false),
+        pause_read: Arc::new(AtomicBool::new(false)),
+        fail_read: Arc::new(AtomicBool::new(false)),
+        worker: Arc::new(BlockingRead::default()),
+        gate: Arc::new(MemoryGate {
+            used: Arc::new(AtomicUsize::new(0)),
+            peak: AtomicUsize::new(0),
+            ceiling,
+        }),
+    });
+    (store, authority, digest, content)
+}
+
+#[tokio::test]
+async fn global_fragment_reservations_precede_allocations_and_outlive_all_frame_owners() {
+    let _guard = SEQUENTIAL.lock().await;
+    use hodei_hub::blob::READ_CHUNK_CEILING_BYTES;
+    use hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES;
+    let evidence = 4 * MAX_MANIFEST_BYTES;
+    let ceiling = evidence + READ_CHUNK_CEILING_BYTES + 2 * TRACKED_BLOCK;
+    for pinned in [false, true] {
+        let (store, authority, digest, content) = observed_source(pinned, ceiling).await;
+        let source = VerifiedManifestSource::open_with_gate(
+            store.clone(),
+            &*authority,
+            &digest,
+            content.len() as u64,
+            store.gate.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.gate.used.load(Ordering::SeqCst), evidence);
+        LIVE_BLOCK_ALLOCATIONS.store(0, Ordering::SeqCst);
+        LIVE_BLOCK_RESERVATIONS.store(0, Ordering::SeqCst);
+        BLOCK_ORDER_BROKEN.store(false, Ordering::SeqCst);
+        TRACK_BLOCK_ORDER.store(true, Ordering::SeqCst);
+        let mut window = source
+            .the_window(13, (TRACKED_BLOCK * 3 - 13) as u64)
+            .await
+            .unwrap();
+        let first = window.the_next_chunk().await.unwrap().unwrap();
+        let clone = first.clone();
+        let second = window.the_next_chunk().await.unwrap().unwrap();
+        assert_eq!(LIVE_BLOCK_ALLOCATIONS.load(Ordering::SeqCst), 2);
+        assert_eq!(store.gate.used.load(Ordering::SeqCst), ceiling);
+        assert!(
+            window.the_next_chunk().await.is_err(),
+            "retained frames exhaust the real block capacity"
+        );
+        assert!(window.the_next_chunk().await.unwrap().is_none());
+        drop(window);
+        drop(source);
+        assert_eq!(store.gate.used.load(Ordering::SeqCst), 2 * TRACKED_BLOCK);
+        drop(first);
+        assert_eq!(LIVE_BLOCK_ALLOCATIONS.load(Ordering::SeqCst), 2);
+        drop(clone);
+        assert_eq!(store.gate.used.load(Ordering::SeqCst), TRACKED_BLOCK);
+        drop(second);
+        assert_eq!(store.gate.used.load(Ordering::SeqCst), 0);
+        assert_eq!(LIVE_BLOCK_ALLOCATIONS.load(Ordering::SeqCst), 0);
+        assert!(
+            !BLOCK_ORDER_BROKEN.load(Ordering::SeqCst),
+            "allocation must follow reservation; free must precede release"
+        );
+        assert_eq!(store.gate.peak.load(Ordering::SeqCst), ceiling);
+        TRACK_BLOCK_ORDER.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn wait_for_counter(counter: &AtomicUsize, expected: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while counter.load(Ordering::SeqCst) != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn global_fragment_cancelling_native_open_keeps_transport_until_worker_finishes() {
+    let _guard = SEQUENTIAL.lock().await;
+    let evidence = 4 * hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES;
+    let transport = hodei_hub::blob::READ_CHUNK_CEILING_BYTES;
+    for pinned in [false, true] {
+        for (fail, before_allocation) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (store, authority, digest, content) =
+                observed_source(pinned, evidence + transport + TRACKED_BLOCK).await;
+            let _release = ReleaseWorker(store.worker.clone());
+            let source = VerifiedManifestSource::open_with_gate(
+                store.clone(),
+                &*authority,
+                &digest,
+                content.len() as u64,
+                store.gate.clone(),
+            )
+            .await
+            .unwrap();
+            store.pause_open.store(true, Ordering::SeqCst);
+            store.fail_open.store(fail, Ordering::SeqCst);
+            store
+                .pause_before_allocation
+                .store(before_allocation, Ordering::SeqCst);
+            if pinned {
+                let mut opening = Box::pin(source.the_window(0, TRACKED_BLOCK as u64));
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
+                        .await
+                        .is_err()
+                );
+                wait_for_counter(&store.worker.entered, 1).await;
+                drop(opening);
+            } else {
+                let mut opening = Box::pin(source.the_whole());
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
+                        .await
+                        .is_err()
+                );
+                wait_for_counter(&store.worker.entered, 1).await;
+                drop(opening);
+            }
+            assert_eq!(
+                store.gate.used.load(Ordering::SeqCst),
+                evidence + transport,
+                "cancellation cannot return permits while native open is queued or running"
+            );
+            drop(source);
+            assert_eq!(
+                store.gate.used.load(Ordering::SeqCst),
+                transport,
+                "cancellation cannot return permits while the native open owns memory"
+            );
+            assert_eq!(
+                store.worker.retained.load(Ordering::SeqCst),
+                if before_allocation { 0 } else { 4096 }
+            );
+            store.worker.release();
+            wait_for_counter(&store.gate.used, 0).await;
+            assert_eq!(store.worker.retained.load(Ordering::SeqCst), 0);
+            assert!(
+                !store
+                    .worker
+                    .allocated_without_reservation
+                    .load(Ordering::SeqCst),
+                "a queued native worker must retain admission before it allocates"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn global_fragment_cancelling_native_chunk_keeps_transport_until_worker_finishes() {
+    let _guard = SEQUENTIAL.lock().await;
+    let evidence = 4 * hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES;
+    let transport = hodei_hub::blob::READ_CHUNK_CEILING_BYTES;
+    for pinned in [false, true] {
+        for fail in [false, true] {
+            let (store, authority, digest, content) =
+                observed_source(pinned, evidence + transport + TRACKED_BLOCK).await;
+            let _release = ReleaseWorker(store.worker.clone());
+            let source = VerifiedManifestSource::open_with_gate(
+                store.clone(),
+                &*authority,
+                &digest,
+                content.len() as u64,
+                store.gate.clone(),
+            )
+            .await
+            .unwrap();
+            let mut window = source
+                .the_window(13, (TRACKED_BLOCK * 2) as u64)
+                .await
+                .unwrap();
+            store.pause_read.store(true, Ordering::SeqCst);
+            store.fail_read.store(fail, Ordering::SeqCst);
+            let mut reading = Box::pin(window.the_next_chunk());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(5), &mut reading)
+                    .await
+                    .is_err()
+            );
+            wait_for_counter(&store.worker.retained, hodei_hub::blob::READ_CHUNK_BYTES).await;
+            drop(reading);
+            drop(window);
+            drop(source);
+            assert_eq!(
+                store.worker.retained.load(Ordering::SeqCst),
+                hodei_hub::blob::READ_CHUNK_BYTES
+            );
+            assert_eq!(
+                store.gate.used.load(Ordering::SeqCst),
+                transport,
+                "cancellation cannot return permits while the native chunk is still allocated"
+            );
+            store.worker.release();
+            wait_for_counter(&store.gate.used, 0).await;
+            assert_eq!(store.worker.retained.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn global_fragment_maximum_evidence_capacity_fits_its_preallocation_reservation() {
+    let _guard = SEQUENTIAL.lock().await;
+    use hodei_hub::integrity_manifest::{MAX_MANIFEST_BLOCKS, MAX_MANIFEST_BYTES, MIN_BLOCK_BYTES};
+    let evidence_budget = 4 * MAX_MANIFEST_BYTES;
+    let (store, authority, digest, _) = observed_source(false, evidence_budget).await;
+    let manifest = IntegrityManifest {
+        version: MANIFEST_VERSION,
+        algorithm: 1,
+        block_size: MIN_BLOCK_BYTES,
+        total_length: u64::from(MAX_MANIFEST_BLOCKS) * MIN_BLOCK_BYTES,
+        blob_digest: digest.clone(),
+        block_hashes: vec![[7u8; 32]; MAX_MANIFEST_BLOCKS as usize],
+    };
+    let wire = manifest.the_bytes();
+    assert!(wire.len() <= MAX_MANIFEST_BYTES);
+    store
+        .inner
+        .put_sidecar(&the_manifest_sidecar_name(&digest), &wire)
+        .await
+        .unwrap();
+    authority
+        .register_the_manifest(
+            &digest,
+            ManifestRecord {
+                version: MANIFEST_VERSION,
+                manifest_digest: ContentDigest::of_bytes(&wire),
+            },
+        )
+        .await
+        .unwrap();
+    begin();
+    let source = VerifiedManifestSource::open_with_gate(
+        store.clone(),
+        &*authority,
+        &digest,
+        manifest.total_length,
+        store.gate.clone(),
+    )
+    .await
+    .unwrap();
+    let peak = the_peak_extra() as usize;
+    assert!(
+        peak >= 2 * MAX_MANIFEST_BYTES + 32 * MAX_MANIFEST_BLOCKS as usize,
+        "the witness must include actual wire capacity plus the parsed table: {peak}"
+    );
+    assert!(
+        peak <= evidence_budget,
+        "the evidence reservation must cover simultaneous capacities: {peak} > {evidence_budget}"
+    );
+    assert_eq!(store.gate.used.load(Ordering::SeqCst), evidence_budget);
+    drop(source);
+    assert_eq!(store.gate.used.load(Ordering::SeqCst), 0);
+    println!(
+        "test://hodei-artifacts/hsp462 evidence_peak={peak} evidence_reservation={evidence_budget}"
+    );
+}
+
+struct WaitingAuthority;
+
+#[async_trait::async_trait]
+impl ManifestAuthority for WaitingAuthority {
+    async fn the_manifest_record(
+        &self,
+        _: &ContentDigest,
+    ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+        std::future::pending().await
+    }
+    async fn register_the_manifest(
+        &self,
+        _: &ContentDigest,
+        _: ManifestRecord,
+    ) -> Result<(), IntegrityManifestError> {
+        unreachable!("this authority is read-only")
+    }
+}
+
+#[tokio::test]
+async fn global_fragment_cancelling_evidence_open_releases_its_reservation() {
+    let _guard = SEQUENTIAL.lock().await;
+    let evidence = 4 * hodei_hub::integrity_manifest::MAX_MANIFEST_BYTES;
+    let (store, _, digest, content) = observed_source(false, evidence).await;
+    let mut opening = Box::pin(VerifiedManifestSource::open_with_gate(
+        store.clone(),
+        &WaitingAuthority,
+        &digest,
+        content.len() as u64,
+        store.gate.clone(),
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.gate.used.load(Ordering::SeqCst), evidence);
+    drop(opening);
+    assert_eq!(store.gate.used.load(Ordering::SeqCst), 0);
 }

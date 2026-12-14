@@ -19,7 +19,9 @@ import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 
+import { downloadAsset } from '../../api/consoleApi';
 import { PackageDetailView } from '../../components/PackageDetailView';
+import { InvestigationPanel } from '../../components/InvestigationPanel';
 
 /** The digest of the asset. */
 const theDigest = 'a'.repeat(64);
@@ -35,6 +37,12 @@ const thePackage = {
   digest: { algorithm: 'sha256', value: theDigest },
   size_bytes: 2048,
   updated_at: '2026-11-17T00:00:00Z',
+  download: {
+    kind: 'direct',
+    surface: 'repository',
+    repository: 'libs',
+    path: 'requests/2.32.3/requests-2.32.3.tar.gz',
+  },
   blob: {
     digest: { algorithm: 'sha256', value: theDigest },
     scope: 'global',
@@ -81,7 +89,118 @@ describe('PackageDetailView', () => {
   });
 
   afterEach(() => {
+    useAuthStore.getState().setToken(null);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('uses the server-selected npm surface with the session credential', async () => {
+    const user = userEvent.setup();
+    let authorization: string | null = null;
+    let requested = false;
+    useAuthStore.getState().setToken('npm-token');
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          download: {
+            kind: 'direct',
+            surface: 'npm',
+            repository: 'apps',
+            path: 'widget/-/widget-1.0.0.tgz',
+          },
+        })
+      ),
+      http.get('/npm/apps/widget/-/widget-1.0.0.tgz', ({ request }) => {
+        requested = true;
+        authorization = request.headers.get('authorization');
+        return new HttpResponse('bytes');
+      })
+    );
+    vi.stubGlobal(
+      'URL',
+      Object.assign(URL, {
+        createObjectURL: () => 'blob:test',
+        revokeObjectURL: () => {},
+      })
+    );
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="x" />
+      </MemoryRouter>
+    );
+    await user.click(await screen.findByRole('button', { name: 'Download' }));
+    await waitFor(() => expect(requested).toBe(true));
+    expect(authorization).toBe('Bearer npm-token');
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    {
+      surface: 'npm' as const,
+      repository: 'apps',
+      path: 'widget/-/widget-1.0.0+build.tgz',
+      expected: '/npm/apps/widget/-/widget-1.0.0+build.tgz',
+    },
+    {
+      surface: 'npm' as const,
+      repository: 'apps',
+      path: '@acme/widget/-/widget-1.0.0+build.tgz',
+      expected: '/npm/apps/%40acme/widget/-/widget-1.0.0+build.tgz',
+    },
+    {
+      surface: 'repository' as const,
+      repository: 'libs',
+      path: 'raw/file+name.bin',
+      expected: '/repository/libs/raw/file%2Bname.bin',
+    },
+    {
+      surface: 'repository' as const,
+      repository: 'libs',
+      path: 'com/acme/widget/1.0.0+build/widget-1.0.0+build.jar',
+      expected:
+        '/repository/libs/com/acme/widget/1.0.0%2Bbuild/widget-1.0.0%2Bbuild.jar',
+    },
+  ])(
+    'preserves protocol-specific download encoding for $path',
+    async ({ surface, repository, path, expected }) => {
+      let requestedPath = '';
+      let authorization: string | null = null;
+      useAuthStore.getState().setToken('encoding-token');
+      server.use(
+        http.get('*', ({ request }) => {
+          requestedPath = new URL(request.url).pathname;
+          authorization = request.headers.get('authorization');
+          return new HttpResponse('bytes');
+        })
+      );
+      await downloadAsset({ kind: 'direct', surface, repository, path });
+      expect(requestedPath).toBe(expected);
+      expect(authorization).toBe('Bearer encoding-token');
+    }
+  );
+
+  it('does not offer a download when the service reports it unavailable', async () => {
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          download: { kind: 'unavailable', reason: 'Use the native client.' },
+        })
+      )
+    );
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="x" />
+      </MemoryRouter>
+    );
+    expect(
+      await screen.findByText('Use the native client.')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Download' })
+    ).not.toBeInTheDocument();
   });
 
   it('says what the asset is in the Overview tab by default', async () => {
@@ -843,6 +962,48 @@ describe('PackageDetailView', () => {
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     }
   );
+
+  it.each([403, 409])('resolves citations and clears previous content when the same citation retry returns %s', async (status) => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    let citationRequest: unknown;
+    const hostileText = '<img src=x onerror=alert(1)> redacted evidence';
+    server.use(
+      http.post('/api/v1/investigations', () => HttpResponse.json({
+        schema_version: '1', subject, coverage: 'complete',
+        findings: [{ kind: 'evidence_backed_claim', statement: 'Recorded evidence', citations: ['opaque/id'], status: 'unverified', basis: 'Recorded' }],
+        read_set: { generations: [['graph', 7]], stamps: [{ kind: 'evidence', resource: 'opaque/id', verified_by: 'sha256:abc' }] },
+      })),
+      http.post('/api/v1/investigations/citations', async ({ request }) => {
+        citationRequest = await request.json();
+        return HttpResponse.json({
+          subject, evidence_id: 'opaque/id', content_state: 'loaded', text: hostileText,
+          support_state: 'unknown', provenance: { evidence_type: 'sbom', producer_kind: 'scanner', producer_id: 'accepted-scanner', producer_version: '2', digest: 'sha256:abc', observed_at: '2026-12-12T00:00:00Z', recorded_at: '2026-12-12T00:00:00Z', verification: 'unverified', external_id: null, uri: 'javascript:alert(1)' },
+          sources: { feed_revision: null, collector_revision: null, projection_cursor: 7, projection_lag: null },
+          limits: ['Projection cursor is an observation, not lag, freshness or completeness.'],
+        });
+      })
+    );
+    const view = render(<InvestigationPanel subject={subject} />);
+    await user.click(screen.getByRole('button', { name: 'Investigate' }));
+    await user.click(await screen.findByRole('button', { name: 'Open evidence opaque/id' }));
+    expect(await screen.findByText(hostileText)).toBeInTheDocument();
+    expect(citationRequest).toEqual({ subject, evidence_id: 'opaque/id', observed_digest: 'sha256:abc', observed_graph_cursor: 7 });
+    const viewer = screen.getByRole('region', { name: 'Citation evidence' });
+    expect(within(viewer).getByText('scanner: accepted-scanner')).toBeInTheDocument();
+    expect(within(viewer).getAllByText('Unknown')).toHaveLength(4);
+    expect(within(viewer).queryByRole('link')).not.toBeInTheDocument();
+    expect(view.container.querySelector('img')).toBeNull();
+    expect(screen.getByText('Freshness: Unchecked')).toBeInTheDocument();
+    server.use(http.post('/api/v1/investigations/citations', () => HttpResponse.json({ error: status === 403 ? 'permission' : 'conflict', message: 'citation unavailable' }, { status })));
+    await user.click(screen.getByRole('button', { name: 'Open evidence opaque/id' }));
+    await screen.findByText(/Evidence is unavailable or access was not granted/);
+    expect(screen.queryByText(hostileText)).not.toBeInTheDocument();
+    expect(screen.queryByText('scanner: accepted-scanner')).not.toBeInTheDocument();
+    view.rerender(<InvestigationPanel subject={subject.replace('example', 'another')} />);
+    expect(screen.queryByRole('region', { name: 'Citation evidence' })).not.toBeInTheDocument();
+    expect(screen.queryByText(hostileText)).not.toBeInTheDocument();
+  });
 
   it('investigates the canonical subject from the Evidence tab', async () => {
     const user = userEvent.setup();

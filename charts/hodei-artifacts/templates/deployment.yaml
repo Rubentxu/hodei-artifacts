@@ -200,9 +200,13 @@ spec:
             origin. The address of the API is written into the document
             that opens the console at runtime, so the same build serves
             every deployment. */}}
-            {{- if .Values.console.enabled }}
             - name: HODEI_CONSOLE__ROOT
+              {{- if .Values.console.enabled }}
               value: {{ .Values.console.root | quote }}
+              {{- else }}
+              value: "" # Override the image default rather than inheriting it.
+              {{- end }}
+            {{- if .Values.console.enabled }}
             - name: HODEI_CONSOLE__API_BASE_URL
               value: {{ .Values.console.apiBaseUrl | quote }}
             {{- end }}

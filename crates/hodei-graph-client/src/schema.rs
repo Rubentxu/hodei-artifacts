@@ -36,7 +36,7 @@ use tracing::{debug, info};
 
 use crate::client::GraphClient;
 use crate::error::GraphClientError;
-use crate::port::{GraphMutationPort, GraphUpsertTransaction};
+use crate::port::{GraphMutationPort, GraphQueryPort, GraphUpsertTransaction};
 
 /// Version of the schema this binary carries. Any server whose stored
 /// schema is *newer* than this must not be opened by this binary: it was
@@ -1415,6 +1415,12 @@ pub fn hodei_schema() -> HodeiSchema {
 /// Why the live server cannot be opened by this binary.
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaBootError {
+    /// A current-only open would require bootstrap or upgrade, which is forbidden.
+    #[error("the schema must already be current; opening would require {decision:?}")]
+    CurrentRequired {
+        /// The boot action that the current-only reader refused to perform.
+        decision: BootDecision,
+    },
     /// A transport, auth or protocol failure of the underlying client
     /// while reading, altering or writing the schema.
     #[error(transparent)]
@@ -1579,6 +1585,12 @@ pub struct SchemaBootReport {
 pub async fn read_stored_schema(
     client: &GraphClient,
 ) -> Result<Option<(u64, String)>, SchemaBootError> {
+    read_stored_schema_from(client).await
+}
+
+async fn read_stored_schema_from(
+    client: &(impl GraphQueryPort + ?Sized),
+) -> Result<Option<(u64, String)>, SchemaBootError> {
     let response = client
         .execute_dql(
             "{ q(func: type(HodeiSchemaMeta)) { uid hodei.schema.version hodei.schema.hash } }",
@@ -1686,6 +1698,13 @@ pub async fn verify_predicates(
     client: &GraphClient,
     schema: &HodeiSchema,
 ) -> Result<usize, SchemaBootError> {
+    verify_predicates_from(client, schema).await
+}
+
+async fn verify_predicates_from(
+    client: &(impl GraphQueryPort + ?Sized),
+    schema: &HodeiSchema,
+) -> Result<usize, SchemaBootError> {
     let response = client
         .execute_dql(&schema.verification_query())
         .await
@@ -1764,6 +1783,35 @@ pub async fn verify_predicates(
         }
     }
     Ok(schema.predicates.len())
+}
+
+/// Verifies an already-current schema using only the query port.
+///
+/// This entry point never alters schema or writes metadata. Missing or older
+/// metadata is rejected rather than bootstrapped or upgraded; matching metadata
+/// still requires every live predicate to pass the normal readiness checks.
+///
+/// # Errors
+///
+/// Returns [`SchemaBootError::CurrentRequired`] for bootstrap or upgrade,
+/// and the normal metadata, compatibility, predicate or query error otherwise.
+pub async fn ensure_current(
+    client: &(impl GraphQueryPort + ?Sized),
+) -> Result<SchemaBootReport, SchemaBootError> {
+    let schema = hodei_schema();
+    let stored = read_stored_schema_from(client).await?;
+    let decision = decide_boot(stored.clone(), schema.version(), &schema.hash())?;
+    if decision != BootDecision::AcceptCurrent {
+        return Err(SchemaBootError::CurrentRequired { decision });
+    }
+    let verified_predicates = verify_predicates_from(client, &schema).await?;
+    Ok(SchemaBootReport {
+        decision,
+        binary_version: schema.version(),
+        stored_version: stored.map(|(version, _)| version),
+        applied: false,
+        verified_predicates,
+    })
 }
 
 /// Boots the schema: the fail-closed gate every write path must pass.
@@ -1848,6 +1896,141 @@ pub fn dql_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CurrentSchemaReader {
+        metadata: serde_json::Value,
+        predicates: serde_json::Value,
+        reads: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CurrentSchemaReader {
+        fn new(metadata: serde_json::Value) -> Self {
+            let predicates: Vec<_> = hodei_schema()
+                .predicates()
+                .iter()
+                .map(|spec| {
+                    serde_json::json!({
+                        "predicate": spec.name,
+                        "type": spec.expected_type,
+                        "tokenizer": spec.expected_index.into_iter().collect::<Vec<_>>(),
+                        "list": spec.expected_list,
+                        "reverse": spec.expected_reverse,
+                        "upsert": spec.expected_upsert,
+                    })
+                })
+                .collect();
+            Self {
+                metadata,
+                predicates: serde_json::json!({ "schema": predicates }),
+                reads: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn current() -> Self {
+            let schema = hodei_schema();
+            Self::new(serde_json::json!({ "q": [{
+                "hodei.schema.version": schema.version(),
+                "hodei.schema.hash": schema.hash(),
+            }] }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::port::GraphQueryPort for CurrentSchemaReader {
+        async fn execute_dql(
+            &self,
+            query: &str,
+        ) -> Result<crate::port::DqlResponse, GraphClientError> {
+            self.reads.lock().unwrap().push(query.to_owned());
+            let json = if query.contains("type(HodeiSchemaMeta)") {
+                self.metadata.clone()
+            } else {
+                assert_eq!(query, hodei_schema().verification_query());
+                self.predicates.clone()
+            };
+            Ok(crate::port::DqlResponse { json })
+        }
+    }
+
+    #[tokio::test]
+    async fn current_only_open_accepts_verified_metadata_through_the_read_port() {
+        let reader = CurrentSchemaReader::current();
+        let report = ensure_current(&reader).await.expect("current schema");
+        assert_eq!(report.decision, BootDecision::AcceptCurrent);
+        assert!(!report.applied);
+        assert_eq!(report.stored_version, Some(hodei_schema().version()));
+        assert_eq!(
+            report.verified_predicates,
+            hodei_schema().predicates().len()
+        );
+        assert_eq!(reader.reads.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn current_only_open_refuses_missing_or_behind_metadata_before_other_io() {
+        let schema = hodei_schema();
+        for metadata in [
+            serde_json::json!({ "q": [] }),
+            serde_json::json!({ "q": [{
+                "hodei.schema.version": schema.version() - 1,
+                "hodei.schema.hash": "older-schema",
+            }] }),
+        ] {
+            let reader = CurrentSchemaReader::new(metadata);
+            assert!(matches!(
+                ensure_current(&reader).await,
+                Err(SchemaBootError::CurrentRequired { .. })
+            ));
+            assert_eq!(reader.reads.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn current_only_open_refuses_incompatible_or_corrupt_metadata() {
+        let schema = hodei_schema();
+        for metadata in [
+            serde_json::json!({ "q": [{
+                "hodei.schema.version": schema.version() + 1,
+                "hodei.schema.hash": schema.hash(),
+            }] }),
+            serde_json::json!({ "q": [{
+                "hodei.schema.version": schema.version(),
+                "hodei.schema.hash": "foreign",
+            }] }),
+            serde_json::json!({ "q": [{}] }),
+            serde_json::json!({ "q": [{}, {}] }),
+        ] {
+            let reader = CurrentSchemaReader::new(metadata);
+            assert!(ensure_current(&reader).await.is_err());
+            assert_eq!(reader.reads.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn current_only_open_verifies_live_predicates_even_with_current_metadata() {
+        for field in [
+            "predicate",
+            "type",
+            "tokenizer",
+            "list",
+            "reverse",
+            "upsert",
+        ] {
+            let mut reader = CurrentSchemaReader::current();
+            let predicate = &mut reader.predicates["schema"][0];
+            predicate[field] = match field {
+                "predicate" => serde_json::json!("absent"),
+                "type" => serde_json::json!("foreign"),
+                "tokenizer" => serde_json::json!([]),
+                _ => serde_json::json!(!predicate[field].as_bool().unwrap()),
+            };
+            assert!(
+                ensure_current(&reader).await.is_err(),
+                "must verify {field}"
+            );
+            assert_eq!(reader.reads.lock().unwrap().len(), 2);
+        }
+    }
 
     /// The canonical text is stable across calls: the hash the binary
     /// stores must equal the hash it recomputes on the next boot.

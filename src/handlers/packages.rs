@@ -31,7 +31,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use hodei_authz::AuthorizationOutcome;
-use hodei_catalog::{CatalogError, DigestScope, TrustGrant, TrustState};
+use hodei_catalog::{CatalogError, DigestScope, RepositoryFormat, TrustGrant, TrustState};
 use hodei_evidence::ContentDigest;
 use hodei_evidence::application::capsule::CapsuleAssembler;
 
@@ -112,6 +112,8 @@ pub struct PackageView {
     pub size_bytes: u64,
     /// When it moved last.
     pub updated_at: DateTime<Utc>,
+    /// The operation available to retrieve this asset.
+    pub download: DownloadView,
     /// Where the bytes are.
     pub blob: BlobView,
     /// What was published, as it was published.
@@ -122,6 +124,56 @@ pub struct PackageView {
     pub capsule: CapsuleView,
     /// What has been decided about the content.
     pub trust: TrustView,
+}
+
+/// A protocol-specific operation, or an explicit absence of one.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DownloadView {
+    /// Retrieve bytes through the indicated content surface.
+    Direct {
+        /// The content surface, not an arbitrary URL.
+        surface: &'static str,
+        /// The repository on that surface.
+        repository: String,
+        /// The protocol path on that surface.
+        path: String,
+    },
+    /// No direct operation is known for this asset.
+    Unavailable {
+        /// A human-readable explanation.
+        reason: &'static str,
+    },
+}
+
+fn download_for(format: RepositoryFormat, repository: &str, path: &str) -> DownloadView {
+    let safe_path = !path.is_empty()
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    let surface = match format {
+        RepositoryFormat::Raw | RepositoryFormat::Maven2 if safe_path => Some("repository"),
+        RepositoryFormat::Npm
+            if safe_path
+                && hodei_catalog::npm::route(path).is_ok_and(|route| {
+                    matches!(route, hodei_catalog::npm::Route::Tarball { .. })
+                        && route.asset_path().as_deref() == Some(path)
+                }) =>
+        {
+            Some("npm")
+        }
+        _ => None,
+    };
+    match surface {
+        Some(surface) => DownloadView::Direct {
+            surface,
+            repository: repository.to_owned(),
+            path: path.to_owned(),
+        },
+        None => DownloadView::Unavailable {
+            reason: "Direct download is unavailable for this asset; use its native protocol client.",
+        },
+    }
 }
 
 /// Where the bytes are.
@@ -306,6 +358,13 @@ pub async fn get_package(
         digest: asset.digest.clone(),
         size_bytes: asset.size_bytes,
         updated_at: asset.updated_at,
+        download: if state.content_routes_enabled {
+            download_for(descriptor.format, &repository, &asset.asset_path)
+        } else {
+            DownloadView::Unavailable {
+                reason: "The content download surface is disabled in this deployment.",
+            }
+        },
         blob: BlobView {
             digest: reference.digest,
             scope: reference.scope,
@@ -365,6 +424,36 @@ impl DecisionView {
             decision_id: grant.decision_id,
             actor: grant.actor,
             granted_at: grant.granted_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn selects_only_routes_that_serve_the_asset() {
+        for format in [RepositoryFormat::Raw, RepositoryFormat::Maven2] {
+            let action = serde_json::to_value(download_for(format, "libs", "a/b.jar")).unwrap();
+            assert_eq!(action["surface"], "repository");
+        }
+        let npm = serde_json::to_value(download_for(
+            RepositoryFormat::Npm,
+            "libs",
+            "widget/-/widget-1.0.0.tgz",
+        ))
+        .unwrap();
+        assert_eq!(npm["surface"], "npm");
+        for (format, path) in [
+            (RepositoryFormat::Npm, "widget"),
+            (RepositoryFormat::Oci, "blobs/sha256:abc"),
+            (RepositoryFormat::Raw, "../escape"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(download_for(format, "libs", path)).unwrap()["kind"],
+                "unavailable"
+            );
         }
     }
 }

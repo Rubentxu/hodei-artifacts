@@ -40,6 +40,86 @@ use kernel::Hrn;
 use crate::actions;
 use crate::authorization::AuthorizeResourceUseCase;
 
+/// An opaque citation lookup, bound to a subject and optional observed revisions.
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct CitationRequest {
+    /// The canonical artifact HRN, authorized independently of the citation id.
+    pub subject: String,
+    /// An evidence identifier, never interpreted as an artifact id or URL.
+    pub evidence_id: String,
+    /// The content digest observed in the report, when one was delivered.
+    pub observed_digest: Option<String>,
+    /// The graph cursor observed in the report; not a permission or freshness verdict.
+    pub observed_graph_cursor: Option<u64>,
+}
+
+/// Whether current relationship support can be established from the available contract.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CitationSupportState {
+    /// No authoritative enumeration of live supports is available to this reader.
+    Unknown,
+}
+
+/// Recorded document provenance, not a claim that its producer is trusted.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct CitationProvenance {
+    /// The accepted evidence type.
+    pub evidence_type: String,
+    /// The kind of recorded producer.
+    pub producer_kind: String,
+    /// The producer identity in the accepted record.
+    pub producer_id: String,
+    /// The producer software version, not a feed or collector revision.
+    pub producer_version: Option<String>,
+    /// The immutable content address.
+    pub digest: String,
+    /// When the source was observed.
+    pub observed_at: String,
+    /// When the record was accepted.
+    pub recorded_at: String,
+    /// The recorded verification status, not a new verification.
+    pub verification: String,
+    /// The source reference, displayed as untrusted text only.
+    pub external_id: Option<String>,
+    /// The source URI, not an authorized link.
+    pub uri: Option<String>,
+}
+
+/// Source observations kept separate from report read-set freshness.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct CitationSources {
+    /// The feed revision, absent when there is no typed source contract.
+    pub feed_revision: Option<String>,
+    /// The collector revision, absent when it is not recorded.
+    pub collector_revision: Option<String>,
+    /// The observed graph delta cursor, not a completeness or lag verdict.
+    pub projection_cursor: Option<u64>,
+    /// The projection lag, absent without a comparable upstream frontier.
+    pub projection_lag: Option<u64>,
+}
+
+/// A newly authorized, bounded, redacted view of the available citation material.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct CitationView {
+    /// The authorized subject.
+    pub subject: String,
+    /// The opaque citation identity.
+    pub evidence_id: String,
+    /// `loaded`, `missing`, `undecodable`, `unavailable`, or `omitted_by_budget`.
+    pub content_state: String,
+    /// Available UTF-8 content after redaction; never executable HTML.
+    pub text: Option<String>,
+    /// Unknown rather than an empty array falsely claiming no live relationships.
+    pub support_state: CitationSupportState,
+    /// Provenance only when a document belongs to the authorized subject/account.
+    pub provenance: Option<CitationProvenance>,
+    /// Explicit source observations and unknowns.
+    pub sources: CitationSources,
+    /// Limits of this read, including missing documents and bounded coverage.
+    pub limits: Vec<String>,
+}
+
 /// The port of the investigation.
 ///
 /// The context of the verified principal is part of the question, not of
@@ -47,6 +127,21 @@ use crate::authorization::AuthorizeResourceUseCase;
 /// principal, and the authorization depends on who asks.
 #[async_trait]
 pub trait InvestigationPort: Send + Sync {
+    /// Resolves a citation after rechecking authorization and subject membership.
+    ///
+    /// Missing or inaccessible identifiers return the same absence. Implementations
+    /// without a citation reader fail closed rather than inventing a document.
+    async fn resolve_citation(
+        &self,
+        _context: &VerifiedContext,
+        _scope: &RetrievalScope,
+        _request: &CitationRequest,
+    ) -> Result<Option<CitationView>, InvestigationError> {
+        Err(InvestigationError::NoAnswer(
+            "citation reader unavailable".to_string(),
+        ))
+    }
+
     /// Investigates a subject for a verified principal.
     async fn investigate(
         &self,

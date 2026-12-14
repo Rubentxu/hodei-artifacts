@@ -21,11 +21,13 @@ import axios, {
 
 import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import { useAuthStore } from '@/shared/stores/auth.store';
+import type { components, paths } from '@/shared/types/api-contract.generated';
 import { encodeAssetPath } from '../lib/packageReference';
 import type {
   AccountUsage,
   Capabilities,
-  CreateRepositoryBody,
+  CitationView,
+  DownloadAction,
   FreshnessRequest,
   FreshnessResponse,
   InvestigationReport,
@@ -52,12 +54,7 @@ export interface SearchParams {
 }
 
 /** The body of a revocation. */
-export interface RevokeBody {
-  repository: string;
-  digest?: string;
-  decision_id?: string;
-  reason: string;
-}
+export type RevokeBody = components['schemas']['RevokeRequestBody'];
 
 type SessionGuardedConfig = InternalAxiosRequestConfig & {
   _sessionEpoch?: number;
@@ -131,7 +128,9 @@ attachSessionGuard(content);
 /** The repositories of the account that the principal may read. */
 export const listRepositories = async (
   signal?: AbortSignal
-): Promise<RepositoryList> => {
+): Promise<
+  paths['/api/v1/catalog/repositories']['get']['responses'][200]['content']['application/json']
+> => {
   const response = await client.get<RepositoryList>('/catalog/repositories', {
     signal,
   });
@@ -141,7 +140,9 @@ export const listRepositories = async (
 /** What can be created. */
 export const capabilities = async (
   signal?: AbortSignal
-): Promise<Capabilities> => {
+): Promise<
+  paths['/api/v1/capabilities']['get']['responses'][200]['content']['application/json']
+> => {
   const response = await client.get<Capabilities>('/capabilities', { signal });
   return response.data;
 };
@@ -154,16 +155,20 @@ export const capabilities = async (
  */
 export const accountUsage = async (
   signal?: AbortSignal
-): Promise<AccountUsage> => {
+): Promise<
+  paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json']
+> => {
   const response = await client.get<AccountUsage>('/account/usage', { signal });
   return response.data;
 };
 
 /** The creation of a repository of the catalog. */
 export const createRepository = async (
-  body: CreateRepositoryBody,
+  body: paths['/api/v1/catalog/repositories']['post']['requestBody']['content']['application/json'],
   signal?: AbortSignal
-): Promise<RepositorySummary> => {
+): Promise<
+  paths['/api/v1/catalog/repositories']['post']['responses'][201]['content']['application/json']
+> => {
   const response = await client.post<RepositorySummary>(
     '/catalog/repositories',
     body,
@@ -196,11 +201,13 @@ export const packageDetail = async (
 
 /** The promotion of a content to the trusted channel. */
 export const promote = async (
-  repository: string,
-  path: string,
-  digest: string,
+  repository: paths['/api/v1/promotions']['post']['requestBody']['content']['application/json']['repository'],
+  path: paths['/api/v1/promotions']['post']['requestBody']['content']['application/json']['path'],
+  digest: paths['/api/v1/promotions']['post']['requestBody']['content']['application/json']['digest'],
   signal?: AbortSignal
-): Promise<PromotionResult> => {
+): Promise<
+  paths['/api/v1/promotions']['post']['responses'][200]['content']['application/json']
+> => {
   const response = await client.post<PromotionResult>(
     '/promotions',
     {
@@ -215,9 +222,11 @@ export const promote = async (
 
 /** The revocation of a concession. */
 export const revoke = async (
-  body: RevokeBody,
+  body: paths['/api/v1/promotions/revoke']['post']['requestBody']['content']['application/json'],
   signal?: AbortSignal
-): Promise<RevokeResult> => {
+): Promise<
+  paths['/api/v1/promotions/revoke']['post']['responses'][200]['content']['application/json']
+> => {
   const response = await client.post<RevokeResult>('/promotions/revoke', body, {
     signal,
   });
@@ -256,6 +265,19 @@ export const investigateFreshness = async (
   return response.data;
 };
 
+/** Revalidates access and resolves an opaque citation; no client-supplied URL is followed. */
+export const resolveCitation = async (
+  body: paths['/api/v1/investigations/citations']['post']['requestBody']['content']['application/json'],
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/investigations/citations']['post']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.post<CitationView>(
+    '/investigations/citations', body, { signal }
+  );
+  return response.data;
+};
+
 /**
  * The bytes of an asset.
  *
@@ -264,12 +286,19 @@ export const investigateFreshness = async (
  * browser, instead of building a link with the token inside it.
  */
 export const downloadAsset = async (
-  repository: string,
-  path: string,
+  action: Extract<DownloadAction, { kind: 'direct' }>,
   signal?: AbortSignal
 ): Promise<Blob> => {
+  if (action.surface !== 'repository' && action.surface !== 'npm') {
+    throw new Error('Unsupported content surface');
+  }
+  const encodedPath = encodeAssetPath(action.path);
+  // The npm route parses the original URI and requires literal build-metadata
+  // separators. Other content surfaces still decode the usual escaped path.
+  const protocolPath =
+    action.surface === 'npm' ? encodedPath.replace(/%2B/g, '+') : encodedPath;
   const response = await content.get(
-    `/repository/${encodeURIComponent(repository)}/${encodeAssetPath(path)}`,
+    `/${action.surface}/${encodeURIComponent(action.repository)}/${protocolPath}`,
     { responseType: 'blob', signal }
   );
   return response.data as Blob;

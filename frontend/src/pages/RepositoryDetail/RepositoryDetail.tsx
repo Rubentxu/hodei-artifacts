@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useParams, Navigate } from 'react-router-dom';
+import { useParams, Navigate, Link } from 'react-router-dom';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { useRepository } from '@/shared/hooks';
@@ -244,13 +244,13 @@ const RepositoryDetail = () => {
       {/* Breadcrumb */}
       <nav className="text-sm breadcrumbs mb-6">
         <div className="flex items-center space-x-2 text-gray-500">
-          <a href="/" className="hover:text-gray-700">
+          <Link to="/" className="hover:text-gray-700">
             Home
-          </a>
+          </Link>
           <span>›</span>
-          <a href="/repositories" className="hover:text-gray-700">
+          <Link to="/repositories" className="hover:text-gray-700">
             Repositories
-          </a>
+          </Link>
           <span>›</span>
           <span className="text-gray-900 font-medium">
             {repository.data.name}

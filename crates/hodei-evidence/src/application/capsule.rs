@@ -150,23 +150,13 @@ impl CapsuleAssembler {
 
     /// The state of one dimension, read from the evidence that holds it up.
     ///
-    /// The rules are fixed and they are few. The most consequential fact
-    /// wins, and the reason says what happened:
+    /// Verification outcomes do not establish inventory coverage or content
+    /// contradictions. Inventory records therefore leave completeness unknown,
+    /// and mixed successful and failed verification leaves other dimensions
+    /// unknown too. Every source link and verification stays visible.
     ///
-    /// - A piece of evidence that was checked and does not hold, together
-    ///   with another that was checked and holds: the two contradict each
-    ///   other, and **both stay visible**.
-    /// - A piece of evidence that was checked and does not hold, and
-    ///   nothing that holds: `INVALID`.
-    /// - Evidence that is older than the threshold: `STALE`. An old reading
-    ///   is not a current one, and the historical reading stays visible.
-    /// - Evidence that was not checked: `UNVERIFIED`. A declaration is not
-    ///   a proof.
-    /// - Evidence that was checked and holds: `VERIFIED`.
-    ///
-    /// The inventory is a dimension of its own kind: what it says of itself
-    /// is whether it names everything, and that is `COMPLETE` or `PARTIAL`
-    /// and not `VERIFIED`.
+    /// Other dimensions retain invalid, stale, verified and unverified states.
+    /// Freshness is also reported independently of completeness.
     fn dimension_of(
         &self,
         name: DimensionName,
@@ -199,20 +189,10 @@ impl CapsuleAssembler {
         let age = now.signed_duration_since(oldest);
         let old = age > self.freshness.maximum_age;
 
-        let state = if does_not_hold && holds {
-            DimensionState::Contradictory
+        let state = if name == DimensionName::InventoryCompleteness || (does_not_hold && holds) {
+            DimensionState::Unknown
         } else if does_not_hold {
             DimensionState::Invalid
-        } else if name == DimensionName::InventoryCompleteness {
-            // What an inventory says of itself is how complete it is, and
-            // that is not the same question as whether it was verified.
-            if old {
-                DimensionState::Stale
-            } else if holds {
-                DimensionState::Complete
-            } else {
-                DimensionState::Partial
-            }
         } else if old {
             DimensionState::Stale
         } else if holds {
@@ -224,11 +204,6 @@ impl CapsuleAssembler {
         };
 
         let reason = match state {
-            DimensionState::Contradictory => Some(
-                "one of the pieces of evidence was checked and it does not hold, and another one \
-                 was checked and it does; both claims stay visible"
-                    .to_string(),
-            ),
             DimensionState::Invalid => {
                 Some("the evidence was checked and it does not hold".to_string())
             }
@@ -238,9 +213,16 @@ impl CapsuleAssembler {
                 humandays(self.freshness.maximum_age)
             )),
             DimensionState::Unverified => Some("the evidence was not checked".to_string()),
-            DimensionState::Partial => {
-                Some("the inventory is there and it does not name every component".to_string())
-            }
+            DimensionState::Unknown if does_not_hold && holds => Some(
+                if name == DimensionName::InventoryCompleteness {
+                    "verification outcomes differ; content contradiction has not been evaluated, and inventory coverage cannot be evaluated from evidence records"
+                } else {
+                    "verification outcomes differ; content contradiction has not been evaluated"
+                }.to_string(),
+            ),
+            DimensionState::Unknown if name == DimensionName::InventoryCompleteness => Some(
+                "inventory coverage cannot be evaluated from evidence records; verification does not establish completeness".to_string(),
+            ),
             DimensionState::Unknown => {
                 Some("the evidence does not settle the question".to_string())
             }

@@ -15,7 +15,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { Search } from 'lucide-react';
 
 import { Badge } from '@/components/ui/Badge';
@@ -91,6 +91,7 @@ export const BrowseView = ({
   repository: lockedRepository,
 }: BrowseViewProps = {}) => {
   const [params, setParams] = useSearchParams();
+  const { search: browseSearch } = useLocation();
 
   const urlRepository = params.get('repository') ?? '';
   const effectiveRepository = lockedRepository ?? urlRepository;
@@ -391,6 +392,7 @@ export const BrowseView = ({
                   <TheResult
                     key={`${hit.repository}/${hit.asset_path}`}
                     hit={hit}
+                    browseSearch={browseSearch}
                   />
                 ))}
               </ul>
@@ -459,13 +461,15 @@ const TheSummary = ({ total, more, shown, offset }: TheSummaryProps) => (
 
 interface TheResultProps {
   hit: SearchHit;
+  browseSearch: string;
 }
 
-const TheResult = ({ hit }: TheResultProps) => (
+const TheResult = ({ hit, browseSearch }: TheResultProps) => (
   <li className="flex flex-wrap items-center justify-between gap-3 py-3">
     <div className="flex flex-col">
       <Link
         to={buildPackageDetailPath(hit.repository, hit.asset_path)}
+        state={{ browseSearch }}
         className="text-sm font-medium text-gray-900 hover:text-blue-700"
       >
         {hit.package_name || hit.asset_path}

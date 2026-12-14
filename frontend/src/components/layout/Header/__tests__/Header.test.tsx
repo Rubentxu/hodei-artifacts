@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders } from '@/shared/test/test-utils';
+import { server } from '@/shared/test/mocks/server';
+import { AccountUsageSummary } from '@/features/console/components/AccountUsageSummary';
 import { Header } from '@/components/layout/Header';
 import { useUIStore } from '@/shared/stores/ui.store';
 import { THEMES } from '@/shared/constants';
 
-function renderHeader(initialEntry = '/') {
+function renderHeader(initialEntry = '/', basename = '/') {
   return render(
-    <MemoryRouter initialEntries={[initialEntry]}>
+    <MemoryRouter basename={basename} initialEntries={[initialEntry]}>
       <Header />
     </MemoryRouter>
   );
@@ -112,6 +116,116 @@ describe('Header canonical navigation', () => {
       within(primaryNav).getByRole('link', { name: 'Artifacts' })
     ).toHaveAttribute('aria-current', 'page');
   });
+
+  describe.each(['/', '/portal/tools'])('with basename %s', basename => {
+    const prefix = basename === '/' ? '' : basename;
+
+    it('keeps only Overview current after following View details to account usage', async () => {
+      const user = userEvent.setup();
+      server.use(
+        http.get('/api/v1/account/usage', () =>
+          HttpResponse.json({ message: 'unavailable' }, { status: 503 })
+        )
+      );
+      renderWithProviders(
+        <MemoryRouter basename={basename} initialEntries={[`${prefix}/`]}>
+          <Header />
+          <Routes>
+            <Route path="/" element={<AccountUsageSummary />} />
+            <Route path="/console/usage" element={null} />
+          </Routes>
+        </MemoryRouter>
+      );
+      const primaryNav = screen.getByRole('navigation', {
+        name: 'Primary navigation',
+      });
+      expect(
+        within(primaryNav).getByRole('link', { current: 'page' })
+      ).toHaveTextContent('Overview');
+      const detailsLink = screen.getByRole('link', { name: 'View details' });
+      expect(detailsLink).toHaveAttribute('href', `${prefix}/console/usage`);
+
+      await user.click(detailsLink);
+
+      expect(
+        screen.queryByRole('link', { name: 'View details' })
+      ).not.toBeInTheDocument();
+      expect(
+        within(primaryNav).getByRole('link', { current: 'page' })
+      ).toHaveTextContent('Overview');
+    });
+
+    it.each(['desktop', 'mobile'])(
+      'marks only Overview on direct account usage entry in %s navigation',
+      async navigation => {
+        const user = userEvent.setup();
+        renderHeader(`${prefix}/console/usage`, basename);
+        if (navigation === 'mobile') {
+          await user.click(
+            screen.getByRole('button', { name: 'Open navigation menu' })
+          );
+        }
+        const nav = screen.getByRole('navigation', {
+          name:
+            navigation === 'mobile'
+              ? 'Mobile primary navigation'
+              : 'Primary navigation',
+        });
+        expect(
+          within(nav).getByRole('link', { current: 'page' })
+        ).toHaveTextContent('Overview');
+        expect(
+          within(nav)
+            .getAllByRole('link')
+            .map(link => link.getAttribute('href'))
+        ).toEqual([
+          basename,
+          `${prefix}/console/repositories`,
+          `${prefix}/console/browse`,
+          `${prefix}/admin`,
+        ]);
+      }
+    );
+  });
+
+  it.each([
+    ['/', 'Overview'],
+    ['/dashboard', 'Overview'],
+    ['/overview', 'Overview'],
+    ['/console/repositories', 'Repositories'],
+    ['/console/repositories/npm-local', 'Repositories'],
+    ['/console/browse', 'Artifacts'],
+    ['/console/packages/npm-local/scope/pkg', 'Artifacts'],
+    ['/artifacts', 'Artifacts'],
+    ['/search', 'Artifacts'],
+    ['/admin', 'Administration'],
+    ['/settings', 'Administration'],
+    ['/console/policy-studio', 'Administration'],
+    ['/policies', 'Administration'],
+    ['/repositories', 'Administration'],
+    ['/openapi-demo', 'Administration'],
+  ])('keeps %s in only the %s area', (path, area) => {
+    renderHeader(path);
+    const primaryNav = screen.getByRole('navigation', {
+      name: 'Primary navigation',
+    });
+    expect(
+      within(primaryNav).getByRole('link', { current: 'page' })
+    ).toHaveTextContent(area);
+  });
+
+  it.each(['/unknown', '/console/usage-other', '/console/usage/unknown'])(
+    'does not select a primary area for unknown route %s',
+    path => {
+      renderHeader(path);
+      const primaryNav = screen.getByRole('navigation', {
+        name: 'Primary navigation',
+      });
+      expect(
+        within(primaryNav).queryByRole('link', { current: 'page' })
+      ).not.toBeInTheDocument();
+    }
+  );
 
   it('opens the mobile dialog on the first navigation link and restores focus on cancel', async () => {
     const user = userEvent.setup();

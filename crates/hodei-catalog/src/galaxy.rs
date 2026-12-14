@@ -1038,11 +1038,12 @@ pub fn publish_document(task: &str) -> Value {
     json!({ "task": task })
 }
 
-/// The document of an import task.
+/// The document of a completed synchronous publication receipt.
 ///
-/// The publish of this release imports synchronously: by the time the
-/// client reads the task, the import has finished, and the document says
-/// so. `finished_at` is what the client waits for.
+/// The caller must establish the publication before rendering this document.
+/// `task` is the published content's existing opaque SHA-256 token, and
+/// `finished_at` is its immutable catalog publication time, not the query time.
+/// This serializer neither schedules work nor establishes that a task exists.
 pub fn import_task_document(task: &str, finished_at: DateTime<Utc>) -> Value {
     json!({
         "id": task,
@@ -1204,6 +1205,24 @@ fn the_text_field(field: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn receipt_documents_preserve_content_identity_and_publication_time() {
+        let task = "ab".repeat(32);
+        let published_at = "2020-01-02T03:04:05Z".parse::<DateTime<Utc>>().unwrap();
+        assert!(valid_task_id(&task));
+        assert_eq!(publish_document(&task), json!({"task": task}));
+        assert_eq!(
+            import_task_document(&task, published_at),
+            json!({
+                "id": task,
+                "state": "completed",
+                "finished_at": "2020-01-02T03:04:05Z",
+                "messages": [],
+                "error": null
+            })
+        );
+    }
 
     /// The digest of a version of the laboratory.
     fn the_digest() -> String {

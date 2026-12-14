@@ -1,0 +1,4423 @@
+{
+  "components": {
+    "schemas": {
+      "AccountInFlightUsage": {
+        "description": "The selected in-flight observation and the provider-presence flag.",
+        "properties": {
+          "authority": {
+            "description": "The provider's name, or in-process when no provider is configured.",
+            "type": "string"
+          },
+          "bytes": {
+            "description": "In-flight bytes selected from the provider or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "durable": {
+            "description": "Whether a provider is configured; not independent proof of physical durability.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "authority",
+          "durable",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "AccountSessionUsage": {
+        "description": "The separate process-local session count and its explanation.",
+        "properties": {
+          "active_uploads": {
+            "description": "Active uploads in the local shaping ledger, not the provider's observation.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "authority": {
+            "description": "The local observation source, currently in-process.",
+            "type": "string"
+          },
+          "durable": {
+            "description": "The local observation's flag, currently false.",
+            "type": "boolean"
+          },
+          "note": {
+            "description": "The existing explanation of the local counter's scope.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authority",
+          "durable",
+          "active_uploads",
+          "note"
+        ],
+        "type": "object"
+      },
+      "AccountStoredUsage": {
+        "description": "The selected stored-byte observation and the provider-presence flag.",
+        "properties": {
+          "authority": {
+            "description": "The provider's name, or in-process when no provider is configured.",
+            "type": "string"
+          },
+          "durable": {
+            "description": "Whether a provider is configured; not independent proof of physical durability.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "The deployment's stored-byte ceiling, or an explicit null.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stored_bytes": {
+            "description": "Stored bytes selected from the provider or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "authority",
+          "durable",
+          "stored_bytes",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "AccountUsage": {
+        "description": "The usage observations of the verified caller's own account.",
+        "properties": {
+          "account": {
+            "description": "The account taken from the verified principal, never from request parameters.",
+            "type": "string"
+          },
+          "accounting": {
+            "$ref": "#/components/schemas/AccountUsageAccounting",
+            "description": "The provenance of the selected counters and the separate local session count."
+          },
+          "active_uploads": {
+            "description": "Active uploads from the configured authority, or the local shaping ledger.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "in_flight_bytes": {
+            "description": "In-flight bytes from the configured authority, or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/AccountUsageLimits",
+            "description": "Limits declared by the deployment, not by an observed ledger snapshot."
+          },
+          "note": {
+            "description": "The existing explanation of the configured accounting source.",
+            "type": "string"
+          },
+          "stored_bytes": {
+            "description": "Stored bytes from the configured authority, or the local shaping ledger.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account",
+          "stored_bytes",
+          "in_flight_bytes",
+          "active_uploads",
+          "limits",
+          "accounting",
+          "note"
+        ],
+        "type": "object"
+      },
+      "AccountUsageAccounting": {
+        "description": "The sources of the account observations; the reads are not an atomic snapshot.",
+        "properties": {
+          "durable_storage": {
+            "$ref": "#/components/schemas/AccountStoredUsage",
+            "description": "The selected stored-byte observation and its configured limit."
+          },
+          "in_flight": {
+            "$ref": "#/components/schemas/AccountInFlightUsage",
+            "description": "The selected in-flight observation."
+          },
+          "session_counters": {
+            "$ref": "#/components/schemas/AccountSessionUsage",
+            "description": "The process's separate session observation, even when an authority is present."
+          }
+        },
+        "required": [
+          "durable_storage",
+          "in_flight",
+          "session_counters"
+        ],
+        "type": "object"
+      },
+      "AccountUsageLimits": {
+        "description": "The deployment's limits, including explicit nulls for unconfigured limits.",
+        "properties": {
+          "max_concurrent_uploads_per_account": {
+            "description": "The configured concurrent-upload ceiling, or null when unconfigured.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_stored_bytes_per_account": {
+            "description": "The configured stored-byte ceiling, or null when unconfigured.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retry_after_secs": {
+            "description": "The deployment's retry hint in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_stored_bytes_per_account",
+          "max_concurrent_uploads_per_account",
+          "retry_after_secs"
+        ],
+        "type": "object"
+      },
+      "AdmissionBucket": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upper_bound_ns": {
+            "description": "Inclusive nanosecond bound; explicit null represents positive infinity.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "upper_bound_ns",
+          "count"
+        ],
+        "type": "object"
+      },
+      "AdmissionHistogramReading": {
+        "oneOf": [
+          {
+            "properties": {
+              "buckets": {
+                "description": "Inclusive cumulative buckets, ending with the infinite bucket.",
+                "items": {
+                  "$ref": "#/components/schemas/AdmissionBucket"
+                },
+                "type": "array"
+              },
+              "complete": {
+                "description": "False after at least one sample was omitted; the counts are then partial.",
+                "type": "boolean"
+              },
+              "count": {
+                "description": "Retained successful admissions; refused or cancelled attempts are excluded.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "enum": [
+                  "measured"
+                ],
+                "type": "string"
+              },
+              "sum_ns": {
+                "description": "Sum of their admission latencies in nanoseconds, not a percentile.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "count",
+              "sum_ns",
+              "buckets",
+              "complete",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A busy or poisoned recorder could not be read; no fabricated counters.",
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AdmissionHistograms": {
+        "description": "The two successful-admission operations, not transfer or upstream durations.",
+        "properties": {
+          "maintenance": {
+            "$ref": "#/components/schemas/AdmissionHistogramReading"
+          },
+          "validation": {
+            "$ref": "#/components/schemas/AdmissionHistogramReading"
+          }
+        },
+        "required": [
+          "validation",
+          "maintenance"
+        ],
+        "type": "object"
+      },
+      "AttributeValueDto": {
+        "description": "Attribute value DTO for context",
+        "oneOf": [
+          {
+            "description": "String value",
+            "properties": {
+              "type": {
+                "enum": [
+                  "String"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "String value",
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Integer value",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Long"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Integer value",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Boolean value",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Bool"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Boolean value",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Entity reference (HRN)",
+            "properties": {
+              "type": {
+                "enum": [
+                  "EntityRef"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Entity reference (HRN)",
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Set of string values (simplified to avoid recursion)",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Set"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Set of string values (simplified to avoid recursion)",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Record of string values (simplified to avoid recursion)",
+            "properties": {
+              "type": {
+                "enum": [
+                  "Record"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Record of string values (simplified to avoid recursion)",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Backend": {
+        "enum": [
+          "proxy_plane",
+          "upload_admission"
+        ],
+        "type": "string"
+      },
+      "BudgetDeclared": {
+        "properties": {
+          "deployment_ceiling_bytes": {
+            "$ref": "#/components/schemas/Declaration_usize"
+          },
+          "per_replica_bytes": {
+            "$ref": "#/components/schemas/Declaration_usize"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/Declaration_Profile"
+          },
+          "replicas": {
+            "$ref": "#/components/schemas/Declaration_u32"
+          },
+          "spool_limit_bytes": {
+            "$ref": "#/components/schemas/Declaration_usize"
+          }
+        },
+        "required": [
+          "profile",
+          "per_replica_bytes",
+          "replicas",
+          "deployment_ceiling_bytes",
+          "spool_limit_bytes"
+        ],
+        "type": "object"
+      },
+      "BudgetMeasured": {
+        "properties": {
+          "available_maintenance_bytes": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_maintenance_transfers": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_multipart_bytes": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_multipart_sessions": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_pool_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_spool_bytes": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "available_upload_slots": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_validation_slots": {
+            "$ref": "#/components/schemas/Reading_usize"
+          },
+          "recorded_verdicts": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "available_pool_bytes",
+          "available_upload_slots",
+          "available_validation_slots",
+          "available_multipart_sessions",
+          "available_multipart_bytes",
+          "available_maintenance_transfers",
+          "available_maintenance_bytes",
+          "available_spool_bytes",
+          "recorded_verdicts"
+        ],
+        "type": "object"
+      },
+      "BudgetMode": {
+        "enum": [
+          "joint",
+          "isolated"
+        ],
+        "type": "string"
+      },
+      "BudgetSnapshot": {
+        "properties": {
+          "admission_histograms": {
+            "$ref": "#/components/schemas/AdmissionHistograms"
+          },
+          "backend": {
+            "$ref": "#/components/schemas/Backend"
+          },
+          "declared": {
+            "$ref": "#/components/schemas/BudgetDeclared"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/BudgetMeasured"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BudgetMode"
+          }
+        },
+        "required": [
+          "backend",
+          "mode",
+          "measured",
+          "declared",
+          "admission_histograms"
+        ],
+        "type": "object"
+      },
+      "BuildSchemaRequest": {
+        "description": "Request to build a schema",
+        "properties": {
+          "validate": {
+            "description": "Whether to validate the schema after building",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Optional schema version",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BuildSchemaResponse": {
+        "description": "Response from building a schema",
+        "properties": {
+          "action_count": {
+            "description": "Number of action types in the schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_count": {
+            "description": "Number of entity types in the schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_id": {
+            "description": "Schema ID in storage",
+            "type": "string"
+          },
+          "validated": {
+            "description": "Whether the schema was validated",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Schema version",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entity_count",
+          "action_count",
+          "validated",
+          "schema_id"
+        ],
+        "type": "object"
+      },
+      "Capabilities": {
+        "description": "What can be created and operated in this deployment.",
+        "properties": {
+          "declared_formats": {
+            "description": "Complete matrix over every format in the catalog vocabulary. Each\noperation separately states release support, deployment availability,\nand conformance accreditation.",
+            "items": {
+              "$ref": "#/components/schemas/FormatCapability"
+            },
+            "type": "array"
+          },
+          "deployment": {
+            "$ref": "#/components/schemas/DeploymentCapabilities",
+            "description": "Deployment-level capabilities wired in this instance."
+          },
+          "formats": {
+            "description": "The formats that this deployment serves and allows creating, with their\ncurrently served modalities and operational details.",
+            "items": {
+              "$ref": "#/components/schemas/FormatCapability"
+            },
+            "type": "array"
+          },
+          "profiles": {
+            "description": "The profiles of the deployment: the capabilities that are not\nphysical formats.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileCapability"
+            },
+            "type": "array"
+          },
+          "public_base_url": {
+            "description": "The canonical public base URL declared by the deployment, when configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "formats",
+          "declared_formats",
+          "profiles",
+          "deployment"
+        ],
+        "type": "object"
+      },
+      "CaseConformance": {
+        "description": "The observed conformance verdict for one declared case.",
+        "properties": {
+          "case": {
+            "description": "The test function of the case.",
+            "type": "string"
+          },
+          "client": {
+            "description": "The client the case drives (`npm`, `mvn`, `curl`, ...).",
+            "type": "string"
+          },
+          "client_version": {
+            "description": "The client version the verifying (or recorded) run reported, when\nthe report carries one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modality": {
+            "description": "The modality the case exercises.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the case is not verified, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "route": {
+            "description": "The route the run exercised, when the report carries one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`verified` or `unverified`.",
+            "type": "string"
+          },
+          "suite": {
+            "description": "The suite that holds the case.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "case",
+          "client",
+          "modality",
+          "status"
+        ],
+        "type": "object"
+      },
+      "CellConformance": {
+        "description": "The observed conformance verdict for one `(format, mode)` cell.",
+        "properties": {
+          "cases": {
+            "description": "One entry per concrete case the cell declares.",
+            "items": {
+              "$ref": "#/components/schemas/CaseConformance"
+            },
+            "type": "array"
+          },
+          "deployment_commit": {
+            "description": "The build of this deployment the verification was asked about, when\nthe deployment declares one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why the cell is not verified, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`verified` or `unverified`.",
+            "type": "string"
+          },
+          "verified": {
+            "description": "Whether every declared case of the cell has a recorded `PASS` on\nexactly this deployment's build.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "verified",
+          "status",
+          "cases"
+        ],
+        "type": "object"
+      },
+      "CitationProvenance": {
+        "description": "Recorded document provenance, not a claim that its producer is trusted.",
+        "properties": {
+          "digest": {
+            "description": "The immutable content address.",
+            "type": "string"
+          },
+          "evidence_type": {
+            "description": "The accepted evidence type.",
+            "type": "string"
+          },
+          "external_id": {
+            "description": "The source reference, displayed as untrusted text only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "description": "When the source was observed.",
+            "type": "string"
+          },
+          "producer_id": {
+            "description": "The producer identity in the accepted record.",
+            "type": "string"
+          },
+          "producer_kind": {
+            "description": "The kind of recorded producer.",
+            "type": "string"
+          },
+          "producer_version": {
+            "description": "The producer software version, not a feed or collector revision.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recorded_at": {
+            "description": "When the record was accepted.",
+            "type": "string"
+          },
+          "uri": {
+            "description": "The source URI, not an authorized link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verification": {
+            "description": "The recorded verification status, not a new verification.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence_type",
+          "producer_kind",
+          "producer_id",
+          "digest",
+          "observed_at",
+          "recorded_at",
+          "verification"
+        ],
+        "type": "object"
+      },
+      "CitationRequest": {
+        "description": "An opaque citation lookup, bound to a subject and optional observed revisions.",
+        "properties": {
+          "evidence_id": {
+            "description": "An evidence identifier, never interpreted as an artifact id or URL.",
+            "type": "string"
+          },
+          "observed_digest": {
+            "description": "The content digest observed in the report, when one was delivered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_graph_cursor": {
+            "description": "The graph cursor observed in the report; not a permission or freshness verdict.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "The canonical artifact HRN, authorized independently of the citation id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "evidence_id"
+        ],
+        "type": "object"
+      },
+      "CitationSources": {
+        "description": "Source observations kept separate from report read-set freshness.",
+        "properties": {
+          "collector_revision": {
+            "description": "The collector revision, absent when it is not recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "feed_revision": {
+            "description": "The feed revision, absent when there is no typed source contract.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "projection_cursor": {
+            "description": "The observed graph delta cursor, not a completeness or lag verdict.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "projection_lag": {
+            "description": "The projection lag, absent without a comparable upstream frontier.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CitationSupportState": {
+        "description": "Whether current relationship support can be established from the available contract.",
+        "enum": [
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "CitationView": {
+        "description": "A newly authorized, bounded, redacted view of the available citation material.",
+        "properties": {
+          "content_state": {
+            "description": "`loaded`, `missing`, `undecodable`, `unavailable`, or `omitted_by_budget`.",
+            "type": "string"
+          },
+          "evidence_id": {
+            "description": "The opaque citation identity.",
+            "type": "string"
+          },
+          "limits": {
+            "description": "Limits of this read, including missing documents and bounded coverage.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "provenance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CitationProvenance",
+                "description": "Provenance only when a document belongs to the authorized subject/account."
+              }
+            ]
+          },
+          "sources": {
+            "$ref": "#/components/schemas/CitationSources",
+            "description": "Explicit source observations and unknowns."
+          },
+          "subject": {
+            "description": "The authorized subject.",
+            "type": "string"
+          },
+          "support_state": {
+            "$ref": "#/components/schemas/CitationSupportState",
+            "description": "Unknown rather than an empty array falsely claiming no live relationships."
+          },
+          "text": {
+            "description": "Available UTF-8 content after redaction; never executable HTML.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "subject",
+          "evidence_id",
+          "content_state",
+          "support_state",
+          "sources",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "Consistency": {
+        "enum": [
+          "approximate_non_transactional"
+        ],
+        "type": "string"
+      },
+      "CounterLifetime": {
+        "enum": [
+          "retained_source_instance"
+        ],
+        "type": "string"
+      },
+      "CreatePolicyRequest": {
+        "description": "Request to create a new IAM policy",
+        "properties": {
+          "attached_principals": {
+            "description": "The principals the policy is attached to\n\nThe attachment is what makes the policy effective for a principal: the\nIAM evaluation only consults the policies attached to the principal it\nis deciding about. A policy created without attachment is never\nconsulted, and therefore never grants anything.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_content": {
+            "type": "string"
+          },
+          "policy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_content"
+        ],
+        "type": "object"
+      },
+      "CreatePolicyResponse": {
+        "description": "Response from policy creation",
+        "properties": {
+          "attached_principals": {
+            "description": "The canonical HRNs the policy is attached to",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "content",
+          "attached_principals"
+        ],
+        "type": "object"
+      },
+      "CreateRepositoryBody": {
+        "description": "JSON input for creating a catalog repository in the verified account.\n\nFormat, modality and deployment availability are discovered through\n`GET /api/v1/capabilities`; the existing runtime validators decide whether\ntheir combination and settings can be used. Unknown fields are ignored.",
+        "properties": {
+          "format": {
+            "description": "Serialized format name understood by this release; discover supported\ncombinations through `GET /api/v1/capabilities`.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Serialized modality name, validated against the selected format.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name inside the account. Whitespace is trimmed before validation; the\nresult must contain 1 to 128 bytes of ASCII letters, digits, `-` or `_`.",
+            "type": "string"
+          },
+          "region": {
+            "description": "Optional region, defaulting to `eu` when omitted or null. The resulting\ncanonical repository HRN must be readable by this release.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "description": "Optional JSON value. Omission or null uses the default configuration;\nany other value must be an object at runtime. Proxy upstream, group\nmembers, channel and format-specific settings use the existing runtime\nvalidators. The open JSON schema does not replace those checks."
+          }
+        },
+        "required": [
+          "name",
+          "format",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "CreateRepositoryRequest": {
+        "additionalProperties": false,
+        "description": "Repository creation input parsed after authentication. Unknown fields are rejected.",
+        "properties": {
+          "description": {
+            "description": "Optional description, at most 1024 UTF-8 bytes, not Unicode characters.\nMissing and null values both mean no description.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Trimmed before validation: 1 to 128 ASCII letters, digits, hyphens,\nunderscores or dots; the names `.` and `..` are rejected.",
+            "type": "string"
+          },
+          "region": {
+            "description": "Missing or null selects `global`. Otherwise 1 to 64 lowercase ASCII\nletters, digits or hyphens; unlike the name, this value is not trimmed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "Declaration_Profile": {
+        "description": "A configuration declaration, not a measured gauge or a durability promise.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "declared"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "enum": [
+                  "lean",
+                  "balanced",
+                  "throughput"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Declaration_u32": {
+        "description": "A configuration declaration, not a measured gauge or a durability promise.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "declared"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Declaration_usize": {
+        "description": "A configuration declaration, not a measured gauge or a durability promise.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "declared"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "DeletePolicyRequest": {
+        "description": "Request to delete a policy",
+        "properties": {
+          "policy_hrn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_hrn"
+        ],
+        "type": "object"
+      },
+      "DeletePolicyResponse": {
+        "description": "Response from policy deletion",
+        "properties": {
+          "deleted_hrn": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted_hrn",
+          "message"
+        ],
+        "type": "object"
+      },
+      "DependencyStatus": {
+        "description": "The state of one dependency the active profile requires",
+        "example": {
+          "name": "content_store",
+          "status": "unreachable"
+        },
+        "properties": {
+          "name": {
+            "description": "The name of the dependency: `catalog`, `content_store` or `trust_policy`",
+            "type": "string"
+          },
+          "status": {
+            "description": "The coarse state: `ok`, `unreachable`, `timeout` or `misconfigured`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "DeploymentCapabilities": {
+        "description": "Deployment-level features that affect repository creation or user-facing workflows.",
+        "properties": {
+          "apt_snapshots": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether APT group snapshot persistence is wired (`apt_snapshot_store`)."
+          },
+          "catalog_search": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether catalog search is available (`catalog_search` wired)."
+          },
+          "investigations": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether artifact investigations are configured."
+          },
+          "mcp_mirror": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the mirror of the upstream MCP registry is wired: the\ndeployment declares an upstream to mirror, and it has the catalog\nand the content store to keep what it mirrors."
+          },
+          "mcp_registry": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the MCP descriptor registry is wired (`catalog_writer` +\n`catalog_reader` + `content_store`)."
+          },
+          "promotions": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether promotions and revocations are wired (`trust_plane` + `trust_ledger`)."
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether proxy repositories can fetch from upstreams (`proxy_plane` wired)."
+          },
+          "repository_creation": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether repositories can be created (`catalog_writer` wired)."
+          },
+          "rpm_snapshots": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether RPM proxy snapshot persistence is wired (`rpm_snapshot_store`)."
+          },
+          "signed_urls": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether short-lived signed URLs (`[signing]`) are configured (required for\nTerraform provider mirror archive downloads)."
+          },
+          "trusted_channel": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the trusted serving channel has a backing trust ledger."
+          },
+          "trusted_publishers": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether OIDC trusted publishers are configured."
+          }
+        },
+        "required": [
+          "repository_creation",
+          "catalog_search",
+          "proxy",
+          "apt_snapshots",
+          "rpm_snapshots",
+          "trusted_channel",
+          "promotions",
+          "signed_urls",
+          "trusted_publishers",
+          "investigations",
+          "mcp_registry",
+          "mcp_mirror"
+        ],
+        "type": "object"
+      },
+      "DeploymentFeatureCapability": {
+        "description": "Availability of one user-facing deployment capability.",
+        "properties": {
+          "available": {
+            "description": "Whether the underlying port/configuration is wired in this deployment.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why this capability is unavailable, when `available` is `false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "type": "object"
+      },
+      "DeterminingPolicyDto": {
+        "description": "Determining policy DTO",
+        "properties": {
+          "effect": {
+            "description": "The effect of the policy (permit or forbid)",
+            "type": "string"
+          },
+          "policy_id": {
+            "description": "The policy ID or inline index",
+            "type": "string"
+          },
+          "policy_text": {
+            "description": "The policy text (for inline policies)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "policy_id",
+          "effect"
+        ],
+        "type": "object"
+      },
+      "DiagnosticInfo": {
+        "description": "Diagnostic information from policy evaluation",
+        "properties": {
+          "level": {
+            "description": "Diagnostic level: \"info\", \"warning\", \"error\"",
+            "type": "string"
+          },
+          "message": {
+            "description": "Diagnostic message",
+            "type": "string"
+          },
+          "policy_id": {
+            "description": "Optional policy ID related to this diagnostic",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "level",
+          "message"
+        ],
+        "type": "object"
+      },
+      "EpochSemantics": {
+        "enum": [
+          "state_composition"
+        ],
+        "type": "string"
+      },
+      "EvaluateIamPoliciesRequest": {
+        "description": "Request to evaluate the IAM policies of a principal",
+        "properties": {
+          "action": {
+            "description": "The verb being requested",
+            "type": "string"
+          },
+          "principal_hrn": {
+            "description": "The principal the decision is about",
+            "type": "string"
+          },
+          "resource_hrn": {
+            "description": "The resource the verb is requested on",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_hrn",
+          "action",
+          "resource_hrn"
+        ],
+        "type": "object"
+      },
+      "EvaluateIamPoliciesResponse": {
+        "description": "Response of an IAM policy evaluation",
+        "properties": {
+          "decision": {
+            "description": "Whether the request is allowed",
+            "type": "boolean"
+          },
+          "determining_policies": {
+            "description": "The ids of the policies that determined the decision",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "policy_ids_evaluated": {
+            "description": "The ids of the policies that were consulted",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why the decision was reached",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "The version of the schema that governed the evaluation, when there was\none",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision",
+          "reason",
+          "determining_policies",
+          "policy_ids_evaluated"
+        ],
+        "type": "object"
+      },
+      "EvaluatePoliciesRequest": {
+        "description": "Request to evaluate policies",
+        "properties": {
+          "action": {
+            "description": "Action being performed (e.g., \"CreateUser\")",
+            "type": "string"
+          },
+          "context": {
+            "description": "Optional context for the evaluation"
+          },
+          "evaluation_mode": {
+            "description": "Evaluation mode",
+            "type": "string"
+          },
+          "policies": {
+            "description": "Cedar policy content (inline policies)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "principal_hrn": {
+            "description": "Principal HRN (e.g., \"hrn:aws:iam::123:user/alice\")",
+            "type": "string"
+          },
+          "resource_hrn": {
+            "description": "Resource HRN (e.g., \"hrn:aws:iam::123:user/bob\")",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "Optional schema version to use",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "principal_hrn",
+          "action",
+          "resource_hrn",
+          "policies"
+        ],
+        "type": "object"
+      },
+      "EvaluatePoliciesResponse": {
+        "description": "Response from policy evaluation",
+        "properties": {
+          "decision": {
+            "description": "Decision: \"Allow\" or \"Deny\"",
+            "type": "string"
+          },
+          "determining_policies": {
+            "description": "Policies that determined the decision",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "diagnostics": {
+            "description": "Diagnostic information",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticInfo"
+            },
+            "type": "array"
+          },
+          "policy_ids_evaluated": {
+            "description": "Policy IDs that were evaluated",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reasons": {
+            "description": "Reasons for the decision",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "used_schema_version": {
+            "description": "Schema version used (if any)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision",
+          "determining_policies",
+          "reasons",
+          "policy_ids_evaluated",
+          "diagnostics"
+        ],
+        "type": "object"
+      },
+      "EvaluationDiagnosticsDto": {
+        "description": "Evaluation diagnostics DTO",
+        "properties": {
+          "matched_policies": {
+            "description": "Number of policies that matched",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_validated": {
+            "description": "Whether schema validation was performed",
+            "type": "boolean"
+          },
+          "total_policies": {
+            "description": "Total number of policies evaluated",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "validation_errors": {
+            "description": "Validation errors (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "description": "Warnings (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "total_policies",
+          "matched_policies",
+          "schema_validated",
+          "validation_errors",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "FormatCapability": {
+        "description": "What a format admits.",
+        "properties": {
+          "experimental": {
+            "description": "Explicit flag indicating that this format is experimental in this\nrelease (omitted when false so stable formats stay compact).",
+            "type": "boolean"
+          },
+          "modes": {
+            "description": "The modalities that **this deployment** currently serves and allows\ncreating (preserved for backward compatibility with existing clients).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "The name of the format, the one that goes on the wire.",
+            "type": "string"
+          },
+          "operations": {
+            "description": "Detailed per-modality operational capabilities (dialect, declarable,\nserved, native-client accreditation, and deployment prerequisites).",
+            "items": {
+              "$ref": "#/components/schemas/ModeCapability"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "modes",
+          "operations"
+        ],
+        "type": "object"
+      },
+      "GetPolicyRequest": {
+        "description": "Request to get a policy by HRN",
+        "properties": {
+          "policy_hrn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_hrn"
+        ],
+        "type": "object"
+      },
+      "GetPolicyResponse": {
+        "description": "Response from getting a policy",
+        "properties": {
+          "attached_principals": {
+            "description": "The canonical HRNs the policy is attached to",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "name",
+          "content",
+          "attached_principals"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "description": "Health check response\nAlias for HealthStatus to maintain backward compatibility",
+        "example": {
+          "service": "hodei-artifacts-api",
+          "status": "healthy",
+          "timestamp": "2024-01-15T10:30:00Z",
+          "version": "0.1.0"
+        },
+        "properties": {
+          "service": {
+            "description": "Service name",
+            "type": "string"
+          },
+          "status": {
+            "description": "Service status",
+            "type": "string"
+          },
+          "timestamp": {
+            "description": "Timestamp of the health check",
+            "type": "string"
+          },
+          "version": {
+            "description": "Service version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "service",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "IamErrorBody": {
+        "description": "The JSON payload serialized by IAM handler errors.",
+        "properties": {
+          "error": {
+            "description": "The existing error message supplied by the handler.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The numeric HTTP status of the response carrying this body.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ListPoliciesQueryParams": {
+        "description": "Query parameters for listing policies",
+        "properties": {
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ListPoliciesResponse": {
+        "description": "Response from listing policies",
+        "properties": {
+          "page_info": {
+            "$ref": "#/components/schemas/PageInfo"
+          },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/PolicySummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policies",
+          "page_info"
+        ],
+        "type": "object"
+      },
+      "LivenessResponse": {
+        "description": "Liveness response",
+        "example": {
+          "service": "hodei-artifacts-api",
+          "status": "alive",
+          "timestamp": "2024-01-15T10:30:00Z",
+          "version": "0.1.0"
+        },
+        "properties": {
+          "service": {
+            "description": "Service name",
+            "type": "string"
+          },
+          "status": {
+            "description": "Service status: `alive`",
+            "type": "string"
+          },
+          "timestamp": {
+            "description": "Timestamp of the check",
+            "type": "string"
+          },
+          "version": {
+            "description": "Service version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "service",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "LoadSchemaResponse": {
+        "description": "Response from loading the active schema",
+        "properties": {
+          "action_type_count": {
+            "description": "Number of action types declared by the active schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "The persisted content of the active schema\n\nIt is the `cedar-schema-fragments-v1` envelope exactly as it is\nstored: Cedar cannot serialize a composed schema back, so the envelope\nis the faithful rendering of the stored schema.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entity_type_count": {
+            "description": "Number of entity types declared by the active schema",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_id": {
+            "description": "The identifier of the active schema in storage",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoadSchemaStatus",
+            "description": "Whether an active schema was found"
+          },
+          "version": {
+            "description": "The version the active schema is stored under",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "entity_type_count",
+          "action_type_count"
+        ],
+        "type": "object"
+      },
+      "LoadSchemaStatus": {
+        "description": "Status of the schema load response\n\nThe endpoint answers with an explicit status instead of a placeholder, so\na consumer can tell \"there is no schema\" from \"there is a schema and this\nis it\" without inspecting the payload.",
+        "enum": [
+          "active",
+          "no_active_schema"
+        ],
+        "type": "string"
+      },
+      "ModeCapability": {
+        "description": "Operational status of one `(format, mode)` cell in this deployment.\n\nSeparates four distinct facts so clients never confuse them:\n- `dialect`: the wire protocol spoken by this `(format, mode)`;\n- `declarable`: whether this release admits creating this `(format, mode)`;\n- `served`: whether **this deployment** currently serves it (intersection of\n  release support and wired deployment dependencies);\n- `accreditation` / `accredited_with_native_client`: whether conformance\n  evidence includes a real native client (`native_client`), protocol-only\n  suites (`protocol_only`), or is unsupported (`not_supported`).",
+        "properties": {
+          "accreditation": {
+            "description": "Conformance accreditation level (`native_client`, `protocol_only`, `not_supported`).",
+            "type": "string"
+          },
+          "accredited_with_native_client": {
+            "description": "Explicit flag indicating accreditation with a real native CLI client.",
+            "type": "boolean"
+          },
+          "conformance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CellConformance",
+                "description": "Whether the **observed** conformance evidence of this deployment\nverifies this cell's declared cases **on this deployment's own\nbuild**. Present only when the deployment declares what it knows\nabout execution results (a build commit and/or a conformance\nreport); a deployment that says nothing about execution omits the\nfield, and a result of another build, a `NOT_RUN`, or a failure\nnever appears as verification."
+              }
+            ]
+          },
+          "declarable": {
+            "description": "Whether this `(format, mode)` is declarable in this release.",
+            "type": "boolean"
+          },
+          "dialect": {
+            "description": "The protocol dialect spoken by this `(format, mode)` combination.",
+            "type": "string"
+          },
+          "experimental": {
+            "description": "Explicit flag indicating that this `(format, mode)` is experimental\n(omitted when false so stable entries stay compact).",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "The modality name (`hosted`, `proxy`, `group`).",
+            "type": "string"
+          },
+          "note": {
+            "description": "Additional operational note or limit from the catalog registry.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requires": {
+            "description": "Deployment capability keys required by this operation, when any.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "served": {
+            "description": "Whether this deployment currently serves this `(format, mode)`.",
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "description": "Explicit reason when a release-declarable modality cannot be served by\nthis deployment due to a missing dependency.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode",
+          "dialect",
+          "declarable",
+          "served",
+          "accreditation",
+          "accredited_with_native_client"
+        ],
+        "type": "object"
+      },
+      "PageInfo": {
+        "description": "Pagination information",
+        "properties": {
+          "has_next_page": {
+            "type": "boolean"
+          },
+          "has_previous_page": {
+            "type": "boolean"
+          },
+          "total_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_count",
+          "has_next_page",
+          "has_previous_page"
+        ],
+        "type": "object"
+      },
+      "PlaygroundAuthorizationRequestDto": {
+        "description": "Authorization request DTO for playground evaluation",
+        "properties": {
+          "action": {
+            "description": "The action being requested",
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AttributeValueDto"
+            },
+            "description": "Optional context attributes for the request",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "principal": {
+            "description": "The principal (user/service) making the request",
+            "type": "string"
+          },
+          "resource": {
+            "description": "The resource being accessed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "action",
+          "resource"
+        ],
+        "type": "object"
+      },
+      "PlaygroundEvaluateRequest": {
+        "description": "Request for playground policy evaluation",
+        "properties": {
+          "inline_policies": {
+            "description": "Inline Cedar policies to evaluate (policy text)\nEach string is a complete Cedar policy",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "inline_schema": {
+            "description": "Optional inline Cedar schema\n\nIt is the `cedar-schema-fragments-v1` envelope, exactly the content\nthat the persistence path stores. An empty JSON object (`{}`) is read\nas an explicitly empty schema; any other content that is not an\nenvelope is rejected instead of being read as an empty schema.\n\nIf None, must provide schema_version",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "$ref": "#/components/schemas/PlaygroundAuthorizationRequestDto",
+            "description": "The authorization request to evaluate"
+          },
+          "schema_version": {
+            "description": "Optional reference to a stored schema version\nIf None, must provide inline_schema",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "inline_policies",
+          "request"
+        ],
+        "type": "object"
+      },
+      "PlaygroundEvaluateResponse": {
+        "description": "Response from playground policy evaluation",
+        "properties": {
+          "decision": {
+            "description": "The authorization decision (Allow/Deny)",
+            "type": "string"
+          },
+          "determining_policies": {
+            "description": "Policies that contributed to the decision",
+            "items": {
+              "$ref": "#/components/schemas/DeterminingPolicyDto"
+            },
+            "type": "array"
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/EvaluationDiagnosticsDto",
+            "description": "Diagnostic information about the evaluation"
+          },
+          "errors": {
+            "description": "Errors encountered during evaluation (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "decision",
+          "determining_policies",
+          "diagnostics",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "PolicySummary": {
+        "description": "Policy summary for listing",
+        "properties": {
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ProfileCapability": {
+        "description": "One **profile** of the deployment.\n\nA profile is a capability that is not a physical format: the\ndescriptor registry of MCP publishes documents about other formats and\nit is served apart from them. It is declared here, in its own list,\nso that a client that offers what can be created does not offer a\nrepository of a format that does not exist.",
+        "properties": {
+          "accreditation": {
+            "description": "Conformance accreditation level (`native_client`, `protocol_only`,\n`not_supported`).",
+            "type": "string"
+          },
+          "accredited_with_native_client": {
+            "description": "Explicit flag indicating accreditation with a real native CLI\nclient.",
+            "type": "boolean"
+          },
+          "dialect": {
+            "description": "The dialect the profile speaks.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "What the profile is.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of the profile.",
+            "type": "string"
+          },
+          "note": {
+            "description": "What the profile does and what it does not do.",
+            "type": "string"
+          },
+          "requires": {
+            "description": "Deployment capability keys the profile requires.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "served": {
+            "description": "Whether this deployment serves the profile.",
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "description": "Why the profile is not served, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "dialect",
+          "served",
+          "accreditation",
+          "accredited_with_native_client",
+          "requires",
+          "note"
+        ],
+        "type": "object"
+      },
+      "PromoteRequestBody": {
+        "additionalProperties": false,
+        "description": "Repository, asset path and canonical digest selected for promotion.",
+        "properties": {
+          "digest": {
+            "description": "Canonical lowercase `sha256:<hex>` digest matching the asset.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Existing asset path inside the repository.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Repository in the verified caller's account.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "path",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "PromoteResponse": {
+        "description": "The decision and digests granted to the trusted channel.",
+        "properties": {
+          "decision_id": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "granted": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "promoted": {
+            "type": "boolean"
+          },
+          "risk_version": {
+            "description": "The version of the risk feed the decision was measured against.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "promoted",
+          "decision_id",
+          "digest",
+          "granted",
+          "risk_version"
+        ],
+        "type": "object"
+      },
+      "PromotionRefusalContract": {
+        "description": "Documentation-only schema for the JSON object constructed by the refusal branch.\n\nThis is not a runtime response DTO: the existing handler continues to build\nthe 422 body with `serde_json::json!`. The HTTP contract test compares it.",
+        "properties": {
+          "promoted": {
+            "description": "Always false in the existing refusal response.",
+            "type": "boolean"
+          },
+          "reasons": {
+            "description": "Debug-formatted reasons from the stored decision, possibly empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "risk_version": {
+            "description": "Version of the risk facts used by the request.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "promoted",
+          "reasons",
+          "risk_version"
+        ],
+        "type": "object"
+      },
+      "ProxyCounters": {
+        "properties": {
+          "coalesced": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "misses": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative_hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offline_hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offline_misses": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quarantined": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refreshed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revalidated": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_errors": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_requests": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hits",
+          "misses",
+          "revalidated",
+          "refreshed",
+          "stale",
+          "negative_hits",
+          "offline_hits",
+          "offline_misses",
+          "quarantined",
+          "coalesced",
+          "upstream_requests",
+          "upstream_errors"
+        ],
+        "type": "object"
+      },
+      "ProxySnapshot": {
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "backend": {
+                "$ref": "#/components/schemas/Backend"
+              },
+              "counters": {
+                "$ref": "#/components/schemas/ProxyCounters"
+              },
+              "status": {
+                "enum": [
+                  "configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "backend",
+              "counters",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ReadinessResponse": {
+        "description": "Readiness response",
+        "example": {
+          "dependencies": [
+            {
+              "name": "catalog",
+              "status": "ok"
+            },
+            {
+              "name": "content_store",
+              "status": "unreachable"
+            }
+          ],
+          "status": "not_ready"
+        },
+        "properties": {
+          "dependencies": {
+            "description": "The state of every dependency the active profile requires",
+            "items": {
+              "$ref": "#/components/schemas/DependencyStatus"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "The verdict: `ready` or `not_ready`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "dependencies"
+        ],
+        "type": "object"
+      },
+      "Reading_usize": {
+        "description": "A gauge's availability; absence never implies a measured zero.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "measured"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "value",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RegisterIamSchemaRequest": {
+        "description": "Request to register IAM schema",
+        "properties": {
+          "validate": {
+            "description": "Whether to validate the schema after building",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Optional schema version",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RegisterIamSchemaResponse": {
+        "description": "Response from registering IAM schema",
+        "properties": {
+          "action_types_registered": {
+            "description": "Number of action types registered",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_types_registered": {
+            "description": "Number of entity types registered",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_id": {
+            "description": "Schema ID in storage",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "Schema version",
+            "type": "string"
+          },
+          "validated": {
+            "description": "Whether the schema was validated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entity_types_registered",
+          "action_types_registered",
+          "schema_version",
+          "schema_id",
+          "validated"
+        ],
+        "type": "object"
+      },
+      "RepositoryList": {
+        "description": "The repositories of the account.",
+        "properties": {
+          "repositories": {
+            "description": "The repositories the principal may read.",
+            "items": {
+              "$ref": "#/components/schemas/RepositorySummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "type": "object"
+      },
+      "RepositoryListView": {
+        "description": "The list of the repositories of the account.\n\nThe shape is the one the contract declares: how many there are, the\npage, and the page itself.",
+        "properties": {
+          "items": {
+            "description": "The page that was asked for.",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryView"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "description": "The size of the page.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Where the page starts.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "How many repositories the principal may read.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "items",
+          "limit",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "RepositorySummary": {
+        "description": "What the console sees of a repository.",
+        "properties": {
+          "channel": {
+            "description": "The channel it is served on.",
+            "type": "string"
+          },
+          "format": {
+            "description": "The format of the content it holds.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "How it behaves.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of the repository inside the account.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "format",
+          "mode",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "RepositoryView": {
+        "description": "A repository read model. It never contains storage credentials.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hrn",
+          "account",
+          "name"
+        ],
+        "type": "object"
+      },
+      "RevokeRequestBody": {
+        "additionalProperties": false,
+        "description": "Repository-scoped revocation; exactly one of digest and decision_id must be non-null.",
+        "properties": {
+          "decision_id": {
+            "description": "Decision identifier; mutually exclusive with digest.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "description": "Canonical lowercase sha256:<hex> digest; mutually exclusive with decision_id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Nonempty revocation reason recorded with the verified actor.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Repository in the verified caller's account.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RevokeResponse": {
+        "description": "The number of grants withdrawn by the configured trust ledger.",
+        "properties": {
+          "revoked": {
+            "description": "Actual ledger count, including zero when no grants were withdrawn.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "Scope": {
+        "enum": [
+          "process"
+        ],
+        "type": "string"
+      },
+      "Snapshot": {
+        "description": "The closed projection of the sources retained by this application state.",
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/BudgetSnapshot",
+            "description": "Available gauges and configuration declarations occupy separate objects."
+          },
+          "consistency": {
+            "$ref": "#/components/schemas/Consistency"
+          },
+          "counter_lifetime": {
+            "$ref": "#/components/schemas/CounterLifetime"
+          },
+          "epoch_semantics": {
+            "$ref": "#/components/schemas/EpochSemantics"
+          },
+          "ledger": {
+            "$ref": "#/components/schemas/Unmeasured",
+            "description": "Ledger telemetry is not measured by this endpoint."
+          },
+          "observation_epoch": {
+            "description": "Identifies state composition; retained sources can outlive this epoch.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "process_instance_id": {
+            "description": "Opaque UUIDv4 per process execution, initialized on the first snapshot.\nNot a start timestamp, PID, metric label or source-counter reset signal.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/ProxySnapshot",
+            "description": "No counters or backend are returned when the source is not configured."
+          },
+          "s3": {
+            "$ref": "#/components/schemas/Unmeasured",
+            "description": "S3 telemetry is not measured by this endpoint."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Process scope, not a tenant view or a deployment aggregate."
+          }
+        },
+        "required": [
+          "scope",
+          "process_instance_id",
+          "observation_epoch",
+          "epoch_semantics",
+          "counter_lifetime",
+          "consistency",
+          "proxy",
+          "budget",
+          "s3",
+          "ledger"
+        ],
+        "type": "object"
+      },
+      "Unmeasured": {
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_measured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "UpdatePolicyRequest": {
+        "description": "Request to update an existing policy",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_content": {
+            "type": "string"
+          },
+          "policy_hrn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_hrn",
+          "policy_content"
+        ],
+        "type": "object"
+      },
+      "UpdatePolicyResponse": {
+        "description": "Response from policy update",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When the policy was created, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hrn": {
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the policy was updated, as it was persisted",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hrn",
+          "content"
+        ],
+        "type": "object"
+      },
+      "ValidatePolicyRequest": {
+        "description": "Request to validate a policy",
+        "properties": {
+          "content": {
+            "description": "Cedar policy content to validate",
+            "type": "string"
+          },
+          "use_schema": {
+            "description": "Use the configured schema policy (default: true). False checks Cedar\nsyntax only, without reading schema storage or asserting compatibility.\nWith true, no ordinary schema preserves syntax-only validation; an\nexplicitly authoritative schema that cannot be loaded remains an error.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      },
+      "ValidatePolicyResponse": {
+        "description": "Response from policy validation",
+        "properties": {
+          "errors": {
+            "description": "Validation errors (if any)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "is_valid": {
+            "description": "Whether the policy is valid",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "is_valid",
+          "errors"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "contact": {
+      "email": "support@hodei.io",
+      "name": "Hodei Team"
+    },
+    "description": "Partial, unstable catalog: only the 25 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    },
+    "title": "Hodei Artifacts API",
+    "version": "0.1.0-preview.1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/account/usage": {
+      "get": {
+        "description": "Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los contadores superiores de la autoridad configurada o, si no existe, del registro local de regulación de carga. Los contadores de sesión siguen siendo locales al proceso. Los indicadores durable reflejan la presencia de un proveedor, no una verificación independiente de durabilidad física ni garantías de facturación. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.",
+        "operationId": "get_usage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountUsage"
+                }
+              }
+            },
+            "description": "Observaciones de la cuenta del solicitante verificado y límites configurados."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida. El cuerpo de texto plano contiene JSON con error unauthenticated y message unauthorized.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío de autenticación Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El proveedor de autenticación o la autoridad de cuotas no pudo responder. El cuerpo de texto plano contiene JSON con error unavailable y message the usage is not available."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar el uso de la cuenta del solicitante",
+        "tags": [
+          "account-usage"
+        ]
+      }
+    },
+    "/api/v1/capabilities": {
+      "get": {
+        "description": "Requires a valid Bearer credential, not a Cedar permission. Describes release-declarable formats, deployment-served modes and profiles, and conformance accreditation separately. It does not grant the caller permission on any resource or establish tenant authorization.",
+        "operationId": "get_capabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            },
+            "description": "The deployment capability snapshot."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential. The plain-text body contains JSON with error unauthenticated and message unauthorized.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authentication provider unavailable. The plain-text body contains JSON with error unavailable and message the capabilities are not available."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Discover deployment capabilities",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
+    "/api/v1/catalog/repositories": {
+      "get": {
+        "description": "Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. This catalog listing is distinct from the ephemeral repository registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+        "operationId": "list_repositories",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryList"
+                }
+              }
+            },
+            "description": "The repositories the principal may read, possibly empty."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog adapter rejected its request. This operation declares no query parameters."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog adapter reported a conflict."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Catalog data could not be read, an internal catalog failure occurred, or Cedar could not decide."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog search dependency is missing or unavailable, or the authentication provider is unavailable."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List readable catalog repositories",
+        "tags": [
+          "catalog-repositories"
+        ]
+      },
+      "post": {
+        "description": "Requires a verified Bearer principal and Cedar CreateRepository on the proposed repository. The account and audit actor come from the verified context. Declaring tags, admission or freeze settings also requires ManageRepositoryTags, ManageRepositoryAdmission or ManageRepositoryFreeze respectively; CreateRepository does not imply these permissions. The body is manually decoded as JSON after authentication, independently of Content-Type; unknown fields are ignored. Names are trimmed before validation. Format/modality combinations, region and settings are validated at runtime using the existing rules; discover supported combinations and deployment availability through GET /api/v1/capabilities. This operation is distinct from the ephemeral registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.",
+        "operationId": "create_catalog_repository",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRepositoryBody"
+              }
+            }
+          },
+          "description": "JSON repository input, parsed after authentication regardless of Content-Type; body limit is 1 MiB. Settings retain an open JSON schema and are validated by the existing modality and format rules at runtime.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositorySummary"
+                }
+              }
+            },
+            "description": "The catalog writer accepted the repository; its summary is returned without a Location header."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unreadable or oversized body, malformed JSON, invalid field types, name, region, settings or incompatible format/modality; or the catalog adapter rejected its request."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential. Authentication precedes body reading and validation.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denied creation or a required settings-management action, or returned an indeterminate decision."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog writer reported a conflict."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Stored catalog data could not be read, or an internal catalog or authorization failure occurred."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A required deployment capability for the selected format/modality or trusted channel is not configured."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The catalog writer is missing or unavailable, the catalog could not answer, or the authentication provider is unavailable."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Create a catalog repository",
+        "tags": [
+          "catalog-repositories"
+        ]
+      }
+    },
+    "/api/v1/iam/evaluate": {
+      "post": {
+        "description": "The decision is made from the policies **persisted** in the store: the\nevaluation consults the policies attached to the principal it is deciding\nabout, and no other.",
+        "operationId": "evaluate_iam_policies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluateIamPoliciesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateIamPoliciesResponse"
+                }
+              }
+            },
+            "description": "Evaluation completed"
+          },
+          "400": {
+            "description": "Invalid HRN format"
+          },
+          "500": {
+            "description": "Evaluation failed"
+          }
+        },
+        "summary": "Handler to evaluate the IAM policies of a principal",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies": {
+      "get": {
+        "operationId": "list_policies",
+        "parameters": [
+          {
+            "description": "Maximum number of policies to return",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of policies to skip",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPoliciesResponse"
+                }
+              }
+            },
+            "description": "Policies listed successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to list policies with pagination",
+        "tags": [
+          "iam"
+        ]
+      },
+      "post": {
+        "operationId": "create_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy created successfully"
+          },
+          "400": {
+            "description": "Invalid policy content"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IamErrorBody"
+                }
+              }
+            },
+            "description": "La política ya existe."
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to create a new IAM policy",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies/delete": {
+      "delete": {
+        "operationId": "delete_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeletePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy deleted successfully"
+          },
+          "404": {
+            "description": "Policy not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to delete a policy by HRN",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies/get": {
+      "post": {
+        "operationId": "get_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GetPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetPolicyResponse"
+                }
+              }
+            },
+            "description": "Policy retrieved successfully"
+          },
+          "400": {
+            "description": "Invalid HRN format"
+          },
+          "404": {
+            "description": "Policy not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to get a policy by HRN",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/iam/policies/update": {
+      "put": {
+        "operationId": "update_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy updated successfully"
+          },
+          "400": {
+            "description": "Invalid policy content"
+          },
+          "404": {
+            "description": "Policy not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to update an existing policy",
+        "tags": [
+          "iam"
+        ]
+      }
+    },
+    "/api/v1/investigations/citations": {
+      "post": {
+        "description": "This is a new authorized read, not a dereference of a browser URL or a grant\nderived from a read-set. Missing and inaccessible identifiers are indistinguishable.\nJSON extraction precedes the handler's identity gates: malformed JSON, unsupported\nmedia types, incompatible shapes and bodies above the default 2 MiB limit are\nrejected without entering the handler or reading evidence.",
+        "operationId": "resolve_citation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CitationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CitationView"
+                }
+              }
+            },
+            "description": "Authorized bounded citation view"
+          },
+          "400": {
+            "description": "Invalid canonical subject or citation request; malformed JSON or body buffering failure is rejected before the handler"
+          },
+          "401": {
+            "description": "Verified credential required"
+          },
+          "403": {
+            "description": "Investigation permission denied or indeterminate"
+          },
+          "404": {
+            "description": "Missing, foreign or inaccessible evidence; also returned when surface disabled"
+          },
+          "409": {
+            "description": "Observed revision changed; investigate again"
+          },
+          "413": {
+            "description": "JSON body exceeds the default 2 MiB limit; rejected before the handler"
+          },
+          "415": {
+            "description": "Missing or unsupported JSON content type; rejected before the handler"
+          },
+          "422": {
+            "description": "JSON cannot deserialize as a citation request; rejected before the handler"
+          },
+          "503": {
+            "description": "Citation reader or required stores unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Resolves an opaque citation through the same verified identity/account/Cedar gates.",
+        "tags": [
+          "investigations"
+        ]
+      }
+    },
+    "/api/v1/metrics": {
+      "get": {
+        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe process instance UUID is initialized on the first authorized snapshot\nand survives state recomposition. It is not a timestamp, PID, metric label\nor proof that the retained sources reset their counters.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nS3 and ledger are explicitly not measured, never fabricated zero counters.",
+        "operationId": "get_metrics",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            },
+            "description": "Approximate process-local readings of retained sources; configuration declarations are not measurements."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential. Plain-text body: unauthorized.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Administrative API disabled, authentication/authorization wiring absent, or exact Cedar permission denied. Plain-text explanation."
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Administrative authorization gate failed. Plain-text body: authorization unavailable."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reads process-local data-plane observations.",
+        "tags": [
+          "metrics"
+        ]
+      }
+    },
+    "/api/v1/playground/evaluate": {
+      "post": {
+        "description": "This endpoint allows ad-hoc evaluation of Cedar policies against\nauthorization requests in a playground environment, without requiring\npersistence of policies or schemas.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Playground evaluation request\n\n# Returns\n\nA JSON response with the evaluation result or an error\n\n# Example Request\n\nThe inline schema is the `cedar-schema-fragments-v1` envelope, the very\ncontent the persistence path stores. The example below declares the\nentity type `Iam::User`.\n\n```json\n{\n  \"inline_schema\": \"{\\\"format\\\":\\\"cedar-schema-fragments-v1\\\",\\\"fragments\\\":[{\\\"\\\":{\\\"entityTypes\\\":{},\\\"actions\\\":{}},\\\"Iam\\\":{\\\"entityTypes\\\":{\\\"User\\\":{\\\"shape\\\":{\\\"type\\\":\\\"Record\\\",\\\"attributes\\\":{}}}},\\\"actions\\\":{}}}]}\",\n  \"inline_policies\": [\n    \"permit(principal, action, resource);\"\n  ],\n  \"request\": {\n    \"principal\": \"hodei::iam::default::User::alice\",\n    \"action\": \"Api::Action::\\\"read\\\"\",\n    \"resource\": \"hodei::storage::default::Document::doc1\",\n    \"context\": {\n      \"ip\": {\n        \"type\": \"String\",\n        \"value\": \"192.168.1.1\"\n      }\n    }\n  }\n}\n```\n\n# Example Response\n\n```json\n{\n  \"decision\": \"ALLOW\",\n  \"determining_policies\": [\n    {\n      \"policy_id\": \"policy_0\",\n      \"effect\": \"permit\",\n      \"policy_text\": \"permit(principal, action, resource);\"\n    }\n  ],\n  \"diagnostics\": {\n    \"total_policies\": 1,\n    \"matched_policies\": 1,\n    \"schema_validated\": true,\n    \"validation_errors\": [],\n    \"warnings\": []\n  },\n  \"errors\": []\n}\n```",
+        "operationId": "playground_evaluate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaygroundEvaluateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaygroundEvaluateResponse"
+                }
+              }
+            },
+            "description": "Policy evaluation completed successfully"
+          },
+          "400": {
+            "description": "Invalid request parameters"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler for playground policy evaluation",
+        "tags": [
+          "playground"
+        ]
+      }
+    },
+    "/api/v1/policies/evaluate": {
+      "post": {
+        "description": "This endpoint evaluates an authorization request against a set of policies.\n\nThe evaluation is real: the request is translated to the internal\nauthorization model and evaluated against the supplied policies. The\ndecision follows Cedar's rules, so an explicit `forbid` prevails over a\n`permit` and the default is deny.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Policy evaluation request\n\n# Returns\n\nA JSON response with the evaluation decision or an error\n\n# Example Request\n\n```json\n{\n  \"principal_hrn\": \"hrn:aws:iam::123:user/alice\",\n  \"action\": \"CreateUser\",\n  \"resource_hrn\": \"hrn:aws:iam::123:user/bob\",\n  \"policies\": [\n    \"permit(principal, action, resource);\"\n  ],\n  \"context\": {},\n  \"evaluation_mode\": \"BestEffortNoSchema\"\n}\n```\n\n# Example Response\n\n```json\n{\n  \"decision\": \"Allow\",\n  \"determining_policies\": [\"policy_0\"],\n  \"reasons\": [\"Access granted\"],\n  \"used_schema_version\": null,\n  \"policy_ids_evaluated\": [\"policy_0\"],\n  \"diagnostics\": []\n}\n```",
+        "operationId": "evaluate_policies",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluatePoliciesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluatePoliciesResponse"
+                }
+              }
+            },
+            "description": "Policies evaluated successfully"
+          },
+          "400": {
+            "description": "Invalid evaluation request"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to evaluate policies",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/v1/policies/validate": {
+      "post": {
+        "description": "This endpoint validates a Cedar policy for syntax correctness\nand optionally checks it against the active schema.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Policy validation request\n\n# Returns\n\nA JSON response with validation results or an error\n\n# Example Request\n\n```json\n{\n  \"content\": \"permit(principal, action, resource);\",\n  \"use_schema\": true\n}\n```\n\n# Example Response\n\n```json\n{\n  \"is_valid\": true,\n  \"errors\": [],\n  \"warnings\": []\n}\n```",
+        "operationId": "validate_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidatePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy validated successfully"
+          },
+          "400": {
+            "description": "Invalid policy content"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to validate a policy",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/v1/promotions": {
+      "post": {
+        "description": "Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Se describe contenido application/json, pero el parser no valida Content-Type y también acepta JSON enviado como text/plain. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos de los digests efectivamente identificados y concedidos; la cobertura de un manifiesto puede ser parcial por límites o lecturas fallidas. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.",
+        "operationId": "promote",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromoteResponse"
+                }
+              }
+            },
+            "description": "Decisión y digests efectivamente identificados y concedidos; la cobertura puede ser parcial."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cuerpo, campos o digest inválidos."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; se responde antes de leer el cuerpo.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega o no puede determinar el permiso. Puede persistirse la decisión denegada; no se concede el grant."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Repositorio no encontrado en la cuenta verificada o asset ausente cuando Cedar permite la promoción."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El digest del asset cambió o la política activa cambió antes de conceder."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromotionRefusalContract"
+                }
+              }
+            },
+            "description": "La política de confianza rechazó la promoción; el objeto JSON tiene promoted false, reasons y risk_version. Se describe el objeto construido por el handler, no un DTO runtime."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo almacenado está corrupto."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Faltan componentes requeridos o no hay destino para la promoción."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Proveedor de autenticación, catálogo, evidencia, decisiones o ledger no disponible."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Promover un asset al canal de confianza",
+        "tags": [
+          "promotions"
+        ]
+      }
+    },
+    "/api/v1/promotions/revoke": {
+      "post": {
+        "description": "Ruta de tenant, no de administración de plataforma. Requiere Bearer verificado y permiso Cedar RevokePromotion sobre el repositorio de la cuenta autenticada. La cuenta y el actor proceden del principal verificado, nunca del cuerpo ni de cabeceras auxiliares. El cuerpo rechaza campos desconocidos y exige exactamente uno de digest (sha256 canónico en minúsculas) o decision_id; repository y decision_id admiten hasta 128 bytes y reason hasta 1024, sin caracteres de control ni valores vacíos. La revocación por digest incluye los digests cubiertos por el manifiesto cuando están disponibles. Devuelve el número real de grants revocados, también cero. Los errores existentes son texto plano que contiene JSON, no respuestas application/json.",
+        "operationId": "revoke",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeResponse"
+                }
+              }
+            },
+            "description": "Número de grants revocados por el ledger."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cuerpo inválido, campos desconocidos o selección de destino inválida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega o no puede determinar el permiso; no se revocan grants."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Repositorio no encontrado en la cuenta verificada."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo almacenado está corrupto."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El despliegue no tiene los componentes de promociones requeridos."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Autenticación, catálogo o ledger no disponibles. Una revocación por digest puede haber retirado grants antes del fallo; no se promete atomicidad."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Revocar grants de confianza de un repositorio",
+        "tags": [
+          "promotions"
+        ]
+      }
+    },
+    "/api/v1/repositories": {
+      "get": {
+        "description": "The list of the repositories of the verified account, or the repository that\nthe query names. A bearer credential and a Cedar decision are required.",
+        "operationId": "get_repository",
+        "parameters": [
+          {
+            "description": "Canonical repository HRN parsed by the shared HRN type. When present,\nselects one repository and ignores pagination values. Duplicate recognized\nparameters are rejected; unknown parameters are ignored.",
+            "in": "query",
+            "name": "hrn",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "description": "Page size for list reads only. Ignored when hrn is present, even if not numeric. Duplicate values are rejected.",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of permitted repositories to skip for list reads only. Ignored\nwhen hrn is present, even if not numeric. Duplicate values are rejected.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/RepositoryListView"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RepositoryView"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Account-scoped page after Cedar filtering, or one repository when hrn is present. The registry does not imply durable persistence."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Invalid query, duplicate recognized parameter, malformed HRN, or invalid list pagination. The plain-text body contains JSON error and message fields."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential; authentication precedes query validation. The plain-text body contains JSON error and message fields.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denies a direct repository read. Denied list entries are instead excluded from both the page and total. The plain-text body contains JSON error and message fields."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing, foreign-account, or non-repository HRN. Missing and foreign repositories have indistinguishable responses. The plain-text body contains JSON error and message fields."
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Corrupt registry row or indeterminate authorization, never an empty successful list. The plain-text body contains JSON error and message fields."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authentication or repository reader unavailable. The plain-text body contains JSON error and message fields."
+          }
+        },
+        "summary": "`GET /api/v1/repositories`",
+        "tags": [
+          "repositories"
+        ]
+      },
+      "post": {
+        "description": "Authentication precedes reading the body, which is limited to 1 MiB and parsed\nas JSON regardless of Content-Type. This registry does not promise durable\npersistence. Failures contain JSON error and message fields as plain text.",
+        "operationId": "create_repository",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRepositoryRequest"
+              }
+            }
+          },
+          "description": "JSON repository input, parsed independently of Content-Type after authentication. Unknown fields are rejected; the body is limited to 1 MiB.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryView"
+                }
+              }
+            },
+            "description": "Repository created in the verified account after a Cedar permit. The registry does not imply durable persistence.",
+            "headers": {
+              "x-request-id": {
+                "description": "Request correlation identifier",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unreadable or oversized body, malformed JSON, unknown fields, invalid input shape, name, description or region. The plain-text body contains JSON error and message fields."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential; authentication precedes body reading and validation. The plain-text body contains JSON error and message fields.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denies repository creation. The plain-text body contains JSON error and message fields."
+          },
+          "409": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The repository writer reports that the repository already exists. The plain-text body contains JSON error and message fields."
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Invalid or indeterminate authorization, writer invariant violation, or response-header construction failure. The plain-text body contains JSON error and message fields."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authentication or repository writer unavailable. The plain-text body contains JSON error and message fields."
+          }
+        },
+        "summary": "Creates a repository in the verified principal's account after a Cedar permit.",
+        "tags": [
+          "repositories"
+        ]
+      }
+    },
+    "/api/v1/schemas/build": {
+      "post": {
+        "description": "This endpoint builds a Cedar schema from all currently registered\nentity and action types.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Build schema request parameters\n\n# Returns\n\nA JSON response with the build result or an error",
+        "operationId": "build_schema",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildSchemaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildSchemaResponse"
+                }
+              }
+            },
+            "description": "Schema built successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to build a schema",
+        "tags": [
+          "schemas"
+        ]
+      }
+    },
+    "/api/v1/schemas/load": {
+      "get": {
+        "description": "This endpoint reads the schema that is currently stored and reports it:\nthe version it is stored under and its content.\n\n# Arguments\n\n* `state` - Application state containing use cases\n\n# Returns\n\nA JSON response with the active schema, or an explicit\n`no_active_schema` status when nothing is stored\n\n# Errors\n\nReturns an error if the storage is unavailable or the stored content\ncannot be read as a schema.",
+        "operationId": "load_schema",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoadSchemaResponse"
+                }
+              }
+            },
+            "description": "Schema loaded successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to load the active schema",
+        "tags": [
+          "schemas"
+        ]
+      }
+    },
+    "/api/v1/schemas/register-iam": {
+      "post": {
+        "description": "This endpoint registers all IAM entity types (User, Group) and\naction types (CreateUser, DeleteUser, etc.) and builds the schema.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Register IAM schema request parameters\n\n# Returns\n\nA JSON response with the registration result or an error",
+        "operationId": "register_iam_schema",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterIamSchemaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterIamSchemaResponse"
+                }
+              }
+            },
+            "description": "IAM schema registered successfully"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Handler to register IAM schema",
+        "tags": [
+          "schemas"
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "description": "This endpoint returns a simple health status indicating that the service\nis running and responsive. It's used for basic liveness probes.\n\n# Returns\n\nA JSON response with health status\n\n# Example Response\n\n```json\n{\n  \"status\": \"healthy\",\n  \"version\": \"0.1.0\",\n  \"service\": \"hodei-artifacts-api\",\n  \"timestamp\": \"2024-01-15T10:30:00Z\"\n}\n```",
+        "operationId": "health_check",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service is healthy"
+          }
+        },
+        "summary": "Health check handler",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/health/live": {
+      "get": {
+        "description": "This endpoint says that the **process** lives. It never looks at the\ncatalog, never looks at the store of content and does no I/O: a\ndependency that is down must not take the process out of the load\nbalancer, because the process is fine and the traffic it is offered\nwould fail anyway.\n\n# Returns\n\nA JSON response with the liveness status",
+        "operationId": "liveness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivenessResponse"
+                }
+              }
+            },
+            "description": "The process is alive"
+          }
+        },
+        "summary": "Liveness probe handler",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "description": "This endpoint says that the deployment can **serve**: that every\ndependency the active profile requires is available. A dependency that\nis not available makes the answer `503`, and the process keeps living.\n\nThe body is coarse on purpose. It names the dependency and the coarse\nstate of it, and nothing else: no URL, no bucket, no path and no\ncredential ever travel in it. The raw error of a driver can carry all\nfour --an S3 error carries the endpoint and sometimes the session\nkey--, so it never travels.\n\n# Returns\n\nA JSON response with the verdict and the state of every required\ndependency",
+        "operationId": "readiness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            },
+            "description": "Every required dependency is available"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            },
+            "description": "A required dependency is not available"
+          }
+        },
+        "summary": "Readiness probe handler",
+        "tags": [
+          "health"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Local development server",
+      "url": "http://localhost:3000"
+    },
+    {
+      "description": "Alternative local server",
+      "url": "http://localhost:8080"
+    },
+    {
+      "description": "Production server",
+      "url": "https://api.hodei.io"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Health check endpoints",
+      "name": "health"
+    },
+    {
+      "description": "Cedar schema management",
+      "name": "schemas"
+    },
+    {
+      "description": "Policy validation and evaluation",
+      "name": "policies"
+    },
+    {
+      "description": "IAM policy management (CRUD)",
+      "name": "iam"
+    },
+    {
+      "description": "Account-scoped repository registry reads and creation",
+      "name": "repositories"
+    },
+    {
+      "description": "Account-scoped catalog repository discovery",
+      "name": "catalog-repositories"
+    },
+    {
+      "description": "Authenticated deployment discovery, not resource authorization",
+      "name": "capabilities"
+    },
+    {
+      "description": "Observaciones autenticadas de la cuenta del solicitante",
+      "name": "account-usage"
+    },
+    {
+      "description": "Approximate process-local data-plane observations",
+      "name": "metrics"
+    },
+    {
+      "description": "Promoción y revocación de grants de confianza del repositorio autenticado",
+      "name": "promotions"
+    },
+    {
+      "description": "Policy playground for ad-hoc testing",
+      "name": "playground"
+    }
+  ]
+}

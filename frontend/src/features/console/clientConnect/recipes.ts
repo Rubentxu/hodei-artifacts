@@ -135,6 +135,10 @@ export const resolveValidatedBaseUrl = (
   return null;
 };
 
+/** Narrows an open wire modality to the local recipe vocabulary without dictionary lookup. */
+export const isRepositoryMode = (mode: string): mode is RepositoryMode =>
+  mode === 'hosted' || mode === 'proxy' || mode === 'group';
+
 /**
  * Builds the contextual native client recipe for a repository's format and
  * modality using a validated base URL.
@@ -151,6 +155,9 @@ export const buildClientRecipe = (
   const { baseUrl, authority } = origin;
   const repo = encodeURIComponent(repository.name);
   const { format, mode } = repository;
+  if (!isRepositoryMode(mode)) {
+    throw new Error(`Unsupported repository mode: ${mode}`);
+  }
   const readOnly = mode !== 'hosted';
 
   switch (format) {

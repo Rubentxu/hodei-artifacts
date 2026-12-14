@@ -33,7 +33,10 @@
 //!    [`UploadLease::release_bytes`] lets handlers shrink their reservation as
 //!    intermediate buffers are freed.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -1405,6 +1408,8 @@ pub struct BudgetPulse {
     pub spool: Option<SpoolPulse>,
     /// The recorded validation verdicts (the bounded registry).
     pub recorded_verdicts: usize,
+    /// Successful admission durations from the same retained budget instance.
+    pub admission_histograms: AdmissionHistogramsPulse,
 }
 
 impl BudgetPulse {
@@ -1444,6 +1449,319 @@ impl BudgetPulse {
     }
 }
 
+/// Finite inclusive admission-latency bounds, in nanoseconds.
+///
+/// Decades from one microsecond through ten seconds provide a conventional
+/// diagnostic scale, not a measured SLO. The last cumulative count is the
+/// additional infinite bucket, represented separately from these finite bounds.
+pub const ADMISSION_BUCKET_UPPER_BOUNDS_NS: [u64; 8] = [
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+];
+
+/// One retained recorder's successful-admission observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionHistogramSnapshot {
+    /// Number of successfully recorded admissions, not transfers or attempts.
+    pub count: u64,
+    /// Sum of their measured admission durations in nanoseconds.
+    pub sum_ns: u64,
+    /// Inclusive cumulative finite buckets followed by the infinite bucket.
+    pub cumulative_counts: [u64; ADMISSION_BUCKET_UPPER_BOUNDS_NS.len() + 1],
+    /// False once any sample was omitted through contention or numeric limits.
+    pub complete: bool,
+}
+
+/// The two closed operations observed by this budget, without identity labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionHistogramsPulse {
+    /// Validation admission, or no reading when its recorder cannot be read.
+    pub validation: Option<AdmissionHistogramSnapshot>,
+    /// Maintenance admission, or no reading when its recorder cannot be read.
+    pub maintenance: Option<AdmissionHistogramSnapshot>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionHistogramValues {
+    count: u64,
+    sum_ns: u64,
+    cumulative_counts: [u64; ADMISSION_BUCKET_UPPER_BOUNDS_NS.len() + 1],
+}
+
+#[derive(Debug, Default)]
+struct AdmissionHistogram {
+    values: Mutex<AdmissionHistogramValues>,
+    incomplete: AtomicBool,
+}
+
+impl AdmissionHistogram {
+    fn record(&self, duration: Duration) {
+        // Never wait for telemetry or retain its lock across an await. A failed
+        // observation cannot change the admission result or invent a zero.
+        let Ok(mut values) = self.values.try_lock() else {
+            self.incomplete.store(true, Ordering::Relaxed);
+            return;
+        };
+        let Some((count, sum_ns, cumulative_counts)) = (|| {
+            let nanos = u64::try_from(duration.as_nanos()).ok()?;
+            let count = values.count.checked_add(1)?;
+            let sum_ns = values.sum_ns.checked_add(nanos)?;
+            let mut buckets = values.cumulative_counts;
+            for (bucket, bound) in buckets.iter_mut().zip(ADMISSION_BUCKET_UPPER_BOUNDS_NS) {
+                if nanos <= bound {
+                    *bucket = bucket.checked_add(1)?;
+                }
+            }
+            let infinite = buckets.last_mut()?;
+            *infinite = infinite.checked_add(1)?;
+            Some((count, sum_ns, buckets))
+        })() else {
+            // Commit the entire observation or none of it: even overflow must
+            // leave count, sum and buckets describing the same retained samples.
+            self.incomplete.store(true, Ordering::Relaxed);
+            return;
+        };
+        values.count = count;
+        values.sum_ns = sum_ns;
+        values.cumulative_counts = cumulative_counts;
+    }
+
+    fn snapshot(&self) -> Option<AdmissionHistogramSnapshot> {
+        let values = self.values.try_lock().ok()?;
+        Some(AdmissionHistogramSnapshot {
+            count: values.count,
+            sum_ns: values.sum_ns,
+            cumulative_counts: values.cumulative_counts,
+            complete: !self.incomplete.load(Ordering::Relaxed),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct AdmissionHistograms {
+    validation: AdmissionHistogram,
+    maintenance: AdmissionHistogram,
+}
+
+impl AdmissionHistograms {
+    fn snapshot(&self) -> AdmissionHistogramsPulse {
+        AdmissionHistogramsPulse {
+            validation: self.validation.snapshot(),
+            maintenance: self.maintenance.snapshot(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_histogram_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn limits(timeout: Duration) -> UploadBudgetLimits {
+        UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 1024,
+            max_in_flight_bytes: 1024,
+            max_concurrent_uploads: 1,
+            acquire_timeout: timeout,
+            retry_after_secs: 1,
+        }
+    }
+
+    fn joint_budget(timeout: Duration) -> UploadBudget {
+        UploadBudget::the_joint_budget(
+            limits(timeout),
+            DataPlaneLimits {
+                profile: BudgetProfile::Lean,
+                max_concurrent_validations: 1,
+                max_multipart_sessions: 1,
+                max_multipart_bytes: 256,
+                max_maintenance_transfers: 1,
+                max_maintenance_bytes: 256,
+                max_concurrent_per_account: 0,
+                max_spool_bytes: 0,
+                replicas: 1,
+                per_replica_bytes: 1024,
+            },
+        )
+    }
+
+    fn immediate_validation(budget: &UploadBudget) -> BudgetLease {
+        let mut future = Box::pin(budget.acquire_validation(8));
+        let mut context = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(Ok(lease)) => lease,
+            other => panic!("telemetry must not delay or refuse an available admission: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inclusive_bounds_sum_and_infinite_bucket_describe_actual_samples() {
+        let recorder = AdmissionHistogram::default();
+        let samples = [0, 1_000, 1_001, 10_000, 10_001, 10_000_000_001];
+        for nanos in samples {
+            recorder.record(Duration::from_nanos(nanos));
+        }
+        let snapshot = recorder.snapshot().unwrap();
+        assert_eq!(snapshot.count, samples.len() as u64);
+        assert_eq!(snapshot.sum_ns, samples.into_iter().sum::<u64>());
+        assert_eq!(snapshot.cumulative_counts, [2, 4, 5, 5, 5, 5, 5, 5, 6]);
+        assert!(snapshot.complete);
+        for (index, bound) in ADMISSION_BUCKET_UPPER_BOUNDS_NS.into_iter().enumerate() {
+            for nanos in [bound - 1, bound, bound + 1] {
+                let recorder = AdmissionHistogram::default();
+                recorder.record(Duration::from_nanos(nanos));
+                let snapshot = recorder.snapshot().unwrap();
+                assert_eq!(snapshot.cumulative_counts[index], u64::from(nanos <= bound));
+                assert_eq!(*snapshot.cumulative_counts.last().unwrap(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn contended_observation_never_blocks_admission_and_marks_the_omission() {
+        let budget = UploadBudget::new(limits(Duration::ZERO));
+        let held = budget
+            .admission_histograms
+            .validation
+            .values
+            .lock()
+            .unwrap();
+        let lease = immediate_validation(&budget);
+        assert!(
+            budget
+                .the_budget_pulse()
+                .admission_histograms
+                .validation
+                .is_none()
+        );
+        drop(held);
+        drop(lease);
+        let snapshot = budget
+            .the_budget_pulse()
+            .admission_histograms
+            .validation
+            .unwrap();
+        assert_eq!(snapshot.count, 0);
+        assert!(
+            !snapshot.complete,
+            "zero retained samples must not pretend no admissions occurred"
+        );
+    }
+
+    #[test]
+    fn poisoned_observation_never_refuses_an_available_admission() {
+        let budget = UploadBudget::new(limits(Duration::ZERO));
+        let recorders = Arc::clone(&budget.admission_histograms);
+        assert!(
+            std::panic::catch_unwind(move || {
+                let _held = recorders.validation.values.lock().unwrap();
+                panic!("simulated recorder poison");
+            })
+            .is_err()
+        );
+        let lease = immediate_validation(&budget);
+        drop(lease);
+        assert!(
+            budget
+                .the_budget_pulse()
+                .admission_histograms
+                .validation
+                .is_none()
+        );
+        assert_eq!(budget.the_budget_pulse().available_pool_bytes, 1024);
+    }
+
+    #[test]
+    fn numeric_limits_omit_whole_samples_instead_of_wrapping_or_clamping() {
+        for limit in 0..3 {
+            let recorder = AdmissionHistogram::default();
+            if limit < 2 {
+                let mut values = recorder.values.lock().unwrap();
+                if limit == 0 {
+                    values.count = u64::MAX;
+                } else {
+                    values.sum_ns = u64::MAX;
+                }
+            }
+            let before = recorder.snapshot().unwrap();
+            recorder.record(if limit == 2 {
+                Duration::MAX
+            } else {
+                Duration::from_nanos(1)
+            });
+            let after = recorder.snapshot().unwrap();
+            assert_eq!(after.count, before.count);
+            assert_eq!(after.sum_ns, before.sum_ns);
+            assert_eq!(after.cumulative_counts, before.cumulative_counts);
+            assert!(!after.complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn joint_successes_are_shared_and_size_refusals_do_not_add_samples() {
+        let budget = joint_budget(Duration::ZERO);
+        let cloned = budget.clone();
+        drop(cloned.acquire_validation(8).await.unwrap());
+        drop(cloned.acquire_maintenance(8).await.unwrap());
+        assert!(budget.acquire_validation(1025).await.is_err());
+        assert!(budget.acquire_maintenance(257).await.is_err());
+        let pulse = budget.the_budget_pulse();
+        assert_eq!(pulse.admission_histograms.validation.unwrap().count, 1);
+        assert_eq!(pulse.admission_histograms.maintenance.unwrap().count, 1);
+        assert_eq!(pulse.available_pool_bytes, 1024);
+        assert_eq!(pulse.available_validation_slots, Some(1));
+        assert_eq!(pulse.available_maintenance_transfers, Some(1));
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_and_zero_wait_refusals_leave_no_success_sample() {
+        let budget = joint_budget(Duration::from_secs(30));
+        let held = budget.acquire(1024).await.unwrap();
+        let mut validation = Box::pin(budget.acquire_validation(8));
+        std::future::poll_fn(|cx| {
+            assert!(validation.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            budget.the_budget_pulse().available_validation_slots,
+            Some(0)
+        );
+        drop(validation);
+        let mut maintenance = Box::pin(budget.acquire_maintenance(8));
+        std::future::poll_fn(|cx| {
+            assert!(maintenance.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(maintenance);
+        drop(held);
+        let pulse = budget.the_budget_pulse();
+        assert_eq!(pulse.admission_histograms.validation.unwrap().count, 0);
+        assert_eq!(pulse.admission_histograms.maintenance.unwrap().count, 0);
+        assert_eq!(pulse.available_pool_bytes, 1024);
+        assert_eq!(pulse.available_validation_slots, Some(1));
+        assert_eq!(pulse.available_maintenance_transfers, Some(1));
+        let no_wait = joint_budget(Duration::ZERO);
+        let _held = no_wait.acquire(1024).await.unwrap();
+        assert!(no_wait.acquire_validation(8).await.is_err());
+        assert!(no_wait.acquire_maintenance(8).await.is_err());
+        let pulse = no_wait.the_budget_pulse();
+        assert_eq!(pulse.admission_histograms.validation.unwrap().count, 0);
+        assert_eq!(pulse.admission_histograms.maintenance.unwrap().count, 0);
+    }
+}
+
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct UploadBudget {
@@ -1451,6 +1769,7 @@ pub struct UploadBudget {
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     validations: Arc<std::sync::Mutex<ValidationRegistry>>,
+    admission_histograms: Arc<AdmissionHistograms>,
     /// The joint classes (HSP-403); `None` keeps the standalone budget
     /// every existing consumer and contract knows.
     joint: Option<Arc<JointPlane>>,
@@ -1478,6 +1797,7 @@ impl UploadBudget {
             slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
             bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
             validations: Arc::new(std::sync::Mutex::new(ValidationRegistry::default())),
+            admission_histograms: Arc::new(AdmissionHistograms::default()),
             joint: None,
             limits,
         }
@@ -1548,6 +1868,7 @@ impl UploadBudget {
                 available_bytes: plane.spool.as_ref().map(|spool| spool.available_permits()),
             }),
             recorded_verdicts: self.recorded_verdicts(),
+            admission_histograms: self.admission_histograms.snapshot(),
         }
     }
 
@@ -1566,41 +1887,55 @@ impl UploadBudget {
         })
     }
 
-    /// The validation CPU turn and its buffer bytes (HSP-403): the
-    /// validation has its OWN turns, decoupled from the upload turnstile
-    /// it used to share; its bytes still come from the joint pool. A
-    /// standalone budget falls back to the plain upload admission, the
-    /// exact behavior the HSP-388/395/400 contracts pin.
+    /// Acquires the validation CPU turn and its buffer bytes.
+    ///
+    /// Joint mode uses a separate validation turn and the shared RAM pool;
+    /// isolated mode keeps the existing upload admission. Measures only successful
+    /// admission latency, including queueing, never the work done with the lease.
     pub async fn acquire_validation(
         &self,
         bytes_needed: usize,
     ) -> Result<BudgetLease, DataPlaneRefusal> {
-        match &self.joint {
+        let started = Instant::now();
+        let result = match &self.joint {
             None => self
                 .acquire(bytes_needed)
                 .await
                 .map(BudgetLease::of_upload)
                 .map_err(DataPlaneRefusal::of_upload_refusal),
             Some(joint) => joint.acquire_validation(bytes_needed).await,
+        };
+        if result.is_ok() {
+            self.admission_histograms
+                .validation
+                .record(started.elapsed());
         }
+        result
     }
 
-    /// A maintenance transfer (HSP-403): the maintenance class's turns
-    /// and byte SHARE. A share is never the whole pool, so a sweep, a
-    /// verification or a repair cannot monopolize the interactive
-    /// traffic. A standalone budget falls back to the plain admission.
+    /// Acquires the maintenance transfer turn and its byte share.
+    ///
+    /// Isolated mode keeps the existing upload admission. Measures only successful
+    /// admission latency; refusals, timeouts and cancelled futures add no sample.
     pub async fn acquire_maintenance(
         &self,
         bytes_needed: usize,
     ) -> Result<BudgetLease, DataPlaneRefusal> {
-        match &self.joint {
+        let started = Instant::now();
+        let result = match &self.joint {
             None => self
                 .acquire(bytes_needed)
                 .await
                 .map(BudgetLease::of_upload)
                 .map_err(DataPlaneRefusal::of_upload_refusal),
             Some(joint) => joint.acquire_maintenance(bytes_needed).await,
+        };
+        if result.is_ok() {
+            self.admission_histograms
+                .maintenance
+                .record(started.elapsed());
         }
+        result
     }
 
     /// A download's chunk lease (HSP-403): the joint pool under the
@@ -1992,9 +2327,15 @@ where
     B: Send + 'static,
     T: Send + 'static,
 {
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        let produced = work(&buffer);
-        (produced, buffer, lease)
+        tracing::dispatcher::with_default(&dispatch, || {
+            span.in_scope(|| {
+                let produced = work(&buffer);
+                (produced, buffer, lease)
+            })
+        })
     })
     .await
 }
@@ -2049,6 +2390,215 @@ mod tests {
             acquire_timeout: Duration::ZERO,
             retry_after_secs: 2,
         })
+    }
+
+    #[derive(Clone, Default)]
+    struct WorkerEvents(Arc<Mutex<Vec<Vec<u64>>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for WorkerEvents
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "blocking_worker_context_test" {
+                let scope = context
+                    .event_scope(event)
+                    .into_iter()
+                    .flatten()
+                    .map(|span| span.id().into_u64())
+                    .collect();
+                self.0.lock().unwrap().push(scope);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_carries_the_callers_span_and_scoped_dispatcher() {
+        use tracing::{Instrument, instrument::WithSubscriber};
+        use tracing_subscriber::prelude::*;
+
+        let events = WorkerEvents::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+        let span =
+            tracing::dispatcher::with_default(&dispatch, || tracing::info_span!("worker_request"));
+        let expected = span.id().expect("enabled span").into_u64();
+        let caller_thread = std::thread::current().id();
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(4).await.unwrap();
+        let (snapshot, buffer, lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8, 2, 3, 4], move |buffer: &Vec<u8>| {
+                tracing::info!(target: "blocking_worker_context_test", "worker ran");
+                (
+                    tracing::Span::current().id().map(|id| id.into_u64()),
+                    std::thread::current().id(),
+                    buffer.len(),
+                )
+            })
+            .instrument(span)
+            .with_subscriber(dispatch),
+        )
+        .await
+        .expect("worker finishes")
+        .expect("worker succeeds");
+        assert_eq!(
+            snapshot.0,
+            Some(expected),
+            "worker lost the exact caller span"
+        );
+        assert_ne!(
+            snapshot.1, caller_thread,
+            "closure runs on the blocking worker"
+        );
+        assert_eq!(snapshot.2, 4);
+        assert_eq!(buffer, [1, 2, 3, 4]);
+        assert_eq!(lease.reserved_bytes(), 4);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            vec![vec![expected]],
+            "worker event must reach its scoped subscriber"
+        );
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 16);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_worker_events_stay_under_the_correlated_request_span() {
+        // The HTTP layer builds the request span once at the entrance and
+        // carries the normalized correlation id on it. The seam must keep the
+        // worker's events under that exact span and its scoped dispatcher, so
+        // a blocking worker of a request stays one correlated story.
+        use tracing::{Instrument, instrument::WithSubscriber};
+        use tracing_subscriber::prelude::*;
+
+        let events = WorkerEvents::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+        let span = tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info_span!(
+                "http_request",
+                method = "PUT",
+                uri = "/api/v1/apm/registry",
+                correlation_id = "normalized-once"
+            )
+        });
+        let expected = span.id().expect("enabled span").into_u64();
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(4).await.unwrap();
+        let (_, buffer, lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8, 2, 3, 4], move |buffer: &Vec<u8>| {
+                tracing::info!(target: "blocking_worker_context_test", "worker ran");
+                tracing::Span::current().id().map(|id| id.into_u64())
+            })
+            .instrument(span)
+            .with_subscriber(dispatch),
+        )
+        .await
+        .expect("worker finishes")
+        .expect("worker succeeds");
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            vec![vec![expected]],
+            "the worker's event must be attributed under the correlated request span"
+        );
+        assert_eq!(buffer, [1, 2, 3, 4]);
+        assert_eq!(lease.reserved_bytes(), 4);
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 16);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_caller_leaves_worker_and_lease_alive_until_worker_finishes() {
+        #[derive(Debug)]
+        struct ObservedBuffer(Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for ObservedBuffer {
+            fn drop(&mut self) {
+                if let Some(done) = self.1.take() {
+                    let _ = done.send(());
+                }
+            }
+        }
+
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(16).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        // Dropping the sender opens the worker gate on every failure path.
+        let gate = gate_tx;
+        let caller = tokio::spawn(super::with_lease_on_worker(
+            lease,
+            ObservedBuffer(vec![9; 16], Some(dropped_tx)),
+            move |buffer: &ObservedBuffer| {
+                let _ = started_tx.send(());
+                assert!(matches!(
+                    gate_rx.recv_timeout(Duration::from_secs(15)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ));
+                let length = buffer.0.len();
+                let _ = finished_tx.send(length);
+                length
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await
+            .expect("worker starts")
+            .expect("worker announces");
+        caller.abort();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), caller)
+                .await
+                .expect("caller stops")
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            0,
+            "worker still owns the lease after caller abort"
+        );
+        assert_eq!(budget.available_slots(), 0);
+        drop(gate);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(8), finished_rx)
+                .await
+                .expect("worker reaches its normal return")
+                .expect("worker passed the gate without panic"),
+            16
+        );
+        tokio::time::timeout(Duration::from_secs(8), dropped_rx)
+            .await
+            .expect("worker buffer is released")
+            .expect("drop observed");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while budget.available_bytes() != 16 || budget.available_slots() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker lease is released");
+    }
+
+    #[tokio::test]
+    async fn worker_panic_is_a_join_error_and_releases_its_lease() {
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(16).await.unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8; 16], |_: &Vec<u8>| -> () {
+                panic!("fixture worker panic")
+            }),
+        )
+        .await
+        .expect("panicking worker ends");
+        assert!(outcome.unwrap_err().is_panic());
+        assert_eq!(budget.available_bytes(), 16);
+        assert_eq!(budget.available_slots(), 1);
     }
 
     #[tokio::test]

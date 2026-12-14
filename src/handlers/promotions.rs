@@ -100,15 +100,20 @@ impl IntoResponse for PromotionApiError {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Repository, asset path and canonical digest selected for promotion.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PromoteRequestBody {
+    /// Repository in the verified caller's account.
     pub repository: String,
+    /// Existing asset path inside the repository.
     pub path: String,
+    /// Canonical lowercase `sha256:<hex>` digest matching the asset.
     pub digest: String,
 }
 
-#[derive(Debug, Serialize)]
+/// The decision and digests granted to the trusted channel.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PromoteResponse {
     pub promoted: bool,
     pub decision_id: String,
@@ -118,19 +123,40 @@ pub struct PromoteResponse {
     pub risk_version: u64,
 }
 
-#[derive(Debug, Deserialize)]
+/// Documentation-only schema for the JSON object constructed by the refusal branch.
+///
+/// This is not a runtime response DTO: the existing handler continues to build
+/// the 422 body with `serde_json::json!`. The HTTP contract test compares it.
+#[derive(utoipa::ToSchema)]
+pub struct PromotionRefusalContract {
+    /// Always false in the existing refusal response.
+    pub promoted: bool,
+    /// Debug-formatted reasons from the stored decision, possibly empty.
+    pub reasons: Vec<String>,
+    /// Version of the risk facts used by the request.
+    pub risk_version: u64,
+}
+
+/// Repository-scoped revocation; exactly one of digest and decision_id must be non-null.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeRequestBody {
+    /// Repository in the verified caller's account.
     pub repository: String,
+    /// Canonical lowercase sha256:<hex> digest; mutually exclusive with decision_id.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Decision identifier; mutually exclusive with digest.
     #[serde(default)]
     pub decision_id: Option<String>,
+    /// Nonempty revocation reason recorded with the verified actor.
     pub reason: String,
 }
 
-#[derive(Debug, Serialize)]
+/// The number of grants withdrawn by the configured trust ledger.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RevokeResponse {
+    /// Actual ledger count, including zero when no grants were withdrawn.
     pub revoked: u64,
 }
 
@@ -184,7 +210,28 @@ fn catalog_error(error: &CatalogError) -> PromotionApiError {
     }
 }
 
-/// `POST /api/v1/promotions`
+/// Request promotion of a repository asset to the trusted channel.
+#[utoipa::path(
+    post,
+    path = "/api/v1/promotions",
+    tag = "promotions",
+    summary = "Promover un asset al canal de confianza",
+    description = "Ruta de tenant, no de administración. Requiere Bearer verificado y permiso Cedar PromoteAsset sobre el repositorio de la cuenta autenticada; cuenta y actor proceden del principal verificado. La autenticación precede a la lectura del cuerpo, limitado a 64 KiB. Se describe contenido application/json, pero el parser no valida Content-Type y también acepta JSON enviado como text/plain. Rechaza campos desconocidos: repository y path no pueden estar vacíos, contener caracteres de control ni superar 128 y 1024 bytes respectivamente; digest debe ser sha256 canónico en minúsculas y coincidir con el asset. Además de Cedar, la política de confianza decide si se concede el canal; la decisión se guarda también si se deniega. Un 200 refleja los grants persistidos de los digests efectivamente identificados y concedidos; la cobertura de un manifiesto puede ser parcial por límites o lecturas fallidas. Un 422 es un objeto JSON generado por la rama de rechazo, no un DTO serializado de Rust; sus razones pueden estar vacías si no se recupera la decisión. Los demás errores son texto plano que contiene JSON.",
+    security(("bearer_auth" = [])),
+    request_body(content = PromoteRequestBody, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Decisión y digests efectivamente identificados y concedidos; la cobertura puede ser parcial.", body = PromoteResponse, content_type = "application/json"),
+        (status = 400, description = "Cuerpo, campos o digest inválidos.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; se responde antes de leer el cuerpo.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar deniega o no puede determinar el permiso. Puede persistirse la decisión denegada; no se concede el grant.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "Repositorio no encontrado en la cuenta verificada o asset ausente cuando Cedar permite la promoción.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El digest del asset cambió o la política activa cambió antes de conceder.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "La política de confianza rechazó la promoción; el objeto JSON tiene promoted false, reasons y risk_version. Se describe el objeto construido por el handler, no un DTO runtime.", body = PromotionRefusalContract, content_type = "application/json"),
+        (status = 500, description = "El catálogo almacenado está corrupto.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Faltan componentes requeridos o no hay destino para la promoción.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Proveedor de autenticación, catálogo, evidencia, decisiones o ledger no disponible.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn promote(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -442,7 +489,26 @@ pub async fn promote(
     }))
 }
 
-/// `POST /api/v1/promotions/revoke`
+/// Withdraw repository grants using the verified account and actor.
+#[utoipa::path(
+    post,
+    path = "/api/v1/promotions/revoke",
+    tag = "promotions",
+    summary = "Revocar grants de confianza de un repositorio",
+    description = "Ruta de tenant, no de administración de plataforma. Requiere Bearer verificado y permiso Cedar RevokePromotion sobre el repositorio de la cuenta autenticada. La cuenta y el actor proceden del principal verificado, nunca del cuerpo ni de cabeceras auxiliares. El cuerpo rechaza campos desconocidos y exige exactamente uno de digest (sha256 canónico en minúsculas) o decision_id; repository y decision_id admiten hasta 128 bytes y reason hasta 1024, sin caracteres de control ni valores vacíos. La revocación por digest incluye los digests cubiertos por el manifiesto cuando están disponibles. Devuelve el número real de grants revocados, también cero. Los errores existentes son texto plano que contiene JSON, no respuestas application/json.",
+    security(("bearer_auth" = [])),
+    request_body(content = RevokeRequestBody, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Número de grants revocados por el ledger.", body = RevokeResponse, content_type = "application/json"),
+        (status = 400, description = "Cuerpo inválido, campos desconocidos o selección de destino inválida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar deniega o no puede determinar el permiso; no se revocan grants.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "Repositorio no encontrado en la cuenta verificada.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El catálogo almacenado está corrupto.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El despliegue no tiene los componentes de promociones requeridos.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Autenticación, catálogo o ledger no disponibles. Una revocación por digest puede haber retirado grants antes del fallo; no se promete atomicidad.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn revoke(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -617,6 +683,466 @@ enum Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+    use hodei_catalog::TrustLedger;
+    use hodei_trust_policy::{
+        DecisionStore, DecisionStoreError, PolicyRegistry, PromotionDecision,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tower::ServiceExt;
+
+    const TEST_KEY: &[u8] = b"revoke-contract-test-key-at-least-thirty-two-bytes";
+    const SUBJECT: &str = "hrn:hodei:iam::acme:User/alice";
+    const PERMIT: &str = r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"RevokePromotion", resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/releases");"#;
+    const OTHER_ACTION: &str =
+        r#"permit(principal, action == Artifacts::Action::"PromoteAsset", resource);"#;
+
+    struct UnusedDecisions;
+
+    #[async_trait::async_trait]
+    impl DecisionStore for UnusedDecisions {
+        async fn put(&self, _: &PromotionDecision) -> Result<(), DecisionStoreError> {
+            panic!("revocation must not write a promotion decision")
+        }
+        async fn get(
+            &self,
+            _: &DecisionId,
+        ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            panic!("revocation must not read a promotion decision")
+        }
+        async fn list_for_subject(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<PromotionDecision>, DecisionStoreError> {
+            panic!("revocation must not list promotion decisions")
+        }
+        async fn find_by_correlation(
+            &self,
+            _: &str,
+        ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            panic!("revocation must not look up a promotion decision")
+        }
+    }
+
+    struct MemoryGrants {
+        rows: Mutex<Vec<TrustGrant>>,
+        revocations: AtomicUsize,
+    }
+
+    impl MemoryGrants {
+        fn seeded() -> Self {
+            let now = Utc::now();
+            Self {
+                rows: Mutex::new(
+                    ["a", "b"]
+                        .into_iter()
+                        .map(|hex| TrustGrant {
+                            account: "acme".into(),
+                            repository: "releases".into(),
+                            digest: ContentDigest::sha256(hex.repeat(64)),
+                            decision_id: "decision-one".into(),
+                            actor: "original-operator".into(),
+                            granted_at: now,
+                            revoked_at: None,
+                            revoked_by: None,
+                            revoke_reason: None,
+                            subject: None,
+                            policy_version: None,
+                            capsule_hash: None,
+                            risk_version: None,
+                            valid_until: Some(now + chrono::Duration::hours(1)),
+                        })
+                        .collect(),
+                ),
+                revocations: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrustLedger for MemoryGrants {
+        async fn grant(&self, _: &[TrustGrant]) -> Result<(), CatalogError> {
+            panic!("the seeded grants must not be rewritten")
+        }
+        async fn revoke_decision(
+            &self,
+            account: &str,
+            repository: &str,
+            decision: &str,
+            actor: &str,
+            reason: &str,
+            at: chrono::DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            self.revocations.fetch_add(1, Ordering::SeqCst);
+            let mut rows = self.rows.lock().unwrap();
+            let mut count = 0;
+            for row in rows.iter_mut().filter(|row| {
+                row.account == account
+                    && row.repository == repository
+                    && row.decision_id == decision
+                    && row.revoked_at.is_none()
+            }) {
+                row.revoked_at = Some(at);
+                row.revoked_by = Some(actor.into());
+                row.revoke_reason = Some(reason.into());
+                count += 1;
+            }
+            Ok(count)
+        }
+        async fn revoke_decision_for_account(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            panic!("the HTTP request must stay repository scoped")
+        }
+        async fn revoke_digest(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            panic!("the request selects a decision, not a digest")
+        }
+        async fn active_grant(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<TrustGrant>, CatalogError> {
+            panic!("revoking a decision must not read blob grants individually")
+        }
+        async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> {
+            panic!("the handler must not list grants")
+        }
+    }
+
+    fn revoke_fixture(policy: &str, ledger: Arc<MemoryGrants>) -> UploadTestHarness {
+        let cedar = hodei_authz::cedar::CedarAuthorizer::from_policies(
+            policy,
+            cedar_policy::Entities::empty(),
+            Arc::new(hodei_authz::hrn_mapper::HrnCedarMapper),
+            cedar_policy::Schema::from_json_str(include_str!("../../config/examples/schema.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let auth = crate::auth::JwtAuthenticator::new(
+            TEST_KEY,
+            "revoke-fixture".into(),
+            "revoke-contract".into(),
+        )
+        .unwrap();
+        let plane = crate::trust::promotion::TrustPlane::new(
+            Arc::new(UnusedDecisions),
+            PolicyRegistry::empty(),
+            "unused-for-revocation",
+            chrono::Duration::hours(1),
+        );
+        // Reuse the production router harness; replace both permissive identity doubles.
+        UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Raw,
+            "releases",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(1024),
+            crate::quota::QuotaLimits::default(),
+            |state| {
+                state
+                    .with_authenticator(Arc::new(auth))
+                    .with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(
+                        Arc::new(cedar),
+                    )))
+                    .with_trust_plane(Arc::new(plane))
+                    .with_trust_ledger(ledger)
+            },
+        )
+    }
+
+    fn revoke_token() -> String {
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &json!({"sub": SUBJECT, "account":"acme", "iss":"revoke-fixture", "aud":"revoke-contract", "exp":4000000000u64}),
+            &jsonwebtoken::EncodingKey::from_secret(TEST_KEY)).unwrap()
+    }
+
+    async fn revoke_call(harness: &UploadTestHarness, token: Option<&str>) -> Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/promotions/revoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-account-id", "untrusted-account")
+            .header("x-actor", "untrusted-actor");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        harness.router.clone().oneshot(request.body(Body::from(json!({
+            "repository":"releases", "decision_id":"decision-one", "reason":"operator withdrew approval"
+        }).to_string())).unwrap()).await.unwrap()
+    }
+
+    fn resolve_contract<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
+        match schema["$ref"].as_str() {
+            Some(reference) => document
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap(),
+            None => schema,
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_http_response_matches_the_served_contract() {
+        let ledger = Arc::new(MemoryGrants::seeded());
+        let denied = revoke_fixture(OTHER_ACTION, ledger.clone());
+        let token = revoke_token();
+        assert_eq!(
+            revoke_call(&denied, Some(&token)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(ledger.revocations.load(Ordering::SeqCst), 0);
+        assert!(
+            ledger
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|row| row.revoked_at.is_none())
+        );
+        let permitted = revoke_fixture(PERMIT, ledger.clone());
+        let unauthorized = revoke_call(&permitted, None).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauthorized.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert_eq!(ledger.revocations.load(Ordering::SeqCst), 0);
+        let response = revoke_call(&permitted, Some(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(ledger.revocations.load(Ordering::SeqCst), 1);
+        {
+            let rows = ledger.rows.lock().unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows.iter() {
+                assert_eq!(row.account, "acme");
+                assert_eq!(row.repository, "releases");
+                assert_eq!(row.decision_id, "decision-one");
+                assert!(row.revoked_at.is_some());
+                assert_eq!(row.revoked_by.as_deref(), Some(SUBJECT));
+                assert_eq!(
+                    row.revoke_reason.as_deref(),
+                    Some("operator withdrew approval")
+                );
+            }
+        }
+        eprintln!(
+            "real revoke HTTP 200 body={body}; both in-memory grants revoked after one ledger call"
+        );
+        assert_eq!(body, json!({"revoked":2}));
+        let response = permitted
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(crate::openapi::DOCUMENT_URL)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let document: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let operation = document["paths"]["/api/v1/promotions/revoke"]["post"]
+            .as_object()
+            .expect("the served OpenAPI must describe the real revoke operation");
+        assert_eq!(operation["security"], json!([{"bearer_auth":[]}]));
+        assert_eq!(operation["requestBody"]["required"], true);
+        let request = resolve_contract(
+            &document,
+            &operation["requestBody"]["content"]["application/json"]["schema"],
+        );
+        assert_eq!(request["type"], "object");
+        let mut required: Vec<_> = request["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["reason", "repository"]);
+        let mut properties: Vec<_> = request["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        properties.sort_unstable();
+        assert_eq!(
+            properties,
+            ["decision_id", "digest", "reason", "repository"]
+        );
+        let response = resolve_contract(
+            &document,
+            &operation["responses"]["200"]["content"]["application/json"]["schema"],
+        );
+        assert_eq!(response["type"], "object");
+        assert_eq!(response["required"], json!(["revoked"]));
+        assert_eq!(response["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(response["properties"]["revoked"]["type"], "integer");
+        assert_eq!(
+            response["properties"]["revoked"]["minimum"].as_f64(),
+            Some(0.0)
+        );
+        assert!(body["revoked"].as_u64().is_some());
+    }
+
+    #[derive(Default)]
+    struct PromotionDecisions(Mutex<Vec<PromotionDecision>>);
+
+    #[async_trait::async_trait]
+    impl DecisionStore for PromotionDecisions {
+        async fn put(&self, decision: &PromotionDecision) -> Result<(), DecisionStoreError> {
+            let mut rows = self.0.lock().unwrap();
+            assert!(!rows.iter().any(|row| row.id == decision.id));
+            rows.push(decision.clone());
+            Ok(())
+        }
+        async fn get(&self, id: &DecisionId) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            Ok(self.0.lock().unwrap().iter().find(|row| &row.id == id).cloned())
+        }
+        async fn list_for_subject(&self, _: &str, _: &str) -> Result<Vec<PromotionDecision>, DecisionStoreError> {
+            panic!("promotion must not list decisions")
+        }
+        async fn find_by_correlation(&self, _: &str) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            panic!("promotion must not query by correlation")
+        }
+    }
+
+    #[derive(Default)]
+    struct PromotionGrants(Mutex<Vec<TrustGrant>>);
+
+    #[async_trait::async_trait]
+    impl TrustLedger for PromotionGrants {
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            self.0.lock().unwrap().extend_from_slice(grants);
+            Ok(())
+        }
+        async fn revoke_decision(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn revoke_decision_for_account(&self, _: &str, _: &str, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn revoke_digest(&self, _: &str, _: &str, _: &ContentDigest, _: &str, _: &str, _: chrono::DateTime<Utc>) -> Result<u64, CatalogError> { panic!("promotion must not revoke") }
+        async fn active_grant(&self, _: &str, _: &str, _: &ContentDigest, _: chrono::DateTime<Utc>) -> Result<Option<TrustGrant>, CatalogError> { panic!("promotion must not query grants") }
+        async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> { panic!("promotion must not list grants") }
+    }
+
+    async fn promotion_fixture(cedar_policy_text: &str, require_risk: bool) -> (UploadTestHarness, Arc<PromotionDecisions>, Arc<PromotionGrants>, ContentDigest) {
+        use hodei_catalog::{CatalogWriter, PackageCoordinates, Publication};
+        use hodei_trust_policy::{Requirement, RequirementKind, TrustPolicy};
+        let decisions = Arc::new(PromotionDecisions::default());
+        let grants = Arc::new(PromotionGrants::default());
+        let registry = PolicyRegistry::empty();
+        let requirements = if require_risk { vec![Requirement::denying(RequirementKind::RiskEstablished)] } else { Vec::new() };
+        registry.activate(TrustPolicy::new("fixture", "1", requirements), "operator", "fixture", Utc::now());
+        let plane = crate::trust::promotion::TrustPlane::new(decisions.clone(), registry, "fixture", chrono::Duration::hours(1));
+        let cedar = hodei_authz::cedar::CedarAuthorizer::from_policies(cedar_policy_text, cedar_policy::Entities::empty(), Arc::new(hodei_authz::hrn_mapper::HrnCedarMapper), cedar_policy::Schema::from_json_str(include_str!("../../config/examples/schema.json")).unwrap()).unwrap();
+        let auth = crate::auth::JwtAuthenticator::new(TEST_KEY, "revoke-fixture".into(), "revoke-contract".into()).unwrap();
+        let harness = UploadTestHarness::new_wired(hodei_catalog::RepositoryFormat::Raw, "releases", json!({}), UploadBudgetLimits::for_body_limit(1024), crate::quota::QuotaLimits::default(), |state| state.with_authenticator(Arc::new(auth)).with_authorization(Arc::new(crate::authorization::SharedAuthorizer::new(Arc::new(cedar)))).with_trust_plane(Arc::new(plane)).with_trust_ledger(grants.clone()));
+        let digest = ContentDigest::sha256("a".repeat(64));
+        harness.catalog.publish("acme", Publication { repository: "releases".into(), asset_path: "blobs/example".into(), coordinates: PackageCoordinates { package_name: "example".into(), package_version: "1".into() }, digest: digest.clone(), size_bytes: 10, tags: vec![], actor: "seeder".into(), correlation_id: "seed".into(), overwrite: false, precondition: None, subject: None }).await.unwrap();
+        (harness, decisions, grants, digest)
+    }
+
+    async fn promotion_call(harness: &UploadTestHarness, token: Option<&str>, body: String) -> Response {
+        let mut request = Request::builder().method("POST").uri("/api/v1/promotions").header(header::CONTENT_TYPE, "application/json").header("x-account-id", "untrusted-account").header("x-actor", "untrusted-actor");
+        if let Some(token) = token { request = request.header(header::AUTHORIZATION, format!("Bearer {token}")); }
+        harness.router.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn promotion_http_effects_and_json_match_the_served_contract() {
+        let token = revoke_token();
+        let permit = OTHER_ACTION;
+        let deny = PERMIT;
+        let (ok_fixture, ok_decisions, ok_grants, digest) = promotion_fixture(permit, false).await;
+        let body = json!({"repository":"releases", "path":"blobs/example", "digest":format!("sha256:{}", digest.value)}).to_string();
+        let unauthorized = promotion_call(&ok_fixture, None, "not-json".into()).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauthorized.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert!(ok_decisions.0.lock().unwrap().is_empty());
+        assert!(ok_grants.0.lock().unwrap().is_empty());
+        let response = promotion_call(&ok_fixture, Some(&token), body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let ok: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        {
+            let decisions = ok_decisions.0.lock().unwrap();
+            let grants = ok_grants.0.lock().unwrap();
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(grants.len(), 1);
+            assert_eq!(decisions[0].request.account, "acme");
+            assert_eq!(decisions[0].request.principal, SUBJECT);
+            assert_eq!(grants[0].account, "acme");
+            assert_eq!(grants[0].repository, "releases");
+            assert_eq!(grants[0].actor, SUBJECT);
+            assert_eq!(grants[0].digest, digest);
+            assert_eq!(grants[0].decision_id, decisions[0].id.as_str());
+            assert_eq!(ok, json!({"promoted":true, "decision_id": decisions[0].id.as_str(), "digest": format!("sha256:{}", digest.value), "granted":[format!("sha256:{}", digest.value)], "risk_version": decisions[0].trust.risk_version}));
+        }
+        let (refused_fixture, refused_decisions, refused_grants, _) = promotion_fixture(permit, true).await;
+        let response = promotion_call(&refused_fixture, Some(&token), body.clone()).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let refused: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        {
+            let rows = refused_decisions.0.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(refused_grants.0.lock().unwrap().is_empty());
+            assert_eq!(refused, json!({"promoted":false, "reasons":rows[0].reasons.iter().map(|reason| format!("{reason:?}")).collect::<Vec<_>>(), "risk_version":rows[0].trust.risk_version}));
+            assert!(!refused["reasons"].as_array().unwrap().is_empty());
+        }
+        let (denied_fixture, denied_decisions, denied_grants, _) = promotion_fixture(deny, false).await;
+        let denied = promotion_call(&denied_fixture, Some(&token), body).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(denied_decisions.0.lock().unwrap().len(), 1);
+        assert!(denied_grants.0.lock().unwrap().is_empty());
+        eprintln!("promotion HTTP 200 decision and grant stored; HTTP 422 decision stored without grant; HTTP 403 stores denied decision without grant; 401 precedes body parsing");
+        let document_response = ok_fixture.router.clone().oneshot(Request::builder().uri(crate::openapi::DOCUMENT_URL).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(document_response.status(), StatusCode::OK);
+        let document: Value = serde_json::from_slice(&to_bytes(document_response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let operation = document["paths"]["/api/v1/promotions"]["post"].as_object().expect("the served OpenAPI must describe the real promotion operation");
+        assert_eq!(operation["security"], json!([{"bearer_auth":[]}]));
+        assert_eq!(operation["requestBody"]["required"], true);
+        let request = resolve_contract(&document, &operation["requestBody"]["content"]["application/json"]["schema"]);
+        assert_eq!(request["type"], "object");
+        let mut required: Vec<_> = request["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect(); required.sort_unstable();
+        assert_eq!(required, ["digest", "path", "repository"]);
+        for (status, sample, fields) in [("200", &ok, vec!["decision_id", "digest", "granted", "promoted", "risk_version"]), ("422", &refused, vec!["promoted", "reasons", "risk_version"])] {
+            let schema = resolve_contract(&document, &operation["responses"][status]["content"]["application/json"]["schema"]);
+            assert_eq!(schema["type"], "object");
+            let mut required: Vec<_> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect(); required.sort_unstable();
+            assert_eq!(required, fields);
+            assert_eq!(sample.as_object().unwrap().len(), fields.len());
+            for field in &fields { assert!(schema["properties"][*field].is_object()); assert!(!sample[*field].is_null()); }
+            assert_eq!(schema["properties"]["promoted"]["type"], "boolean");
+            assert_eq!(schema["properties"]["risk_version"]["type"], "integer");
+            let array = if status == "200" { "granted" } else { "reasons" };
+            assert_eq!(schema["properties"][array]["type"], "array");
+            assert_eq!(schema["properties"][array]["items"]["type"], "string");
+        }
+        for status in ["400", "401", "403", "404", "409", "500", "501", "503"] { assert!(operation["responses"][status]["content"]["text/plain; charset=utf-8"].is_object()); }
+        assert!(operation["responses"]["401"]["headers"]["WWW-Authenticate"].is_object());
+    }
 
     #[test]
     fn only_the_canonical_digest_form_is_accepted() {

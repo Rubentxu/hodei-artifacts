@@ -34,6 +34,7 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::BlobError;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
@@ -92,7 +93,7 @@ pub async fn advice(
     let repository = query.repository.clone();
     let limit = query.limit;
 
-    let task = tokio::spawn(async move {
+    let advice = async move {
         let action = crate::actions::explore_storage_tiering();
         // Cedar first: nothing below runs for a caller without the action, and
         // the gate audits the denial.
@@ -305,7 +306,12 @@ pub async fn advice(
                 Ok((StatusCode::OK, Json(body)).into_response())
             }
         }
-    });
+    };
+    let task = tokio::spawn(
+        advice
+            .instrument(tracing::Span::current())
+            .with_current_subscriber(),
+    );
     task.await.unwrap_or_else(|error| {
         tracing::error!(%error, "the tiering advice task failed");
         Ok(refusal(

@@ -179,10 +179,10 @@ verificación compartida con DST2-14 queda documentada aquí.
   `hodei-hub` decide por encima de la tienda no incrementan este contador:
   aquí se cuenta la ruta de lectura de la tienda, que es donde el coste del
   *object store* se gasta.
-- **Serie temporal**: los contadores son acumulados del proceso. El pulso y
-  el snapshot son lecturas de un instante; las derivadas (tendencias,
-  percentiles) corresponden a quien los consuma periódicamente, no a este
-  contrato.
+- **Serie temporal**: los contadores son acumulados del proceso. Los
+  percentiles no se obtienen de contadores acumulados ni de sumas y medias.
+  Las tendencias requieren lecturas periódicas y un alcance comparable; este
+  contrato no publica percentiles.
 - **Rendimiento**: nada aquí certifica *throughput* ni latencia externa; los
   contadores son hechos, y los límites, declaraciones.
 
@@ -212,3 +212,160 @@ sostenidos por tests deterministas, sin contenedores:
   aislado declarando lo que no acota, vocabulario cerrado.
 
 Los dos targets están registrados en la suite *fast* de `pipeline.kts`.
+
+## Pull administrativo local de snapshots
+
+`GET /api/v1/metrics` publica JSON en el **listener de la API existente**.
+No abre un puerto de métricas ni incorpora un exportador, un collector, un
+broker de observabilidad o un cliente de Grafana. El producto sigue
+requiriendo el perfil Graph para arrancar: «sin broker de observabilidad»
+no significa «sin Dgraph».
+
+La ruta está cerrada por defecto. Se abre con el opt-in existente
+`HODEI_SECURITY__ADMIN_API_ENABLED=true`, pero sigue requiriendo un Bearer
+JWT verificado y un permiso Cedar para
+`Admin::Action::"AccessAdminApi"` sobre el recurso concreto
+`Admin::AdminApi::"hrn:hodei:admin:global:<cuenta-verificada>:AdminApi/get-metrics"`.
+La cuenta del HRN delimita el permiso administrativo, **no los datos**:
+concederlo permite observar fuentes compartidas del proceso, incluidas las
+operaciones de otras cuentas. No debe concederse como si fuera un permiso
+de métricas de una cuenta. Un permiso para otra ruta no abre esta.
+
+### Cobertura y forma del JSON
+
+La proyección tiene campos cerrados: `scope`, `process_instance_id`,
+`observation_epoch`, `epoch_semantics`, `counter_lifetime`, `consistency`,
+`proxy`, `budget`, `s3` y `ledger`. No serializa `AppState`, su configuración ni objetos de
+identidad. No devuelve cuentas, usuarios, digests, rutas de artefactos,
+URLs, credenciales, correlaciones ni etiquetas de cardinalidad ilimitada.
+Los nombres de backend son el vocabulario cerrado `proxy_plane` y
+`upload_admission`; no son URIs de configuración.
+
+- `scope: "process"`: son las fuentes retenidas por esta composición local,
+  no una suma del clúster ni todos los handlers HTTP.
+- `proxy.status: "configured"` incluye los doce contadores de
+  `ProxyMetrics::snapshot()` de la instancia `ProxyPlane` retenida por
+  `AppState`: `hits`, `misses`, `revalidated`, `refreshed`, `stale`,
+  `negative_hits`, `offline_hits`, `offline_misses`, `quarantined`,
+  `coalesced`, `upstream_requests` y `upstream_errors`. Un cero en una
+  fuente configurada es una lectura real. Sin plano, el estado es
+  `not_configured` y **no hay contadores**, en vez de ceros inventados.
+- `budget` procede de `UploadBudget::the_budget_pulse()`. `measured`
+  contiene disponibilidad del pool y de los slots de subida, el registro
+  de veredictos y las lecturas opcionales de las clases conjuntas y del
+  spool. `declared` contiene perfil, pool por réplica, réplicas, techo de
+  despliegue y límite de spool. `deployment_ceiling_bytes` es un límite
+  **declarado**, nunca consumo medido. El modo `isolated` no tiene clases
+  conjuntas: sus lecturas son `not_configured`, no cero. En modo `joint`,
+  cada lectura opcional disponible lleva `status: "measured"` y `value`;
+  cada límite presente lleva `status: "declared"` y `value`. El spool
+  declarado ilimitado conserva su límite declarado `0` y una disponibilidad
+  `not_measured`: no existe un permiso finito que leer.
+- `budget.admission_histograms` publica dos operaciones cerradas, `validation`
+  y `maintenance`, desde el recorder compartido de ese mismo `UploadBudget`.
+  Son latencias de **admisión exitosa** de permisos, no de validación,
+  mantenimiento, transferencia, disco, red o backend completos. El detalle y
+  los estados de pérdida se describen abajo.
+- `s3` y `ledger` dicen `not_measured`. Los snapshots S3 existen, pero no
+  son accesibles desde el puerto `BlobStore` borrado de tipo que esta
+  composición retiene; el ledger medido tampoco está compuesto aquí.
+  Esta ruta no presenta esos snapshots como conectados ni inventa ceros.
+
+### Identidad de proceso, época y precisión de la observación
+
+`process_instance_id` es un UUIDv4 opaco inicializado una sola vez, al atender
+el primer snapshot autorizado de cada ejecución del proceso. Permanece igual
+entre lecturas, clones y nuevas composiciones de `AppState` dentro de esa
+ejecución; una nueva ejecución obtiene otra identidad. No se deriva del PID
+ni de un reloj: no es una fecha de arranque, una identidad de dominio ni una
+etiqueta métrica. Permite distinguir ejecuciones, no certificar un reinicio
+del sistema operativo, durabilidad o resets de las fuentes retenidas.
+
+El oráculo usa el endpoint del router con las fixtures en memoria y dos
+composiciones independientes por proceso. Además ejecuta dos veces el mismo
+binario de pruebas en procesos nuevos y contrasta sus identidades UUIDv4.
+No abre un servidor ni reproduce el arranque completo del despliegue. El
+probe no se ignora; cada hijo debe ejecutar un caso y devolver un único
+resultado estructurado. La custodia y la señal de timeout por pidfd del test
+padre se verifican en Linux; no se presenta esa prueba como portabilidad de
+su control de procesos a otros sistemas.
+
+`observation_epoch` es metadato opaco creado al construir `AppState`.
+`epoch_semantics: "state_composition"` identifica esa composición y se
+conserva al clonarla. Una nueva construcción obtiene otra época aunque
+ocurra en el mismo proceso: **no acredita un reinicio del sistema
+operativo**. Los builders configuran esa composición antes de servirla;
+la época no es una etiqueta métrica ni un identificador de dominio.
+
+`counter_lifetime: "retained_source_instance"` advierte que los contadores
+pertenecen a las fuentes retenidas. Inyectar un `Arc<ProxyPlane>` que ya
+existía no lo reinicia: otra composición puede tener una época nueva y
+leer el mismo contador acumulado. La época no proporciona por sí sola
+una línea base cero ni una señal de reset.
+
+`consistency: "approximate_non_transactional"` describe la lectura: los
+contadores atómicos y los semáforos se leen por separado, sin una
+transacción conjunta. Cada histograma legible conserva count, sum y buckets
+de las mismas muestras, pero no hay transacción entre operaciones, gauges
+y fuentes. No hay p95/p99, latencias certificadas ni agregación entre réplicas.
+Este pull no sustituye el diagnóstico `Display` existente ni la correlación
+HTTP y de auditoría.
+
+### Histogramas acotados de admisión exitosa
+
+Los métodos públicos `UploadBudget::acquire_validation` y
+`UploadBudget::acquire_maintenance` toman un `Instant` al comenzar su ejecución
+y registran la duración únicamente cuando devuelven un permiso con éxito.
+La espera en cola está incluida; el uso posterior del permiso no lo está.
+Rechazos por tamaño, saturación, timeouts y futuros cancelados **no añaden
+muestras**. Se conserva el orden de adquisición, la liberación de permisos y
+el resultado de admisión. El fallback aislado `acquire` no se instrumenta de
+nuevo: no hay doble conteo por recorrerlo.
+
+El recorder vive en un `Arc` del propio presupuesto y se conserva al clonarlo.
+El pulso y el endpoint leen esa misma instancia. Una nueva construcción de
+presupuesto, incluida `with_payload_limit`, crea otra fuente; una recomposición
+de `AppState` que retenga un clone no reinicia la anterior. La época de
+composición y la identidad de proceso mantienen su significado, no pasan a
+ser etiquetas del histograma ni garantías de reset.
+
+Cada operación legible lleva `status: "measured"`, `count`, `sum_ns`,
+`buckets` y `complete`. Los buckets son acumulativos e inclusivos. La constante
+`ADMISSION_BUCKET_UPPER_BOUNDS_NS` es la autoridad de sus ocho límites finitos:
+1 µs, 10 µs, 100 µs, 1 ms, 10 ms, 100 ms, 1 s y 10 s. Es una escala convencional
+por décadas para diagnóstico, **no un SLO medido ni una promesa de rendimiento**.
+El noveno bucket tiene `upper_bound_ns: null`, representación JSON explícita de
+`+Inf`, y su `count` coincide con el count del histograma. Los otros límites se
+expresan en nanosegundos enteros. No se serializa Infinity ni NaN.
+
+La actualización usa `try_lock`, sin espera ni lock durante `await`, con un
+número fijo de buckets. Si hay contención, poison o un valor que no cabe en la
+aritmética de duración/count/sum/buckets, la admisión conserva su resultado.
+Una muestra que no cabe se omite entera, sin wrap, clamp ni actualización
+parcial. `complete: false` es una señal persistente de **al menos una muestra
+omitida**; no cuantifica cuántas. Los valores conservados son entonces un
+subconjunto, nunca prueba de que una carga nula o una distribución completa
+hayan sido observadas. Si el recorder no puede leerse por contención o poison,
+la operación lleva `status: "not_measured"`, sin contadores fabricados.
+
+La memoria y la cardinalidad son fijas: dos operaciones y nueve buckets por
+operación, sin cuentas, actores, URLs, digests o identificadores de ejecución.
+`sum_ns/count` no proporciona percentiles. Tampoco estos histogramas acreditan
+la latencia de transferencias o de todos los backends, durabilidad o una
+campaña de rendimiento. Los enteros del JSON requieren consumidores que
+preserven su precisión; el tipo TypeScript `number` generado no promete
+precisión arbitraria para acumulados grandes.
+
+El oráculo HTTP usa JWT/Cedar y el router existentes, adquiere permisos públicos
+sobre clones del mismo presupuesto, fuerza `Pending` con permisos retenidos y
+los libera explícitamente, sin sleeps ni servidor nuevo. El Snapshot posterior
+ve un incremento por cada operación y otra composición observa el mismo
+recorder. Los tests locales comprueban límites exactos y adyacentes, suma,
+bucket infinito, contención, poison, límites numéricos, ramas conjuntas,
+rechazos y cancelaciones sin cambiar las decisiones de admisión.
+
+Las pruebas focales viven en `src/handlers/metrics.rs`: router productivo,
+JWT y Cedar reales sobre puertos de almacenamiento en memoria, admisión y
+liberación del presupuesto, y resolución real de una ausencia de proxy en
+modo offline. Este último oráculo no conecta a un upstream ni prueba una
+transferencia remota, durabilidad o integración completa de S3/Dgraph.
