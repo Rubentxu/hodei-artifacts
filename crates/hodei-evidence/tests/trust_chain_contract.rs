@@ -453,3 +453,82 @@ fn c6_a_later_revocation_does_not_rewrite_the_frozen_crypto() {
     assert_eq!(offline.freshness_now, FreshnessNow::UnknownOffline);
     assert!(!offline.proves_current());
 }
+
+/// C6 A conclusion that names the revision it was reached with is
+/// invalidated deterministically when the lineage rotates with
+/// revocation: the recorded revision is revoked at the reading moment,
+/// and the chain refuses the same bundle it had verified before. The
+/// criterion is the revocation instant against the verification instant
+/// -- never a judgement call.
+#[test]
+fn c6_a_conclusion_under_a_rotated_revision_is_invalidated_deterministically() {
+    let before = at("2026-03-04T10:15:00Z");
+    let mut roots = alpha_roots();
+
+    // The conclusion: the bundle verified under revision 1, and the
+    // chain names the revision it was checked against.
+    let conclusion = cosign_verify(GOOD, &roots, &expected_good(), before)
+        .expect("the chain is read");
+    assert!(matches!(
+        conclusion.attestation.verification,
+        AttestationVerification::Verified { .. }
+    ));
+    assert_eq!(conclusion.root_revision, Some(1));
+
+    // The lineage rotates to revision 2, taking revision 1's trust back.
+    let rotation_at = at("2026-03-05T00:00:00Z");
+    let record = roots
+        .rotate(
+            "alpha",
+            RootRevision {
+                lineage: "alpha".to_string(),
+                revision: 2,
+                key: VerificationKey {
+                    key_id: "hsp154-root-alpha-v2".to_string(),
+                    point: point(ALPHA_POINT),
+                },
+                issuer: Some("registry.example".to_string()),
+                activated_at: rotation_at,
+                retired_at: None,
+                revoked_at: None,
+            },
+            true,
+            rotation_at,
+            "bob",
+            "the first revision leaked",
+        )
+        .expect("the rotation is the next revision");
+    assert_eq!(record.from_revision, Some(1));
+    assert!(record.revoked_previous);
+
+    // The deterministic criterion: the revision the conclusion names is
+    // revoked at any moment after the rotation.
+    let reading_at = at("2026-03-06T00:00:00Z");
+    let recorded_revision = roots
+        .find_key(KEY_ID_ALPHA)
+        .expect("a revoked revision stays reachable")
+        .is_revoked_at(reading_at);
+    assert!(recorded_revision, "the conclusion's revision is revoked");
+
+    // And the chain refuses the very bundle it verified before.
+    let refusal = cosign_verify(GOOD, &roots, &expected_good(), reading_at)
+        .expect("the chain is read");
+    assert!(
+        matches!(
+            &refusal.attestation.verification,
+            AttestationVerification::Invalid {
+                reason: SignatureFailure::Revoked { .. }
+            }
+        ),
+        "the rotated lineage refuses the old conclusion's bundle: {}",
+        refusal.attestation.verification
+    );
+
+    // Before the rotation instant the conclusion still held: revocation
+    // is a fact about time, never a rewriting of it.
+    let still_valid = roots
+        .find_key(KEY_ID_ALPHA)
+        .expect("the revision is reachable")
+        .is_revoked_at(before);
+    assert!(!still_valid, "the revocation does not reach back");
+}
