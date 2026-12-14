@@ -690,6 +690,47 @@ mod snapshot_pull_tests {
     }
 
     #[tokio::test]
+    async fn a_failing_audit_sink_is_reported_and_never_turns_into_a_decision() {
+        // The audit trail is best-effort: a sink that cannot persist reports
+        // the loss and moves on, so the caller's answer is decided before the
+        // trail is written and never held hostage by the observability path.
+        use crate::audit::{AuditResult, FailingAuditSink, InMemoryAuditSink};
+        use crate::handlers::record_audit;
+
+        let failing = Arc::new(FailingAuditSink::new());
+        let failing_state = state(Some(EXACT)).with_audit_sink(failing.clone());
+        record_audit(
+            &failing_state,
+            "hrn:hodei:iam::acme:User/alice",
+            "acme",
+            "read",
+            "resource",
+            AuditResult::Allowed,
+            "correlation-1",
+        );
+        assert_eq!(failing.attempts(), 1, "the sink received the event");
+
+        // Contrast: the same call on a healthy sink persists the event with
+        // the same correlation, so the difference is the sink, not the caller.
+        let memory = Arc::new(InMemoryAuditSink::new());
+        let healthy_state = state(Some(EXACT)).with_audit_sink(memory.clone());
+        record_audit(
+            &healthy_state,
+            "hrn:hodei:iam::acme:User/alice",
+            "acme",
+            "read",
+            "resource",
+            AuditResult::Allowed,
+            "correlation-1",
+        );
+        let events = memory.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].correlation_id(), "correlation-1");
+        assert_eq!(events[0].actor(), "hrn:hodei:iam::acme:User/alice");
+        assert_eq!(events[0].tenant(), "acme");
+    }
+
+    #[tokio::test]
     async fn successful_public_admissions_publish_histograms_from_the_same_budget() {
         use crate::upload_budget::{UploadBudget, UploadBudgetLimits};
         use std::{future::Future, task::Poll, time::Duration};

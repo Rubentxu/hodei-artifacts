@@ -2327,9 +2327,15 @@ where
     B: Send + 'static,
     T: Send + 'static,
 {
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        let produced = work(&buffer);
-        (produced, buffer, lease)
+        tracing::dispatcher::with_default(&dispatch, || {
+            span.in_scope(|| {
+                let produced = work(&buffer);
+                (produced, buffer, lease)
+            })
+        })
     })
     .await
 }
@@ -2384,6 +2390,215 @@ mod tests {
             acquire_timeout: Duration::ZERO,
             retry_after_secs: 2,
         })
+    }
+
+    #[derive(Clone, Default)]
+    struct WorkerEvents(Arc<Mutex<Vec<Vec<u64>>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for WorkerEvents
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "blocking_worker_context_test" {
+                let scope = context
+                    .event_scope(event)
+                    .into_iter()
+                    .flatten()
+                    .map(|span| span.id().into_u64())
+                    .collect();
+                self.0.lock().unwrap().push(scope);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_carries_the_callers_span_and_scoped_dispatcher() {
+        use tracing::{Instrument, instrument::WithSubscriber};
+        use tracing_subscriber::prelude::*;
+
+        let events = WorkerEvents::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+        let span =
+            tracing::dispatcher::with_default(&dispatch, || tracing::info_span!("worker_request"));
+        let expected = span.id().expect("enabled span").into_u64();
+        let caller_thread = std::thread::current().id();
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(4).await.unwrap();
+        let (snapshot, buffer, lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8, 2, 3, 4], move |buffer: &Vec<u8>| {
+                tracing::info!(target: "blocking_worker_context_test", "worker ran");
+                (
+                    tracing::Span::current().id().map(|id| id.into_u64()),
+                    std::thread::current().id(),
+                    buffer.len(),
+                )
+            })
+            .instrument(span)
+            .with_subscriber(dispatch),
+        )
+        .await
+        .expect("worker finishes")
+        .expect("worker succeeds");
+        assert_eq!(
+            snapshot.0,
+            Some(expected),
+            "worker lost the exact caller span"
+        );
+        assert_ne!(
+            snapshot.1, caller_thread,
+            "closure runs on the blocking worker"
+        );
+        assert_eq!(snapshot.2, 4);
+        assert_eq!(buffer, [1, 2, 3, 4]);
+        assert_eq!(lease.reserved_bytes(), 4);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            vec![vec![expected]],
+            "worker event must reach its scoped subscriber"
+        );
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 16);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_worker_events_stay_under_the_correlated_request_span() {
+        // The HTTP layer builds the request span once at the entrance and
+        // carries the normalized correlation id on it. The seam must keep the
+        // worker's events under that exact span and its scoped dispatcher, so
+        // a blocking worker of a request stays one correlated story.
+        use tracing::{Instrument, instrument::WithSubscriber};
+        use tracing_subscriber::prelude::*;
+
+        let events = WorkerEvents::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+        let span = tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info_span!(
+                "http_request",
+                method = "PUT",
+                uri = "/api/v1/apm/registry",
+                correlation_id = "normalized-once"
+            )
+        });
+        let expected = span.id().expect("enabled span").into_u64();
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(4).await.unwrap();
+        let (_, buffer, lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8, 2, 3, 4], move |buffer: &Vec<u8>| {
+                tracing::info!(target: "blocking_worker_context_test", "worker ran");
+                tracing::Span::current().id().map(|id| id.into_u64())
+            })
+            .instrument(span)
+            .with_subscriber(dispatch),
+        )
+        .await
+        .expect("worker finishes")
+        .expect("worker succeeds");
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            vec![vec![expected]],
+            "the worker's event must be attributed under the correlated request span"
+        );
+        assert_eq!(buffer, [1, 2, 3, 4]);
+        assert_eq!(lease.reserved_bytes(), 4);
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 16);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_caller_leaves_worker_and_lease_alive_until_worker_finishes() {
+        #[derive(Debug)]
+        struct ObservedBuffer(Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for ObservedBuffer {
+            fn drop(&mut self) {
+                if let Some(done) = self.1.take() {
+                    let _ = done.send(());
+                }
+            }
+        }
+
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(16).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        // Dropping the sender opens the worker gate on every failure path.
+        let gate = gate_tx;
+        let caller = tokio::spawn(super::with_lease_on_worker(
+            lease,
+            ObservedBuffer(vec![9; 16], Some(dropped_tx)),
+            move |buffer: &ObservedBuffer| {
+                let _ = started_tx.send(());
+                assert!(matches!(
+                    gate_rx.recv_timeout(Duration::from_secs(15)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ));
+                let length = buffer.0.len();
+                let _ = finished_tx.send(length);
+                length
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await
+            .expect("worker starts")
+            .expect("worker announces");
+        caller.abort();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), caller)
+                .await
+                .expect("caller stops")
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            0,
+            "worker still owns the lease after caller abort"
+        );
+        assert_eq!(budget.available_slots(), 0);
+        drop(gate);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(8), finished_rx)
+                .await
+                .expect("worker reaches its normal return")
+                .expect("worker passed the gate without panic"),
+            16
+        );
+        tokio::time::timeout(Duration::from_secs(8), dropped_rx)
+            .await
+            .expect("worker buffer is released")
+            .expect("drop observed");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while budget.available_bytes() != 16 || budget.available_slots() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker lease is released");
+    }
+
+    #[tokio::test]
+    async fn worker_panic_is_a_join_error_and_releases_its_lease() {
+        let budget = tight_budget(16, 1);
+        let lease = budget.acquire(16).await.unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::with_lease_on_worker(lease, vec![1u8; 16], |_: &Vec<u8>| -> () {
+                panic!("fixture worker panic")
+            }),
+        )
+        .await
+        .expect("panicking worker ends");
+        assert!(outcome.unwrap_err().is_panic());
+        assert_eq!(budget.available_bytes(), 16);
+        assert_eq!(budget.available_slots(), 1);
     }
 
     #[tokio::test]
