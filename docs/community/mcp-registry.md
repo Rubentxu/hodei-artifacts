@@ -117,7 +117,7 @@ Por eso la afirmación «el documento que se almacena es el que compone el regis
 
 ## La superficie de publicación
 
-La publicación es **administrativa**: cuelga de `/api/v1` (que es donde el servicio monta la API, y donde cuelgan las demás superficies administrativas del despliegue), la protege la autenticación y la autoriza Cedar, y el namespace del descriptor es el de la cuenta que publica. Las dos rutas están en el contrato público (`docs/openapi/paths/mcp-admin.yaml`).
+La publicación es **administrativa**: cuelga de `/api/v1` (que es donde el servicio monta la API, y donde cuelgan las demás superficies administrativas del despliegue), la protege la autenticación y la autoriza Cedar, y el namespace del descriptor es el de la cuenta que publica. Las dos rutas las sirve el router y sus fallos declarados quedan atados al catálogo de modos de fallo del manejador por `tests/hsp372_mcp_registry.rs`; el documento modular que las describía se retiró con el resto del YAML legado (el historial de git lo conserva).
 
 ### El camino
 
@@ -189,7 +189,7 @@ La descripción se puede omitir porque la compone el registro: `MCP server acme/
 | `500` | La autorización no se pudo pedir. | **Texto plano** (`authorization unavailable`): lo responde la **verja administrativa**. |
 | `503` | El catálogo o el almacén de contenido no están disponibles. | `detail`. |
 
-Los rechazos del **registro** son `application/problem+json`: un `type`, un `title`, un `status`, un `detail` y, cuando el rechazo es sobre el documento, los `errors[]` (con `type`, `path`, `message`, `severity` y `reference`). Los rechazos de la **verja administrativa** son **texto plano**: la verja contesta antes de que corra ningún manejador y no habla el dialecto del contrato. El contrato OpenAPI declara las dos formas (`docs/openapi/paths/mcp-admin.yaml`).
+Los rechazos del **registro** son `application/problem+json`: un `type`, un `title`, un `status`, un `detail` y, cuando el rechazo es sobre el documento, los `errors[]` (con `type`, `path`, `message`, `severity` y `reference`). Los rechazos de la **verja administrativa** son **texto plano**: la verja contesta antes de que corra ningún manejador y no habla el dialecto del contrato. Las dos formas quedan atadas al código: el catálogo de modos de fallo del manejador y `tests/hsp372_mcp_registry.rs` garantizan en ambas direcciones que lo que el código sirve es lo que está declarado.
 
 ### La lectura de resolución
 

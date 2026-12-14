@@ -72,7 +72,7 @@ Con la configuración por defecto todas devuelven `403` con cuerpo `administrati
 
 Matiz actual: el gate administrativo se aplica a las rutas administrativas registradas; una ruta desconocida bajo `/api/v1` responde `404` y la ruta de repositorios tiene su propio gate. El test actual es `repository_route_uses_its_own_auth_gate`.
 
-El repositorio contiene además un **registry inactivo en el contrato OpenAPI**: `docs/openapi/paths/repositories.yaml` publicaba listar/crear/obtener/actualizar por UUID bajo `/v1/repositories`, con `ApiKeyAuth`/`BasicAuth`/`BearerAuth`, y ninguna de esas rutas estaba montada en Axum. **HSP-132 lo reconcilia**: el contrato declara ahora el camino que el servicio sirve (`/api/v1/repositories`), con la lista paginada que la ruta sirve y la lectura por `hrn`; el camino por UUID, que prometía una lectura, una modificación y una baja que no existen, se retira del contrato en vez de dejarlo ahí.
+Relato histórico del retiro del contrato modular: hasta ese retiro, `docs/openapi/paths/repositories.yaml` (hoy eliminado; el historial de git lo conserva) publicaba listar/crear/obtener/actualizar por UUID bajo `/v1/repositories`, con `ApiKeyAuth`/`BasicAuth`/`BearerAuth`, y ninguna de esas rutas estaba montada en Axum. **HSP-132 lo reconcilia**: el contrato declara el camino que el servicio sirve (`/api/v1/repositories`), con la lista paginada que la ruta sirve y la lectura por `hrn`; el camino por UUID, que prometía una lectura, una modificación y una baja que no existen, se retiró del contrato en vez de dejarlo ahí. El contrato vive hoy en la autoridad derivada (`docs/openapi/served.json`).
 
 ## 4. `crates/repository`: inventario y bloqueos
 

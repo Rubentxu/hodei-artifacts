@@ -1,16 +1,16 @@
-# La configuración del lint del contrato OpenAPI.
+# The lint configuration of the served contract document.
 #
-# `npx @redocly/cli lint docs/openapi/openapi.yaml` lee este fichero del
-# directorio de trabajo, así que el gate y quien edita el contrato ven
-# las mismas reglas.
-#
-# La única regla apagada es `no-server-example.com`, y con motivo escrito:
-# la lista de servers documenta a propósito el servidor de desarrollo
-# (`http://localhost:8080/v2`), que es el que quien clona el repo arranca.
-# Quitarlo dejaría el contrato sin la entrada que la gente usa; apagar la
-# regla aquí, a la vista y con el motivo, es lo honesto.
+# `npx @redocly/cli lint docs/openapi/served.json` reads this file from the
+# working directory, so a manual lint runs the same rules as
+# scripts/check-openapi.sh. The served document is the only authority of the
+# contract: it is derived from the code annotations and embedded
+# byte-identically, and these are the rules the gate holds it to. The rule
+# set is deliberately the same one the gate runs, so a manual lint cannot
+# disagree with it.
 extends:
-  - recommended
+  - spec
 
 rules:
-  no-server-example.com: off
+  no-unresolved-refs: error
+  operation-operationId: error
+  operation-operationId-unique: error

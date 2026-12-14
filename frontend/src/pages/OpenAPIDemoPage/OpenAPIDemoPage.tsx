@@ -138,8 +138,8 @@ export function ContractFirstInfo(): React.ReactElement {
         </h2>
         <p className="text-gray-700 mb-6 max-w-3xl mx-auto">
           This implementation follows the Contract First pattern, where the
-          OpenAPI specification serves as the single source of truth for the API
-          contract between frontend and backend.
+          served OpenAPI document serves as the single source of truth for the
+          API contract between frontend and backend.
         </p>
 
         <div className="grid md:grid-cols-2 gap-6 text-left">
@@ -149,17 +149,20 @@ export function ContractFirstInfo(): React.ReactElement {
             </h3>
             <ul className="space-y-2 text-sm text-gray-600">
               <li>
-                • <code>openapi.yaml</code> - Main contract specification
+                • <code>docs/openapi/served.json</code> - The served contract
+                document, the one and only authority
               </li>
               <li>
-                • <code>paths/</code> - Individual endpoint definitions
+                • <code>GET /api-docs/openapi.json</code> - The same document,
+                embedded and served byte-identically by the backend
               </li>
               <li>
-                • <code>components/schemas/</code> - Data models and types
+                • <code>examples/export_openapi.rs</code> - The exporter that
+                derives the document from the code annotations
               </li>
               <li>
-                • <code>components/responses.yaml</code> - Standardized
-                responses
+                • <code>scripts/check-openapi.sh</code> - The gate that keeps
+                lint, snapshot and served bytes in exact agreement
               </li>
             </ul>
           </div>
@@ -169,11 +172,11 @@ export function ContractFirstInfo(): React.ReactElement {
               🔄 Implementation Flow
             </h3>
             <ul className="space-y-2 text-sm text-gray-600">
-              <li>1. Define contract in OpenAPI YAML</li>
-              <li>2. Generate TypeScript types from schemas</li>
-              <li>3. Implement mock client following contract</li>
-              <li>4. Create custom hooks for React components</li>
-              <li>5. Replace mock with real client when ready</li>
+              <li>1. Annotate the handlers and DTOs of the backend</li>
+              <li>2. Export the derived document with the exporter example</li>
+              <li>3. Validate lint, snapshot and served bytes with the gate</li>
+              <li>4. Implement the client following the served document</li>
+              <li>5. Read the live document at /api-docs/openapi.json</li>
             </ul>
           </div>
         </div>
