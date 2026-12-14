@@ -5,7 +5,11 @@
 //! the methods it declares, applying the prefix the mount carries. The
 //! extractor fails closed: a route it cannot interpret, a mount it does not
 //! know, a second nest or a route served by a mechanism it does not model
-//! turns the suite red instead of guessing. Two routed paths are constants
+//! turns the suite red instead of guessing. A `.fallback` inside a `.route`
+//! call belongs to the route the extractor already read; a fallback applied
+//! to the router itself is a mechanism of its own, and the only one the
+//! source pins is the web console, by its exact handler expression. Two
+//! routed paths are constants
 //! defined in other source files (`DOCUMENT_URL`, `TOKEN_PATH`); the
 //! extractor reads their values from their own files and refuses an unknown
 //! constant. Commented-out route declarations do not exist: comments are
@@ -291,51 +295,6 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         reason: PENDING_DERIVATION,
     },
     UnannouncedRoute {
-        path: "/api/v1/migrations/inventory",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/migrations/import",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/revisions",
-        methods: &["get", "post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/head",
-        methods: &["get"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/validate",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/simulate",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/activate",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/rollback",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/policy-studio/history",
-        methods: &["get"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
         path: "/api/v1/capsules",
         methods: &["get"],
         reason: PENDING_DERIVATION,
@@ -419,11 +378,6 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         path: "/api/v1/investigations/freshness",
         methods: &["post"],
         reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/freezes/diff",
-        methods: &["get"],
-        reason: "the comparison of two freezes is answered by the time-machine handler, outside the annotated batch: pending derivation",
     },
     UnannouncedRoute {
         path: "/api/v1/freezes/{id}/content/{*path}",
@@ -815,12 +769,63 @@ fn assert_known_merges_only() {
 
 /// The mechanisms that serve routes the extractor does not model.
 fn assert_no_unmodelled_mechanism() {
+    // The one fallback applied to the router itself that the source pins:
+    // the web console, which answers the paths that belong to no surface
+    // of the service. Its handler is pinned by its exact expression; a
+    // drift there, a second application or any other router-level
+    // fallback is red.
+    const PINNED_CONSOLE_FALLBACK: &str = "crate::console::ConsoleFallback::new(assets)";
     for (builder, _, _) in ROUTE_BUILDERS {
         let body = strip_comments(&function_source(builder));
         for forbidden in [".route_layer(", ".nest_service(", "MethodRouter::new"] {
             assert!(
                 !body.contains(forbidden),
                 "the builder {builder} uses {forbidden}; the extractor does not model it and refuses to guess"
+            );
+        }
+        // A fallback answers the requests no declared route matched. Inside
+        // a `.route` call it belongs to a route the extractor already read
+        // (the method-level fallback of the format dialects, which the
+        // route's own methods cover); anywhere else it is a serving
+        // mechanism of its own, and a route it served would be neither
+        // announced nor declared unannounced.
+        let mut route_spans = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(at) = body[cursor..].find(".route(") {
+            let start = cursor + at;
+            let call = start + ".route(".len();
+            let (_, consumed) = balanced_inner(&body[call..], builder, ".route");
+            let end = call + consumed;
+            route_spans.push((start, end));
+            cursor = end;
+        }
+        let mut console_fallbacks = 0usize;
+        for token in [".fallback(", ".fallback_service("] {
+            let mut cursor = 0usize;
+            while let Some(step) = body[cursor..].find(token) {
+                let at = cursor + step;
+                cursor = at + token.len();
+                if route_spans
+                    .iter()
+                    .any(|(start, end)| at >= *start && at < *end)
+                {
+                    continue;
+                }
+                if *builder == "build_router"
+                    && body[at + token.len()..].starts_with(PINNED_CONSOLE_FALLBACK)
+                {
+                    console_fallbacks += 1;
+                    continue;
+                }
+                panic!(
+                    "the builder {builder} serves a {token} outside the `.route` calls the extractor interprets; a route it serves would be neither announced nor declared unannounced, and the extractor refuses to guess"
+                );
+            }
+        }
+        if *builder == "build_router" {
+            assert_eq!(
+                console_fallbacks, 1,
+                "the source applies the pinned console fallback {console_fallbacks} times in build_router and the extractor pins exactly one; teach the extractor what changed"
             );
         }
     }

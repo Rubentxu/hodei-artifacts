@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// What the origin is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     Nexus,
@@ -24,7 +24,7 @@ pub enum SourceKind {
 
 /// How to reach the origin. Credentials are optional: an anonymous read
 /// surface works too.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, utoipa::ToSchema)]
 pub struct SourceConfig {
     pub kind: SourceKind,
     pub base_url: String,

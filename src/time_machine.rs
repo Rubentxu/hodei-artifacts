@@ -22,7 +22,7 @@ use crate::freeze::{FreezeEntry, FreezeManifest};
 pub const MAX_CHANGES: usize = 200;
 
 /// Whether the bytes of a digest are in the content store today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Availability {
     /// The store holds the content.
@@ -33,7 +33,7 @@ pub enum Availability {
 }
 
 /// How one path differs between the two freezes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     /// Only the later freeze names the path.
@@ -47,7 +47,7 @@ pub enum ChangeKind {
 }
 
 /// One difference, with the historical fact on each side.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct Change {
     /// The path inside the repository.
     pub path: String,

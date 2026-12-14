@@ -110,7 +110,7 @@ impl Default for MigrationBudget {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, utoipa::ToSchema)]
 pub struct MigrationRequest {
     pub source: SourceConfig,
     /// Optional destination mapping: `[{"source_repository":
@@ -749,6 +749,27 @@ fn map_fetch_error(
 /// The pre-flight report: bytes, formats, paths, permissions and
 /// modality support, with every difference spelled out. Reads the
 /// origin and the catalog; writes nothing anywhere.
+#[utoipa::path(
+    post,
+    path = "/api/v1/migrations/inventory",
+    operation_id = "migrations_inventory",
+    tag = "migrations",
+    summary = "Informe previo de una migración desde Nexus o Artifactory",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y egreso configurado en el deployment. Lee el origen solo por sus APIs públicas de lectura (búsqueda paginada de Nexus o árbol de storage de Artifactory) bajo presupuestos de bytes, items, páginas y un plazo global, y resuelve cada repositorio destino en la cuenta verificada: que exista, que se sirva en esta entrega y que admita escritura; el permiso de subida viaja en el informe aunque falte, como diferencia y no como fallo. No escribe nada en ningún lado: es el plan pre-vuelo, con totales, entrada por repositorio de origen, destino elegido, soporte de modalidades y la razón por la que se salta cada asset.",
+    security(("bearer_auth" = [])),
+    request_body(content = MigrationRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "El informe pre-vuelo: totales de assets y bytes, entrada por repositorio de origen (formato, modo, destino elegido, assets, bytes, planeados, bytes planeados y saltados) e incompatibilidades explícitas con su razón.", body = Value, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es un pedido interpretable (rechazo del extractor) o la configuración del origen no es válida: la URL base no es una URL http/https con host, embede credenciales o lleva query o fragmento; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 413, description = "El inventario del origen supera el presupuesto de bytes por respuesta; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo es JSON pero no encaja en el pedido de migración (rechazo del extractor); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no tiene egreso configurado para migraciones; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 502, description = "El origen no es legible: respuesta inútil, inventario fuera del presupuesto de items o páginas, ruta de storage inválida o destino prohibido por la política de egreso; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El servicio está offline, el egreso está saturado o el proveedor de autenticación no está disponible; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 504, description = "El plazo global de la petición se agotó leyendo el origen o resolviendo los destinos; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn inventory(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -773,6 +794,28 @@ pub async fn inventory(
 /// Executes the plan. Idempotent: an asset whose destination already
 /// holds the declared sha256 is counted as present without a single
 /// byte moved.
+#[utoipa::path(
+    post,
+    path = "/api/v1/migrations/import",
+    operation_id = "migrations_import",
+    tag = "migrations",
+    summary = "Ejecutar el plan de migración",
+    description = "Requiere Bearer verificado con el permiso de la superficie administrativa y egreso configurado. Ejecuta el plan en dos fases deliberadas: cada byte se descarga, se hashea en vuelo y se verifica contra todo checksum que el origen declaró antes de que una sola fila del catálogo se escriba, lo que hace la ejecución reanudable. Es idempotente: un asset cuyo destino ya guarda exactamente el sha256 declarado cuenta como presente sin mover bytes. Nunca reemplaza contenido publicado: un path que ya guarda otro contenido se reporta en `conflicts`, y el digest que el informe lleva es el que el destino almacena, nunca el que el origen ofreció. No pasa la puerta de admisión ni la de freeze: un destino que las declara se rechaza antes de leer nada. Con `dry_run` a true responde solo el plan, sin descargar ni publicar.",
+    security(("bearer_auth" = [])),
+    request_body(content = MigrationRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "El informe de la ejecución: `imported`, `already_present`, `conflicts` y `skipped` con su entrada por asset, y `totals` con planned, imported, already_present, conflicts y skipped. Con `dry_run`, `dry_run` a true, `planned`, `skipped` y el recuento de `already_present`.", body = Value, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es un pedido interpretable (rechazo del extractor), la configuración del origen no es válida o las credenciales del origen no se pueden codificar; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 413, description = "La descarga acumulada supera el presupuesto de bytes por importación; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo es JSON pero no encaja en el pedido de migración (rechazo del extractor); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El descriptor de un destino desapareció a mitad de ejecución o el catálogo guarda datos que no puede leer; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no tiene egreso configurado, o un destino declara admisión o freeze y la migración no escribe por la puerta trasera; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 502, description = "El origen entregó contenido que no cuadra con los checksums que declaró, o no es legible (respuesta inútil, ruta inválida, destino prohibido por el egreso); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El servicio está offline, el egreso está saturado, el proveedor de autenticación o el catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 504, description = "El plazo global de la petición se agotó durante la descarga o la publicación; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn import(
     State(state): State<AppState>,
     headers: HeaderMap,
