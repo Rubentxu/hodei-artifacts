@@ -6680,7 +6680,7 @@
                 }
               }
             },
-            "description": "La revisión o su contexto no pasan la validación estricta, o su esquema no es el que esta lee (error `invalid_policy`); objeto JSON del studio."
+            "description": "La revisión guardada no se lee con su esquema actual (error `invalid_policy`, revisión corrupta); objeto JSON del studio."
           },
           "403": {
             "content": {
@@ -6700,7 +6700,7 @@
                 }
               }
             },
-            "description": "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio."
+            "description": "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`); objeto JSON del studio."
           },
           "501": {
             "content": {

@@ -706,9 +706,9 @@ pub async fn simulate(
     request_body(content = ActivateRequest, content_type = "application/json"),
     responses(
         (status = 200, description = "La cabeza tras la activación (secuencia, digest, aprobador, editor, razón) con `applied` a true: es lo que la puerta de promoción leerá en cada decisión.", body = ActivationResponse, content_type = "application/json"),
-        (status = 400, description = "La revisión o su contexto no pasan la validación estricta, o su esquema no es el que esta lee (error `invalid_policy`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 400, description = "La revisión guardada no se lee con su esquema actual (error `invalid_policy`, revisión corrupta); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
         (status = 403, description = "La separación de editor y aprobador exige otro aprobador (error `forbidden`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
-        (status = 409, description = "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
+        (status = 409, description = "La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
         (status = 501, description = "El ciclo de vida no está respaldado por una store durable en este deployment (error `not_implemented`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json"),
         (status = 503, description = "La store del ciclo de vida no contesta (error `unavailable`); objeto JSON del studio.", body = StudioErrorBody, content_type = "application/json")
     )
