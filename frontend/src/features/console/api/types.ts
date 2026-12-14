@@ -7,6 +7,8 @@
  * nobody can reproduce.
  */
 
+import type { components, paths } from '@/shared/types/api-contract.generated';
+
 /**
  * A repository format identifier on the wire.
  *
@@ -30,17 +32,10 @@ export interface ContentDigest {
 }
 
 /** A repository of the catalog, as the console sees it. */
-export interface RepositorySummary {
-  name: string;
-  format: RepositoryFormat;
-  mode: RepositoryMode;
-  channel: ServeChannel;
-}
+export type RepositorySummary = components['schemas']['RepositorySummary'];
 
 /** The repositories of the account that the principal may read. */
-export interface RepositoryList {
-  repositories: RepositorySummary[];
-}
+export type RepositoryList = components['schemas']['RepositoryList'];
 
 /** Conformance accreditation level reported by `/api/v1/capabilities`. */
 export type AccreditationStatus =
@@ -52,16 +47,7 @@ export type AccreditationStatus =
  * The observed conformance verdict for one declared case, as the
  * deployment reports it (`conformance.cases[]` of a cell).
  */
-export interface CaseConformance {
-  suite: string;
-  case: string;
-  client: string;
-  modality: string;
-  status: string;
-  reason?: string;
-  client_version?: string;
-  route?: string;
-}
+export type CaseConformance = components['schemas']['CaseConformance'];
 
 /**
  * What the deployment knows about the observed conformance of one
@@ -71,40 +57,13 @@ export interface CaseConformance {
  * report omits the whole block: the absence of the field is the absence
  * of an observation, and it is never shown as a verification.
  */
-export interface CellConformance {
-  /** The build of this deployment the verification was asked about. */
-  deployment_commit?: string;
-  /** Whether every declared case has a recorded `PASS` on this build. */
-  verified: boolean;
-  status: string;
-  /** Why the cell is not verified, when it is not. */
-  reason?: string;
-  cases: CaseConformance[];
-}
+export type CellConformance = components['schemas']['CellConformance'];
 
 /** Operational details of one `(format, mode)` cell in this deployment. */
-export interface ModeCapability {
-  mode: string;
-  dialect: string;
-  declarable: boolean;
-  served: boolean;
-  accreditation: AccreditationStatus;
-  accredited_with_native_client: boolean;
-  experimental?: boolean;
-  requires?: string[];
-  unavailable_reason?: string;
-  note?: string;
-  /** Observed conformance of this cell, when the deployment reports one. */
-  conformance?: CellConformance;
-}
+export type ModeCapability = components['schemas']['ModeCapability'];
 
 /** What a format admits. */
-export interface FormatCapability {
-  name: RepositoryFormat;
-  experimental?: boolean;
-  modes: string[];
-  operations?: ModeCapability[];
-}
+export type FormatCapability = components['schemas']['FormatCapability'];
 
 /** Availability of one deployment-level feature or dependency. */
 export interface DeploymentFeatureCapability {
@@ -127,12 +86,8 @@ export interface DeploymentCapabilities {
 }
 
 /** What can be created and operated in this deployment. */
-export interface Capabilities {
-  formats: FormatCapability[];
-  declared_formats?: FormatCapability[];
-  deployment?: DeploymentCapabilities;
-  public_base_url?: string;
-}
+export type Capabilities =
+  paths['/api/v1/capabilities']['get']['responses'][200]['content']['application/json'];
 
 /** An asset found by the search. */
 export interface SearchHit {
@@ -273,27 +228,13 @@ export interface PackageView {
 }
 
 /** The answer of a promotion. */
-export interface PromotionResult {
-  promoted: boolean;
-  decision_id: string;
-  digest: string;
-  granted: string[];
-  risk_version?: number;
-}
+export type PromotionResult = components['schemas']['PromoteResponse'];
 
 /** The answer of a revocation. */
-export interface RevokeResult {
-  revoked: number;
-}
+export type RevokeResult = components['schemas']['RevokeResponse'];
 
 /** The body of a creation of a repository. */
-export interface CreateRepositoryBody {
-  name: string;
-  format: RepositoryFormat;
-  mode: string;
-  region?: string;
-  settings?: Record<string, unknown>;
-}
+export type CreateRepositoryBody = components['schemas']['CreateRepositoryBody'];
 
 /** The class of an investigation finding. */
 export type InvestigationFindingKind =
@@ -358,6 +299,12 @@ export interface InvestigationReport {
   read_set: InvestigationReadSet;
 }
 
+/** A citation id is opaque; only the backend resolves it within a subject. */
+export type CitationRequest = components['schemas']['CitationRequest'];
+
+/** A bounded, redacted read of one citation at the time of the request. */
+export type CitationView = components['schemas']['CitationView'];
+
 /** The verdict of an on-demand investigation freshness check. */
 export type InvestigationFreshnessStatus = 'current' | 'stale' | 'unknown';
 
@@ -391,11 +338,7 @@ export interface FreshnessResponse {
  *
  * Unconfigured limits are `null` rather than invented ceilings.
  */
-export interface QuotaLimits {
-  max_stored_bytes_per_account: number | null;
-  max_concurrent_uploads_per_account: number | null;
-  retry_after_secs: number;
-}
+export type QuotaLimits = AccountUsage['limits'];
 
 /**
  * The usage and quota ledger of the caller's own account.
@@ -403,11 +346,5 @@ export interface QuotaLimits {
  * A deployment without quotas returns `null` for unconfigured limits,
  * and an account with no uploads yet returns zeros rather than a 404.
  */
-export interface AccountUsage {
-  account: string;
-  stored_bytes: number;
-  in_flight_bytes: number;
-  active_uploads: number;
-  limits: QuotaLimits;
-  note: string;
-}
+export type AccountUsage =
+  paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json'];

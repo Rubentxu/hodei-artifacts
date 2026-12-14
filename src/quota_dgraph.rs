@@ -39,6 +39,7 @@ use hodei_graph_client::schema::dql_string;
 use hodei_graph_client::{
     GraphClient, GraphClientError, GuardKind, GuardScope, GuardStore, Tenant,
 };
+use kernel::application::ports::clock::{Clock, SystemClock};
 use serde_json::Value;
 
 use crate::quota::{
@@ -647,6 +648,31 @@ impl DgraphQuotaStore {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaFailure> {
+        self.pin_timed(
+            tenant,
+            account,
+            ticket_id,
+            total_so_far,
+            limits,
+            false,
+            || Ok((now, lease_until)),
+        )
+        .await
+    }
+
+    /// Explicit-time callers replay their supplied moment; production samples
+    /// its clock after every read, including a retry after an omitted CAS.
+    #[allow(clippy::too_many_arguments)]
+    async fn pin_timed(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        total_so_far: u64,
+        limits: &QuotaLimits,
+        session_lease: bool,
+        time: impl Fn() -> Result<(DateTime<Utc>, DateTime<Utc>), QuotaGraphError> + Send + Sync,
+    ) -> Result<(), QuotaFailure> {
         Self::validate_id("ticket", ticket_id)?;
         let scope = Self::scope_of(tenant, account)?;
         let ledger_key = Self::ledger_key(&scope);
@@ -666,7 +692,7 @@ impl DgraphQuotaStore {
                 // A pin re-drive that finds its own bytes already pinned is
                 // a constata; a pin that wants NEW bytes on a settled or
                 // released ticket has nothing to pin onto.
-                if ticket.state == "settled" && total_so_far <= ticket.bytes {
+                if !session_lease && ticket.state == "settled" && total_so_far <= ticket.bytes {
                     return Ok(());
                 }
                 return Err(QuotaGraphError::NotReserved {
@@ -675,16 +701,25 @@ impl DgraphQuotaStore {
                 }
                 .into());
             }
-            if ticket.lease_until.is_none_or(|until| until <= now) {
-                return Err(QuotaGraphError::LeaseDead {
-                    ticket: ticket_id.to_owned(),
-                }
-                .into());
-            }
+            let (now, lease_until) = time()?;
+            let current_lease =
+                ticket
+                    .lease_until
+                    .filter(|until| *until > now)
+                    .ok_or_else(|| QuotaGraphError::LeaseDead {
+                        ticket: ticket_id.to_owned(),
+                    })?;
             let more = decide_pin(&read.ledger, limits, ticket.bytes, total_so_far)?;
-            if more == 0 {
-                return Ok(());
-            }
+            // Accepted activity renews even a fully reserved body. A replay
+            // below the declared size must not shrink its existing reservation.
+            let total_so_far = total_so_far.max(ticket.bytes);
+            // Binding a session replaces the request lease with the protocol's
+            // configured idle TTL, including deployments with a TTL below it.
+            let lease_until = if session_lease {
+                lease_until
+            } else {
+                lease_until.max(current_lease)
+            };
             if self
                 .advance_scope(
                     &ledger_key,
@@ -1376,7 +1411,7 @@ async fn apply_quota_schema(client: &GraphClient) -> Result<(), QuotaGraphError>
 /// same time are decided by the server and not by two locks. The
 /// counters live in the graph, so they survive a restart of the process
 /// and every replica of the deployment reads the same ones.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DgraphQuotaAuthority {
     /// The persistent ledger.
     store: Arc<DgraphQuotaStore>,
@@ -1388,6 +1423,20 @@ pub struct DgraphQuotaAuthority {
     /// it back: the worker that stops talking (a crash, a pod that dies)
     /// must not hold the account's room forever.
     lease_secs: i64,
+    /// Per-instance time source; no shared global clock is changed by a test.
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for DgraphQuotaAuthority {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DgraphQuotaAuthority")
+            .field("store", &self.store)
+            .field("tenant", &self.tenant)
+            .field("limits", &self.limits)
+            .field("lease_secs", &self.lease_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DgraphQuotaAuthority {
@@ -1402,12 +1451,22 @@ impl DgraphQuotaAuthority {
             tenant,
             limits,
             lease_secs: Self::DEFAULT_LEASE_SECS,
+            clock: Arc::new(SystemClock),
         }
     }
 
+    /// Uses an instance-local time source for admission, renewal and expiry.
+    ///
+    /// Production uses the system clock. Controlled clocks let replicas share
+    /// a deterministic timeline without changing another deployment's clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// The lease a reservation holds until it dies.
-    fn lease_until(&self) -> DateTime<Utc> {
-        Utc::now() + chrono::Duration::seconds(self.lease_secs)
+    fn lease_until(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now + chrono::Duration::seconds(self.lease_secs)
     }
 
     /// The authority with a lease of its own.
@@ -1429,7 +1488,7 @@ impl DgraphQuotaAuthority {
     pub async fn reconcile(&self) -> Result<usize, QuotaAuthorityFailure> {
         let released = self
             .store
-            .release_expired(Utc::now())
+            .release_expired(self.clock.now())
             .await
             .map_err(unavailable_failure)?;
         Ok(released.len())
@@ -1476,7 +1535,7 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
                 declared,
                 &self.limits,
                 ticket,
-                self.lease_until(),
+                self.lease_until(self.clock.now()),
             )
             .await
             .map_err(authority_failure)?;
@@ -1490,18 +1549,53 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
         total_so_far: u64,
     ) -> Result<(), QuotaAuthorityFailure> {
         self.store
-            .pin(
+            .pin_timed(
                 &self.tenant,
                 account,
                 ticket,
                 total_so_far,
                 &self.limits,
-                self.lease_until(),
-                Utc::now(),
+                false,
+                || {
+                    let now = self.clock.now();
+                    Ok((now, self.lease_until(now)))
+                },
             )
             .await
             .map_err(authority_failure)?;
         Ok(())
+    }
+
+    async fn renew_for(
+        &self,
+        account: &str,
+        ticket: &str,
+        total_so_far: u64,
+        ttl: Duration,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        let duration = chrono::Duration::from_std(ttl)
+            .map_err(|error| QuotaAuthorityFailure::Unavailable(error.to_string()))?;
+        self.store
+            .pin_timed(
+                &self.tenant,
+                account,
+                ticket,
+                total_so_far,
+                &self.limits,
+                true,
+                || {
+                    let now = self.clock.now();
+                    now.checked_add_signed(duration)
+                        .map(|until| (now, until))
+                        .ok_or_else(|| {
+                            QuotaGraphError::Unavailable(
+                                "the session TTL exceeds the supported clock range".into(),
+                            )
+                        })
+                },
+            )
+            .await
+            .map_err(authority_failure)
     }
 
     async fn consume(
@@ -1520,7 +1614,7 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
                 ticket,
                 stored_new_bytes,
                 ticket,
-                Utc::now(),
+                self.clock.now(),
             )
             .await
             .map_err(unavailable_failure)?;

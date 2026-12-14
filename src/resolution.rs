@@ -1526,8 +1526,10 @@ pub(crate) fn the_verified_window_body(
 ///
 /// The blocks come from the per-fragment route: each one is verified
 /// WHOLE against the sealed table before it is handed out, and the
-/// memory the serving holds is one block. There is no spool and no
-/// disk: a content of any size is served with the same memory.
+/// frames keep their global memory reservation through the last Bytes owner.
+/// Retained frames may coexist with a reserved successor and native transport;
+/// the per-request block bound is not a one-block global memory promise.
+/// There is no content-proportional spool or disk.
 pub(crate) enum TheVerifiedBlocks {
     /// The whole content, block by block.
     Whole(hodei_hub::verified_manifest::VerifiedBlockStream),
@@ -1540,7 +1542,7 @@ impl TheVerifiedBlocks {
     /// over.
     async fn the_next(
         &mut self,
-    ) -> Result<Option<Vec<u8>>, hodei_hub::integrity_manifest::IntegrityManifestError> {
+    ) -> Result<Option<bytes::Bytes>, hodei_hub::integrity_manifest::IntegrityManifestError> {
         match self {
             Self::Whole(stream) => stream.the_next_block().await,
             Self::Window(stream) => stream.the_next_chunk().await,
@@ -1559,7 +1561,7 @@ pub(crate) fn the_verified_blocks_body(blocks: TheVerifiedBlocks) -> Body {
     use bytes::Bytes;
     let stream = futures_util::stream::unfold(blocks, |mut blocks| async move {
         match blocks.the_next().await {
-            Ok(Some(chunk)) => Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), blocks)),
+            Ok(Some(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), blocks)),
             Ok(None) => None,
             Err(error) => Some((Err(std::io::Error::other(error.to_string())), blocks)),
         }

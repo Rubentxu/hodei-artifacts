@@ -29,6 +29,7 @@ use axum::{
 };
 use hodei_evidence::ContentDigest;
 use serde::Deserialize;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
@@ -95,7 +96,7 @@ pub async fn relocate(
     let account = context.account().as_str().to_string();
     let repository = body.repository.clone();
     let operation = body.operation;
-    let task = tokio::spawn(async move {
+    let relocation = async move {
         let audited = action.to_string();
         let record = |resource: &str, result: AuditResult| {
             audit(&state, &context, &audited, resource, result, &correlation);
@@ -194,7 +195,12 @@ pub async fn relocate(
                 Ok(refused(error))
             }
         }
-    });
+    };
+    let task = tokio::spawn(
+        relocation
+            .instrument(tracing::Span::current())
+            .with_current_subscriber(),
+    );
     task.await.unwrap_or_else(|error| {
         tracing::error!(%error, "the relocation task failed");
         Ok(refused(RelocateError::Failed))

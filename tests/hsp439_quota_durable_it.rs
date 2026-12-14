@@ -27,6 +27,211 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hodei_artifacts_api::quota::{QuotaAdmission, QuotaGate, QuotaLimits, QuotaRefusal};
 use hodei_artifacts_api::quota_dgraph::{DgraphQuotaAuthority, DgraphQuotaStore};
 use hodei_graph_client::{GraphClient, GraphClientConfig, Tenant};
+use kernel::application::ports::clock::Clock;
+
+/// The journal persists one quota identity across both warm and cold resumes.
+/// Both registries use the protocol TTL, not the request lease default.
+#[tokio::test]
+async fn journaled_resumes_share_one_reservation_until_finish_and_expiry() {
+    use hodei_artifacts_api::oci::session_journal::{DgraphJournal, SessionJournal};
+    use hodei_artifacts_api::oci::uploads::{Advance, UploadRegistry};
+    use hodei_evidence::ContentDigest;
+    use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
+    use std::time::Duration;
+
+    let _serial = SERIAL.lock().await;
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let base = chrono::DateTime::parse_from_rfc3339("2020-02-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let clock = Arc::new(ControlledClock(std::sync::Mutex::new(base)));
+    let tenant = run_tenant("session-identity");
+    let limits = the_limits();
+    let first_authority = Arc::new(
+        DgraphQuotaAuthority::new(
+            Arc::new(DgraphQuotaStore::open(client.clone()).await.unwrap()),
+            tenant.clone(),
+            limits.clone(),
+        )
+        .with_clock(clock.clone()),
+    );
+    let second_authority = Arc::new(
+        DgraphQuotaAuthority::new(
+            Arc::new(DgraphQuotaStore::open(client.clone()).await.unwrap()),
+            tenant.clone(),
+            limits.clone(),
+        )
+        .with_clock(clock.clone()),
+    );
+    let first_gate = QuotaGate::durable(limits.clone(), first_authority);
+    let second_gate = QuotaGate::durable(limits, second_authority.clone());
+    let first_journal: Arc<dyn SessionJournal> = Arc::new(
+        DgraphJournal::open(client.clone(), tenant.as_str())
+            .await
+            .unwrap(),
+    );
+    let second_journal: Arc<dyn SessionJournal> =
+        Arc::new(DgraphJournal::open(client, tenant.as_str()).await.unwrap());
+    let ttl = Duration::from_secs(600);
+    let first =
+        UploadRegistry::with_journal(ttl, 8, first_journal.clone()).with_clock(clock.clone());
+    let second =
+        UploadRegistry::with_journal(ttl, 8, second_journal.clone()).with_clock(clock.clone());
+    let root = tempfile::tempdir().unwrap();
+    let store = FileBlobStore::new(root.path()).unwrap();
+    let content = b"one durable reservation across replicas";
+    let offset = content.len() as u64;
+    let digest = ContentDigest::of_bytes(content);
+    let shared = first
+        .open(
+            "acme",
+            "releases",
+            store.begin().await.unwrap(),
+            first_gate.begin("acme", None).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = shared.lock().await.the_id().to_owned();
+    drop(shared);
+    let binding = first_journal
+        .quota_ticket(&id)
+        .await
+        .unwrap()
+        .expect("the quota identity is durable");
+    {
+        let shared = first
+            .find_or_resume("acme", "releases", &id, &store, &first_gate)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = shared.lock().await;
+        let (writer, ticket) = session.the_writer_and_ticket().unwrap();
+        ticket.admit(offset).await.unwrap();
+        writer.append(content).await.unwrap();
+        writer.flush_durable().await.unwrap();
+        let Advance::Admitted(version) = first
+            .advance(&id, session.the_journal_version(), offset)
+            .await
+        else {
+            panic!("the first offset must advance");
+        };
+        session.set_journal_version(version);
+        session.touch();
+        session.release_writer_when_possible();
+    }
+    clock.set(base + chrono::Duration::seconds(400));
+    {
+        let shared = first
+            .find_or_resume("acme", "releases", &id, &store, &first_gate)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = shared.lock().await;
+        // Flushing can take time after the last body pin or warm resume.
+        // The accepted advance must cover the journal's later idle deadline.
+        clock.set(base + chrono::Duration::seconds(650));
+        let Advance::Admitted(version) = first
+            .advance(&id, session.the_journal_version(), offset)
+            .await
+        else {
+            panic!("accepted activity must refresh the journal");
+        };
+        session.set_journal_version(version);
+        session.touch();
+        session.release_writer_when_possible();
+    }
+    first.remove(&id);
+    let usage = second_gate.durable_usage("acme").await.unwrap().unwrap();
+    assert_eq!((usage.in_flight_bytes, usage.active_uploads), (offset, 1));
+    clock.set(base + chrono::Duration::seconds(1100));
+    {
+        let shared = second
+            .find_or_resume("acme", "releases", &id, &store, &second_gate)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut session = shared.lock().await;
+        let usage = first_gate.durable_usage("acme").await.unwrap().unwrap();
+        assert_eq!((usage.in_flight_bytes, usage.active_uploads), (offset, 1));
+        assert_eq!(
+            second_journal.quota_ticket(&id).await.unwrap().as_deref(),
+            Some(binding.as_str())
+        );
+        session
+            .the_writer()
+            .unwrap()
+            .commit(CommitExpectation {
+                digest: digest.clone(),
+                length: offset,
+            })
+            .await
+            .unwrap();
+        session.settle(offset).await.unwrap();
+    }
+    second.close(&id).await.unwrap();
+    second.close(&id).await.unwrap();
+    store.verify(&digest).await.unwrap();
+    let usage = first_gate.durable_usage("acme").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            usage.stored_bytes,
+            usage.in_flight_bytes,
+            usage.active_uploads
+        ),
+        (offset, 0, 0)
+    );
+
+    let short = UploadRegistry::with_journal(Duration::from_secs(30), 8, second_journal)
+        .with_clock(clock.clone());
+    let shared = short
+        .open(
+            "abandoned",
+            "releases",
+            store.begin().await.unwrap(),
+            second_gate.begin("abandoned", Some(700)).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    let abandoned_id = shared.lock().await.the_id().to_owned();
+    drop(shared);
+    short.remove(&abandoned_id);
+    clock.set(base + chrono::Duration::seconds(1131));
+    second_authority.reconcile().await.unwrap();
+    // The second pass is a no-op: the reservation was already given back
+    // once, and re-reconciling the same abandonment must not release it
+    // again (a double release would answer 1 here).
+    assert_eq!(second_authority.reconcile().await.unwrap(), 0);
+    let usage = first_gate
+        .durable_usage("abandoned")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            usage.stored_bytes,
+            usage.in_flight_bytes,
+            usage.active_uploads
+        ),
+        (0, 0, 0)
+    );
+    short.sweep(&store).await.unwrap();
+}
+
+struct ControlledClock(std::sync::Mutex<chrono::DateTime<chrono::Utc>>);
+
+impl ControlledClock {
+    fn set(&self, moment: chrono::DateTime<chrono::Utc>) {
+        *self.0.lock().expect("the test clock is not poisoned") = moment;
+    }
+}
+
+impl Clock for ControlledClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        *self.0.lock().expect("the test clock is not poisoned")
+    }
+}
 
 /// The limits of the scenarios: one thousand bytes, no concurrency gate
 /// unless a test says otherwise.
@@ -482,4 +687,86 @@ async fn stale_revision_is_redecided_without_cross_account_effects() {
     let two = store.observe(&tenant, "two").await.unwrap();
     assert_eq!((one.stored, one.in_flight, one.active), (600, 0, 0));
     assert_eq!((two.stored, two.in_flight, two.active), (0, 600, 1));
+}
+
+/// Fully reserved activity renews without shrinking the ticket. Another
+/// instance reconciles against the same controlled timeline, without sleeps.
+#[tokio::test]
+async fn unchanged_reservations_renew_and_abandonment_expires_once() {
+    let _serial = SERIAL.lock().await;
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let base = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let clock = Arc::new(ControlledClock(std::sync::Mutex::new(base)));
+    let tenant = run_tenant("renewal-clock");
+    let limits = the_limits();
+    let first_store = Arc::new(DgraphQuotaStore::open(client.clone()).await.unwrap());
+    let second_store = Arc::new(DgraphQuotaStore::open(client).await.unwrap());
+    let first_authority = Arc::new(
+        DgraphQuotaAuthority::new(first_store, tenant.clone(), limits.clone())
+            .with_clock(clock.clone()),
+    );
+    let second_authority = Arc::new(
+        DgraphQuotaAuthority::new(second_store, tenant, limits.clone()).with_clock(clock.clone()),
+    );
+    let first = QuotaGate::durable(limits.clone(), first_authority);
+    let second = QuotaGate::durable(limits, second_authority.clone());
+
+    let mut active = first.begin("active", Some(1000)).await.unwrap();
+    clock.set(base + chrono::Duration::seconds(299));
+    active
+        .admit(100)
+        .await
+        .expect("accepted partial activity renews the declared reservation");
+    clock.set(base + chrono::Duration::seconds(301));
+    second_authority.reconcile().await.unwrap();
+    let usage = second.durable_usage("active").await.unwrap().unwrap();
+    assert_eq!((usage.in_flight_bytes, usage.active_uploads), (1000, 1));
+    active
+        .admit(1000)
+        .await
+        .expect("the same total also renews");
+    clock.set(base + chrono::Duration::seconds(600));
+    active
+        .settle(1000)
+        .await
+        .expect("finish after the original lease, inside the renewed lease");
+    let usage = second.durable_usage("active").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            usage.stored_bytes,
+            usage.in_flight_bytes,
+            usage.active_uploads
+        ),
+        (1000, 0, 0)
+    );
+
+    let mut abandoned = first.begin("abandoned", Some(700)).await.unwrap();
+    clock.set(base + chrono::Duration::seconds(899));
+    abandoned
+        .admit(0)
+        .await
+        .expect("zero-byte activity renews without shrinking");
+    clock.set(base + chrono::Duration::seconds(901));
+    second_authority.reconcile().await.unwrap();
+    let usage = second.durable_usage("abandoned").await.unwrap().unwrap();
+    assert_eq!((usage.in_flight_bytes, usage.active_uploads), (700, 1));
+    clock.set(base + chrono::Duration::seconds(1199));
+    second_authority.reconcile().await.unwrap();
+    let usage = second.durable_usage("abandoned").await.unwrap().unwrap();
+    assert_eq!((usage.in_flight_bytes, usage.active_uploads), (0, 0));
+    second_authority.reconcile().await.unwrap();
+    abandoned.release().await.unwrap();
+    let usage = second.durable_usage("abandoned").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            usage.stored_bytes,
+            usage.in_flight_bytes,
+            usage.active_uploads
+        ),
+        (0, 0, 0)
+    );
 }

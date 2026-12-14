@@ -10,7 +10,9 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { Capabilities, ModeCapability } from '../../api/types';
+import type { paths } from '@/shared/types/api-contract.generated';
+
+import type { ModeCapability } from '../../api/types';
 import {
   ALL_FILTER_VALUE,
   ACCREDITATION_LABELS,
@@ -21,6 +23,9 @@ import {
   matrixFormats,
   matrixModes,
 } from '../../lib/capabilityMatrix';
+
+type CanonicalCapabilitiesResponse =
+  paths['/api/v1/capabilities']['get']['responses'][200]['content']['application/json'];
 
 const operation = (patch: Partial<ModeCapability>): ModeCapability => ({
   mode: 'hosted',
@@ -35,7 +40,7 @@ const operation = (patch: Partial<ModeCapability>): ModeCapability => ({
 
 const capabilitiesOf = (
   declared: Array<{ name: string; operations: ModeCapability[] }>
-): Capabilities => ({
+): CanonicalCapabilitiesResponse => ({
   formats: [],
   declared_formats: declared.map(format => ({
     name: format.name,
@@ -44,7 +49,32 @@ const capabilitiesOf = (
       .map(operation => operation.mode),
     operations: format.operations,
   })),
-  deployment: {},
+  profiles: [
+    {
+      name: 'mcp-descriptor-registry',
+      kind: 'descriptor_registry',
+      dialect: 'mcp-registry-v0.1',
+      served: true,
+      accreditation: 'protocol_only',
+      accredited_with_native_client: false,
+      requires: ['catalog_writer', 'catalog_reader', 'content_store'],
+      note: 'the descriptors are published administratively under Cedar; the packages they point at are verified by digest, and the servers are never run; the group of the catalogs is a read-only view of this same dialect over the private registry and the mirror, and is not a repository format',
+    },
+  ],
+  deployment: {
+    repository_creation: { available: true },
+    catalog_search: { available: true },
+    proxy: { available: true },
+    apt_snapshots: { available: true },
+    rpm_snapshots: { available: true },
+    trusted_channel: { available: true },
+    promotions: { available: true },
+    signed_urls: { available: true },
+    trusted_publishers: { available: true },
+    investigations: { available: true },
+    mcp_registry: { available: true },
+    mcp_mirror: { available: true },
+  },
 });
 
 describe('buildCapabilityMatrix', () => {
@@ -119,6 +149,29 @@ describe('buildCapabilityMatrix', () => {
     expect(cells[0].conformance?.verified).toBe(true);
   });
 
+  it('keeps nullable wire details and classifies unrecognized accreditation as unknown', () => {
+    const cells = buildCapabilityMatrix(
+      capabilitiesOf([
+        {
+          name: 'raw',
+          operations: [
+            operation({
+              accreditation: 'future_accreditation',
+              note: null,
+              unavailable_reason: null,
+              conformance: null,
+            }),
+          ],
+        },
+      ])
+    );
+
+    expect(cells[0].accreditation).toBe('unknown');
+    expect(cells[0].note).toBeNull();
+    expect(cells[0].unavailableReason).toBeNull();
+    expect(cells[0].conformance).toBeNull();
+  });
+
   it('adds a row for a format the API newly declares, without a frontend list', () => {
     const before = buildCapabilityMatrix(
       capabilitiesOf([
@@ -150,12 +203,12 @@ describe('buildCapabilityMatrix', () => {
   });
 
   it('falls back to the classic served list when the payload has no operations', () => {
+    // This local projection input is not a canonical HTTP response.
     const cells = buildCapabilityMatrix({
       formats: [
         { name: 'maven2', modes: ['hosted', 'proxy'] },
         { name: 'oci', modes: ['hosted'] },
       ],
-      deployment: {},
     });
 
     expect(cells).toHaveLength(3);

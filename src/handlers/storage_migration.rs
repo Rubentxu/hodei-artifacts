@@ -35,6 +35,7 @@ use axum::{
 };
 use hodei_evidence::ContentDigest;
 use serde::Deserialize;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
@@ -100,7 +101,7 @@ pub async fn migrate(
     // here, not after the response) nor keeps a place of the migrator.
     let account = context.account().as_str().to_string();
     let repository = body.repository.clone();
-    let task = tokio::spawn(async move {
+    let migration = async move {
         let audited = action.to_string();
         let record = |resource: &str, result: AuditResult| {
             audit(&state, &context, &audited, resource, result, &correlation);
@@ -213,7 +214,13 @@ pub async fn migrate(
                 Ok(refused(error))
             }
         }
-    });
+    };
+    // Carry both the parent span and its scoped dispatcher across runtime threads.
+    let task = tokio::spawn(
+        migration
+            .instrument(tracing::Span::current())
+            .with_current_subscriber(),
+    );
     task.await.unwrap_or_else(|error| {
         tracing::error!(%error, "the migration task failed");
         Ok(refused(MigrateError::Failed))

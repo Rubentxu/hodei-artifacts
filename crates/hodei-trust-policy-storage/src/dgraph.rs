@@ -66,7 +66,7 @@ use chrono::{DateTime, Utc};
 use hodei_catalog::{CatalogError, GrantSweepRow, GrantSweepSource, TrustGrant, TrustLedger};
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_graph_client::port::{GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction};
-use hodei_graph_client::schema::dql_string;
+use hodei_graph_client::schema::{dql_string, HodeiSchema, PredicateSpec, SCHEMA_VERSION};
 use hodei_graph_client::{
     GraphClient, GraphClientError, GuardError, GuardKind, GuardScope, GuardStore, GuardedEffect,
     OperationId, RevisionDemand, Tenant,
@@ -1672,8 +1672,9 @@ impl GrantSweepSource for DgraphTrustStore {
 /// The store of promotion decisions over the graph.
 ///
 /// A decision is written once and never changed: the row is keyed by the
-/// decision and created only when absent, so writing the same decision
-/// twice leaves one decision.
+/// decision and created only when absent. A repeated write is acknowledged only
+/// after a durable read confirms the exact same DTO. A confirmation error may
+/// leave a fresh insertion committed; it never replaces an existing decision.
 pub struct DgraphDecisionStore {
     client: Arc<GraphClient>,
 }
@@ -1686,6 +1687,39 @@ impl DgraphDecisionStore {
         Ok(Self { client })
     }
 
+    /// Opens only on the current core schema and the existing decision predicates.
+    ///
+    /// This validates live declarations without altering schema or metadata.
+    /// The normal [`Self::open`] bootstrap behavior is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Refuses incompatible or missing core metadata, invalid decision predicates,
+    /// and query failures. No schema repair or migration is attempted.
+    pub async fn open_current(client: Arc<GraphClient>) -> Result<Self, DgraphTrustError> {
+        hodei_graph_client::schema::ensure_current(client.as_ref())
+            .await
+            .map_err(DgraphTrustError::unavailable)?;
+        hodei_graph_client::schema::verify_predicates(client.as_ref(), &decision_predicates())
+            .await
+            .map_err(DgraphTrustError::unavailable)?;
+        Ok(Self { client })
+    }
+
+    fn decision_from_rows(
+        id: &DecisionId,
+        nodes: &[Value],
+    ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+        match nodes.len() {
+            0 => Ok(None),
+            1 => Self::decision_of(&nodes[0]).map(Some).map_err(Into::into),
+            n => Err(DecisionStoreError::Unavailable(format!(
+                "{n} decision nodes carry the key '{}'",
+                id.as_str()
+            ))),
+        }
+    }
+
     /// The decision a stored node names, or corruption when the payload
     /// does not parse: a decision that cannot be rebuilt is not kept
     /// quiet, it is reported.
@@ -1694,6 +1728,192 @@ impl DgraphDecisionStore {
         serde_json::from_str(&payload).map_err(|error| {
             DgraphTrustError::Corrupt(format!("a decision does not parse: {error}"))
         })
+    }
+}
+
+// This is a read-only view of the existing declarations, never an applied schema.
+fn decision_predicates() -> HodeiSchema {
+    let predicates = TRUST_SCHEMA_DQL
+        .lines()
+        .filter(|line| line.starts_with("hodei.trust.decision."))
+        .map(|line| {
+            let (name, definition) = line.split_once(':').expect("declared predicate");
+            let value_type = definition.split_whitespace().next().expect("declared type");
+            let expected_index = definition
+                .split_once("@index(")
+                .and_then(|(_, rest)| rest.split_once(')').map(|(index, _)| index));
+            PredicateSpec {
+                name,
+                declaration: line,
+                expected_type: value_type.trim_matches(['[', ']']),
+                expected_index,
+                expected_list: value_type.starts_with('['),
+                expected_reverse: definition.contains("@reverse"),
+                expected_upsert: definition.contains("@upsert"),
+            }
+        })
+        .collect();
+    HodeiSchema::new(SCHEMA_VERSION, predicates, Vec::new())
+}
+
+fn confirm_persisted_decision(
+    expected: &PromotionDecision,
+    persisted: Result<Option<PromotionDecision>, DecisionStoreError>,
+) -> Result<(), DecisionStoreError> {
+    match persisted? {
+        Some(actual) if actual == *expected => Ok(()),
+        Some(_) => Err(DecisionStoreError::Unavailable(format!(
+            "decision '{}' already names a different immutable decision",
+            expected.id
+        ))),
+        None => Err(DecisionStoreError::Unavailable(format!(
+            "decision '{}' was not confirmed after the write; it may have committed",
+            expected.id
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod decision_confirmation_tests {
+    use super::*;
+    use hodei_evidence::domain::capsule::{TrustCapsule, TrustProfile};
+    use hodei_trust_policy::{
+        AuthorizationResult, PromotionGate, PromotionRequest, TrustContext, TrustPolicy,
+    };
+
+    fn decision() -> PromotionDecision {
+        let at = Utc::now();
+        let subject =
+            kernel::Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:Artifact/web-1.0.0")
+                .unwrap();
+        let capsule = TrustCapsule {
+            subject: subject.clone(),
+            profile: TrustProfile {
+                subject,
+                dimensions: Vec::new(),
+            },
+            version: "1.0.0".into(),
+            content_hash: ContentDigest::of_bytes(b"decision-confirmation"),
+            assembled_at: at,
+        };
+        let context = TrustContext::builder(&capsule).assembled_at(at).build();
+        let authorization = AuthorizationResult::Deny;
+        let gate = PromotionGate::new(TrustPolicy::new("fixture", "1.0.0", Vec::new()));
+        let result = gate.evaluate(authorization.clone(), &context);
+        PromotionDecision {
+            id: DecisionId::new("immutable-decision"),
+            request: PromotionRequest::new(
+                "correlation",
+                "principal",
+                "acme",
+                context.subject.hrn.clone(),
+                "production",
+                at,
+            ),
+            outcome: result.outcome,
+            decided_by: result.decided_by,
+            authorization,
+            reasons: result.reasons(),
+            trust: result.trust,
+            context,
+            applied: false,
+            decided_at: at,
+        }
+    }
+
+    #[test]
+    fn identical_dto_is_confirmed_independently_of_json_formatting() {
+        let expected = decision();
+        let row = serde_json::json!({
+            "hodei.trust.decision.payload": serde_json::to_string_pretty(&expected).unwrap(),
+        });
+        let decoded = DgraphDecisionStore::decision_from_rows(&expected.id, &[row]);
+        assert_eq!(confirm_persisted_decision(&expected, decoded), Ok(()));
+    }
+
+    #[test]
+    fn different_dto_is_not_acknowledged_as_persisted() {
+        let expected = decision();
+        let mut actual = expected.clone();
+        actual.request.principal = "another-principal".into();
+        assert!(matches!(
+            confirm_persisted_decision(&expected, Ok(Some(actual))),
+            Err(DecisionStoreError::Unavailable(_))
+        ));
+        let mut actual = expected.clone();
+        actual.decided_at += chrono::Duration::seconds(1);
+        assert!(matches!(
+            confirm_persisted_decision(&expected, Ok(Some(actual))),
+            Err(DecisionStoreError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn missing_confirmation_is_not_success_or_a_rollback_claim() {
+        let expected = decision();
+        let error = confirm_persisted_decision(
+            &expected,
+            DgraphDecisionStore::decision_from_rows(&expected.id, &[]),
+        )
+        .unwrap_err();
+        assert!(matches!(error, DecisionStoreError::Unavailable(_)));
+        assert!(error.to_string().contains("may have committed"));
+    }
+
+    #[test]
+    fn unreadable_confirmation_and_read_errors_are_propagated() {
+        let expected = decision();
+        let read_error = DecisionStoreError::Unavailable("read failed".into());
+        assert_eq!(
+            confirm_persisted_decision(&expected, Err(read_error.clone())),
+            Err(read_error)
+        );
+        let corrupt: DecisionStoreError = DgraphDecisionStore::decision_of(
+            &serde_json::json!({"hodei.trust.decision.payload": "not-json"}),
+        )
+        .unwrap_err()
+        .into();
+        assert!(matches!(
+            confirm_persisted_decision(&expected, Err(corrupt)),
+            Err(DecisionStoreError::Unavailable(_))
+        ));
+        let row = serde_json::json!({
+            "hodei.trust.decision.payload": serde_json::to_string(&expected).unwrap(),
+        });
+        let duplicate = DgraphDecisionStore::decision_from_rows(&expected.id, &[row.clone(), row]);
+        assert!(matches!(
+            confirm_persisted_decision(&expected, duplicate),
+            Err(DecisionStoreError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn current_decision_predicates_are_the_existing_eight_declarations() {
+        let predicates = decision_predicates();
+        assert_eq!(predicates.predicates().len(), 8);
+        for spec in predicates.predicates() {
+            assert!(TRUST_SCHEMA_DQL
+                .lines()
+                .any(|line| line == spec.declaration));
+            assert!(!spec.expected_list && !spec.expected_reverse);
+            assert_eq!(
+                spec.expected_type,
+                if spec.name.ends_with(".decided_at") {
+                    "datetime"
+                } else {
+                    "string"
+                }
+            );
+            assert_eq!(spec.expected_upsert, spec.name.ends_with(".key"));
+            assert_eq!(
+                spec.expected_index,
+                match spec.name {
+                    "hodei.trust.decision.payload" => None,
+                    "hodei.trust.decision.decided_at" => Some("year"),
+                    _ => Some("exact"),
+                }
+            );
+        }
     }
 }
 
@@ -1729,14 +1949,15 @@ impl DecisionStore for DgraphDecisionStore {
             decided_at = dql_string(&rfc3339(decision.decided_at)),
             payload = dql_string(&payload),
         );
-        let json = upsert_retrying(&self.client, &|| GraphUpsertTransaction {
+        upsert_retrying(&self.client, &|| GraphUpsertTransaction {
             query: query.clone(),
             blocks: vec![GraphMutationBlock::set_if("eq(len(d), 0)", quads.clone())],
             commit_now: true,
         })
         .await?;
-        let _ = json;
-        Ok(())
+        // A successful transaction may have skipped an existing immutable row.
+        // A failed confirmation does not imply that a fresh insertion rolled back.
+        confirm_persisted_decision(decision, self.get(&decision.id).await)
     }
 
     async fn get(&self, id: &DecisionId) -> Result<Option<PromotionDecision>, DecisionStoreError> {
@@ -1751,14 +1972,7 @@ impl DecisionStore for DgraphDecisionStore {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        match nodes.len() {
-            0 => Ok(None),
-            1 => Self::decision_of(&nodes[0]).map(Some).map_err(Into::into),
-            n => Err(DecisionStoreError::Unavailable(format!(
-                "{n} decision nodes carry the key '{}'",
-                id.as_str()
-            ))),
-        }
+        Self::decision_from_rows(id, &nodes)
     }
 
     async fn list_for_subject(
@@ -2648,40 +2862,90 @@ impl DgraphIntentStore {
     }
 }
 
+fn point_intent_status(identity: &str, response: &Value) -> Result<Option<IntentStatus>, String> {
+    let nodes = response
+        .get("q")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the intent status response has no row array".to_string())?;
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    if nodes.len() != 1 {
+        return Err(format!("{} intent nodes carry {identity}", nodes.len()));
+    }
+    let node = &nodes[0];
+    let intent = intent_of(node)?.ok_or_else(|| "the intent has no persisted DTO".to_string())?;
+    let rebuilt = Intent::new(
+        intent.origin.clone(),
+        intent.tenant.clone(),
+        intent.kind.clone(),
+        intent.idempotency_key.clone(),
+        intent.input_version.clone(),
+        intent.payload.clone(),
+    );
+    if intent.identity != identity
+        || rebuilt.identity != identity
+        || text_of(node, "hodei.intent.key").as_deref() != Some(identity)
+        || text_of(node, "hodei.intent.tenant").as_deref() != Some(intent.tenant.as_str())
+        || text_of(node, "hodei.intent.kind").as_deref() != Some(intent.kind.as_str())
+        || idempotency_of(node)? != intent.idempotency_key
+    {
+        return Err("the persisted intent DTO disagrees with its indexed identity".into());
+    }
+    let state = state_of(node)?;
+    let receipt: Option<Receipt> = text_of(node, "hodei.intent.receipt")
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| format!("the receipt is corrupt: {error}"))
+        })
+        .transpose()?;
+    let coherent = match (state.as_str(), &receipt) {
+        ("applied", Some(Receipt::Applied)) => true,
+        ("unknown", Some(Receipt::Unknown { .. })) => true,
+        (
+            "failed",
+            Some(Receipt::Failed {
+                retryable: false, ..
+            }),
+        ) => true,
+        (
+            "pending" | "claimed",
+            None
+            | Some(Receipt::Failed {
+                retryable: true, ..
+            }),
+        ) => true,
+        _ => false,
+    };
+    if !coherent {
+        return Err("the intent state disagrees with its receipt".into());
+    }
+    Ok(Some(IntentStatus {
+        intent,
+        state,
+        attempts: generation_of(node)?,
+        receipt,
+    }))
+}
+
+async fn read_point_intent_status(
+    client: &(impl hodei_graph_client::GraphQueryPort + ?Sized),
+    identity: &str,
+) -> Result<Option<IntentStatus>, String> {
+    let query = format!("{{ q(func: eq(hodei.intent.key, {key})) {{ {INTENT_FIELDS} hodei.intent.key hodei.intent.tenant hodei.intent.kind hodei.intent.receipt }} }}", key = dql_string(identity));
+    let response = client
+        .execute_dql(&query)
+        .await
+        .map_err(|error| error.to_string())?;
+    require_no_errors(&response.json).map_err(|error| error.to_string())?;
+    point_intent_status(identity, &response.json)
+}
+
 #[async_trait]
 impl IntentOutbox for DgraphIntentStore {
     async fn status(&self, identity: &str) -> Result<Option<IntentStatus>, String> {
-        let query = format!(
-            "{{ q(func: eq(hodei.intent.key, {})) {{ {INTENT_FIELDS} hodei.intent.receipt }} }}",
-            dql_string(identity),
-        );
-        let response = query_json(&self.client, &query)
-            .await
-            .map_err(|error| error.to_string())?;
-        let rows = response
-            .get("q")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "the intent status query did not answer".to_string())?;
-        if rows.len() > 1 {
-            return Err("multiple rows name one intent".into());
-        }
-        let Some(node) = rows.first() else {
-            return Ok(None);
-        };
-        let intent = intent_of(node)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "the intent has no payload".to_string())?;
-        let receipt = text_of(node, "hodei.intent.receipt")
-            .map(|text| serde_json::from_str::<Receipt>(&text))
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        Ok(Some(IntentStatus {
-            intent,
-            state: state_of(node).map_err(|error| error.to_string())?,
-            attempts: generation_of(node).map_err(|error| error.to_string())?,
-            receipt,
-        }))
+        read_point_intent_status(self.client.as_ref(), identity).await
     }
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         self.say_intent(intent).await.map_err(Into::into)
     }
@@ -2711,6 +2975,143 @@ impl IntentOutbox for DgraphIntentStore {
 
     async fn reconcile(&self, identity: &str) -> Result<(), String> {
         self.reconcile_unknown(identity).await.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod intent_status_tests {
+    use super::*;
+    use hodei_graph_client::{DqlResponse, GraphQueryPort};
+    use hodei_reactive::events::{Event, EventKind};
+    use hodei_reactive::intent::{InMemoryIntentOutbox, IntentOrigin};
+
+    struct RecordingQuery {
+        response: Value,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl GraphQueryPort for RecordingQuery {
+        async fn execute_dql(&self, query: &str) -> Result<DqlResponse, GraphClientError> {
+            self.queries.lock().unwrap().push(query.into());
+            Ok(DqlResponse {
+                json: self.response.clone(),
+            })
+        }
+    }
+    fn intent() -> Intent {
+        let event = Event::new(
+            "status-event",
+            EventKind::EvidenceAccepted,
+            serde_json::json!({}),
+            Utc::now(),
+        );
+        Intent::new(
+            IntentOrigin::of("status", &event, std::slice::from_ref(&event.id)),
+            "tenant",
+            "effect",
+            "key",
+            event.id.clone(),
+            serde_json::json!({"value":1}),
+        )
+    }
+    fn node(intent: &Intent, state: &str, receipt: Option<Receipt>) -> Value {
+        let mut node = serde_json::json!({
+            "uid":"0x1", "hodei.intent.key": intent.identity, "hodei.intent.tenant": intent.tenant,
+            "hodei.intent.kind":intent.kind, "hodei.intent.idempotency":intent.idempotency_key,
+            "hodei.intent.payload":serde_json::to_string(intent).unwrap(),
+            "hodei.intent.state":state, "hodei.intent.lease_generation":1,
+        });
+        if let Some(receipt) = receipt {
+            node["hodei.intent.receipt"] =
+                serde_json::json!(serde_json::to_string(&receipt).unwrap());
+        }
+        node
+    }
+    #[tokio::test]
+    async fn native_point_query_and_memory_agree_on_the_persisted_dto_and_receipt() {
+        let intent = intent();
+        let memory = InMemoryIntentOutbox::empty();
+        memory.put_pending(&intent).await.unwrap();
+        memory
+            .claim(
+                &intent.identity,
+                "worker",
+                Utc::now() + chrono::Duration::minutes(1),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        memory
+            .record_receipt(&intent.identity, &Receipt::Applied)
+            .await
+            .unwrap();
+        let query = RecordingQuery {
+            response: serde_json::json!({"q":[node(&intent,"applied",Some(Receipt::Applied))]}),
+            queries: Default::default(),
+        };
+        let actual = read_point_intent_status(&query, &intent.identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(actual), memory.status(&intent.identity).await.unwrap());
+        let queries = query.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].contains(&dql_string(&intent.identity)));
+        assert!(queries[0].contains("hodei.intent.receipt"));
+        assert!(!queries[0].contains("schema") && !queries[0].contains("mutation"));
+    }
+    #[tokio::test]
+    async fn native_point_query_rejects_error_envelopes_even_when_rows_are_present() {
+        let intent = intent();
+        let query = RecordingQuery {
+            response: serde_json::json!({
+                "q": [node(&intent, "applied", Some(Receipt::Applied))],
+                "errors": [{"message": "the query did not complete"}],
+            }),
+            queries: Default::default(),
+        };
+        assert!(
+            read_point_intent_status(&query, &intent.identity)
+                .await
+                .is_err(),
+            "rows accompanying a read error are not a successful status"
+        );
+    }
+
+    #[test]
+    fn corrupt_missing_duplicated_or_cross_bound_rows_are_not_terminal_success() {
+        let intent = intent();
+        let row = node(&intent, "applied", Some(Receipt::Applied));
+        assert!(point_intent_status(
+            &intent.identity,
+            &serde_json::json!({"q":[row.clone(),row.clone()]})
+        )
+        .is_err());
+        for field in [
+            "hodei.intent.payload",
+            "hodei.intent.receipt",
+            "hodei.intent.key",
+            "hodei.intent.tenant",
+            "hodei.intent.idempotency",
+        ] {
+            let mut damaged = row.clone();
+            damaged.as_object_mut().unwrap().remove(field);
+            assert!(
+                point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err(),
+                "missing {field}"
+            );
+        }
+        let mut damaged = row.clone();
+        damaged["hodei.intent.receipt"] = serde_json::json!("not-json");
+        assert!(
+            point_intent_status(&intent.identity, &serde_json::json!({"q":[damaged]})).is_err()
+        );
+        assert_eq!(
+            point_intent_status(&intent.identity, &serde_json::json!({"q":[]})).unwrap(),
+            None
+        );
+        assert!(point_intent_status(&intent.identity, &serde_json::json!({})).is_err());
     }
 }
 

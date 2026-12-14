@@ -2632,6 +2632,7 @@ dependencies = [
  "hodei-evidence",
  "hodei-graph-client",
  "hodei-hub",
+ "hodei-risk",
  "hodei-risk-storage",
  "kernel",
  "serde",

@@ -55,6 +55,10 @@ pub enum InventoryError {
     /// The document has no subject: it says nothing about what it is about.
     #[error("the document does not say what it is about")]
     NoSubject,
+    /// A dependency has no reference, has an uninterpretable list, or mixes
+    /// repeated references with an absent list.
+    #[error("a dependency declaration has no unambiguous reference or string array")]
+    InvalidDependencyDeclaration,
 }
 
 /// Reads a CycloneDX 1.7 document into the native model.
@@ -62,6 +66,13 @@ pub enum InventoryError {
 /// The normalizer reads the facts the product asks about and leaves the
 /// rest in the document: the tools that produced it, the licences, the
 /// properties of a component that are not identities.
+///
+/// Normalizer v2 preserves explicit empty dependency arrays. A unique row
+/// without `dependsOn` remains unknown and produces no native declaration.
+/// Missing references, non-string arrays, and duplicate references with any
+/// absent `dependsOn` return [`InventoryError::InvalidDependencyDeclaration`].
+/// This is stricter than v1 source reading; previously normalized facts are
+/// not re-read or rewritten. Duplicate explicit arrays remain separate rows.
 pub fn read_cyclonedx_17(document: &str) -> Result<Sbom, InventoryError> {
     let value: Value = serde_json::from_str(document)
         .map_err(|error| InventoryError::MalformedJson(error.to_string()))?;
@@ -131,25 +142,7 @@ pub fn read_cyclonedx_17(document: &str) -> Result<Sbom, InventoryError> {
         });
     }
 
-    let dependencies = value
-        .get("dependencies")
-        .and_then(Value::as_array)
-        .map(|dependencies| {
-            dependencies
-                .iter()
-                .filter_map(|dependency| {
-                    let refs = dependency.get("dependsOn")?.as_array()?;
-                    Some(SbomDependency {
-                        reference: dependency.get("ref")?.as_str()?.to_string(),
-                        depends_on: refs
-                            .iter()
-                            .map(|value| value.as_str().map(str::to_string))
-                            .collect::<Option<Vec<_>>>()?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let dependencies = cyclonedx_dependencies(&value)?;
 
     Ok(Sbom {
         format: SbomFormat::CycloneDx17,
@@ -204,6 +197,54 @@ pub fn read_cyclonedx_compositions(
             })
         })
         .collect())
+}
+
+fn cyclonedx_dependencies(value: &Value) -> Result<Vec<SbomDependency>, InventoryError> {
+    let Some(rows) = value.get("dependencies") else {
+        return Ok(Vec::new());
+    };
+    let rows = rows
+        .as_array()
+        .ok_or(InventoryError::InvalidDependencyDeclaration)?;
+    let mut reference_counts = BTreeMap::new();
+    for row in rows {
+        let reference = row
+            .get("ref")
+            .and_then(Value::as_str)
+            .filter(|reference| !reference.is_empty())
+            .ok_or(InventoryError::InvalidDependencyDeclaration)?;
+        *reference_counts.entry(reference).or_insert(0usize) += 1;
+    }
+
+    let mut dependencies = Vec::new();
+    for row in rows {
+        let reference = row["ref"]
+            .as_str()
+            .ok_or(InventoryError::InvalidDependencyDeclaration)?;
+        if let Some(depends_on) = row.get("dependsOn") {
+            let refs = depends_on
+                .as_array()
+                .ok_or(InventoryError::InvalidDependencyDeclaration)?;
+            let depends_on = refs
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|reference| !reference.is_empty())
+                        .map(str::to_string)
+                        .ok_or(InventoryError::InvalidDependencyDeclaration)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            dependencies.push(SbomDependency {
+                reference: reference.to_string(),
+                depends_on,
+            });
+        } else if reference_counts[reference] > 1 {
+            // Omitting an unknown row must not make a duplicate look unique.
+            return Err(InventoryError::InvalidDependencyDeclaration);
+        }
+    }
+    Ok(dependencies)
 }
 
 /// Reads an SPDX 3.0 document into the native model.

@@ -98,6 +98,30 @@ pub trait SessionJournal: Send + Sync {
     /// Records an open session.
     async fn open(&self, record: &SessionRecord) -> Result<(), JournalError>;
 
+    /// Atomically opens a session with its existing quota reservation identity.
+    ///
+    /// The binding belongs to the journal, not to the public session record.
+    /// Older adapters remain source-compatible and refuse bindings they cannot
+    /// persist rather than silently losing the identity on the next replica.
+    async fn open_with_quota(
+        &self,
+        record: &SessionRecord,
+        quota_ticket: Option<&str>,
+    ) -> Result<(), JournalError> {
+        if quota_ticket.is_some() {
+            return Err(JournalError::Unavailable(
+                "the journal cannot persist quota identities".into(),
+            ));
+        }
+        self.open(record).await
+    }
+
+    /// The quota identity persisted with a session, absent for older records.
+    /// Absence is not permission to invent a replacement reservation.
+    async fn quota_ticket(&self, _id: &str) -> Result<Option<String>, JournalError> {
+        Ok(None)
+    }
+
     /// The session by its identifier, open or closed.
     async fn get(&self, id: &str) -> Result<Option<SessionRecord>, JournalError>;
 
@@ -138,13 +162,47 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// The in-memory authority, shared between two registries of the same
-/// process: the seam with which the two-replica protocol is tested
-/// without a server. The CAS is a lock on the table; Dgraph's is
-/// the server.
+// Persistence-only metadata keeps old public session literals compatible.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SessionMetadata {
+    version: u8,
+    #[serde(default)]
+    quota_ticket: Option<String>,
+}
+
+impl SessionMetadata {
+    fn binding(ticket: &str) -> Self {
+        Self {
+            version: 1,
+            quota_ticket: Some(ticket.to_owned()),
+        }
+    }
+
+    fn ticket(self) -> Result<Option<String>, JournalError> {
+        if self.version != 1
+            || self
+                .quota_ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.is_empty())
+        {
+            return Err(JournalError::Unavailable(
+                "the journal quota metadata is not supported".into(),
+            ));
+        }
+        Ok(self.quota_ticket)
+    }
+}
+
+struct JournalEntry {
+    record: SessionRecord,
+    metadata: Option<SessionMetadata>,
+}
+
+/// The journal shared by registries in one process. Its lock arbitrates
+/// offset changes and stores optional quota metadata in the same entry.
 #[derive(Default)]
 pub struct MemoryJournal {
-    records: std::sync::Mutex<HashMap<String, SessionRecord>>,
+    records: std::sync::Mutex<HashMap<String, JournalEntry>>,
 }
 
 impl MemoryJournal {
@@ -153,7 +211,7 @@ impl MemoryJournal {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionRecord>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, JournalEntry>> {
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -163,6 +221,14 @@ impl MemoryJournal {
 #[async_trait]
 impl SessionJournal for MemoryJournal {
     async fn open(&self, record: &SessionRecord) -> Result<(), JournalError> {
+        self.open_with_quota(record, None).await
+    }
+
+    async fn open_with_quota(
+        &self,
+        record: &SessionRecord,
+        quota_ticket: Option<&str>,
+    ) -> Result<(), JournalError> {
         let mut records = self.lock();
         if records.contains_key(&record.id) {
             return Err(JournalError::Unavailable(format!(
@@ -170,12 +236,27 @@ impl SessionJournal for MemoryJournal {
                 record.id
             )));
         }
-        records.insert(record.id.clone(), record.clone());
+        records.insert(
+            record.id.clone(),
+            JournalEntry {
+                record: record.clone(),
+                metadata: quota_ticket.map(SessionMetadata::binding),
+            },
+        );
         Ok(())
     }
 
+    async fn quota_ticket(&self, id: &str) -> Result<Option<String>, JournalError> {
+        self.lock()
+            .get(id)
+            .and_then(|entry| entry.metadata.clone())
+            .map(SessionMetadata::ticket)
+            .transpose()
+            .map(Option::flatten)
+    }
+
     async fn get(&self, id: &str) -> Result<Option<SessionRecord>, JournalError> {
-        Ok(self.lock().get(id).cloned())
+        Ok(self.lock().get(id).map(|entry| entry.record.clone()))
     }
 
     async fn advance(
@@ -186,7 +267,7 @@ impl SessionJournal for MemoryJournal {
         touched_at_millis: u64,
     ) -> Result<u64, JournalError> {
         let mut records = self.lock();
-        let Some(record) = records.get_mut(id) else {
+        let Some(record) = records.get_mut(id).map(|entry| &mut entry.record) else {
             return Err(JournalError::NoSuchSession { id: id.to_owned() });
         };
         if record.closed {
@@ -206,7 +287,7 @@ impl SessionJournal for MemoryJournal {
     }
 
     async fn close(&self, id: &str) -> Result<(), JournalError> {
-        if let Some(record) = self.lock().get_mut(id) {
+        if let Some(record) = self.lock().get_mut(id).map(|entry| &mut entry.record) {
             record.closed = true;
         }
         Ok(())
@@ -220,6 +301,7 @@ impl SessionJournal for MemoryJournal {
         let mut records = self.lock();
         let expired: Vec<SessionRecord> = records
             .values()
+            .map(|entry| &entry.record)
             .filter(|record| {
                 !record.closed && now.saturating_sub(record.touched_at_millis) >= ttl_millis
             })
@@ -227,7 +309,7 @@ impl SessionJournal for MemoryJournal {
             .collect();
         for record in &expired {
             if let Some(entry) = records.get_mut(&record.id) {
-                entry.closed = true;
+                entry.record.closed = true;
             }
         }
         Ok(expired)
@@ -252,6 +334,7 @@ hodei.upload.session.handle: string .
 hodei.upload.session.version: int .
 hodei.upload.session.closed: bool .
 hodei.upload.session.touched_at: int .
+hodei.upload.session.metadata: string .
 type HodeiUploadSession {
   hodei.upload.session.key
   hodei.upload.session.account
@@ -262,6 +345,7 @@ type HodeiUploadSession {
   hodei.upload.session.version
   hodei.upload.session.closed
   hodei.upload.session.touched_at
+  hodei.upload.session.metadata
 }
 ";
 
@@ -360,8 +444,16 @@ impl DgraphJournal {
 #[async_trait]
 impl SessionJournal for DgraphJournal {
     async fn open(&self, record: &SessionRecord) -> Result<(), JournalError> {
+        self.open_with_quota(record, None).await
+    }
+
+    async fn open_with_quota(
+        &self,
+        record: &SessionRecord,
+        quota_ticket: Option<&str>,
+    ) -> Result<(), JournalError> {
         let key = self.key_of(&record.id);
-        let nquads = format!(
+        let mut nquads = format!(
             "_:s <dgraph.type> \"{session_type}\" .\n\
              _:s <hodei.upload.session.key> {key} .\n\
              _:s <hodei.upload.session.tenant> {tenant} .\n\
@@ -382,6 +474,14 @@ impl SessionJournal for DgraphJournal {
             version = record.version,
             touched = record.touched_at_millis,
         );
+        if let Some(ticket) = quota_ticket {
+            let metadata = serde_json::to_string(&SessionMetadata::binding(ticket))
+                .map_err(|error| JournalError::Unavailable(error.to_string()))?;
+            nquads.push_str(&format!(
+                "_:s <hodei.upload.session.metadata> {} .\n",
+                dql_string(&metadata)
+            ));
+        }
         let response = self
             .client
             .upsert(GraphUpsertTransaction {
@@ -394,7 +494,46 @@ impl SessionJournal for DgraphJournal {
             })
             .await
             .map_err(|error| JournalError::Unavailable(error.to_string()))?;
-        require_no_errors(&response.json)
+        require_no_errors(&response.json)?;
+        if let Some(ticket) = quota_ticket
+            && self.quota_ticket(&record.id).await?.as_deref() != Some(ticket)
+        {
+            return Err(JournalError::Unavailable(
+                "the journal quota binding was not committed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn quota_ticket(&self, id: &str) -> Result<Option<String>, JournalError> {
+        let query = format!(
+            "{{ q(func: eq(hodei.upload.session.key, {})) {{ hodei.upload.session.metadata }} }}",
+            dql_string(&self.key_of(id)),
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(|error| JournalError::Unavailable(error.to_string()))?;
+        require_no_errors(&response.json)?;
+        let nodes = response.json.get("q").and_then(Value::as_array);
+        if nodes.is_some_and(|nodes| nodes.len() > 1) {
+            return Err(JournalError::Unavailable(
+                "duplicate journal session identity".into(),
+            ));
+        }
+        let metadata = nodes
+            .and_then(|nodes| nodes.first())
+            .and_then(|node| node.get("hodei.upload.session.metadata"));
+        match metadata {
+            None => Ok(None),
+            Some(Value::String(encoded)) => serde_json::from_str::<SessionMetadata>(encoded)
+                .map_err(|error| JournalError::Unavailable(error.to_string()))?
+                .ticket(),
+            Some(_) => Err(JournalError::Unavailable(
+                "invalid journal session metadata".into(),
+            )),
+        }
     }
 
     async fn get(&self, id: &str) -> Result<Option<SessionRecord>, JournalError> {

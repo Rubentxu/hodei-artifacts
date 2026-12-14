@@ -10,9 +10,17 @@
 import { http, HttpResponse, delay } from 'msw';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router-dom';
 import { beforeEach, describe, expect, it } from 'vitest';
 
+import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
+import ConsolePackagePage from '@/pages/console/ConsolePackagePage';
 import SearchPage from '@/pages/search/SearchPage';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
@@ -32,6 +40,26 @@ const theHit = {
   updated_at: '2026-11-17T00:00:00Z',
 };
 
+/** Real route components; only their HTTP boundary is mocked. */
+const CatalogueRoutes = () => {
+  const location = useLocation();
+  return (
+    <>
+      <output data-testid="catalogue-location">
+        {location.pathname}
+        {location.search}
+      </output>
+      <Routes>
+        <Route path="/console/browse" element={<ConsoleBrowsePage />} />
+        <Route
+          path="/console/packages/:repository/*"
+          element={<ConsolePackagePage />}
+        />
+      </Routes>
+    </>
+  );
+};
+
 describe('BrowseView', () => {
   beforeEach(() => {
     server.use(
@@ -46,6 +74,158 @@ describe('BrowseView', () => {
       )
     );
   });
+
+  describe.each(['/', '/portal/tools'])(
+    'catalogue return context with basename %s',
+    basename => {
+      const prefix = basename === '/' ? '' : basename;
+      const detailPath = `/console/packages/${theHit.repository}/${theHit.asset_path}`;
+
+      beforeEach(() => {
+        server.use(
+          http.get('/api/v1/packages/:repository/*', () =>
+            HttpResponse.json({
+              ...theHit,
+              blob: { digest: theHit.digest, scope: 'global' },
+              published: { ...theHit, published_at: theHit.updated_at },
+              trust: { state: 'trusted', decision: null },
+              lineage: { subject: null, referrers: [] },
+            })
+          )
+        );
+      });
+
+      it.each([
+        '?repository=console-fixture',
+        '?repository=libs&package=requests&version=2.32.3&text=requests&format=pypi&digest=sha256%3Afilter&tag=stable&offset=40',
+      ])(
+        'restores the catalogue query, form and HTTP request after the detail Link: %s',
+        async search => {
+          const user = userEvent.setup();
+          const requests: Array<Record<string, string>> = [];
+          server.use(
+            http.get('/api/v1/search', ({ request }) => {
+              const params = Object.fromEntries(
+                new URL(request.url).searchParams.entries()
+              );
+              requests.push(params);
+              return HttpResponse.json({
+                total: null,
+                more: false,
+                limit: 20,
+                offset: Number(params.offset),
+                results: [theHit],
+              });
+            })
+          );
+          render(
+            <MemoryRouter
+              basename={basename}
+              initialEntries={[`${prefix}/console/browse${search}`]}
+            >
+              <CatalogueRoutes />
+            </MemoryRouter>
+          );
+          const result = await screen.findByRole('link', { name: 'requests' });
+          expect(result).toHaveAttribute('href', `${prefix}${detailPath}`);
+          const initialRequest = requests[0];
+          await user.click(result);
+          expect(await screen.findByText('Identity')).toBeInTheDocument();
+          expect(
+            screen.queryByText(/Content changed:/)
+          ).not.toBeInTheDocument();
+          expect(screen.getByTestId('catalogue-location').textContent).toBe(
+            detailPath
+          );
+          const back = screen.getByRole('link', {
+            name: 'Back to the browser',
+          });
+          expect(back).toHaveAttribute(
+            'href',
+            `${prefix}/console/browse${search}`
+          );
+          await user.click(back);
+          expect(screen.getByTestId('catalogue-location').textContent).toBe(
+            `/console/browse${search}`
+          );
+          const params = new URLSearchParams(search);
+          for (const [label, key] of [
+            ['Repository', 'repository'],
+            ['Package', 'package'],
+            ['Version', 'version'],
+            ['Text', 'text'],
+            ['Format', 'format'],
+            ['Digest', 'digest'],
+            ['Tag', 'tag'],
+          ]) {
+            expect(screen.getByLabelText(label)).toHaveValue(
+              params.get(key) ?? ''
+            );
+          }
+          expect(screen.getByRole('button', { name: 'Reset' })).toBeVisible();
+          await waitFor(() => expect(requests).toHaveLength(2));
+          expect(requests[1]).toEqual(initialRequest);
+          expect(requests[1]).toMatchObject({
+            repository: params.get('repository'),
+            offset: params.get('offset') ?? '0',
+            limit: '20',
+          });
+          expect(
+            await screen.findByText(`From ${params.get('offset') ?? '0'}`)
+          ).toBeInTheDocument();
+        }
+      );
+
+      it.each([
+        undefined,
+        null,
+        'https://outside.example/elsewhere',
+        {},
+        { browseSearch: 42 },
+        { browseSearch: null },
+        { browseSearch: 'https://outside.example/elsewhere' },
+        { browseSearch: '//outside.example/elsewhere' },
+        { browseSearch: '/console/browse?repository=libs' },
+        { browseSearch: '?repository=libs#fragment' },
+      ])(
+        'falls back to the fixed global Browse for absent or malformed state %j',
+        async state => {
+          const user = userEvent.setup();
+          render(
+            <MemoryRouter
+              basename={basename}
+              initialEntries={[
+                {
+                  pathname: `${prefix}${detailPath}`,
+                  search: '?digest=sha256%3Apinned',
+                  state,
+                },
+              ]}
+            >
+              <CatalogueRoutes />
+            </MemoryRouter>
+          );
+          const back = screen.getByRole('link', {
+            name: 'Back to the browser',
+          });
+          expect(back).toHaveAttribute('href', `${prefix}/console/browse`);
+          server.use(
+            http.get('/api/v1/search', () =>
+              HttpResponse.json({ total: 0, more: false, results: [] })
+            )
+          );
+          await user.click(back);
+          expect(screen.getByTestId('catalogue-location').textContent).toBe(
+            '/console/browse'
+          );
+          expect(screen.getByLabelText('Repository')).toHaveValue('');
+          expect(
+            screen.queryByRole('button', { name: 'Reset' })
+          ).not.toBeInTheDocument();
+        }
+      );
+    }
+  );
 
   it('does not say that there are no results while the search is on its way', async () => {
     server.use(

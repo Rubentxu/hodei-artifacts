@@ -35,6 +35,46 @@ use hodei_policies::validate_policy::port::ValidatePolicyPort;
 use kernel::application::ports::clock::Identity;
 use std::sync::Arc;
 
+/// The process-local route readings of one S3 content store.
+///
+/// A port and not a concrete dependency: the metrics handler reads the
+/// four snapshots the store already publishes (write route, read route,
+/// staging cleanup, publication settlements) without knowing the store's
+/// client or bucket, and a deployment whose content store is not S3
+/// carries no handle at all, so its metrics section says
+/// `not_configured` instead of fabricated zero counters.
+pub trait S3Observability: Send + Sync {
+    /// The instant of the write route's counters.
+    fn the_write_route_snapshot(&self) -> hodei_hub_s3::WriteRouteSnapshot;
+
+    /// The instant of the read route's counters.
+    fn the_read_route_snapshot(&self) -> hodei_hub_s3::ReadRouteSnapshot;
+
+    /// The instant of the staging cleanups.
+    fn the_staging_cleanup_snapshot(&self) -> hodei_hub_s3::StagingCleanupSnapshot;
+
+    /// The instant of the publication settlements.
+    fn the_settlements(&self) -> hodei_hub_s3::PublicationSettlements;
+}
+
+impl S3Observability for hodei_hub_s3::S3BlobStore {
+    fn the_write_route_snapshot(&self) -> hodei_hub_s3::WriteRouteSnapshot {
+        hodei_hub_s3::S3BlobStore::the_write_route_snapshot(self)
+    }
+
+    fn the_read_route_snapshot(&self) -> hodei_hub_s3::ReadRouteSnapshot {
+        hodei_hub_s3::S3BlobStore::the_read_route_snapshot(self)
+    }
+
+    fn the_staging_cleanup_snapshot(&self) -> hodei_hub_s3::StagingCleanupSnapshot {
+        hodei_hub_s3::S3BlobStore::the_staging_cleanup_snapshot(self)
+    }
+
+    fn the_settlements(&self) -> hodei_hub_s3::PublicationSettlements {
+        hodei_hub_s3::S3BlobStore::the_settlement_snapshot(self)
+    }
+}
+
 /// Application state containing all use case ports
 ///
 /// This struct is cloned into every Axum handler and provides access to
@@ -224,6 +264,11 @@ pub struct AppState {
     /// Optional, and fail-closed: a proxy repository with no plane answers
     /// `501` and the service makes no outbound request.
     pub(crate) proxy_plane: Option<Arc<crate::proxy::ProxyPlane>>,
+    /// The route readings of the S3 content store, when the deployment
+    /// chose S3. Optional: a filesystem deployment has no S3 counters to
+    /// read, and the metrics section then reports `not_configured`
+    /// instead of zeros nothing measured.
+    pub(crate) s3_observability: Option<Arc<dyn S3Observability>>,
     /// The mirror of the upstream MCP registry (HSP-380): the configured
     /// upstream it reads and the egress client it reads it with.
     ///
@@ -335,6 +380,9 @@ pub struct AppState {
     /// Per-request and global memory/concurrency budget for npm and PyPI
     /// package uploads (HSP-338).
     pub(crate) upload_budget: Arc<crate::upload_budget::UploadBudget>,
+    /// Identifies this state composition, not the OS process or a counter reset.
+    /// Clones retain it; injected source instances may predate this composition.
+    pub(crate) observation_epoch: uuid::Uuid,
     /// The clock and the identifier generator the security trail uses.
     ///
     /// They are seams: the production wiring reads the machine, and a test
@@ -414,6 +462,7 @@ impl AppState {
         let authorize_resource = Arc::new(AuthorizeResourceUseCase::new(authorization.clone()));
         Self {
             schema_version,
+            observation_epoch: uuid::Uuid::new_v4(),
             register_entity_type,
             register_action_type,
             build_schema,
@@ -460,6 +509,7 @@ impl AppState {
             mirror_metadata: None,
             trust_ledger: None,
             proxy_plane: None,
+            s3_observability: None,
             mirror: None,
             publishers: None,
             trust_plane: None,
@@ -518,6 +568,7 @@ impl AppState {
         let audit_sink = Arc::new(TracingAuditSink);
         Self {
             schema_version,
+            observation_epoch: uuid::Uuid::new_v4(),
             register_entity_type: root.policy_ports.register_entity_type,
             register_action_type: root.policy_ports.register_action_type,
             build_schema: root.policy_ports.build_schema,
@@ -564,6 +615,7 @@ impl AppState {
             mirror_metadata: None,
             trust_ledger: None,
             proxy_plane: None,
+            s3_observability: None,
             mirror: None,
             publishers: None,
             trust_plane: None,
@@ -852,6 +904,19 @@ impl AppState {
     /// Close the proxy plane so proxy operations fail closed.
     pub fn without_proxy_plane(mut self) -> Self {
         self.proxy_plane = None;
+        self
+    }
+
+    /// Inject the route readings of the S3 content store, so the metrics
+    /// endpoint publishes them. Optional and fail-closed the other way
+    /// around: a deployment whose content store is not S3 carries none,
+    /// and the metrics section says `not_configured` -- it never
+    /// publishes zero counters nothing measured.
+    pub fn with_s3_observability(
+        mut self,
+        observability: Arc<dyn crate::app_state::S3Observability>,
+    ) -> Self {
+        self.s3_observability = Some(observability);
         self
     }
 

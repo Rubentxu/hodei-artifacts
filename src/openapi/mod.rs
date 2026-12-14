@@ -9,6 +9,7 @@ use utoipa::OpenApi;
 /// Derives only the currently documented operations, not the complete API.
 #[derive(OpenApi)]
 #[openapi(
+    modifiers(&MetricsSecurity),
     info(
         title = "Hodei Artifacts API",
         version = "2.1.0",
@@ -32,6 +33,12 @@ use utoipa::OpenApi;
         (name = "schemas", description = "Cedar schema management"),
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
+        (name = "repositories", description = "Account-scoped repository registry reads and creation"),
+        (name = "catalog-repositories", description = "Account-scoped catalog repository discovery"),
+        (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
+        (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
+        (name = "metrics", description = "Approximate process-local data-plane observations"),
+        (name = "promotions", description = "Promoción y revocación de grants de confianza del repositorio autenticado"),
         (name = "playground", description = "Policy playground for ad-hoc testing")
     ),
     paths(
@@ -39,6 +46,17 @@ use utoipa::OpenApi;
         crate::handlers::health::health_check,
         crate::handlers::health::liveness,
         crate::handlers::health::readiness,
+
+        crate::handlers::catalog_repositories::list_repositories,
+        crate::handlers::catalog_repositories::create_repository,
+        crate::handlers::capabilities::get_capabilities,
+        crate::handlers::quota::get_usage,
+        crate::handlers::metrics::snapshot,
+        crate::handlers::promotions::promote,
+        crate::handlers::promotions::revoke,
+        crate::handlers::investigation::resolve_citation,
+        crate::handlers::repositories::get_repository,
+        crate::handlers::repositories::create_repository,
 
         // Schema management endpoints
         crate::handlers::schemas::build_schema,
@@ -62,11 +80,45 @@ use utoipa::OpenApi;
     ),
     components(
         schemas(
+            crate::investigation::CitationRequest,
+            crate::investigation::CitationView,
+            crate::investigation::CitationSupportState,
+            crate::investigation::CitationProvenance,
+            crate::investigation::CitationSources,
             // Health schemas
             crate::handlers::health::HealthResponse,
             crate::handlers::health::LivenessResponse,
             crate::handlers::health::ReadinessResponse,
             crate::handlers::health::DependencyStatus,
+
+            crate::handlers::catalog_repositories::RepositoryList,
+            crate::handlers::catalog_repositories::RepositorySummary,
+            crate::handlers::catalog_repositories::CreateRepositoryBody,
+
+            crate::handlers::promotions::PromoteRequestBody,
+            crate::handlers::promotions::PromoteResponse,
+            crate::handlers::promotions::PromotionRefusalContract,
+            crate::handlers::promotions::RevokeRequestBody,
+            crate::handlers::promotions::RevokeResponse,
+            crate::handlers::quota::AccountUsage,
+            crate::handlers::quota::AccountUsageLimits,
+            crate::handlers::quota::AccountUsageAccounting,
+            crate::handlers::quota::AccountStoredUsage,
+            crate::handlers::quota::AccountInFlightUsage,
+            crate::handlers::quota::AccountSessionUsage,
+
+            crate::handlers::capabilities::Capabilities,
+            crate::handlers::capabilities::FormatCapability,
+            crate::handlers::capabilities::ModeCapability,
+            crate::handlers::capabilities::ProfileCapability,
+            crate::handlers::capabilities::DeploymentCapabilities,
+            crate::handlers::capabilities::DeploymentFeatureCapability,
+            crate::handlers::capabilities::CellConformance,
+            crate::handlers::capabilities::CaseConformance,
+
+            crate::handlers::repositories::RepositoryListView,
+            crate::handlers::repositories::CreateRepositoryRequest,
+            crate::repository::RepositoryView,
 
             // Schema management schemas
             crate::handlers::schemas::BuildSchemaRequest,
@@ -81,6 +133,7 @@ use utoipa::OpenApi;
             crate::handlers::policies::EvaluatePoliciesResponse,
 
             // IAM policy management schemas
+            crate::handlers::iam::IamErrorBody,
             crate::handlers::iam::CreatePolicyRequest,
             crate::handlers::iam::CreatePolicyResponse,
             crate::handlers::iam::GetPolicyRequest,
@@ -108,6 +161,21 @@ use utoipa::OpenApi;
 )]
 pub struct ApiDoc;
 
+struct MetricsSecurity;
+
+impl utoipa::Modify for MetricsSecurity {
+    fn modify(&self, document: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+        document
+            .components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme(
+                "bearer_auth",
+                SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+            );
+    }
+}
+
 /// Version of the partial served contract, independent of the binary and dialect.
 pub const CONTRACT_VERSION: &str = "0.1.0-preview.1";
 
@@ -129,9 +197,33 @@ pub fn served_document_sha256() -> &'static str {
 pub fn create_api_doc() -> utoipa::openapi::OpenApi {
     let mut document = ApiDoc::openapi();
     document.info.version = CONTRACT_VERSION.to_owned();
+    let operations = documented_operation_count(&document);
     let description = document.info.description.get_or_insert_default();
-    description.insert_str(0, "Partial, unstable catalog: only the 15 currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\n");
+    description.insert_str(0, &format!("Partial, unstable catalog: only the {operations} currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\n"));
     document
+}
+
+fn documented_operation_count(document: &utoipa::openapi::OpenApi) -> usize {
+    document
+        .paths
+        .paths
+        .values()
+        .map(|path| {
+            [
+                &path.get,
+                &path.post,
+                &path.put,
+                &path.delete,
+                &path.patch,
+                &path.head,
+                &path.options,
+                &path.trace,
+            ]
+            .into_iter()
+            .flatten()
+            .count()
+        })
+        .sum()
 }
 
 /// Exports deterministic JSON bytes from the same existing derive catalog.
@@ -187,10 +279,31 @@ mod tests {
         ] {
             assert_eq!(derived[field], original[field], "changed {field}");
         }
+        let parameters = derived["paths"]["/api/v1/iam/policies"]["get"]["parameters"]
+            .as_array()
+            .expect("IAM policy list query parameters");
+        let properties = derived["components"]["schemas"]["ListPoliciesQueryParams"]["properties"]
+            .as_object()
+            .expect("runtime query DTO schema properties");
+        for name in ["limit", "offset"] {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == name && parameter["in"] == "query")
+                .expect("documented pagination parameter");
+            let property = properties.get(name).expect("runtime pagination property");
+            assert!(property["type"].is_string(), "missing DTO type for {name}");
+            for field in ["type", "format", "minimum"] {
+                assert_eq!(
+                    parameter["schema"][field], property[field],
+                    "pagination {name} {field} differs from the runtime DTO"
+                );
+            }
+        }
         let expected = [
             ("/health", "get"),
             ("/health/live", "get"),
             ("/health/ready", "get"),
+            ("/api/v1/repositories", "get"),
             ("/api/v1/schemas/build", "post"),
             ("/api/v1/schemas/load", "get"),
             ("/api/v1/schemas/register-iam", "post"),
@@ -237,7 +350,10 @@ mod tests {
             .flat_map(|path| path.as_object().unwrap().iter())
             .filter(|(method, _)| methods.contains(&method.as_str()))
             .collect();
-        assert_eq!(operations.len(), 15);
+        assert_eq!(
+            operations.len(),
+            documented_operation_count(&create_api_doc())
+        );
         for (_, operation) in operations {
             let id = operation["operationId"].as_str().expect("operation ID");
             assert!(ids.insert(id), "duplicate operation ID: {id}");

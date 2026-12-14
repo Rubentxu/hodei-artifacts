@@ -1342,3 +1342,325 @@ async fn g25_the_iam_evaluation_does_not_consult_a_policy_attached_to_another_pr
         "the reason must name the implicit deny: {body}"
     );
 }
+
+mod iam_conflict_preview {
+    use super::{ContractAuthenticator, VALID_POLICY, contract_admin_authorizer};
+    use async_trait::async_trait;
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{HeaderMap, Method, Request, StatusCode, header},
+    };
+    use hodei_artifacts_api::{
+        AppConfig, app_state::AppState, composition_root::CompositionRoot, router::build_router,
+    };
+    use hodei_iam::features::{
+        create_policy::{
+            dto::{CreatePolicyCommand, CreatedPolicy},
+            error::CreatePolicyError,
+            ports::CreatePolicyPort,
+        },
+        delete_policy::{error::DeletePolicyError, ports::DeletePolicyPort},
+        evaluate_iam_policies::ports::{PolicyFinderError, PolicyFinderPort},
+        get_policy::{dto::PolicyView, error::GetPolicyError, ports::PolicyReader},
+        list_policies::{
+            dto::{ListPoliciesQuery, ListPoliciesResponse},
+            error::ListPoliciesError,
+            ports::PolicyLister,
+        },
+        update_policy::{
+            dto::{PolicyView as UpdatedPolicyView, UpdatePolicyCommand},
+            error::UpdatePolicyError,
+            ports::UpdatePolicyPort,
+        },
+    };
+    use hodei_policies::build_schema::{error::BuildSchemaError, ports::SchemaStoragePort};
+    use kernel::{
+        Hrn,
+        domain::policy::{HodeiPolicy, HodeiPolicySet, PolicyId},
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    const SCHEMA_ID: &str = "contract-iam-schema";
+    const UNUSED_OPERATION: &str = "operation outside the memory fixture's scope";
+
+    // Only storage and authentication are doubles; HTTP, Cedar and use cases are real.
+    // These writes survive router clones, not process restarts or database failures.
+    #[derive(Clone, Default)]
+    struct MemoryIamStorage {
+        writes: Arc<Mutex<Vec<CreatePolicyCommand>>>,
+    }
+
+    #[async_trait]
+    impl SchemaStoragePort for MemoryIamStorage {
+        async fn save_schema(
+            &self,
+            _schema_json: String,
+            _version: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            assert_eq!(
+                version, SCHEMA_ID,
+                "validation must use the declared schema"
+            );
+            Ok(Some(
+                json!({
+                    "format": "cedar-schema-fragments-v1",
+                    "fragments": [{
+                        "Iam": {
+                            "entityTypes": {"User": {"shape": {"type": "Record", "attributes": {}}}},
+                            "actions": {"read": {"appliesTo": {
+                                "principalTypes": ["Iam::User"],
+                                "resourceTypes": ["Iam::User"]
+                            }}}
+                        }
+                    }]
+                })
+                .to_string(),
+            ))
+        }
+
+        async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            Err(BuildSchemaError::SchemaStorageError(
+                UNUSED_OPERATION.into(),
+            ))
+        }
+    }
+
+    #[async_trait]
+    impl CreatePolicyPort for MemoryIamStorage {
+        async fn create(
+            &self,
+            command: CreatePolicyCommand,
+        ) -> Result<CreatedPolicy, CreatePolicyError> {
+            let mut writes = self.writes.lock().unwrap();
+            if writes
+                .iter()
+                .any(|stored| stored.policy_id == command.policy_id)
+            {
+                return Err(CreatePolicyError::PolicyAlreadyExists(command.policy_id));
+            }
+            let policy = HodeiPolicy::new(
+                PolicyId::new(command.policy_id.clone()),
+                command.policy_content.clone(),
+            );
+            writes.push(command);
+            Ok(CreatedPolicy {
+                policy,
+                created_at: None,
+                updated_at: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PolicyReader for MemoryIamStorage {
+        async fn get_by_hrn(&self, _hrn: &Hrn) -> Result<PolicyView, GetPolicyError> {
+            Err(GetPolicyError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyLister for MemoryIamStorage {
+        async fn list(
+            &self,
+            _query: ListPoliciesQuery,
+        ) -> Result<ListPoliciesResponse, ListPoliciesError> {
+            Err(ListPoliciesError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl UpdatePolicyPort for MemoryIamStorage {
+        async fn update(
+            &self,
+            _command: UpdatePolicyCommand,
+        ) -> Result<UpdatedPolicyView, UpdatePolicyError> {
+            Err(UpdatePolicyError::StorageError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl DeletePolicyPort for MemoryIamStorage {
+        async fn delete(&self, _policy_id: &str) -> Result<(), DeletePolicyError> {
+            Err(DeletePolicyError::StorageError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    #[async_trait]
+    impl PolicyFinderPort for MemoryIamStorage {
+        async fn get_effective_policies(
+            &self,
+            _principal_hrn: &Hrn,
+        ) -> Result<HodeiPolicySet, PolicyFinderError> {
+            Err(PolicyFinderError::RepositoryError(UNUSED_OPERATION.into()))
+        }
+    }
+
+    fn memory_iam_app(storage: Arc<MemoryIamStorage>) -> Router {
+        let root = CompositionRoot::production_with_authoritative_schema(
+            storage.clone(),
+            storage,
+            Some(SCHEMA_ID.into()),
+        );
+        let state = AppState::from_composition_root("test".into(), root)
+            .with_authenticator(Arc::new(ContractAuthenticator))
+            .with_authorization(contract_admin_authorizer());
+        let mut config = AppConfig::default();
+        config.security.admin_api_enabled = true;
+        build_router(state, &config)
+    }
+
+    /// Captures the actual media, headers and bytes without tolerating invalid JSON.
+    async fn strict_request(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>, Value) {
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", "Bearer contract-admin");
+        let request = match body {
+            Some(value) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(value.to_string()))
+                .expect("request"),
+            None => builder.body(Body::empty()).expect("request"),
+        };
+        let response = app.clone().oneshot(request).await.expect("HTTP response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("readable body")
+            .to_vec();
+        let value = serde_json::from_slice(&bytes).expect("the actual response must be JSON");
+        (status, headers, bytes, value)
+    }
+
+    #[tokio::test]
+    async fn duplicate_policy_http_statuses_are_declared_in_served_preview() {
+        let storage = Arc::new(MemoryIamStorage::default());
+        let app = memory_iam_app(storage.clone());
+        let path = "/api/v1/iam/policies";
+        let payload = json!({
+            "policy_id": "contract-duplicate-policy",
+            "policy_content": VALID_POLICY,
+        });
+        let (created_status, created_headers, _created_bytes, created) =
+            strict_request(&app, Method::POST, path, Some(payload.clone())).await;
+        assert_eq!(created_status, StatusCode::OK, "create: {created}");
+        assert_eq!(created_headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            created["hrn"],
+            "hrn:hodei:iam::acme:Policy/contract-duplicate-policy"
+        );
+        assert_eq!(created["content"], VALID_POLICY);
+        let retained_write = {
+            let writes = storage.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].policy_id, "acme~contract-duplicate-policy");
+            serde_json::to_value(&writes[0]).unwrap()
+        };
+        let (duplicate_status, duplicate_headers, duplicate_bytes, duplicate) =
+            strict_request(&app, Method::POST, path, Some(payload)).await;
+        assert_eq!(
+            duplicate_status,
+            StatusCode::CONFLICT,
+            "duplicate: {duplicate}"
+        );
+        assert_eq!(duplicate_headers[header::CONTENT_TYPE], "application/json");
+        assert!(duplicate_headers.get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(
+            duplicate,
+            json!({
+                "error": "Policy already exists: acme~contract-duplicate-policy",
+                "status": 409,
+            })
+        );
+        assert_eq!(
+            duplicate_bytes.as_slice(),
+            br#"{"error":"Policy already exists: acme~contract-duplicate-policy","status":409}"#
+        );
+
+        {
+            let writes = storage.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1, "a conflict must not add another write");
+            assert_eq!(serde_json::to_value(&writes[0]).unwrap(), retained_write);
+        }
+        println!(
+            "HTTP controls complete: create200, duplicate409 JSON media/body/bytes, no challenge, one retained write"
+        );
+        let (document_status, document_headers, document_bytes, document) =
+            strict_request(&app, Method::GET, "/api-docs/openapi.json", None).await;
+        assert_eq!(document_status, StatusCode::OK, "served preview");
+        assert_eq!(document_headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            document_bytes,
+            hodei_artifacts_api::openapi::SERVED_DOCUMENT
+        );
+        let responses = document["paths"][path]["post"]["responses"]
+            .as_object()
+            .expect("POST responses");
+        for observed_status in [created_status, duplicate_status] {
+            let key = observed_status.as_u16().to_string();
+            assert!(
+                responses.contains_key(&key),
+                "observed HTTP {key} missing from served preview"
+            );
+        }
+        let content = responses["409"]["content"]
+            .as_object()
+            .expect("409 JSON body/media are absent after passing HTTP controls");
+        assert_eq!(
+            content.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["application/json"]
+        );
+        let schema_reference = content["application/json"]["schema"]["$ref"]
+            .as_str()
+            .expect("409 must reference the actual serialized IAM error DTO");
+        assert!(schema_reference.starts_with("#/"));
+        let schema = document
+            .pointer(&schema_reference[1..])
+            .expect("resolvable error schema");
+        assert_eq!(schema["type"], "object");
+        let properties = schema["properties"]
+            .as_object()
+            .expect("error object properties");
+        assert_eq!(properties.len(), 2);
+        assert_eq!(properties["error"]["type"], "string");
+        assert_eq!(properties["status"]["type"], "integer");
+        assert_eq!(properties["status"]["minimum"], 0);
+        let required = schema["required"]
+            .as_array()
+            .expect("both fields are emitted");
+        assert_eq!(required.len(), 2);
+        for field in ["error", "status"] {
+            assert!(required.iter().any(|name| name.as_str() == Some(field)));
+        }
+    }
+}

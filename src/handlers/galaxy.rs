@@ -30,6 +30,15 @@
 //! client sends its API key as `Authorization: Token <key>`, and the hub
 //! verifies the key **as a bearer credential** of the principal. The
 //! scoping by account is the one of the hub, not one of the format.
+//!
+//! Publication is synchronous. Its opaque task token is the existing SHA-256
+//! content identity, not a separately scheduled job. Completion is reconstructed
+//! from one matching Galaxy asset and its immutable version in the authorized
+//! repository; the timestamp is the version's publication time. Missing or
+//! withdrawn assets and arbitrary legacy UUIDs cannot attest completion, and
+//! incomplete or ambiguous lookups are refused. Graph production wires catalog
+//! search; custom compositions without it can still publish, but polling reports
+//! the native unavailable error rather than inventing a completion.
 
 use axum::{
     body::Body,
@@ -446,15 +455,117 @@ async fn read_member(
             }
             Ok(response)
         }
-        Route::ImportTask(task) => Ok(json_response(
-            StatusCode::OK,
-            &galaxy::import_task_document(&task, Utc::now()),
-            correlation,
-        )),
+        Route::ImportTask(task) => {
+            let published_at = the_publication_time(state, context, repository, &task).await?;
+            Ok(json_response(
+                StatusCode::OK,
+                &galaxy::import_task_document(&task, published_at),
+                correlation,
+            ))
+        }
         Route::Publish => {
             Err(RawApiError::MethodNotAllowed("this galaxy operation is not supported").into())
         }
     }
+}
+
+// Two results distinguish a unique publication from an ambiguous digest without
+// walking the repository. A partial page never establishes uniqueness.
+const RECEIPT_LOOKUP_LIMIT: usize = 2;
+
+fn the_receipt_coordinates(hit: &hodei_catalog::search::SearchHit) -> Option<PackageCoordinates> {
+    if hit.format != RepositoryFormat::Galaxy {
+        return None;
+    }
+    let (namespace, name) = hit.package_name.split_once('.')?;
+    if !galaxy::valid_namespace_name(namespace)
+        || !galaxy::valid_namespace_name(name)
+        || !galaxy::valid_version(&hit.package_version)
+    {
+        return None;
+    }
+    let reference = CollectionRef {
+        namespace: namespace.into(),
+        name: name.into(),
+    };
+    (hit.asset_path == reference.asset_path(&hit.package_version)).then(|| PackageCoordinates {
+        package_name: hit.package_name.clone(),
+        package_version: hit.package_version.clone(),
+    })
+}
+
+/// Looks up publication evidence only inside the already authorized repository.
+async fn the_publication_time(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    task: &str,
+) -> Result<chrono::DateTime<Utc>, Failure> {
+    if !galaxy::valid_sha256(task) {
+        return Err(RawApiError::NotFound.into());
+    }
+    let digest = ContentDigest::sha256(task.to_ascii_lowercase());
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let query = hodei_catalog::search::SearchQuery::new()
+        .with_repository(&repository.repo_key)
+        .with_digest(digest.clone())
+        .with_limit(RECEIPT_LOOKUP_LIMIT);
+    let page = search
+        .search(account, std::slice::from_ref(repository), &query)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    if page.more
+        || page.offset != 0
+        || page.limit != RECEIPT_LOOKUP_LIMIT
+        || page.results.len() > RECEIPT_LOOKUP_LIMIT
+        || page.total.is_some_and(|total| total != page.results.len())
+    {
+        return Err(RawApiError::Conflict("the publication receipt lookup is incomplete").into());
+    }
+    let mut candidates = page.results.into_iter().filter_map(|hit| {
+        if hit.repository != repository.repo_key || hit.digest != digest {
+            return None;
+        }
+        the_receipt_coordinates(&hit).map(|coordinates| (hit, coordinates))
+    });
+    let Some((hit, coordinates)) = candidates.next() else {
+        return Err(RawApiError::NotFound.into());
+    };
+    if candidates.next().is_some() {
+        return Err(RawApiError::Conflict("the publication receipt is ambiguous").into());
+    }
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    // Search is a locator, not the publication evidence. Re-read the current
+    // pointer and immutable version so a stale index cannot complete a receipt.
+    let asset = reader
+        .asset(account, &repository.repo_key, &hit.asset_path)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let version = reader
+        .version(account, &repository.repo_key, &coordinates)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    if asset.account != account
+        || version.account != account
+        || asset.repository != repository.repo_key
+        || version.repository != repository.repo_key
+        || asset.asset_path != hit.asset_path
+        || asset.coordinates != coordinates
+        || version.coordinates != coordinates
+        || asset.digest != digest
+        || version.digest != digest
+        || asset.size_bytes != version.size_bytes
+    {
+        return Err(RawApiError::NotFound.into());
+    }
+    Ok(version.published_at)
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,9 +1647,9 @@ fn artifact_response(status: StatusCode, body: Vec<u8>, etag: &str, correlation:
 /// when the bytes are the ones the form declared and the artifact is a
 /// collection this release can read.
 ///
-/// The import runs synchronously: by the time the client reads the task
-/// it gets, the collection is already in the catalog, and the task
-/// document says completed.
+/// The import runs synchronously. A successful commit returns its existing
+/// content digest as the opaque task; polling separately checks the publication
+/// records, and cannot reconstruct arbitrary task UUIDs returned in the past.
 async fn publish(
     state: &AppState,
     context: &VerifiedContext,
@@ -1624,17 +1735,11 @@ async fn publish(
         .publish(context.account().as_str(), publication)
         .await
     {
-        Ok(_) => {
-            // The task is informational for this release — the import
-            // already happened — but it is the task the client will ask
-            // for, so it is one the grammar can name back.
-            let task = uuid::Uuid::new_v4().simple().to_string();
-            Ok(json_response(
-                StatusCode::OK,
-                &galaxy::publish_document(&task),
-                correlation,
-            ))
-        }
+        Ok(outcome) => Ok(json_response(
+            StatusCode::OK,
+            &galaxy::publish_document(&outcome.asset.digest.value),
+            correlation,
+        )),
         Err(CatalogError::Conflict { .. }) => Err(Failure::the_failure(
             StatusCode::CONFLICT,
             "conflict",
@@ -2884,4 +2989,692 @@ fn the_fetcher(state: &AppState) -> Result<&ProxyFetcher, Failure> {
                 "this service has no egress for remote proxies",
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::to_bytes;
+    use hodei_catalog::search::{SearchHit, SearchPage, SearchQuery};
+    use hodei_catalog::{
+        AssetDeletion, AssetDisposition, BlobReference, CatalogReader, CatalogSearch,
+        CatalogWriter, DigestScope, MutableTag, PackageVersion, PublishOutcome, ReferrerRecord,
+        RepositoryConfig, TrustState, galaxy as galaxy_dialect,
+    };
+    use tower::ServiceExt;
+
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::UploadBudgetLimits;
+    use crate::upload_budget::test_support::UploadTestHarness;
+
+    const THE_REPOSITORY: &str = "collections";
+    const OTHER_REPOSITORY: &str = "other";
+    const THE_TOKEN: &str = "Token test-token";
+
+    fn the_roomy_limits() -> UploadBudgetLimits {
+        UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 32 * 1024 * 1024,
+            max_concurrent_uploads: 4,
+            acquire_timeout: std::time::Duration::from_secs(2),
+            retry_after_secs: 1,
+        }
+    }
+
+    #[derive(Default)]
+    struct ReceiptCatalogState {
+        repos: HashMap<(String, String), RepositoryDescriptor>,
+        assets: HashMap<(String, String, String), AssetRecord>,
+        versions: HashMap<(String, String, String, String), PackageVersion>,
+        search_hits_override: Option<Vec<SearchHit>>,
+    }
+
+    /// Self-contained in-memory catalog double supporting both asset/version
+    /// reads and digest-indexed search for receipt verification tests.
+    #[derive(Default)]
+    struct GalaxyReceiptCatalog {
+        state: Mutex<ReceiptCatalogState>,
+        truncated: AtomicBool,
+    }
+
+    impl GalaxyReceiptCatalog {
+        fn add_hosted_repo(&self, account: &str, repo_key: &str) {
+            let now = Utc::now();
+            let descriptor = RepositoryDescriptor {
+                repo_key: repo_key.to_string(),
+                account: account.to_string(),
+                hrn: kernel::Hrn::from_string(&format!(
+                    "hrn:hodei:artifacts:eu:{account}:repository/{repo_key}"
+                ))
+                .expect("valid hrn"),
+                format: RepositoryFormat::Galaxy,
+                mode: RepositoryMode::Hosted,
+                config: RepositoryConfig {
+                    version: 1,
+                    digest_scope: DigestScope::Global,
+                    config_settings: json!({}),
+                },
+                created_at: now,
+                updated_at: now,
+            };
+            self.state
+                .lock()
+                .unwrap()
+                .repos
+                .insert((account.to_string(), repo_key.to_string()), descriptor);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogReader for GalaxyReceiptCatalog {
+        async fn repository(
+            &self,
+            principal_account: &str,
+            repo_key: &str,
+        ) -> Result<RepositoryDescriptor, CatalogError> {
+            self.state
+                .lock()
+                .unwrap()
+                .repos
+                .get(&(principal_account.to_string(), repo_key.to_string()))
+                .cloned()
+                .ok_or_else(|| CatalogError::Missing {
+                    kind: "repository",
+                    key: repo_key.to_string(),
+                })
+        }
+
+        async fn assets_under(
+            &self,
+            principal_account: &str,
+            repository: &str,
+            prefix: &str,
+        ) -> Result<Vec<AssetRecord>, CatalogError> {
+            let mut found: Vec<AssetRecord> = self
+                .state
+                .lock()
+                .unwrap()
+                .assets
+                .values()
+                .filter(|asset| {
+                    asset.account == principal_account
+                        && asset.repository == repository
+                        && asset.asset_path.starts_with(prefix)
+                })
+                .cloned()
+                .collect();
+            found.sort_by(|left, right| left.asset_path.cmp(&right.asset_path));
+            Ok(found)
+        }
+
+        async fn asset(
+            &self,
+            principal_account: &str,
+            repository: &str,
+            asset_path: &str,
+        ) -> Result<AssetRecord, CatalogError> {
+            self.state
+                .lock()
+                .unwrap()
+                .assets
+                .get(&(
+                    principal_account.to_string(),
+                    repository.to_string(),
+                    asset_path.to_string(),
+                ))
+                .cloned()
+                .ok_or_else(|| CatalogError::Missing {
+                    kind: "asset",
+                    key: asset_path.to_string(),
+                })
+        }
+
+        async fn version(
+            &self,
+            principal_account: &str,
+            repository: &str,
+            coordinates: &PackageCoordinates,
+        ) -> Result<PackageVersion, CatalogError> {
+            self.state
+                .lock()
+                .unwrap()
+                .versions
+                .get(&(
+                    principal_account.to_string(),
+                    repository.to_string(),
+                    coordinates.package_name.clone(),
+                    coordinates.package_version.clone(),
+                ))
+                .cloned()
+                .ok_or_else(|| CatalogError::Missing {
+                    kind: "version",
+                    key: format!(
+                        "{}@{}",
+                        coordinates.package_name, coordinates.package_version
+                    ),
+                })
+        }
+
+        async fn tag(
+            &self,
+            _: &str,
+            _: &str,
+            tag_name: &str,
+        ) -> Result<MutableTag, CatalogError> {
+            Err(CatalogError::Missing {
+                kind: "tag",
+                key: tag_name.to_string(),
+            })
+        }
+
+        async fn reference(
+            &self,
+            _: &str,
+            _: &str,
+            asset_path: &str,
+        ) -> Result<BlobReference, CatalogError> {
+            Err(CatalogError::Missing {
+                kind: "reference",
+                key: asset_path.to_string(),
+            })
+        }
+
+        async fn tags(&self, _: &str, _: &str) -> Result<Vec<MutableTag>, CatalogError> {
+            Ok(Vec::new())
+        }
+
+        async fn referrers(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+        ) -> Result<Vec<ReferrerRecord>, CatalogError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogWriter for GalaxyReceiptCatalog {
+        async fn create_repository(
+            &self,
+            principal_account: &str,
+            descriptor: RepositoryDescriptor,
+        ) -> Result<RepositoryDescriptor, CatalogError> {
+            self.state.lock().unwrap().repos.insert(
+                (principal_account.to_string(), descriptor.repo_key.clone()),
+                descriptor.clone(),
+            );
+            Ok(descriptor)
+        }
+
+        async fn update_config(
+            &self,
+            principal_account: &str,
+            repo_key: &str,
+            config: RepositoryConfig,
+        ) -> Result<RepositoryDescriptor, CatalogError> {
+            let mut guard = self.state.lock().unwrap();
+            let repo = guard
+                .repos
+                .get_mut(&(principal_account.to_string(), repo_key.to_string()))
+                .ok_or_else(|| CatalogError::Missing {
+                    kind: "repository",
+                    key: repo_key.to_string(),
+                })?;
+            repo.config = config;
+            Ok(repo.clone())
+        }
+
+        async fn publish(
+            &self,
+            principal_account: &str,
+            publication: Publication,
+        ) -> Result<PublishOutcome, CatalogError> {
+            let mut guard = self.state.lock().unwrap();
+            let asset_key = (
+                principal_account.to_string(),
+                publication.repository.clone(),
+                publication.asset_path.clone(),
+            );
+            if let Some(existing) = guard.assets.get(&asset_key)
+                && !publication.overwrite
+                && existing.digest != publication.digest
+            {
+                return Err(CatalogError::Conflict {
+                    kind: "asset",
+                    key: publication.asset_path,
+                    detail: "immutable version already published".into(),
+                });
+            }
+            let now = Utc::now();
+            let created = !guard.assets.contains_key(&asset_key);
+            let version = PackageVersion {
+                account: principal_account.to_string(),
+                repository: publication.repository.clone(),
+                coordinates: publication.coordinates.clone(),
+                digest: publication.digest.clone(),
+                size_bytes: publication.size_bytes,
+                published_at: now,
+            };
+            let asset = AssetRecord {
+                account: principal_account.to_string(),
+                repository: publication.repository.clone(),
+                asset_path: publication.asset_path.clone(),
+                coordinates: publication.coordinates.clone(),
+                digest: publication.digest.clone(),
+                size_bytes: publication.size_bytes,
+                subject: publication.subject.clone(),
+                updated_at: now,
+            };
+            let reference = BlobReference {
+                account: principal_account.to_string(),
+                repository: publication.repository.clone(),
+                asset_path: publication.asset_path.clone(),
+                digest: publication.digest.clone(),
+                scope: DigestScope::Global,
+                size_bytes: publication.size_bytes,
+                trust_state: TrustState::Quarantined,
+                updated_at: now,
+            };
+            guard.assets.insert(asset_key, asset.clone());
+            guard.versions.insert(
+                (
+                    principal_account.to_string(),
+                    publication.repository,
+                    publication.coordinates.package_name,
+                    publication.coordinates.package_version,
+                ),
+                version.clone(),
+            );
+            Ok(PublishOutcome {
+                version,
+                asset,
+                reference,
+                created,
+                disposition: if created {
+                    AssetDisposition::Created
+                } else {
+                    AssetDisposition::Replaced
+                },
+            })
+        }
+
+        async fn move_tag(
+            &self,
+            _: &str,
+            _: &str,
+            tag_name: &str,
+            _: PackageCoordinates,
+        ) -> Result<MutableTag, CatalogError> {
+            Err(CatalogError::Missing {
+                kind: "tag",
+                key: tag_name.to_string(),
+            })
+        }
+
+        async fn move_asset(
+            &self,
+            _: &str,
+            _: &str,
+            asset_path: &str,
+            _: PackageCoordinates,
+        ) -> Result<AssetRecord, CatalogError> {
+            Err(CatalogError::Missing {
+                kind: "asset",
+                key: asset_path.to_string(),
+            })
+        }
+
+        async fn delete_asset(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<AssetDeletion, CatalogError> {
+            Ok(AssetDeletion {
+                removed: false,
+                released: Vec::new(),
+                versions_removed: 0,
+                settled: true,
+                partial: false,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogSearch for GalaxyReceiptCatalog {
+        async fn repositories(
+            &self,
+            principal_account: &str,
+        ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .repos
+                .values()
+                .filter(|repo| repo.account == principal_account)
+                .cloned()
+                .collect())
+        }
+
+        async fn search(
+            &self,
+            principal_account: &str,
+            repositories: &[RepositoryDescriptor],
+            query: &SearchQuery,
+        ) -> Result<SearchPage, CatalogError> {
+            let guard = self.state.lock().unwrap();
+            let mut hits: Vec<SearchHit> = if let Some(override_hits) = &guard.search_hits_override
+            {
+                override_hits.clone()
+            } else {
+                guard
+                    .assets
+                    .values()
+                    .filter(|asset| asset.account == principal_account)
+                    .filter(|asset| {
+                        repositories
+                            .iter()
+                            .any(|repo| repo.repo_key == asset.repository)
+                    })
+                    .filter(|asset| {
+                        query
+                            .repository
+                            .as_ref()
+                            .is_none_or(|repo| repo == &asset.repository)
+                    })
+                    .filter(|asset| {
+                        query
+                            .digest
+                            .as_ref()
+                            .is_none_or(|digest| digest == &asset.digest)
+                    })
+                    .map(|asset| SearchHit {
+                        repository: asset.repository.clone(),
+                        format: RepositoryFormat::Galaxy,
+                        asset_path: asset.asset_path.clone(),
+                        package_name: asset.coordinates.package_name.clone(),
+                        package_version: asset.coordinates.package_version.clone(),
+                        digest: asset.digest.clone(),
+                        size_bytes: asset.size_bytes,
+                        trust_state: TrustState::Quarantined,
+                        updated_at: asset.updated_at,
+                    })
+                    .collect()
+            };
+            hits.sort_by(|left, right| left.asset_path.cmp(&right.asset_path));
+            let total = hits.len();
+            let truncated = self.truncated.load(Ordering::SeqCst);
+            let start = query.offset.min(total);
+            let end = (start + query.limit).min(total);
+            Ok(SearchPage {
+                total: (!truncated).then_some(total),
+                more: truncated || end < total,
+                limit: query.limit,
+                offset: query.offset,
+                results: hits[start..end].to_vec(),
+            })
+        }
+    }
+
+    struct GalaxyFixture {
+        harness: UploadTestHarness,
+        catalog: Arc<GalaxyReceiptCatalog>,
+    }
+
+    fn galaxy_fixture(with_search: bool) -> GalaxyFixture {
+        let catalog = Arc::new(GalaxyReceiptCatalog::default());
+        catalog.add_hosted_repo("acme", THE_REPOSITORY);
+        catalog.add_hosted_repo("acme", OTHER_REPOSITORY);
+        let reader = Arc::clone(&catalog) as Arc<dyn CatalogReader>;
+        let writer = Arc::clone(&catalog) as Arc<dyn CatalogWriter>;
+        let search = with_search.then(|| Arc::clone(&catalog) as Arc<dyn CatalogSearch>);
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Galaxy,
+            THE_REPOSITORY,
+            json!({}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            move |state| {
+                let state = state.with_catalog(reader, writer);
+                if let Some(search) = search {
+                    state.with_catalog_search(search)
+                } else {
+                    state
+                }
+            },
+        );
+        GalaxyFixture { harness, catalog }
+    }
+
+    fn collection_artifact(namespace: &str, name: &str, version: &str) -> Vec<u8> {
+        let manifest = json!({
+            "collection_info": {
+                "namespace": namespace,
+                "name": name,
+                "version": version,
+                "dependencies": {},
+            },
+        })
+        .to_string()
+        .into_bytes();
+        let mut header = [0u8; 512];
+        let member = b"MANIFEST.json";
+        header[..member.len()].copy_from_slice(member);
+        let size_field = format!("{:0>11o}", manifest.len());
+        header[124..124 + size_field.len()].copy_from_slice(size_field.as_bytes());
+        header[156] = b'0';
+        let padding = (512 - (manifest.len() % 512)) % 512;
+        let mut tar = Vec::with_capacity(512 + manifest.len() + padding + 512);
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(&manifest);
+        tar.extend(std::iter::repeat_n(0u8, padding));
+        tar.extend_from_slice(&[0u8; 512]);
+        tar
+    }
+
+    async fn send_galaxy(
+        harness: &UploadTestHarness,
+        method: Method,
+        uri: &str,
+        body: Body,
+        content_type: Option<&str>,
+    ) -> Response {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, HeaderValue::from_static("127.0.0.1:3000"))
+            .header(header::AUTHORIZATION, HeaderValue::from_static(THE_TOKEN));
+        if let Some(content_type) = content_type {
+            builder = builder.header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(content_type).expect("valid content type"),
+            );
+        }
+        harness
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("valid request"))
+            .await
+            .expect("response")
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("response body")
+            .to_vec()
+    }
+
+    fn publish_form(artifact: &[u8], declared_sha256: &str) -> (Body, String) {
+        let boundary = "galaxy-publish-boundary";
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n{declared_sha256}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hodei-demo-1.0.0.tar.gz\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(artifact);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (
+            Body::from(body),
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+    }
+
+    async fn publish_collection(fixture: &GalaxyFixture) -> String {
+        let artifact = collection_artifact("hodei", "demo", "1.0.0");
+        let digest = ContentDigest::of_bytes(&artifact).value;
+        let (body, content_type) = publish_form(&artifact, &digest);
+        let response = send_galaxy(
+            &fixture.harness,
+            Method::POST,
+            &format!("/galaxy/{THE_REPOSITORY}/api/v3/artifacts/collections/"),
+            body,
+            Some(&content_type),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let document: Value = serde_json::from_slice(&body_bytes(response).await).expect("json");
+        assert_eq!(document, galaxy_dialect::publish_document(&digest));
+        digest
+    }
+
+    /// Publishing returns the committed SHA-256 content digest as the task, and
+    /// polling resolves it to the immutable catalog publication timestamp.
+    #[tokio::test]
+    async fn published_task_resolves_to_committed_digest_and_publication_time() {
+        let fixture = galaxy_fixture(true);
+        let digest = publish_collection(&fixture).await;
+
+        let published_at = "2020-01-02T03:04:05Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .expect("valid timestamp");
+        {
+            let mut guard = fixture.catalog.state.lock().unwrap();
+            for version in guard.versions.values_mut() {
+                version.published_at = published_at;
+            }
+        }
+
+        let uri = format!("/galaxy/{THE_REPOSITORY}/api/v3/imports/collections/{digest}/");
+        let get = send_galaxy(&fixture.harness, Method::GET, &uri, Body::empty(), None).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        let receipt: Value = serde_json::from_slice(&body_bytes(get).await).expect("receipt json");
+        assert_eq!(
+            receipt,
+            galaxy_dialect::import_task_document(&digest, published_at)
+        );
+
+        let head = send_galaxy(&fixture.harness, Method::HEAD, &uri, Body::empty(), None).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(body_bytes(head).await, Vec::<u8>::new());
+    }
+
+    /// Unknown digests, legacy unlinked UUIDs, other repositories and absent
+    /// search wiring never fabricate a completed receipt.
+    #[tokio::test]
+    async fn unknown_legacy_and_unscoped_tasks_are_rejected_honestly() {
+        let fixture = galaxy_fixture(true);
+        let digest = publish_collection(&fixture).await;
+
+        for task in [
+            "0".repeat(64),
+            "a".repeat(32),
+            "838d1308-a8f4-402c-95cb-7823f3806cd8".to_string(),
+        ] {
+            let uri = format!("/galaxy/{THE_REPOSITORY}/api/v3/imports/collections/{task}/");
+            let get = send_galaxy(&fixture.harness, Method::GET, &uri, Body::empty(), None).await;
+            assert_eq!(get.status(), StatusCode::NOT_FOUND, "{task}");
+            let doc: Value = serde_json::from_slice(&body_bytes(get).await).expect("error json");
+            assert!(doc["errors"][0]["detail"].is_string());
+            assert!(doc.get("state").is_none());
+            assert!(doc.get("finished_at").is_none());
+
+            let head = send_galaxy(&fixture.harness, Method::HEAD, &uri, Body::empty(), None).await;
+            assert_eq!(head.status(), StatusCode::NOT_FOUND, "{task} HEAD");
+            assert_eq!(body_bytes(head).await, Vec::<u8>::new());
+        }
+
+        // Repository scoping: a digest published in `collections` does not resolve in `other`.
+        let other_uri = format!("/galaxy/{OTHER_REPOSITORY}/api/v3/imports/collections/{digest}/");
+        let other =
+            send_galaxy(&fixture.harness, Method::GET, &other_uri, Body::empty(), None).await;
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
+
+        // Without catalog search, publication still succeeds while polling returns 503.
+        let no_search = galaxy_fixture(false);
+        let digest_no_search = publish_collection(&no_search).await;
+        let poll_uri =
+            format!("/galaxy/{THE_REPOSITORY}/api/v3/imports/collections/{digest_no_search}/");
+        let unavailable = send_galaxy(
+            &no_search.harness,
+            Method::GET,
+            &poll_uri,
+            Body::empty(),
+            None,
+        )
+        .await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Ambiguous digests, truncated search pages and stale index hits referencing
+    /// withdrawn assets refuse completion instead of inventing a receipt.
+    #[tokio::test]
+    async fn ambiguous_truncated_and_stale_lookups_refuse_completion() {
+        let fixture = galaxy_fixture(true);
+        let digest = publish_collection(&fixture).await;
+        let uri = format!("/galaxy/{THE_REPOSITORY}/api/v3/imports/collections/{digest}/");
+
+        // Truncated page -> 409 Conflict
+        fixture.catalog.truncated.store(true, Ordering::SeqCst);
+        let truncated = send_galaxy(&fixture.harness, Method::GET, &uri, Body::empty(), None).await;
+        assert_eq!(truncated.status(), StatusCode::CONFLICT);
+        fixture.catalog.truncated.store(false, Ordering::SeqCst);
+
+        // Two distinct versions sharing the same digest -> 409 Conflict
+        {
+            let mut guard = fixture.catalog.state.lock().unwrap();
+            let mut duplicate = guard.assets.values().next().unwrap().clone();
+            duplicate.asset_path = "artifacts/hodei/second/1.0.0.tar.gz".into();
+            duplicate.coordinates.package_name = "hodei.second".into();
+            guard.assets.insert(
+                (
+                    "acme".into(),
+                    THE_REPOSITORY.into(),
+                    duplicate.asset_path.clone(),
+                ),
+                duplicate,
+            );
+        }
+        let ambiguous = send_galaxy(&fixture.harness, Method::GET, &uri, Body::empty(), None).await;
+        assert_eq!(ambiguous.status(), StatusCode::CONFLICT);
+
+        // Stale search index pointing to a withdrawn asset -> 404 Not Found
+        {
+            let mut guard = fixture.catalog.state.lock().unwrap();
+            let stale_hit = SearchHit {
+                repository: THE_REPOSITORY.into(),
+                format: RepositoryFormat::Galaxy,
+                asset_path: "artifacts/hodei/demo/1.0.0.tar.gz".into(),
+                package_name: "hodei.demo".into(),
+                package_version: "1.0.0".into(),
+                digest: ContentDigest::sha256(digest.clone()),
+                size_bytes: 1024,
+                trust_state: TrustState::Quarantined,
+                updated_at: Utc::now(),
+            };
+            guard.assets.clear();
+            guard.search_hits_override = Some(vec![stale_hit]);
+        }
+        let stale = send_galaxy(&fixture.harness, Method::GET, &uri, Body::empty(), None).await;
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    }
 }

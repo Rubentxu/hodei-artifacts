@@ -106,7 +106,7 @@ fn the_header(name: &str, version: &str) -> Value {
     json!({
         "name": name,
         "vers": version,
-        "deps": [{"name": "libc", "optional": false}],
+        "deps": [{"name": "libc", "version_req": "^0.2", "optional": false}],
         "cksum": "",
         "features": {"std": []},
         "yanked": false,
@@ -355,6 +355,151 @@ fn names_are_normalized_and_the_unknown_crate_is_not_found() {
         &file,
     );
     assert_eq!(anonymous.status, 401, "{}", text_of(&anonymous));
+}
+
+#[tokio::test]
+async fn published_dependencies_reach_the_sparse_index_in_process() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use std::{mem::ManuallyDrop, sync::Arc};
+    use support::mcp_mirror_lab::{ACCOUNT, MemoryCatalog, cedar_of, the_app_with_option};
+    use tower::ServiceExt;
+
+    let evidence =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/uat/hsp457-2-cargo-deps/http");
+    std::fs::create_dir_all(&evidence).unwrap();
+    // Preserve the private CAS and captured wire bytes even if an assertion fails.
+    let directory = ManuallyDrop::new(tempfile::tempdir_in(&evidence).unwrap());
+    let catalog = Arc::new(MemoryCatalog::default());
+    catalog.add_repository(
+        ACCOUNT,
+        "cargo-hosted",
+        hodei_catalog::RepositoryFormat::Cargo,
+    );
+    let authorizer = cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action in [Artifacts::Action::"UploadAsset", Artifacts::Action::"DownloadAsset"],
+        resource
+    );"#,
+    );
+    let app = the_app_with_option(None, catalog, &directory, authorizer);
+    let manifest = b"[package]\nname = \"wire-root\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\nlocal_alias = { package = \"original\", version = \"^1.2\", default-features = false, features = [\"extra\"] }\n";
+    let mut archive = tar::Builder::new(Vec::new());
+    for (path, bytes) in [
+        ("wire-root-1.0.0/Cargo.toml", manifest.as_slice()),
+        (
+            "wire-root-1.0.0/src/lib.rs",
+            b"pub fn answer() -> u8 { 42 }\n".as_slice(),
+        ),
+    ] {
+        let mut entry = tar::Header::new_gnu();
+        entry.set_mode(0o644);
+        entry.set_size(bytes.len() as u64);
+        entry.set_cksum();
+        archive.append_data(&mut entry, path, bytes).unwrap();
+    }
+    let tar = archive.into_inner().unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gzip, &tar).unwrap();
+    let file = gzip.finish().unwrap();
+    let mut header = json!({
+        "name": "wire-root", "vers": "1.0.0", "features": {},
+        "cksum": "must-not-be-trusted",
+        "deps": [{
+            "name": "original", "version_req": "^1.2", "features": ["extra"],
+            "optional": false, "default_features": false, "target": null,
+            "kind": "normal", "registry": null, "explicit_name_in_toml": "local_alias"
+        }]
+    });
+    let request = |method: &str, path: &str, bytes: Vec<u8>| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer alice")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(bytes))
+            .unwrap()
+    };
+    let body = the_publish_body(&header, &file);
+    std::fs::write(directory.path().join("publish.bin"), &body).unwrap();
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/cargo/cargo-hosted/api/v1/crates/new",
+            body,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+    let index = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/cargo/cargo-hosted/wi/re/wire-root",
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let wire = to_bytes(index.into_body(), 1024 * 1024).await.unwrap();
+    std::fs::write(directory.path().join("index.ndjson"), &wire).unwrap();
+    let line: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(
+        line["deps"],
+        json!([{
+            "name": "local_alias", "package": "original", "req": "^1.2",
+            "features": ["extra"], "optional": false, "default_features": false,
+            "target": null, "kind": "normal", "registry": null
+        }])
+    );
+    assert_eq!(line["cksum"], the_cksum(&file));
+    let download = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/cargo/cargo-hosted/api/v1/crates/wire-root/1.0.0/download",
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(download.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .as_ref(),
+        file
+    );
+
+    // Identical archives must not rewrite an already stored index document.
+    header["deps"] = json!([]);
+    let repeated = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/cargo/cargo-hosted/api/v1/crates/new",
+            the_publish_body(&header, &file),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let unchanged = app
+        .oneshot(request(
+            "GET",
+            "/cargo/cargo-hosted/wi/re/wire-root",
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unchanged.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(unchanged.into_body(), 1024 * 1024).await.unwrap(),
+        wire
+    );
 }
 
 #[test]

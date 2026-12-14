@@ -133,14 +133,6 @@ impl CapsuleAssembler {
             ),
         };
         dimensions.push(freshness);
-        let mut contradiction_evidence: Vec<_> = evidence.iter().map(EvidenceLink::of).collect();
-        contradiction_evidence.sort_by(|left, right| left.evidence_id.cmp(&right.evidence_id));
-        dimensions.push(Dimension {
-            name: DimensionName::ContentContradiction,
-            state: DimensionState::Unknown,
-            evidence: contradiction_evidence,
-            reason: Some("content contradiction has not been evaluated".to_string()),
-        });
 
         let profile = TrustProfile {
             subject: subject.clone(),
@@ -160,10 +152,13 @@ impl CapsuleAssembler {
 
     /// The state of one dimension, read from the evidence that holds it up.
     ///
-    /// Invalid verification takes precedence over verified material. A mixture
-    /// is a verification conflict, not proof of contradictory content.
-    /// Inventory coverage is unknown when no coverage facts are available;
-    /// verification alone cannot establish completeness.
+    /// Verification outcomes do not establish inventory coverage or content
+    /// contradictions. Mixed successful and failed verification leaves the
+    /// dimension unknown, and every source link and verification stays
+    /// visible. Inventory completeness reads only what the producer
+    /// DECLARED through a composition scope, and only an incomplete
+    /// declaration surfaces (as partial); anything undetermined stays
+    /// unknown. Freshness is reported independently of completeness.
     fn dimension_of(
         &self,
         name: DimensionName,
@@ -199,6 +194,8 @@ impl CapsuleAssembler {
 
         let state = if name == DimensionName::InventoryCompleteness {
             inventory_coverage(&links, evidence)
+        } else if does_not_hold && holds {
+            DimensionState::Unknown
         } else if does_not_hold {
             DimensionState::Invalid
         } else if old {
@@ -212,10 +209,6 @@ impl CapsuleAssembler {
         };
 
         let reason = match state {
-            DimensionState::Invalid if holds => Some(
-                "verification results conflict; content contradiction was not evaluated"
-                    .to_string(),
-            ),
             DimensionState::Invalid => {
                 Some("the evidence was checked and it does not hold".to_string())
             }
@@ -225,8 +218,22 @@ impl CapsuleAssembler {
                 humandays(self.freshness.maximum_age)
             )),
             DimensionState::Unverified => Some("the evidence was not checked".to_string()),
-            DimensionState::Partial => Some("the producer declares incomplete structural coverage for the inventory subject; verification is reported on each evidence link".to_string()),
-            DimensionState::Complete if name == DimensionName::InventoryCompleteness => Some("the producer declares complete structural coverage for the inventory subject; this does not establish dependency coverage or verification".to_string()),
+            DimensionState::Partial => Some(
+                "the producer declares incomplete structural coverage for the inventory subject; verification is reported on each evidence link".to_string(),
+            ),
+            DimensionState::Complete if name == DimensionName::InventoryCompleteness => Some(
+                "the producer declares complete structural coverage for the inventory subject; this does not establish dependency coverage or verification".to_string(),
+            ),
+            DimensionState::Unknown if does_not_hold && holds => Some(
+                if name == DimensionName::InventoryCompleteness {
+                    "verification outcomes differ; content contradiction has not been evaluated, and inventory coverage cannot be evaluated from evidence records"
+                } else {
+                    "verification outcomes differ; content contradiction has not been evaluated"
+                }.to_string(),
+            ),
+            DimensionState::Unknown if name == DimensionName::InventoryCompleteness => Some(
+                "inventory coverage cannot be evaluated from evidence records; verification does not establish completeness".to_string(),
+            ),
             DimensionState::Unknown => {
                 Some("the evidence does not settle the question".to_string())
             }

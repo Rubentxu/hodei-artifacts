@@ -266,6 +266,54 @@ pub async fn freshness(
     Ok(Json(FreshnessView::from(freshness)))
 }
 
+/// Resolves an opaque citation through the same verified identity/account/Cedar gates.
+///
+/// This is a new authorized read, not a dereference of a browser URL or a grant
+/// derived from a read-set. Missing and inaccessible identifiers are indistinguishable.
+/// JSON extraction precedes the handler's identity gates: malformed JSON, unsupported
+/// media types, incompatible shapes and bodies above the default 2 MiB limit are
+/// rejected without entering the handler or reading evidence.
+#[utoipa::path(
+    post, path = "/api/v1/investigations/citations", tag = "investigations",
+    request_body = crate::investigation::CitationRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Authorized bounded citation view", body = crate::investigation::CitationView),
+        (status = 400, description = "Invalid canonical subject or citation request; malformed JSON or body buffering failure is rejected before the handler"),
+        (status = 413, description = "JSON body exceeds the default 2 MiB limit; rejected before the handler"),
+        (status = 415, description = "Missing or unsupported JSON content type; rejected before the handler"),
+        (status = 422, description = "JSON cannot deserialize as a citation request; rejected before the handler"),
+        (status = 401, description = "Verified credential required"),
+        (status = 403, description = "Investigation permission denied or indeterminate"),
+        (status = 404, description = "Missing, foreign or inaccessible evidence; also returned when surface disabled"),
+        (status = 409, description = "Observed revision changed; investigate again"),
+        (status = 503, description = "Citation reader or required stores unavailable")
+    )
+)]
+pub async fn resolve_citation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<crate::investigation::CitationRequest>,
+) -> Result<Json<crate::investigation::CitationView>, InvestigationApiError> {
+    let (context, subject) = the_authorized_subject(&state, &headers, &request.subject).await?;
+    const MAX_CITATION_ID_BYTES: usize = 4096;
+    if request.evidence_id.is_empty() || request.evidence_id.len() > MAX_CITATION_ID_BYTES {
+        return Err(InvestigationApiError::BadRequest(
+            "invalid citation identifier length".into(),
+        ));
+    }
+    let scope = RetrievalScope::new(the_actor(&context)?, subject);
+    state
+        .investigation
+        .as_ref()
+        .ok_or(InvestigationApiError::Unavailable)?
+        .resolve_citation(&context, &scope, &request)
+        .await
+        .map_err(the_investigation_error)?
+        .map(Json)
+        .ok_or(InvestigationApiError::NotFound)
+}
+
 /// The gates, in order: the principal, the HRN, the account, Cedar.
 ///
 /// They are the SAME gates for every route of this surface, and they come

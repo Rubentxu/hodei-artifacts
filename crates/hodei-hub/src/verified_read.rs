@@ -187,8 +187,12 @@ impl From<BlobError> for VerifiedReadError {
 /// verdict of the read -- never a reason to read without a bound.
 #[async_trait::async_trait]
 pub trait VerifiedReadGate: Send + Sync {
-    /// Reserves `bytes` of memory for the verified buffer of the small
-    /// route, or refuses.
+    /// Reserves `bytes` of memory before a verified read allocates it, or
+    /// refuses. Strict buffers and authenticated fragment evidence, native
+    /// transport and blocks draw from this same gate. A block-size limit is
+    /// per request, not a global memory reservation: retained frames and the
+    /// next block can coexist and must each keep their lease until freed.
+    /// Cancellation of a body does not cancel ownership of emitted bytes.
     async fn acquire_buffer(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal>;
 
     /// Reserves `bytes` of private spool on disk for the large route, or
@@ -346,6 +350,12 @@ impl TheReservation {
 /// opens a session and verifies it.
 #[async_trait::async_trait]
 pub trait VerifiedContentSource: Send + Sync {
+    /// A source-specific serving ceiling decorators must retain on cache hits.
+    /// `None` adds no ceiling beyond the caller's route and gate.
+    fn the_read_ceiling(&self) -> Option<u64> {
+        None
+    }
+
     /// The whole content, authenticated before a byte is handed out.
     ///
     /// The implementation draws at most one reservation of the route's
@@ -562,7 +572,9 @@ impl VerifiedSpool {
     ) -> Result<Vec<u8>, VerifiedReadError> {
         let path = self.path.clone();
         let identity = self.identity;
+        let lease = self.the_lease_handle();
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, VerifiedReadError> {
+            let _lease = lease;
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)
                 .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;

@@ -268,6 +268,7 @@ fn account_policy_hrn(account: &str, policy_id: &str) -> kernel::Hrn {
     responses(
         (status = 200, description = "Policy created successfully", body = CreatePolicyResponse),
         (status = 400, description = "Invalid policy content"),
+        (status = 409, description = "La política ya existe.", body = IamErrorBody, content_type = "application/json"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -447,8 +448,8 @@ pub async fn get_policy(
     path = "/api/v1/iam/policies",
     tag = "iam",
     params(
-        ("limit" = Option<u32>, Query, description = "Maximum number of policies to return"),
-        ("offset" = Option<u32>, Query, description = "Number of policies to skip")
+        ("limit" = Option<usize>, Query, description = "Maximum number of policies to return"),
+        ("offset" = Option<usize>, Query, description = "Number of policies to skip")
     ),
     responses(
         (status = 200, description = "Policies listed successfully", body = ListPoliciesResponse),
@@ -811,6 +812,15 @@ pub async fn evaluate_iam_policies(
 // ERROR HANDLING
 // ============================================================================
 
+/// The JSON payload serialized by IAM handler errors.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct IamErrorBody {
+    /// The existing error message supplied by the handler.
+    pub error: String,
+    /// The numeric HTTP status of the response carrying this body.
+    pub status: u16,
+}
+
 /// IAM API Error type for handler responses
 #[derive(Debug)]
 pub enum IamApiError {
@@ -833,10 +843,10 @@ impl IntoResponse for IamApiError {
             IamApiError::InternalServerError(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
 
-        let body = Json(serde_json::json!({
-            "error": message,
-            "status": status.as_u16(),
-        }));
+        let body = Json(IamErrorBody {
+            error: message,
+            status: status.as_u16(),
+        });
 
         (status, body).into_response()
     }
@@ -869,6 +879,132 @@ mod tests {
         let query: ListPoliciesQueryParams = serde_json::from_str("{}").unwrap();
         assert_eq!(query.limit, 50);
         assert_eq!(query.offset, 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn policy_list_query_extracts_offset_beyond_u32() {
+        use axum::extract::FromRequestParts;
+
+        let offset_beyond_u32 = u64::from(u32::MAX) + 1;
+        let request = axum::http::Request::builder()
+            .uri(format!("/api/v1/iam/policies?offset={offset_beyond_u32}"))
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = request.into_parts();
+        let Query(query) = Query::<ListPoliciesQueryParams>::from_request_parts(&mut parts, &())
+            .await
+            .expect("the runtime query extractor accepts a 64-bit offset");
+
+        assert_eq!(query.limit, default_limit());
+        assert_eq!(query.offset, usize::try_from(offset_beyond_u32).unwrap());
+    }
+
+    #[tokio::test]
+    async fn iam_error_variants_preserve_status_headers_and_body_bytes() {
+        use axum::{body::to_bytes, http::header};
+
+        let cases: [(IamApiError, StatusCode, &[u8]); 6] = [
+            (
+                IamApiError::BadRequest("invalid \"quoted\"\ninput".into()),
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid \"quoted\"\ninput","status":400}"#,
+            ),
+            (
+                IamApiError::Unauthorized("expired".into()),
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"expired","status":401}"#,
+            ),
+            (
+                IamApiError::Forbidden("denied".into()),
+                StatusCode::FORBIDDEN,
+                br#"{"error":"denied","status":403}"#,
+            ),
+            (
+                IamApiError::NotFound("missing".into()),
+                StatusCode::NOT_FOUND,
+                br#"{"error":"missing","status":404}"#,
+            ),
+            (
+                IamApiError::Conflict("already exists".into()),
+                StatusCode::CONFLICT,
+                br#"{"error":"already exists","status":409}"#,
+            ),
+            (
+                IamApiError::InternalServerError("unavailable".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                br#"{"error":"unavailable","status":500}"#,
+            ),
+        ];
+        for (error, expected_status, expected_bytes) in cases {
+            let response = error.into_response();
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(
+                response.headers().len(),
+                1,
+                "the serializer adds no challenge or other headers"
+            );
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+            let bytes = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("readable error body");
+            assert_eq!(bytes.as_ref(), expected_bytes);
+        }
+    }
+
+    // This captures the formatter, not a mounted route or a live backend.
+    async fn iam_bad_request_wire() -> String {
+        let response =
+            IamApiError::BadRequest("Policy content cannot be empty".into()).into_response();
+        let status = response.status().as_u16();
+        let headers: std::collections::BTreeMap<_, _> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().expect("text response header").to_string(),
+                )
+            })
+            .collect();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("readable IAM error body");
+        let wire = serde_json::json!({
+            "status": status,
+            "headers": headers,
+            "body": String::from_utf8(body.to_vec()).expect("UTF-8 JSON body"),
+        });
+        format!("{}\n", serde_json::to_string_pretty(&wire).unwrap())
+    }
+
+    // Check (read-only): cargo test -p hodei-artifacts-api --lib handlers::iam::tests::iam_bad_request_wire_fixture -- --exact
+    // Update: UPDATE_IAM_WIRE_FIXTURE=1 followed by the same command.
+    #[tokio::test]
+    async fn iam_bad_request_wire_fixture() {
+        let generated = iam_bad_request_wire().await;
+        assert_eq!(
+            generated,
+            iam_bad_request_wire().await,
+            "deterministic wire fixture"
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("frontend/src/shared/api/__tests__/fixtures/iam-bad-request.wire.json");
+        match std::env::var("UPDATE_IAM_WIRE_FIXTURE") {
+            Ok(value) if value == "1" => {
+                std::fs::write(&path, generated).expect("write IAM wire fixture");
+            }
+            Err(std::env::VarError::NotPresent) => {
+                let fixture = std::fs::read_to_string(&path)
+                    .expect("read IAM wire fixture; regenerate with UPDATE_IAM_WIRE_FIXTURE=1");
+                assert_eq!(
+                    fixture, generated,
+                    "IAM formatter drift; regenerate with UPDATE_IAM_WIRE_FIXTURE=1"
+                );
+            }
+            _ => panic!("UPDATE_IAM_WIRE_FIXTURE must be unset (check) or 1 (update)"),
+        }
     }
 
     #[test]

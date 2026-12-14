@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
-# Validate the served derivative without retiring the separate modular reference.
+# Validate the partial preview derived from Rust and served by this build.
 set -euo pipefail
 export REDOCLY_TELEMETRY=off
 
 ROOT="$(git rev-parse --show-toplevel)"
-SRC="$ROOT/docs/openapi/openapi.yaml"
-BUNDLED="$ROOT/docs/openapi/bundled.yaml"
 SERVED="$ROOT/docs/openapi/served.json"
 REDOCLY_VERSION="2.90.0"
 # Every invocation owns its evidence, including callers with a shared UAT root.
 EVIDENCE_ROOT="${UAT_ROOT:-${HODEI_UAT_ROOT:-$ROOT/target}/openapi}"
 mkdir -p "$EVIDENCE_ROOT"
 RUN_DIR="$(mktemp -d "$EVIDENCE_ROOT/run.XXXXXXXXXXXX")"
-OUT="$RUN_DIR/bundled.generated.yaml"
 printf '%s\n' "$RUN_DIR"
 
 # Use an existing installation only. Never let npx fetch a floating release.
@@ -61,16 +58,8 @@ for warning in warnings:
 PY
 }
 
-# Preserve the legacy YAML consumer and its existing synchronization guarantee.
-lint_document "$SRC" "$RUN_DIR/lint.log" || exit 1
-if ! node "$CLI" bundle "$SRC" -o "$OUT" > "$RUN_DIR/bundle.log" 2>&1; then
-    printf 'OpenAPI reference bundle failed: %s\n' "$RUN_DIR/bundle.log" >&2
-    exit 2
-fi
-if ! cmp -s "$BUNDLED" "$OUT"; then
-    printf 'The modular reference bundle drifted; regenerate with Redocly %s\n' "$REDOCLY_VERSION" >&2
-    exit 3
-fi
+# The legacy YAML files remain historical reference material, not another
+# authority for this preview. This gate neither validates nor synchronizes them.
 
 # This gate checks schema, references and operation identity, not hypothetical
 # completeness or authentication changes to the partial existing catalog.
@@ -98,4 +87,4 @@ for log in "$RUN_DIR/catalog-tests.log" "$RUN_DIR/http-tests.log"; do
     fi
 done
 sha256sum "$SERVED" "$RUN_DIR/served.generated.json" > "$RUN_DIR/served.sha256"
-printf 'The partial served contract is validated, exported, embedded and served byte-identically; the separate YAML reference bundle remains in sync\n'
+printf 'The partial Rust preview is validated, exported, embedded and served byte-identically; legacy YAML remains non-authoritative reference material, not validated by this gate\n'

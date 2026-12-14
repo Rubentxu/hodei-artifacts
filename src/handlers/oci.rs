@@ -1607,9 +1607,920 @@ mod tests {
             .expect("the HEAD");
         assert_eq!(head.status(), axum::http::StatusCode::NOT_FOUND);
         assert_eq!(
+            head.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "the HEAD keeps the envelope's headers even though it carries no body"
+        );
+        assert_eq!(
+            the_bytes_of(head).await,
+            Vec::<u8>::new(),
+            "the HEAD of a failed pull carried a body"
+        );
+        assert_eq!(
             fixture.counting.the_content_asks(),
             0,
             "the negative HEAD read the store"
         );
+    }
+
+    // ───────────── HEAD responses carry no body, including on errors ─────────────
+
+    use crate::authorization::AuthorizerPort;
+    use hodei_authz::{AuthorizationOutcome, AuthorizationRequest, DenyReason};
+    use hodei_catalog::{CatalogError, TrustGrant, TrustLedger};
+
+    /// An authorizer that denies every authorization request.
+    struct DenyAllAuthorizer;
+
+    impl AuthorizerPort for DenyAllAuthorizer {
+        fn authorize(&self, _request: &AuthorizationRequest) -> AuthorizationOutcome {
+            AuthorizationOutcome::Deny(DenyReason::NoMatchingPolicy)
+        }
+    }
+
+    /// A blob store whose operations fail as unavailable.
+    struct UnavailableStore;
+
+    #[async_trait::async_trait]
+    impl BlobStore for UnavailableStore {
+        async fn put(&self, _: &[u8]) -> Result<ContentDigest, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn get(&self, _: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn exists(&self, _: &ContentDigest) -> Result<bool, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn get_with(
+            &self,
+            _: &ContentDigest,
+            _: ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn length(&self, _: &ContentDigest) -> Result<u64, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn read_range(
+            &self,
+            _: &ContentDigest,
+            _: u64,
+            _: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        async fn open_read(
+            &self,
+            _: &ContentDigest,
+            _: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+
+        fn opens_read_sessions(&self) -> bool {
+            false
+        }
+
+        async fn verify(&self, _: &ContentDigest) -> Result<(), BlobError> {
+            Err(BlobError::Unavailable("the store is down".into()))
+        }
+    }
+
+    /// A trust ledger with no active grants so trusted-channel reads stay hidden.
+    struct EmptyTrustLedger;
+
+    #[async_trait::async_trait]
+    impl TrustLedger for EmptyTrustLedger {
+        async fn grant(&self, _: &[TrustGrant]) -> Result<(), CatalogError> {
+            Ok(())
+        }
+
+        async fn revoke_decision(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn revoke_decision_for_account(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn revoke_digest(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+            _: &str,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn active_grant(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ContentDigest,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<TrustGrant>, CatalogError> {
+            Ok(None)
+        }
+
+        async fn grants_of(&self, _: &str, _: &str) -> Result<Vec<TrustGrant>, CatalogError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Builds an OCI request with optional bearer authentication and `Accept` header.
+    fn oci_request(
+        method: axum::http::Method,
+        uri: &str,
+        authenticated: bool,
+        accept: Option<&str>,
+    ) -> axum::http::Request<Body> {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                axum::http::header::HOST,
+                axum::http::HeaderValue::from_static("127.0.0.1:3000"),
+            );
+        if authenticated {
+            builder = builder.header(
+                axum::http::header::AUTHORIZATION,
+                axum::http::HeaderValue::from_static("Bearer test-token"),
+            );
+        }
+        if let Some(accept) = accept {
+            builder = builder.header(
+                axum::http::header::ACCEPT,
+                axum::http::HeaderValue::from_str(accept).expect("valid accept header"),
+            );
+        }
+        builder.body(Body::empty()).expect("valid request")
+    }
+
+    /// Publishes a manifest into the catalog and optionally into the CAS store.
+    async fn publish_manifest(
+        catalog: &InMemoryCatalog,
+        store: Option<&dyn BlobStore>,
+        repo: &str,
+        bytes: &[u8],
+    ) -> String {
+        let hex = the_hex(bytes);
+        if let Some(store) = store {
+            store.put(bytes).await.expect("manifest stored");
+        }
+        catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: repo.to_string(),
+                    asset_path: format!("manifests/{hex}"),
+                    coordinates: PackageCoordinates {
+                        package_name: format!("manifests/{hex}"),
+                        package_version: hex.clone(),
+                    },
+                    digest: ContentDigest::sha256(hex.clone()),
+                    size_bytes: bytes.len() as u64,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("manifest published");
+        hex
+    }
+
+    /// Verifies that an error path returns identical status and protocol headers
+    /// for GET and HEAD, an OCI JSON error envelope for GET, and an empty body
+    /// for HEAD.
+    async fn assert_error_head_is_bodyless(
+        router: &axum::Router,
+        label: &str,
+        uri: &str,
+        authenticated: bool,
+        accept: Option<&str>,
+        expected_status: StatusCode,
+        expected_code: &str,
+    ) {
+        let get = router
+            .clone()
+            .oneshot(oci_request(Method::GET, uri, authenticated, accept))
+            .await
+            .expect("GET response");
+        assert_eq!(get.status(), expected_status, "{label}: GET status");
+        let get_headers = get.headers().clone();
+        let get_body = the_bytes_of(get).await;
+        let envelope: Value =
+            serde_json::from_slice(&get_body).expect("GET error returns OCI JSON envelope");
+        assert_eq!(
+            envelope["errors"][0]["code"], expected_code,
+            "{label}: GET error dialect code"
+        );
+
+        let head = router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, uri, authenticated, accept))
+            .await
+            .expect("HEAD response");
+        assert_eq!(head.status(), expected_status, "{label}: HEAD status");
+        assert_eq!(
+            head.headers().get(header::CONTENT_TYPE),
+            get_headers.get(header::CONTENT_TYPE),
+            "{label}: HEAD preserves Content-Type"
+        );
+        assert!(
+            head.headers().contains_key(header::CONTENT_LENGTH),
+            "{label}: HEAD preserves Content-Length header"
+        );
+        assert_eq!(
+            head.headers().get(header::WWW_AUTHENTICATE),
+            get_headers.get(header::WWW_AUTHENTICATE),
+            "{label}: HEAD preserves WWW-Authenticate"
+        );
+        assert_eq!(
+            head.headers().get(API_VERSION_HEADER),
+            get_headers.get(API_VERSION_HEADER),
+            "{label}: HEAD preserves Docker-Distribution-API-Version"
+        );
+        assert_eq!(
+            the_bytes_of(head).await,
+            Vec::<u8>::new(),
+            "{label}: HEAD error must not carry a body"
+        );
+    }
+
+    /// Every successful OCI HEAD endpoint (version check, blob, manifest, tags,
+    /// referrers and upload status) preserves protocol headers and returns an
+    /// empty body while GET carries the full payload.
+    #[tokio::test]
+    async fn oci_head_success_paths_preserve_headers_and_omit_body() {
+        let fixture = the_oci_fixture().await;
+        let blob_bytes = a_blob();
+        let blob_hex = the_published_blob(&fixture, "images", &blob_bytes).await;
+        let manifest_bytes = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[]}"#;
+        let manifest_hex = publish_manifest(
+            fixture.catalog.as_ref(),
+            Some(fixture.counting.as_ref()),
+            "images",
+            manifest_bytes,
+        )
+        .await;
+
+        // Version check: /v2/
+        let v2_get = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::GET, "/v2/", true, None))
+            .await
+            .expect("GET /v2/");
+        assert_eq!(v2_get.status(), StatusCode::OK);
+        assert_eq!(
+            v2_get
+                .headers()
+                .get(API_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("registry/2.0")
+        );
+        assert_eq!(the_bytes_of(v2_get).await, b"{}");
+
+        let v2_head = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, "/v2/", true, None))
+            .await
+            .expect("HEAD /v2/");
+        assert_eq!(v2_head.status(), StatusCode::OK);
+        assert_eq!(
+            v2_head
+                .headers()
+                .get(API_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("registry/2.0"),
+            "HEAD /v2/ must preserve Docker-Distribution-API-Version"
+        );
+        assert_eq!(
+            the_bytes_of(v2_head).await,
+            Vec::<u8>::new(),
+            "HEAD /v2/ must carry no body"
+        );
+
+        // Manifest HEAD
+        let manifest_uri = format!("/v2/images/manifests/sha256:{manifest_hex}");
+        let m_head = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, &manifest_uri, true, None))
+            .await
+            .expect("HEAD manifest");
+        assert_eq!(m_head.status(), StatusCode::OK);
+        assert_eq!(
+            m_head
+                .headers()
+                .get("Docker-Content-Digest")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("sha256:{manifest_hex}").as_str())
+        );
+        assert_eq!(
+            m_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(manifest_bytes.len().to_string().as_str())
+        );
+        assert_eq!(the_bytes_of(m_head).await, Vec::<u8>::new());
+
+        // Tags list HEAD vs GET
+        let tags_get = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::GET, "/v2/images/tags/list", true, None))
+            .await
+            .expect("GET tags");
+        assert_eq!(tags_get.status(), StatusCode::OK);
+        let tags_body = the_bytes_of(tags_get).await;
+        assert!(!tags_body.is_empty());
+
+        let tags_head = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, "/v2/images/tags/list", true, None))
+            .await
+            .expect("HEAD tags");
+        assert_eq!(tags_head.status(), StatusCode::OK);
+        assert_eq!(
+            tags_head
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(the_bytes_of(tags_head).await, Vec::<u8>::new());
+
+        // Referrers HEAD vs GET
+        let ref_uri = format!(
+            "/v2/images/referrers/sha256:{manifest_hex}?artifactType=application/vnd.example.sbom.v1"
+        );
+        let ref_get = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::GET, &ref_uri, true, None))
+            .await
+            .expect("GET referrers");
+        assert_eq!(ref_get.status(), StatusCode::OK);
+        assert_eq!(
+            ref_get
+                .headers()
+                .get("OCI-Filters-Applied")
+                .and_then(|v| v.to_str().ok()),
+            Some("artifactType")
+        );
+        assert!(!the_bytes_of(ref_get).await.is_empty());
+
+        let ref_head = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, &ref_uri, true, None))
+            .await
+            .expect("HEAD referrers");
+        assert_eq!(ref_head.status(), StatusCode::OK);
+        assert_eq!(
+            ref_head
+                .headers()
+                .get("OCI-Filters-Applied")
+                .and_then(|v| v.to_str().ok()),
+            Some("artifactType")
+        );
+        assert_eq!(the_bytes_of(ref_head).await, Vec::<u8>::new());
+
+        // Active upload status HEAD vs GET
+        let started = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(
+                Method::POST,
+                "/v2/images/blobs/uploads/",
+                true,
+                None,
+            ))
+            .await
+            .expect("POST upload start");
+        assert_eq!(started.status(), StatusCode::ACCEPTED);
+        let location = started
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("upload Location header")
+            .to_string();
+        let upload_head = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, &location, true, None))
+            .await
+            .expect("HEAD upload status");
+        assert_eq!(upload_head.status(), StatusCode::NO_CONTENT);
+        assert!(upload_head.headers().contains_key("Docker-Upload-UUID"));
+        assert!(upload_head.headers().contains_key(header::RANGE));
+        assert_eq!(the_bytes_of(upload_head).await, Vec::<u8>::new());
+
+        // Blob HEAD
+        let blob_uri = format!("/v2/images/blobs/sha256:{blob_hex}");
+        let b_head = fixture
+            .router
+            .clone()
+            .oneshot(oci_request(Method::HEAD, &blob_uri, true, None))
+            .await
+            .expect("HEAD blob");
+        assert_eq!(b_head.status(), StatusCode::OK);
+        assert_eq!(the_bytes_of(b_head).await, Vec::<u8>::new());
+    }
+
+    /// Every OCI error path (auth, validation, not-found, media negotiation,
+    /// unsupported method, authorization denial, trust admission and store
+    /// failures) returns an empty body on HEAD while GET keeps the JSON error
+    /// envelope and matching headers.
+    #[tokio::test]
+    async fn oci_head_error_paths_are_bodyless_while_get_keeps_envelope() {
+        let fixture = the_oci_fixture().await;
+        fixture
+            .catalog
+            .create_repository(
+                "acme",
+                the_descriptor(
+                    "group",
+                    RepositoryMode::Group,
+                    json!({"group": {"members": ["images"]}}),
+                ),
+            )
+            .await
+            .expect("group repo");
+
+        let manifest_bytes = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[]}"#;
+        let manifest_hex = publish_manifest(
+            fixture.catalog.as_ref(),
+            Some(fixture.counting.as_ref()),
+            "images",
+            manifest_bytes,
+        )
+        .await;
+        let unsupported_manifest = br#"{"schemaVersion":1,"mediaType":"application/vnd.docker.distribution.manifest.v1+json"}"#;
+        let unsupported_hex = publish_manifest(
+            fixture.catalog.as_ref(),
+            Some(fixture.counting.as_ref()),
+            "images",
+            unsupported_manifest,
+        )
+        .await;
+        let missing_hex = "0".repeat(64);
+        let blob_uri = format!("/v2/images/blobs/sha256:{missing_hex}");
+        let manifest_uri = format!("/v2/images/manifests/sha256:{manifest_hex}");
+        let unsupported_uri = format!("/v2/images/manifests/sha256:{unsupported_hex}");
+        let unknown_session_uri = "/v2/images/blobs/uploads/00000000-0000-0000-0000-000000000000";
+
+        let cases: &[(&str, &str, bool, Option<&str>, StatusCode, &str)] = &[
+            (
+                "version check unauthenticated",
+                "/v2/",
+                false,
+                None,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            ),
+            (
+                "blob unauthenticated",
+                &blob_uri,
+                false,
+                None,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            ),
+            (
+                "manifest unauthenticated",
+                &manifest_uri,
+                false,
+                None,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            ),
+            (
+                "tags unauthenticated",
+                "/v2/images/tags/list",
+                false,
+                None,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            ),
+            (
+                "referrers unauthenticated",
+                &format!("/v2/images/referrers/sha256:{missing_hex}"),
+                false,
+                None,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            ),
+            (
+                "upload status unauthenticated",
+                unknown_session_uri,
+                false,
+                None,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            ),
+            (
+                "invalid path",
+                "/v2/images/not-a-resource",
+                true,
+                None,
+                StatusCode::BAD_REQUEST,
+                "NAME_INVALID",
+            ),
+            (
+                "invalid blob digest",
+                "/v2/images/blobs/sha256:not-hex",
+                true,
+                None,
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+            ),
+            (
+                "invalid referrers digest",
+                "/v2/images/referrers/sha256:not-hex",
+                true,
+                None,
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+            ),
+            (
+                "invalid tags pagination",
+                "/v2/images/tags/list?n=bad",
+                true,
+                None,
+                StatusCode::BAD_REQUEST,
+                "PAGINATION_NUMBER_INVALID",
+            ),
+            (
+                "unknown repository",
+                &format!("/v2/missing/blobs/sha256:{missing_hex}"),
+                true,
+                None,
+                StatusCode::NOT_FOUND,
+                "NAME_UNKNOWN",
+            ),
+            (
+                "unknown blob",
+                &blob_uri,
+                true,
+                None,
+                StatusCode::NOT_FOUND,
+                "BLOB_UNKNOWN",
+            ),
+            (
+                "unknown manifest digest",
+                &format!("/v2/images/manifests/sha256:{missing_hex}"),
+                true,
+                None,
+                StatusCode::NOT_FOUND,
+                "MANIFEST_UNKNOWN",
+            ),
+            (
+                "unknown manifest tag",
+                "/v2/images/manifests/no-such-tag",
+                true,
+                None,
+                StatusCode::NOT_FOUND,
+                "MANIFEST_UNKNOWN",
+            ),
+            (
+                "manifest Accept mismatch",
+                &manifest_uri,
+                true,
+                Some("application/vnd.oci.image.index.v1+json"),
+                StatusCode::NOT_FOUND,
+                "MANIFEST_UNKNOWN",
+            ),
+            (
+                "manifest Accept q=0 rejection",
+                &manifest_uri,
+                true,
+                Some("*/*;q=0"),
+                StatusCode::NOT_FOUND,
+                "MANIFEST_UNKNOWN",
+            ),
+            (
+                "unsupported manifest mediaType",
+                &unsupported_uri,
+                true,
+                None,
+                StatusCode::NOT_FOUND,
+                "MANIFEST_UNKNOWN",
+            ),
+            (
+                "unknown upload session",
+                unknown_session_uri,
+                true,
+                None,
+                StatusCode::NOT_FOUND,
+                "BLOB_UPLOAD_UNKNOWN",
+            ),
+            (
+                "upload start via HEAD",
+                "/v2/images/blobs/uploads/",
+                true,
+                None,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "UNSUPPORTED",
+            ),
+            (
+                "upload status on read-only group",
+                "/v2/group/blobs/uploads/00000000-0000-0000-0000-000000000000",
+                true,
+                None,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "UNSUPPORTED",
+            ),
+        ];
+
+        for &(label, uri, authenticated, accept, status, code) in cases {
+            assert_error_head_is_bodyless(
+                &fixture.router,
+                label,
+                uri,
+                authenticated,
+                accept,
+                status,
+                code,
+            )
+            .await;
+        }
+
+        // Authorization denial (403 DENIED)
+        let denied_harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "images",
+            json!({}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            |state| state.with_authorization(std::sync::Arc::new(DenyAllAuthorizer)),
+        );
+        let mut config = AppConfig::default();
+        config.security.oci_api_enabled = true;
+        let denied_router = build_router(denied_harness.state.clone(), &config);
+        assert_error_head_is_bodyless(
+            &denied_router,
+            "authorization denied on blob",
+            &blob_uri,
+            true,
+            None,
+            StatusCode::FORBIDDEN,
+            "DENIED",
+        )
+        .await;
+
+        // Trust admission hidden (404) and trust ledger unavailable (503)
+        let blob_bytes = a_blob();
+        let blob_hex = the_hex(&blob_bytes);
+        let hosted_blob_uri = format!("/v2/images/blobs/sha256:{blob_hex}");
+
+        let hidden_harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "images",
+            json!({"trust": {"serve": "trusted"}}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            |state| state.with_trust_ledger(std::sync::Arc::new(EmptyTrustLedger)),
+        );
+        hidden_harness
+            .store
+            .put(&blob_bytes)
+            .await
+            .expect("blob stored");
+        hidden_harness
+            .catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: "images".to_string(),
+                    asset_path: format!("blobs/{blob_hex}"),
+                    coordinates: PackageCoordinates {
+                        package_name: format!("blobs/{blob_hex}"),
+                        package_version: blob_hex.clone(),
+                    },
+                    digest: ContentDigest::sha256(blob_hex.clone()),
+                    size_bytes: blob_bytes.len() as u64,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("blob published");
+        let hidden_manifest_hex = publish_manifest(
+            hidden_harness.catalog.as_ref(),
+            Some(hidden_harness.store.as_ref()),
+            "images",
+            manifest_bytes,
+        )
+        .await;
+        let hidden_router = build_router(hidden_harness.state.clone(), &config);
+        assert_error_head_is_bodyless(
+            &hidden_router,
+            "trusted channel hides ungranted blob",
+            &hosted_blob_uri,
+            true,
+            None,
+            StatusCode::NOT_FOUND,
+            "BLOB_UNKNOWN",
+        )
+        .await;
+        assert_error_head_is_bodyless(
+            &hidden_router,
+            "trusted channel hides ungranted manifest",
+            &format!("/v2/images/manifests/sha256:{hidden_manifest_hex}"),
+            true,
+            None,
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+        )
+        .await;
+
+        let no_ledger_harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "images",
+            json!({"trust": {"serve": "trusted"}}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            |state| state,
+        );
+        no_ledger_harness
+            .catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: "images".to_string(),
+                    asset_path: format!("blobs/{blob_hex}"),
+                    coordinates: PackageCoordinates {
+                        package_name: format!("blobs/{blob_hex}"),
+                        package_version: blob_hex.clone(),
+                    },
+                    digest: ContentDigest::sha256(blob_hex.clone()),
+                    size_bytes: blob_bytes.len() as u64,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("blob published");
+        let no_ledger_router = build_router(no_ledger_harness.state.clone(), &config);
+        assert_error_head_is_bodyless(
+            &no_ledger_router,
+            "trusted channel without ledger on blob",
+            &hosted_blob_uri,
+            true,
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+        )
+        .await;
+        assert_error_head_is_bodyless(
+            &no_ledger_router,
+            "trusted channel without ledger on tags",
+            "/v2/images/tags/list",
+            true,
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+        )
+        .await;
+
+        // Store failures: missing blob in CAS (404), missing manifest in CAS (404),
+        // and unavailable store backend (503).
+        let dangling_hex = the_hex(b"missing-from-cas");
+        fixture
+            .catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: "images".to_string(),
+                    asset_path: format!("blobs/{dangling_hex}"),
+                    coordinates: PackageCoordinates {
+                        package_name: format!("blobs/{dangling_hex}"),
+                        package_version: dangling_hex.clone(),
+                    },
+                    digest: ContentDigest::sha256(dangling_hex.clone()),
+                    size_bytes: 16,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("dangling blob row");
+        let dangling_manifest_hex =
+            publish_manifest(fixture.catalog.as_ref(), None, "images", b"{}").await;
+        assert_error_head_is_bodyless(
+            &fixture.router,
+            "blob missing in content store",
+            &format!("/v2/images/blobs/sha256:{dangling_hex}"),
+            true,
+            None,
+            StatusCode::NOT_FOUND,
+            "BLOB_UNKNOWN",
+        )
+        .await;
+        assert_error_head_is_bodyless(
+            &fixture.router,
+            "manifest missing in content store",
+            &format!("/v2/images/manifests/sha256:{dangling_manifest_hex}"),
+            true,
+            None,
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+        )
+        .await;
+
+        let down_harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "images",
+            json!({}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            |state| state.with_content_store(std::sync::Arc::new(UnavailableStore)),
+        );
+        down_harness
+            .catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: "images".to_string(),
+                    asset_path: format!("blobs/{blob_hex}"),
+                    coordinates: PackageCoordinates {
+                        package_name: format!("blobs/{blob_hex}"),
+                        package_version: blob_hex.clone(),
+                    },
+                    digest: ContentDigest::sha256(blob_hex.clone()),
+                    size_bytes: blob_bytes.len() as u64,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("blob published");
+        let down_router = build_router(down_harness.state.clone(), &config);
+        assert_error_head_is_bodyless(
+            &down_router,
+            "content store unavailable on blob",
+            &hosted_blob_uri,
+            true,
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+        )
+        .await;
     }
 }

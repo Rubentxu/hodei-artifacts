@@ -32,6 +32,7 @@ import type {
   RepositorySummary,
   ServeChannel,
 } from '../api/types';
+import { isRepositoryMode } from '../clientConnect/recipes';
 import { useRepositories } from '../hooks/useConsole';
 import { CapabilityExplorer } from './CapabilityExplorer';
 import { ClientConnectDialog } from './ClientConnectDialog';
@@ -54,6 +55,10 @@ const MODE_LABELS: Record<RepositoryMode, string> = {
   group: 'Group',
 };
 
+/** Narrows only the two known channel literals; inherited object keys are not channels. */
+const isServeChannel = (channel: string): channel is ServeChannel =>
+  channel === 'open' || channel === 'trusted';
+
 /** The label of a channel, as the console names it. */
 const CHANNEL_LABELS: Record<ServeChannel, string> = {
   open: 'Open',
@@ -75,6 +80,25 @@ export const RepositoriesView = () => {
         role="tablist"
         aria-label="Repository console sections"
         className="flex gap-1 border-b border-gray-200"
+        onKeyDown={event => {
+          const currentIndex = SECTION_TABS.findIndex(tab => tab.id === section);
+          const nextIndex =
+            event.key === 'ArrowRight'
+              ? (currentIndex + 1) % SECTION_TABS.length
+              : event.key === 'ArrowLeft'
+                ? (currentIndex - 1 + SECTION_TABS.length) % SECTION_TABS.length
+                : event.key === 'Home'
+                  ? 0
+                  : event.key === 'End'
+                    ? SECTION_TABS.length - 1
+                    : -1;
+          if (nextIndex >= 0) {
+            event.preventDefault();
+            const nextTab = SECTION_TABS[nextIndex];
+            setSection(nextTab.id);
+            document.getElementById(`console-tab-${nextTab.id}`)?.focus();
+          }
+        }}
       >
         {SECTION_TABS.map(tab => (
           <button
@@ -83,6 +107,7 @@ export const RepositoriesView = () => {
             role="tab"
             id={`console-tab-${tab.id}`}
             aria-selected={section === tab.id}
+            tabIndex={section === tab.id ? 0 : -1}
             aria-controls={`console-panel-${tab.id}`}
             onClick={() => setSection(tab.id)}
             className={`-mb-px rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium transition-colors ${
@@ -203,8 +228,16 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
             <Package className="h-4 w-4 text-gray-500" aria-hidden="true" />
             {repository.name}
           </Link>
-          <Badge variant={CHANNEL_VARIANT[repository.channel]}>
-            {CHANNEL_LABELS[repository.channel]}
+          <Badge
+            variant={
+              isServeChannel(repository.channel)
+                ? CHANNEL_VARIANT[repository.channel]
+                : 'secondary'
+            }
+          >
+            {isServeChannel(repository.channel)
+              ? CHANNEL_LABELS[repository.channel]
+              : repository.channel}
           </Badge>
         </div>
 
@@ -218,7 +251,9 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
           <div className="rounded bg-gray-100 px-2 py-1">
             <dt className="inline text-gray-500">Modality </dt>
             <dd className="inline font-medium text-gray-800">
-              {MODE_LABELS[repository.mode] ?? repository.mode}
+              {isRepositoryMode(repository.mode)
+                ? MODE_LABELS[repository.mode]
+                : repository.mode}
             </dd>
           </div>
         </dl>
