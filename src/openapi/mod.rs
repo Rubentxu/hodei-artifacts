@@ -339,7 +339,7 @@ pub fn create_api_doc() -> utoipa::openapi::OpenApi {
     document.info.version = CONTRACT_VERSION.to_owned();
     let operations = documented_operation_count(&document);
     let description = document.info.description.get_or_insert_default();
-    description.insert_str(0, &format!("Partial, unstable catalog: only the {operations} currently documented operations. Not the complete API. The modular YAML remains a separate reference pending reconciliation.\n\n"));
+    description.insert_str(0, &format!("Partial, unstable catalog: only the {operations} currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\n"));
     document
 }
 
