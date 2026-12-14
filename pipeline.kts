@@ -540,6 +540,10 @@ pipeline {
                         "--test hsp201_sessions_dgraph_it",
                         "--test hsp202_dgraph_failclosed_it",
                         "--test hsp202_dgraph_impact_it",
+                        // La reevaluación selectiva lee los deltas reales del
+                        // ledger con convergencia de cursor; sin entorno se
+                        // salta a sí misma (exit 0) como el resto del stack.
+                        "--test hsp478_selective_reeval_it",
                         "--test hsp203_trust_ledger_dgraph_it",
                         "--test hsp204_dgraph_reachability_it",
                         "--test hsp205_intents_dgraph_it",

@@ -81,12 +81,15 @@ fn config_from_env() -> Option<GraphClientConfig> {
     Some(GraphClientConfig::from_toml_str(&text).expect("the IT configuration validates"))
 }
 
-async fn connect() -> Arc<GraphClient> {
+/// Connects and logs in, or skips the calling test when no server is
+/// configured, like every IT of the stack does.
+async fn connect_or_skip() -> Option<Arc<GraphClient>> {
     let Some(config) = config_from_env() else {
         if std::env::var("HODEI_REQUIRE_IT").ok().as_deref() == Some("1") {
             panic!("HODEI_REQUIRE_IT=1 is set but HODEI_GRAPH_IT_ENDPOINT is missing");
         }
-        panic!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+        eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set; the real-ledger run is gated");
+        return None;
     };
     let mut client = GraphClient::connect(config).await.expect("Dgraph connects");
     for attempt in 1..=5 {
@@ -102,7 +105,7 @@ async fn connect() -> Arc<GraphClient> {
     ensure_ready(&client)
         .await
         .expect("the versioned schema boots");
-    Arc::new(client)
+    Some(Arc::new(client))
 }
 
 fn nonce() -> String {
@@ -142,7 +145,9 @@ fn the_relation_identity(tenant: &Hrn) -> String {
 
 #[tokio::test]
 async fn the_versioned_evaluation_selects_what_is_reevaluated_over_the_real_ledger() {
-    let client = connect().await;
+    let Some(client) = connect_or_skip().await else {
+        return;
+    };
     let tenant = tenant();
     let namespace = format!("ns-{}", tenant.account_id());
     let frontier = Arc::new(
