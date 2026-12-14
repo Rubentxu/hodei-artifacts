@@ -552,6 +552,10 @@ fn no_new_cedar_copies_in_workspace() {
 
 /// Handlers and the shared resolution seam must not construct duplicate
 /// authorization authorities; all authorization goes through `AuthorizeResourceUseCase`.
+///
+/// Test fixtures legitimately build throwaway authorities, so the scan
+/// skips `#[cfg(test)]` modules: it tracks braces from the marker until the
+/// module closes, ignoring braces that live inside strings or comments.
 #[test]
 fn no_duplicate_cedar_authorities_in_handlers_or_seam() {
     let root = repository_root();
@@ -565,13 +569,13 @@ fn no_duplicate_cedar_authorities_in_handlers_or_seam() {
         let Ok(content) = fs::read_to_string(&file) else {
             continue;
         };
-        for (number, line) in content.lines().enumerate() {
+        for (number, line) in &production_lines(&content) {
             for pattern in forbidden {
                 if line.contains(pattern) {
                     offences.push(format!(
                         "{}:{}: {pattern}",
                         file.strip_prefix(&root).unwrap_or(&file).display(),
-                        number + 1
+                        number
                     ));
                 }
             }
@@ -583,6 +587,91 @@ fn no_duplicate_cedar_authorities_in_handlers_or_seam() {
         "handlers or resolution seam construct a duplicate Cedar authority:\n{}",
         offences.join("\n")
     );
+}
+
+/// The lines of `content` that live OUTSIDE `#[cfg(test)]` regions, with
+/// their original one-based line numbers so offences report real locations.
+///
+/// A `#[cfg(test)]` attribute opens a skipped region that ends when the
+/// region's braces close (or at end of file). The marker itself and the
+/// braces only count outside string literals and comments: fixtures
+/// routinely embed `format!("{}")` fragments and commented-out code, and a
+/// brace inside a string must not extend or shorten the skipped region.
+fn production_lines(content: &str) -> Vec<(usize, &str)> {
+    let mut kept = Vec::new();
+    let mut depth: i64 = 0;
+    let mut in_test_region = false;
+    let mut saw_opening_brace = false;
+    for (index, line) in content.lines().enumerate() {
+        let stripped = strip_strings_and_comments(line);
+        let structural: String = stripped.into_iter().collect();
+        if in_test_region {
+            for c in structural.chars() {
+                match c {
+                    '{' => {
+                        depth += 1;
+                        saw_opening_brace = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if saw_opening_brace && depth <= 0 {
+                in_test_region = false;
+            }
+            continue;
+        }
+        if structural.contains("#[cfg(test)]") {
+            in_test_region = true;
+            saw_opening_brace = false;
+            depth = 0;
+            continue;
+        }
+        kept.push((index + 1, line));
+    }
+    kept
+}
+
+/// `line` with the contents of string literals and comments blanked out,
+/// so that only structural braces survive. Escape sequences (`\"`) and
+/// nested block comments are handled; braces inside are dropped.
+fn strip_strings_and_comments(line: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_string = false;
+    let mut in_block_comment = 0usize;
+    while let Some(c) = chars.next() {
+        if in_string {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_block_comment > 0 {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block_comment -= 1;
+            } else if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                in_block_comment += 1;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                in_block_comment += 1;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Migrated protocol handlers consume the shared resolution seam (`crate::resolution`)
