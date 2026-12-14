@@ -537,6 +537,182 @@ fn a_recorded_legacy_ladder_is_read_with_its_own_matrix() {
     assert_eq!(unknown.asserted_level(), None);
 }
 
+/// A pin nobody enforced cannot be reported as satisfied
+/// A recorded assessment that carries fewer verdicts than the matrix
+/// demands asserts nothing above what it carries whole: the missing
+/// requirements are absent -- not passed -- and the unmet list of the
+/// level names the absence, with no verdict to show for it.
+#[test]
+fn a_recorded_assessment_with_missing_findings_never_asserts_the_levels_it_omits() {
+    // Five `Met` verdicts: everything of L1 and L2, but neither of the
+    // two L3 requirements.
+    let recorded: SlsaAssessment = serde_json::from_str(
+        r#"{
+        "assessor_version": "2.0.0",
+        "findings": [
+            {"requirement": "provenance_available", "status": "met"},
+            {"requirement": "provenance_signed", "status": "met"},
+            {"requirement": "subject_verified", "status": "met"},
+            {"requirement": "builder_trusted", "status": "met"},
+            {"requirement": "issuer_pinned", "status": "met"}
+        ]
+    }"#,
+    )
+    .expect("a recorded assessment reads back");
+
+    assert_eq!(
+        recorded.asserted_level(),
+        Some(SlsaBuildLevel::L2),
+        "the two L3 requirements are absent from the findings: L3 is never asserted"
+    );
+
+    let unmet = recorded.unmet_at(SlsaBuildLevel::L3);
+    assert_eq!(unmet.len(), 2, "the two absent requirements: {unmet:?}");
+    assert!(
+        unmet.iter().all(|refusal| refusal.verdict.is_none()),
+        "an absent requirement carries no verdict: {unmet:?}"
+    );
+    let absent = unmet
+        .iter()
+        .map(|refusal| refusal.requirement)
+        .collect::<Vec<_>>();
+    assert!(absent.contains(&SlsaRequirement::NonFalsifiable), "{absent:?}");
+    assert!(absent.contains(&SlsaRequirement::HermeticBuild), "{absent:?}");
+
+    // The citation covers the complete matrix: the absent requirements
+    // are cited as `NotEvaluated` with the absence named, never dropped.
+    let descriptor = recorded.evaluation_descriptor();
+    assert_eq!(
+        descriptor.normative_requirements.len(),
+        7,
+        "the citation names every requirement of the matrix"
+    );
+    for absent_requirement in [SlsaRequirement::NonFalsifiable, SlsaRequirement::HermeticBuild] {
+        let cited = descriptor
+            .normative_requirements
+            .iter()
+            .find(|entry| entry.requirement == absent_requirement)
+            .unwrap_or_else(|| panic!("the citation names {absent_requirement:?}"));
+        assert_eq!(
+            cited.status,
+            RequirementStatus::NotEvaluated {
+                gap: "the assessment carries no verdict for this requirement".to_string(),
+            },
+            "the absence is cited, not omitted"
+        );
+        assert_eq!(cited.minimum_level, Some(SlsaBuildLevel::L3));
+    }
+}
+
+/// An assessment that carries no findings, or that omits a floor
+/// requirement, asserts nothing: the matrix is the canon, and the canon
+/// is not satisfied by absence.
+#[test]
+fn an_assessment_missing_a_floor_requirement_asserts_nothing() {
+    let empty: SlsaAssessment =
+        serde_json::from_str(r#"{ "assessor_version": "2.0.0", "findings": [] }"#)
+            .expect("an empty assessment reads back");
+    assert_eq!(
+        empty.asserted_level(),
+        None,
+        "no findings, no levels: absence is not a pass"
+    );
+    assert_eq!(
+        empty.unmet_at(SlsaBuildLevel::L1).len(),
+        3,
+        "the floor names all three of its absent requirements"
+    );
+
+    // Six `Met` verdicts with the floor's provenance missing: the other
+    // five cannot stand in for it.
+    let without_provenance: SlsaAssessment = serde_json::from_str(
+        r#"{
+        "assessor_version": "2.0.0",
+        "findings": [
+            {"requirement": "provenance_signed", "status": "met"},
+            {"requirement": "subject_verified", "status": "met"},
+            {"requirement": "builder_trusted", "status": "met"},
+            {"requirement": "issuer_pinned", "status": "met"},
+            {"requirement": "non_falsifiable", "status": "met"},
+            {"requirement": "hermetic_build", "status": "met"}
+        ]
+    }"#,
+    )
+    .expect("a recorded assessment reads back");
+    assert_eq!(without_provenance.asserted_level(), None);
+    let floor = without_provenance.unmet_at(SlsaBuildLevel::L1);
+    assert_eq!(floor.len(), 1, "{floor:?}");
+    assert_eq!(floor[0].requirement, SlsaRequirement::ProvenanceAvailable);
+    assert_eq!(floor[0].verdict, None);
+}
+
+/// Verdicts the assessment carries twice must agree: a `Met` beside a
+/// refusal is a contradiction, and a contradiction refuses the level --
+/// duplication never launders a `No`.
+#[test]
+fn a_contradicted_duplicate_refuses_its_level() {
+    let recorded: SlsaAssessment = serde_json::from_str(
+        r#"{
+        "assessor_version": "2.0.0",
+        "findings": [
+            {"requirement": "provenance_available", "status": "met"},
+            {"requirement": "provenance_signed", "status": "met"},
+            {"requirement": "subject_verified", "status": "met"},
+            {"requirement": "builder_trusted", "status": "met"},
+            {"requirement": "issuer_pinned", "status": "met"},
+            {"requirement": "issuer_pinned",
+             "status": {"not_met": {"reason": "the pin was never tested"}}},
+            {"requirement": "non_falsifiable", "status": "met"},
+            {"requirement": "hermetic_build", "status": "met"}
+        ]
+    }"#,
+    )
+    .expect("a recorded assessment reads back");
+
+    assert_eq!(
+        recorded.asserted_level(),
+        Some(SlsaBuildLevel::L1),
+        "the contradicted pin refuses L2"
+    );
+    let unmet = recorded.unmet_at(SlsaBuildLevel::L2);
+    assert_eq!(unmet.len(), 1, "the contradicted pin: {unmet:?}");
+    assert_eq!(unmet[0].requirement, SlsaRequirement::IssuerPinned);
+    assert_eq!(
+        unmet[0].verdict,
+        Some(RequirementStatus::NotMet {
+            reason: "the pin was never tested".to_string(),
+        })
+    );
+}
+
+/// The policy's pin and the chain's pin are two independent inputs. A
+/// chain that was pinned to ANOTHER issuer never tested the policy's
+/// pin, whatever it decided: the requirement stays unevaluated, and L2
+/// is not asserted on a decision about a different issuer.
+#[test]
+fn a_chain_pinned_to_another_issuer_leaves_the_policy_pin_unevaluated() {
+    let elsewhere = ExpectedIdentity {
+        issuer: Some("other-registry.example".to_string()),
+        ..expected(GOOD_DIGEST)
+    };
+    let chain =
+        cosign_verify(GOOD, &alpha_roots(), &elsewhere, at("2026-03-04T10:15:00Z"))
+            .expect("the chain is read");
+
+    let assessment = assess_provenance(&chain, &elsewhere, &expectations());
+
+    let status = status_of(&assessment, SlsaRequirement::IssuerPinned);
+    assert!(
+        matches!(status, RequirementStatus::NotEvaluated { .. }),
+        "a pin the chain never tested is a gap, not a pass: {status:?}"
+    );
+    assert_eq!(
+        assessment.asserted_level(),
+        Some(SlsaBuildLevel::L1),
+        "L2 needs the policy's own pin to have been tested"
+    );
+}
+
 /// An issuer the chain never pinned against cannot satisfy the platform
 /// requirement: the assessor says `NotEvaluated`, not `Met`, when the
 /// question was not put to the chain.

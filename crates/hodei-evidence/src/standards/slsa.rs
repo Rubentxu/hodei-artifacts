@@ -32,7 +32,11 @@
 //! pins, the builder identity it has proven, the isolation it has
 //! declared. Where the establishment is absent the requirement is
 //! **`NotEvaluated` with the gap named**. A level whose requirements
-//! include a `NotEvaluated` is not asserted. That is the AC: the JSON's
+//! include a `NotEvaluated` is not asserted, and neither is a level
+//! whose findings omit a mandatory requirement: the level profiles
+//! iterate the **complete** matrix, so an absent verdict is an absent
+//! requirement, and an absent requirement is not a pass. That is the
+//! AC: the JSON's
 //! existence buys nothing; the verdicts buy the level; and the gaps are
 //! visible instead of silently green.
 //!
@@ -248,6 +252,52 @@ pub struct SlsaFinding {
     pub status: RequirementStatus,
 }
 
+/// The complete set of requirements the ladder considers, in canonical
+/// order. The level profiles iterate THIS list -- never only the
+/// findings an assessment happens to carry -- so a verdict missing from
+/// the findings is an absent requirement, and an absent requirement is
+/// never a pass.
+///
+/// The identity match over every variant is exhaustive on purpose: a
+/// variant added to the enum fails this build until it takes its place
+/// in the canon.
+fn all_requirements() -> [SlsaRequirement; 7] {
+    use SlsaRequirement::{
+        BuilderTrusted, HermeticBuild, IssuerPinned, NonFalsifiable, ProvenanceAvailable,
+        ProvenanceSigned, SubjectVerified,
+    };
+    fn identity(requirement: SlsaRequirement) -> SlsaRequirement {
+        match requirement {
+            ProvenanceAvailable | SubjectVerified | BuilderTrusted | ProvenanceSigned
+            | IssuerPinned | NonFalsifiable | HermeticBuild => requirement,
+        }
+    }
+    [
+        identity(ProvenanceAvailable),
+        identity(SubjectVerified),
+        identity(BuilderTrusted),
+        identity(ProvenanceSigned),
+        identity(IssuerPinned),
+        identity(NonFalsifiable),
+        identity(HermeticBuild),
+    ]
+}
+
+/// A requirement of a level that does not hold: the verdict the
+/// assessment carries is not `Met`, or the assessment carries no verdict
+/// for it at all. An absent requirement is not a pass, and it is
+/// reported, never skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct UnmetRequirement {
+    /// The requirement that refuses the level.
+    pub requirement: SlsaRequirement,
+    /// The verdict the assessment reached for it, when it carries one.
+    /// `None` marks a requirement the assessment never judged: the
+    /// absence itself is the refusal.
+    pub verdict: Option<RequirementStatus>,
+}
+
 /// The citation an assessment makes of itself: the specification whose
 /// matrix it implements, the evaluator that produced it, and the
 /// normative requirements its verdicts cover. It serializes alongside
@@ -296,7 +346,10 @@ pub struct SlsaAssessment {
     /// read with **that version's matrix**, so a recorded verdict is
     /// conserved with the ladder that reached it.
     pub assessor_version: String,
-    /// Every requirement that takes part in the ladder, with its verdict.
+    /// The verdicts the assessment carries, one per judged requirement.
+    /// The set may be incomplete -- a recorded assessment may carry
+    /// fewer verdicts than the matrix demands -- and the level profiles
+    /// never treat an absent verdict as a pass.
     pub findings: Vec<SlsaFinding>,
 }
 
@@ -322,49 +375,79 @@ impl SlsaAssessment {
         self.assessor_version == SLSA_ASSESSMENT_VERSION
     }
 
-    /// The highest level whose every requirement was evaluated and met,
-    /// under the matrix of the assessment's own evaluator version.
+    /// The verdict the assessment carries for one requirement: `None`
+    /// when it carries none, the shared verdict when every carried one
+    /// agrees, or the first refusal when the carried verdicts contradict
+    /// each other. A contradiction refuses the requirement -- a
+    /// duplicated verdict never launders a refusal.
+    fn carried_verdict(&self, requirement: SlsaRequirement) -> Option<RequirementStatus> {
+        let mut verdicts = self
+            .findings
+            .iter()
+            .filter(|finding| finding.requirement == requirement)
+            .map(|finding| &finding.status);
+        let first = verdicts.next()?.clone();
+        Some(verdicts.fold(first, |acc, status| {
+            if acc.is_met() && !status.is_met() {
+                status.clone()
+            } else {
+                acc
+            }
+        }))
+    }
+
+    /// The highest level whose every mandatory requirement was evaluated
+    /// and met, under the matrix of the assessment's own evaluator
+    /// version.
     ///
-    /// A level with a `NotEvaluated` underneath it is not asserted: the
-    /// requirements were not all evaluated, and the AC is exact about
-    /// that. The gaps make the refusal readable. An assessment whose
-    /// evaluator version carries no known matrix asserts nothing.
+    /// The level profiles iterate the **complete** matrix, not only the
+    /// findings the assessment carries: a requirement the findings omit
+    /// is absent, and an absent requirement is not a pass -- a recorded
+    /// assessment with fewer verdicts than the matrix demands asserts
+    /// nothing above what it carries whole. A level with a `NotMet` or a
+    /// `NotEvaluated` underneath it is not asserted either, and verdicts
+    /// that contradict each other refuse their requirement. An assessment
+    /// whose evaluator version carries no known matrix asserts nothing.
     pub fn asserted_level(&self) -> Option<SlsaBuildLevel> {
         if !self.ladder_recognized() {
             return None;
         }
         [SlsaBuildLevel::L1, SlsaBuildLevel::L2, SlsaBuildLevel::L3]
             .into_iter()
-            .filter(|level| {
-                self.level_requirements(*level)
-                    .iter()
-                    .all(|finding| finding.status.is_met())
-            })
+            .filter(|level| self.unmet_at(*level).is_empty())
             .max()
     }
 
-    /// The findings that take part in a level and below, under the
-    /// matrix of the assessment's own evaluator version.
-    fn level_requirements(&self, level: SlsaBuildLevel) -> Vec<&SlsaFinding> {
-        self.findings
-            .iter()
-            .filter(|finding| {
-                finding
-                    .requirement
+    /// The requirements of a level that do not hold: evaluated and
+    /// refused, evaluated and left as a gap, **or missing from the
+    /// findings altogether**. All three refuse the level -- a gap is not
+    /// a pass and an absence is not a pass -- so the floor of a level
+    /// sees the whole refusal, not only the explicit `No`s. A requirement
+    /// whose carried verdicts contradict each other is reported with the
+    /// refusing verdict. For an evaluator version this reader has no
+    /// matrix for, the level profiles are empty -- the absence of
+    /// refusals there is not an approval;
+    /// [`SlsaAssessment::asserted_level`] asserts nothing for such an
+    /// assessment.
+    pub fn unmet_at(&self, level: SlsaBuildLevel) -> Vec<UnmetRequirement> {
+        all_requirements()
+            .into_iter()
+            .filter(|requirement| {
+                requirement
                     .minimum_level_in(&self.assessor_version)
                     .is_some_and(|minimum| minimum <= level)
             })
-            .collect()
-    }
-
-    /// The requirements of a level that do not hold: evaluated and
-    /// refused, **or never evaluated at all**. Both refuse the level -- a
-    /// gap is not a pass -- so the floor of a level sees the whole
-    /// refusal, not only the explicit `No`s.
-    pub fn unmet_at(&self, level: SlsaBuildLevel) -> Vec<&SlsaFinding> {
-        self.level_requirements(level)
-            .into_iter()
-            .filter(|finding| !finding.status.is_met())
+            .filter_map(|requirement| match self.carried_verdict(requirement) {
+                None => Some(UnmetRequirement {
+                    requirement,
+                    verdict: None,
+                }),
+                Some(verdict) if verdict.is_met() => None,
+                Some(verdict) => Some(UnmetRequirement {
+                    requirement,
+                    verdict: Some(verdict),
+                }),
+            })
             .collect()
     }
 
@@ -386,26 +469,34 @@ impl SlsaAssessment {
 
     /// The citation the assessment makes of itself: the spec version, the
     /// evaluator version, and the normative requirements considered, each
-    /// with the level it gates, its origin, and the verdict reached.
+    /// with the level it gates, its origin, and the verdict reached. The
+    /// citation covers the **complete** matrix: a requirement the
+    /// findings omit is cited as `NotEvaluated` with the absence named,
+    /// never silently dropped, and contradicting verdicts are cited with
+    /// the refusing one.
     pub fn evaluation_descriptor(&self) -> EvaluationDescriptor {
         EvaluationDescriptor {
             slsa_spec_version: SLSA_SPEC_VERSION.to_string(),
             evaluator_version: self.assessor_version.clone(),
             evaluator_is_current: self.evaluator_is_current(),
-            normative_requirements: self
-                .findings
-                .iter()
-                .map(|finding| NormativeRequirement {
-                    requirement: finding.requirement,
-                    slsa_v12_requirement: finding
-                        .requirement
-                        .slsa_v12_requirement()
-                        .map(str::to_string),
-                    minimum_level: finding
-                        .requirement
-                        .minimum_level_in(&self.assessor_version),
-                    is_hodei_extra: finding.requirement.is_hodei_extra(),
-                    status: finding.status.clone(),
+            normative_requirements: all_requirements()
+                .into_iter()
+                .map(|requirement| {
+                    let status = self.carried_verdict(requirement).unwrap_or_else(|| {
+                        RequirementStatus::NotEvaluated {
+                            gap: "the assessment carries no verdict for this requirement"
+                                .to_string(),
+                        }
+                    });
+                    NormativeRequirement {
+                        requirement,
+                        slsa_v12_requirement: requirement
+                            .slsa_v12_requirement()
+                            .map(str::to_string),
+                        minimum_level: requirement.minimum_level_in(&self.assessor_version),
+                        is_hodei_extra: requirement.is_hodei_extra(),
+                        status,
+                    }
                 })
                 .collect(),
         }
@@ -593,6 +684,18 @@ pub fn assess_provenance(
                     "the chain was run without an issuer pin to {pinned}, so the platform's identity was not verified"
                 ),
             },
+            // The policy's pin and the chain's pin are two independent
+            // inputs. When they diverge, the chain never tested the
+            // policy's pin -- whatever it decided was about another
+            // issuer -- so the requirement stays unevaluated.
+            Some(pinned) if expected.issuer.as_deref() != Some(pinned.as_str()) => {
+                RequirementStatus::NotEvaluated {
+                    gap: format!(
+                        "the chain was run pinned to {}, not to the policy's {pinned}: the policy's pin was never tested",
+                        expected.issuer.as_deref().unwrap_or("<none>"),
+                    ),
+                }
+            }
             _ if pin_reached_and_held => RequirementStatus::Met,
             _ if pin_failed => RequirementStatus::NotMet {
                 reason: format!(
