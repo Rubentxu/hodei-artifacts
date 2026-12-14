@@ -15,8 +15,9 @@
 //! - An artefact without an inventory has an unknown state, never
 //!   "unaffected".
 //! - The package of an advisory and the component of an inventory are
-//!   equated by the rule of the PURL: a PURL that cannot be read matches
-//!   nothing, and nothing is matched by similarity.
+//!   equated by the rule of the PURL, without the version: the ranges of
+//!   the advisory say whether the version is affected, a PURL that cannot
+//!   be read matches nothing, and nothing is matched by similarity.
 
 use hodei_evidence::domain::graph::RelationType;
 use hodei_evidence::domain::standards::sbom::{ComponentKind, Sbom, SbomComponent, SbomFormat};
@@ -28,6 +29,7 @@ use hodei_risk::{
     state_without_vex, vulnerability_hrn,
 };
 use kernel::Hrn;
+use serde_json::json;
 
 const ADVISORY: &str = include_str!("fixtures/osv-advisory.json");
 const ADVISORY_UNKNOWN: &str = include_str!("fixtures/osv-advisory-unknown-version.json");
@@ -395,20 +397,32 @@ fn the_new_evidence_updates_the_case_without_erasing_the_history() {
 /// An advisory about one package, with the coordinates the feed wrote and
 /// the PURL it carries.
 fn advisory_about(ecosystem: &str, name: &str, purl: Option<&str>) -> hodei_risk::OsvAdvisory {
-    let purl_part = purl
-        .map(|value| format!(r#", "purl": "{value}""#))
-        .unwrap_or_default();
-    let document = format!(
-        r#"{{
-          "id": "GHSA-purl-correlation",
-          "affected": [
-            {{
-              "package": {{"ecosystem": "{ecosystem}", "name": "{name}"{purl_part}}},
-              "ranges": [{{"type": "ECOSYSTEM", "events": [{{"introduced": "0"}}]}}]
-            }}
-          ]
-        }}"#
-    );
+    advisory_fixed_at(ecosystem, name, purl, None)
+}
+
+/// The same advisory, with the version at which the problem is fixed.
+fn advisory_fixed_at(
+    ecosystem: &str,
+    name: &str,
+    purl: Option<&str>,
+    fixed: Option<&str>,
+) -> hodei_risk::OsvAdvisory {
+    let mut package = json!({"ecosystem": ecosystem, "name": name});
+    if let Some(purl) = purl {
+        package["purl"] = json!(purl);
+    }
+    let mut events = vec![json!({"introduced": "0"})];
+    if let Some(fixed) = fixed {
+        events.push(json!({"fixed": fixed}));
+    }
+    let document = json!({
+        "id": "GHSA-purl-correlation",
+        "affected": [{
+            "package": package,
+            "ranges": [{"type": "ECOSYSTEM", "events": events}]
+        }]
+    })
+    .to_string();
     read_osv(&document).expect("the document is read")
 }
 
@@ -425,14 +439,20 @@ fn an_inventory() -> Sbom {
     }
 }
 
-/// A component of the inventory, by the name the document wrote it.
-fn component_named(name: &str, purl: Option<&str>) -> InventoryComponent {
+/// A component of the inventory, by the name the document wrote it, at
+/// the version the document gives it.
+fn component_at(name: &str, version: &str, purl: Option<&str>) -> InventoryComponent {
     InventoryComponent {
-        reference: format!("ref:{name}"),
+        reference: format!("ref:{name}@{version}"),
         name: name.to_string(),
-        version: Some("1.0.0".to_string()),
+        version: Some(version.to_string()),
         purl: purl.map(str::to_string),
     }
+}
+
+/// A component of the inventory, by the name the document wrote it.
+fn component_named(name: &str, purl: Option<&str>) -> InventoryComponent {
+    component_at(name, "1.0.0", purl)
 }
 
 /// The comparison the ingestion and the projection share, written once:
@@ -559,16 +579,17 @@ fn a_pypi_purl_matches_the_component_by_its_normalized_name() {
     );
 }
 
-/// When the component carries a PURL, the correlation of the standards
-/// decides: the same canonical form under the versioned rule is the same
-/// thing, whatever the names the two documents wrote.
+/// When the component carries a PURL, the rule of the type decides the
+/// identity of the package, and it decides it over the bare names: two
+/// readable PURLs that name different packages are two things even when
+/// the names coincide, and two that name the same package are one thing
+/// even when the names are written differently.
 #[test]
 fn the_purl_of_the_component_decides_when_both_sides_carry_one() {
     let inventory = an_inventory();
 
-    // Two spellings of the same PyPI package: both PURLs canonicalize to
-    // the same thing, and neither name is written the way the other
-    // writes it.
+    // Two spellings of the same PyPI package: both PURLs name the same
+    // package, and neither name is written the way the other writes it.
     let advisory = advisory_about("PyPI", "Django_Util", Some("pkg:pypi/Django_Util@1.0"));
     let components = vec![component_named(
         "Django Util",
@@ -578,19 +599,102 @@ fn the_purl_of_the_component_decides_when_both_sides_carry_one() {
     assert_eq!(
         ingestion.findings.len(),
         1,
-        "the two PURLs canonicalize to the same thing"
+        "the two PURLs name the same package"
     );
 
-    // And two PURLs that canonicalize differently are two things, even
-    // when the names look alike.
-    let components = vec![component_named(
-        "django-util",
-        Some("pkg:pypi/django-util@2.0.0"),
-    )];
-    let ingestion = ingest(&advisory, Some(&inventory), &components);
+    // And a PURL of another ecosystem is another thing, even when the
+    // bare names coincide: the npm foo and the pypi foo are not one.
+    let npm = advisory_about("npm", "foo", Some("pkg:npm/foo@1.0"));
+    let components = vec![component_named("foo", Some("pkg:pypi/foo@1.0"))];
+    let ingestion = ingest(&npm, Some(&inventory), &components);
     assert!(
         ingestion.findings.is_empty(),
-        "a different version is a different thing, whatever the names say"
+        "the bare names coincide and the ecosystems do not: the PURLs veto"
+    );
+}
+
+/// The identity the PURLs name does not carry a version: an advisory
+/// whose PURL says no version still names the package, and the ranges
+/// decide whether the version of the component is affected. An advisory
+/// without a version and a component with one are not two things.
+#[test]
+fn an_advisory_purl_without_a_version_still_names_the_component_with_one() {
+    let advisory = advisory_fixed_at(
+        "Maven",
+        "commons-lang3",
+        Some("pkg:maven/org/apache/commons/commons-lang3"),
+        Some("4.0.0"),
+    );
+    let inventory = an_inventory();
+    let components = vec![component_at(
+        "org.apache.commons:commons-lang3",
+        "3.12.0",
+        Some("pkg:maven/org/apache/commons/commons-lang3@3.12.0"),
+    )];
+
+    let ingestion = ingest(&advisory, Some(&inventory), &components);
+
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "one PURL without a version and one with it name the same package"
+    );
+    assert_eq!(
+        ingestion.findings[0].state,
+        AffectedState::Affected,
+        "3.12.0 is inside the range, and the identity never needed a version"
+    );
+}
+
+/// Two PURLs of the same package at different versions name one
+/// component, and it is the range of the advisory -- never the identity
+/// -- that says whether the version of the component is affected.
+#[test]
+fn different_versions_of_the_same_package_are_one_identity_and_the_range_decides() {
+    let advisory = advisory_fixed_at(
+        "PyPI",
+        "Django_Util",
+        Some("pkg:pypi/Django_Util@1.0.0"),
+        Some("2.0.0"),
+    );
+    let inventory = an_inventory();
+
+    // 1.5.0 is inside the range, and the identity did not need the two
+    // versions to agree.
+    let inside = vec![component_at(
+        "django-util",
+        "1.5.0",
+        Some("pkg:pypi/django-util@1.5.0"),
+    )];
+    let ingestion = ingest(&advisory, Some(&inventory), &inside);
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "the two PURLs name the same package at two versions"
+    );
+    assert_eq!(
+        ingestion.findings[0].state,
+        AffectedState::Affected,
+        "and the range covers 1.5.0"
+    );
+
+    // 2.5.0 is still the same package: the finding is there, and it is
+    // the range that says it is fixed.
+    let outside = vec![component_at(
+        "django-util",
+        "2.5.0",
+        Some("pkg:pypi/django-util@2.5.0"),
+    )];
+    let ingestion = ingest(&advisory, Some(&inventory), &outside);
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "a fixed version is not a different package"
+    );
+    assert_eq!(
+        ingestion.findings[0].state,
+        AffectedState::Unaffected,
+        "and the range fixed it at 2.0.0"
     );
 }
 

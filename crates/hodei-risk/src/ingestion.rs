@@ -11,11 +11,8 @@
 //! scan, it does not query a database, and it does not decide that an
 //! artefact is fine because it found nothing.
 
-use hodei_evidence::domain::standards::identity::{ExternalIdentity, IdentityNamespace};
 use hodei_evidence::domain::standards::sbom::Sbom;
-use hodei_evidence::standards::correlation::{
-    CorrelationBasis, PurlProjection, correlate_identities, read_purl,
-};
+use hodei_evidence::standards::correlation::{PurlProjection, read_purl};
 use serde::{Deserialize, Serialize};
 
 use crate::affected::{AffectedState, DependencyKind, Finding, state_without_vex};
@@ -30,14 +27,20 @@ use crate::version::match_version;
 /// `affected_by` relation of the graph always rest on the same ground.
 /// The decision, in order:
 ///
-/// - **Literal equality first.** When both sides write the same name,
-///   they are the same thing. That is equality, not a guess, and it
-///   stays.
-/// - **Two PURLs, one rule.** When the advisory and the component both
-///   carry a PURL, [`correlate_identities`] decides: the same canonical
-///   form under the versioned rule is the same thing. A correlation that
-///   does not rest on that rule --one of the two PURLs could not be
-///   read-- is never a match, whatever the names look like.
+/// - **Two PURLs, one rule, no version.** When the advisory and the
+///   component both carry a PURL the rule reads, the type, the namespace
+///   and the name decide the identity of the package, and they decide it
+///   over the bare names: two PURLs that name different packages are two
+///   things even when the bare names coincide, and two that name the same
+///   package are one thing even when the names are written differently or
+///   only one of them carries a version. The version is not part of the
+///   identity: whether the version of the component is affected is a
+///   question for the ranges of the advisory, and the ranges answer it.
+/// - **Literal equality of the names.** When the rule has no readable
+///   pair of PURLs, the same name written by both sides is equality, not
+///   a guess, and it stays. A PURL the rule cannot read neither matches
+///   nor vetoes: the names are all that is left, and the comparison of
+///   names is exact.
 /// - **One PURL, the rule of its type.** Without the PURL of the
 ///   component, the canonical name the PURL of the advisory carries is
 ///   compared with the name of the component. The canonical name is the
@@ -47,20 +50,23 @@ use crate::version::match_version;
 ///   PyPI package by the name PEP 503 folds its PURL name into.
 ///
 /// The comparison is exact and **fail-closed**: a PURL that cannot be
-/// read names nothing, and nothing is matched by similarity. A name that
-/// merely looks like another is a hint, and a hint is not a match.
+/// read never turns a difference of names into a match, and nothing is
+/// matched by similarity. A name that merely looks like another is a
+/// hint, and a hint is not a match.
 pub fn package_matches_component(
     package_name: &str,
     package_purl: Option<&str>,
     component_name: &str,
     component_purl: Option<&str>,
 ) -> bool {
-    if package_name == component_name {
-        return true;
+    if let (Some(advisory_purl), Some(component_purl)) = (package_purl, component_purl)
+        && let Some(same) = purls_name_the_same_package(advisory_purl, component_purl)
+    {
+        return same;
     }
 
-    if let (Some(advisory_purl), Some(component_purl)) = (package_purl, component_purl) {
-        return purls_name_the_same_thing(advisory_purl, component_purl);
+    if package_name == component_name {
+        return true;
     }
 
     let Some(advisory_purl) = package_purl else {
@@ -96,21 +102,24 @@ pub fn matches_package(package: &str, component_name: &str, purl: Option<&str>) 
     package_matches_component(package, purl, component_name, None)
 }
 
-/// Whether two PURLs name the same thing under the versioned rule.
+/// Whether two PURLs name the same package, when the rule reads both of
+/// them.
 ///
-/// The correlation says why it says what it says, and only the verdicts
-/// that rest on the canonical rule are taken: a comparison where one of
-/// the two PURLs cannot be read is an unsupported identity, and an
-/// unsupported identity is never a match.
-fn purls_name_the_same_thing(advisory_purl: &str, component_purl: &str) -> bool {
-    let advisory = ExternalIdentity::confirmed(IdentityNamespace::Purl, advisory_purl, "advisory");
-    let component =
-        ExternalIdentity::confirmed(IdentityNamespace::Purl, component_purl, "inventory");
-    match correlate_identities(&advisory, &component) {
-        Ok(correlation) => {
-            correlation.same && matches!(correlation.basis, CorrelationBasis::CanonicalRule { .. })
-        }
-        Err(_) => false,
+/// The identity of a package is its type, its namespace and its name, as
+/// the rule of the type leaves them. The version is not part of the
+/// identity: two PURLs of the same package at two versions name one
+/// package, and whether a version is affected is a question for the
+/// ranges of the advisory. When one of the two PURLs cannot be read,
+/// nothing is said: a name the rule does not read neither matches nor
+/// vetoes, and the caller is left with the names the documents wrote.
+fn purls_name_the_same_package(advisory_purl: &str, component_purl: &str) -> Option<bool> {
+    match (read_purl(advisory_purl), read_purl(component_purl)) {
+        (Ok(advisory), Ok(component)) => Some(
+            advisory.kind == component.kind
+                && advisory.namespace == component.namespace
+                && advisory.name == component.name,
+        ),
+        _ => None,
     }
 }
 
