@@ -1,6 +1,6 @@
 //! The contract of the risk graph.
 //!
-//! Six things are promised and six things are checked:
+//! Seven things are promised and seven things are checked:
 //!
 //! - The vulnerability ingestion is compatible with OSV and the fixtures
 //!   are versioned in the repository.
@@ -14,12 +14,18 @@
 //!   closes it.
 //! - An artefact without an inventory has an unknown state, never
 //!   "unaffected".
+//! - The package of an advisory and the component of an inventory are
+//!   equated by the rule of the PURL: a PURL that cannot be read matches
+//!   nothing, and nothing is matched by similarity.
 
 use hodei_evidence::domain::graph::RelationType;
+use hodei_evidence::domain::standards::sbom::{ComponentKind, Sbom, SbomComponent, SbomFormat};
+use hodei_risk::ingestion::matches_package;
 use hodei_risk::{
-    AffectedState, BlastRadius, CaseState, DependencyKind, Edge, Match, OsvAffected, SecurityCase,
-    VerificationCriteria, VexStatus, affected_paths, apply_vex, blast_radius, match_version,
-    read_osv, read_vex, state_without_vex,
+    AffectedState, BlastRadius, CaseState, DependencyKind, Edge, InventoryComponent, Match,
+    OsvAffected, SecurityCase, VerificationCriteria, VexStatus, affected_paths, apply_vex,
+    blast_radius, component_hrn, ingest, match_version, project, read_osv, read_vex,
+    state_without_vex, vulnerability_hrn,
 };
 use kernel::Hrn;
 
@@ -382,4 +388,316 @@ fn the_new_evidence_updates_the_case_without_erasing_the_history() {
         "the trigger is still there"
     );
     assert_eq!(case.timeline[0].kind, hodei_risk::CaseEventKind::Opened);
+}
+
+// ───────────── AC3 (semantic closure): the PURL names the same thing ─────────────
+
+/// An advisory about one package, with the coordinates the feed wrote and
+/// the PURL it carries.
+fn advisory_about(ecosystem: &str, name: &str, purl: Option<&str>) -> hodei_risk::OsvAdvisory {
+    let purl_part = purl
+        .map(|value| format!(r#", "purl": "{value}""#))
+        .unwrap_or_default();
+    let document = format!(
+        r#"{{
+          "id": "GHSA-purl-correlation",
+          "affected": [
+            {{
+              "package": {{"ecosystem": "{ecosystem}", "name": "{name}"{purl_part}}},
+              "ranges": [{{"type": "ECOSYSTEM", "events": [{{"introduced": "0"}}]}}]
+            }}
+          ]
+        }}"#
+    );
+    read_osv(&document).expect("the document is read")
+}
+
+/// An inventory that holds nothing: the ingestion only needs it present.
+fn an_inventory() -> Sbom {
+    Sbom {
+        format: SbomFormat::CycloneDx17,
+        normalizer_version: "1.0.0".to_string(),
+        subject: None,
+        components: Vec::new(),
+        dependencies: Vec::new(),
+        source_digest: hodei_evidence::ContentDigest::of_bytes(b"inventory"),
+        document_timestamp: None,
+    }
+}
+
+/// A component of the inventory, by the name the document wrote it.
+fn component_named(name: &str, purl: Option<&str>) -> InventoryComponent {
+    InventoryComponent {
+        reference: format!("ref:{name}"),
+        name: name.to_string(),
+        version: Some("1.0.0".to_string()),
+        purl: purl.map(str::to_string),
+    }
+}
+
+/// The comparison the ingestion and the projection share, written once:
+/// literal equality first, then the rule of the PURL type, and nothing
+/// when the rule cannot read the PURL.
+#[test]
+fn the_purl_comparison_is_exact_and_fail_closed() {
+    // Literal equality is equality, not similarity: it stays.
+    assert!(matches_package(
+        "org.example:lib-b",
+        "org.example:lib-b",
+        None
+    ));
+
+    // A multi-segment Maven group is part of the coordinates: the PURL
+    // names the same thing the coordinates of the component name.
+    assert!(matches_package(
+        "commons-lang3",
+        "org.apache.commons:commons-lang3",
+        Some("pkg:maven/org/apache/commons/commons-lang3@3.12.0")
+    ));
+
+    // And a PURL the rule cannot read names nothing, even when the raw
+    // name inside it looks like the component.
+    assert!(!matches_package(
+        "unrelated",
+        "onlyname",
+        Some("pkg:maven/onlyname@1.0.0")
+    ));
+}
+
+/// A Maven advisory whose PURL carries a multi-segment group id names the
+/// same thing as the component the inventory writes by its coordinates.
+#[test]
+fn a_maven_purl_with_a_multi_segment_group_matches_the_coordinates_of_the_component() {
+    let advisory = advisory_about(
+        "Maven",
+        "commons-lang3",
+        Some("pkg:maven/org/apache/commons/commons-lang3@3.12.0"),
+    );
+    let inventory = an_inventory();
+    let components = vec![component_named("org.apache.commons:commons-lang3", None)];
+
+    let ingestion = ingest(&advisory, Some(&inventory), &components);
+
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "the PURL names the coordinates the component is written by"
+    );
+    assert_eq!(
+        ingestion.findings[0].component,
+        "org.apache.commons:commons-lang3"
+    );
+}
+
+/// The group id is part of the identity of a Maven artifact: the artifact
+/// name alone could be any of the groups that publish one with that name.
+#[test]
+fn a_maven_purl_does_not_match_the_artifact_name_alone() {
+    let advisory = advisory_about(
+        "Maven",
+        "org.apache.commons:commons-lang3",
+        Some("pkg:maven/org/apache/commons/commons-lang3@3.12.0"),
+    );
+    let inventory = an_inventory();
+    let components = vec![component_named("commons-lang3", None)];
+
+    let ingestion = ingest(&advisory, Some(&inventory), &components);
+
+    assert!(
+        ingestion.findings.is_empty(),
+        "the artifact name alone is not the coordinates the PURL names"
+    );
+}
+
+/// A scoped npm package is matched by its scoped name, whether the PURL
+/// carries the scope percent-encoded or raw.
+#[test]
+fn a_scoped_npm_purl_matches_the_scoped_name_of_the_component() {
+    let inventory = an_inventory();
+    let scoped = vec![component_named("@scope/pkg", None)];
+    let other_scope = vec![component_named("@other/pkg", None)];
+
+    // The percent-encoded scope of the canonical form decodes.
+    let encoded = advisory_about("npm", "pkg", Some("pkg:npm/%40scope/pkg@1.0"));
+    let ingestion = ingest(&encoded, Some(&inventory), &scoped);
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "the percent-encoded scope decodes into the scope of the name"
+    );
+    let ingestion = ingest(&encoded, Some(&inventory), &other_scope);
+    assert!(
+        ingestion.findings.is_empty(),
+        "another scope is another thing"
+    );
+
+    // And the raw scope is read as a scope, not as the start of a version.
+    let raw = advisory_about("npm", "pkg", Some("pkg:npm/@scope/pkg@1.0"));
+    let ingestion = ingest(&raw, Some(&inventory), &scoped);
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "the raw scope names the same scoped package"
+    );
+}
+
+/// A PyPI name is normalized the way PEP 503 says, on the PURL side and
+/// on nothing else: the canonical name the PURL carries is what the
+/// component is compared with.
+#[test]
+fn a_pypi_purl_matches_the_component_by_its_normalized_name() {
+    let advisory = advisory_about("PyPI", "Django_Util", Some("pkg:pypi/Django_Util@1.0"));
+    let inventory = an_inventory();
+    let components = vec![component_named("django-util", None)];
+
+    let ingestion = ingest(&advisory, Some(&inventory), &components);
+
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "PEP 503 folds the name the PURL carries"
+    );
+}
+
+/// When the component carries a PURL, the correlation of the standards
+/// decides: the same canonical form under the versioned rule is the same
+/// thing, whatever the names the two documents wrote.
+#[test]
+fn the_purl_of_the_component_decides_when_both_sides_carry_one() {
+    let inventory = an_inventory();
+
+    // Two spellings of the same PyPI package: both PURLs canonicalize to
+    // the same thing, and neither name is written the way the other
+    // writes it.
+    let advisory = advisory_about("PyPI", "Django_Util", Some("pkg:pypi/Django_Util@1.0"));
+    let components = vec![component_named(
+        "Django Util",
+        Some("pkg:pypi/Django.Util@1.0"),
+    )];
+    let ingestion = ingest(&advisory, Some(&inventory), &components);
+    assert_eq!(
+        ingestion.findings.len(),
+        1,
+        "the two PURLs canonicalize to the same thing"
+    );
+
+    // And two PURLs that canonicalize differently are two things, even
+    // when the names look alike.
+    let components = vec![component_named(
+        "django-util",
+        Some("pkg:pypi/django-util@2.0.0"),
+    )];
+    let ingestion = ingest(&advisory, Some(&inventory), &components);
+    assert!(
+        ingestion.findings.is_empty(),
+        "a different version is a different thing, whatever the names say"
+    );
+}
+
+/// A PURL the rule cannot read is an unsupported identity: nothing is
+/// matched by similarity, and nothing is guessed about what it could
+/// have been.
+#[test]
+fn an_unreadable_purl_matches_nothing_by_similarity() {
+    let inventory = an_inventory();
+
+    // The PURL says Maven and carries no namespace: the rule refuses it,
+    // and the raw name inside it must not slip through by looking like
+    // the component.
+    let unreadable = advisory_about("Maven", "unrelated", Some("pkg:maven/onlyname@1.0.0"));
+    let ingestion = ingest(
+        &unreadable,
+        Some(&inventory),
+        &[component_named("onlyname", None)],
+    );
+    assert!(
+        ingestion.findings.is_empty(),
+        "a PURL the rule cannot read names nothing"
+    );
+
+    // A type the rule does not know is read by the general rule, and the
+    // general rule is equality: nothing is folded and nothing is guessed.
+    let unknown_type = advisory_about(
+        "Unknown",
+        "unrelated",
+        Some("pkg:sometype/Some_Package@1.0"),
+    );
+    let ingestion = ingest(
+        &unknown_type,
+        Some(&inventory),
+        &[component_named("Some-Package", None)],
+    );
+    assert!(
+        ingestion.findings.is_empty(),
+        "the general rule is equality, not similarity"
+    );
+
+    // And without a PURL, names that are written differently are
+    // different names.
+    let purlless = advisory_about("Maven", "org.example:lib-a", None);
+    let ingestion = ingest(
+        &purlless,
+        Some(&inventory),
+        &[component_named("lib-a", None)],
+    );
+    assert!(
+        ingestion.findings.is_empty(),
+        "no PURL, no coordinates, no match"
+    );
+}
+
+/// The AFFECTED_BY relation of the graph is written by the same decision
+/// the ingestion makes: the Maven PURL with a multi-segment group reaches
+/// the component of the inventory.
+#[test]
+fn the_affected_by_relation_uses_the_same_purl_decision() {
+    let tenant = hrn("hrn:hodei:artifacts:eu-west-1:acme:Artifact/web-1.0.0");
+    let inventory = Sbom {
+        format: SbomFormat::CycloneDx17,
+        normalizer_version: "1.0.0".to_string(),
+        subject: None,
+        components: vec![SbomComponent {
+            reference: "commons-lang3".to_string(),
+            name: "org.apache.commons:commons-lang3".to_string(),
+            version: Some("3.12.0".to_string()),
+            kind: ComponentKind::Library,
+            identities: Vec::new(),
+        }],
+        dependencies: Vec::new(),
+        source_digest: hodei_evidence::ContentDigest::of_bytes(b"inventory"),
+        document_timestamp: None,
+    };
+    let advisory = advisory_about(
+        "Maven",
+        "commons-lang3",
+        Some("pkg:maven/org/apache/commons/commons-lang3@3.12.0"),
+    );
+
+    let changes = project(
+        &tenant,
+        &tenant,
+        &inventory,
+        Some(&advisory),
+        hodei_evidence::EvidenceId::new("ev-purl"),
+        chrono::Utc::now(),
+    );
+
+    let affected_by: Vec<_> = changes
+        .relations
+        .iter()
+        .filter(|relation| relation.relation == RelationType::AffectedBy)
+        .collect();
+    assert_eq!(
+        affected_by.len(),
+        1,
+        "the PURL of the advisory names the component of the inventory"
+    );
+    assert_eq!(
+        affected_by[0].from,
+        component_hrn(&tenant, "org.apache.commons:commons-lang3")
+    );
+    assert_eq!(
+        affected_by[0].to,
+        vulnerability_hrn(&tenant, "GHSA-purl-correlation")
+    );
 }
