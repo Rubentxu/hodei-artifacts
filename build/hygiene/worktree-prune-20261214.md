@@ -118,3 +118,9 @@ verificado con `git status --porcelain`, `git merge-base --is-ancestor` y
 - INTEGRADO POR PATCH-ID rama `release/v0.7.0` en `/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-release` @ `3d5d1607e9de2994c1216bffea3a7ce55fa7fa65` — poda de worktree y rama -D (contenido ya en main por patch-id; SHA registrado para recuperación).
 - DETACHED `/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-verify` @ `02a517b2bce9554136670fd78168595872e4ce49` — poda (HEAD registrado).
 - FUSIONADA rama `session07-hsp461` en `/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts/.worktrees/session07-hsp461` @ `e3b8931f086ff4a9f0e0f12b1f0b63772dd9cc3f` — poda de worktree y rama -d (ancestro de origin/main).
+
+## Segunda ola — ramas locales sin worktree (58 clasificadas tras la poda)
+
+Clasificación con el mismo método (`merge-base --is-ancestor` + `git cherry`).
+- Se CONSERVAN: release/v0.3.0 y release/v0.7.0 (marcadores de release), las 7 UNMERGED (feat/hsp-424-lsr03-multipart-ownership@57df96f 2p, fix/hsp-438-lectura-migrada@be466c5 1p, fix/hsp435-selector-supervisor@9909624 1p, zcode/hsp-457-1-package-detail-contract@d319d27 3p, zcode/hsp-468-renewal-intent-v2-red@de35d42 1p, zcode/hsp-472@d3bf90f 1p, zcode/hsp-478-selective@35f1b5f 2p — esta última es el PR en verificación del worker I) y los ACTIVOS en vuelo.
+- Se ELIMINAN (contenido ya en main; SHAs de recuperación en la lista siguiente): 37 MERGED y 11 PATCHID de entre las 58; entre ellas 10 ramas backup/* integradas por patch-id (c765576, 34c2399, 1c136fa, 05916cc, 9bd15ec, fc70946, 73b3e79, a1bbc3e, 5f5da3c, f4aa424) y zcode/hsp-457-1-pagination-parity-pre442 (d63c2f7).
