@@ -206,7 +206,7 @@ impl From<Freshness> for FreshnessView {
         (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 422, description = "El cuerpo JSON no deserializa como InvestigationRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
-        (status = 500, description = "La retrieval salió del alcance autorizado, o la investigación produjo una afirmación que no se sostiene o no se pudo leer; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "La retrieval salió del alcance autorizado: lo leído no es lo preguntado, y una lectura que se sale de su alcance no se arregla con una respuesta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "La investigación no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -280,7 +280,7 @@ pub async fn investigate(
         (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 422, description = "El cuerpo JSON no deserializa como FreshnessRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
-        (status = 503, description = "La comprobación de frescura no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+        (status = 503, description = "La comprobación de frescura no está disponible: la superficie está deshabilitada, el autenticador no respondió o el tenant del grafo no está configurado; los fallos de almacén no están aquí, entran en el veredicto unknown; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
 pub async fn freshness(

@@ -3028,7 +3028,7 @@
         "type": "object"
       },
       "HrnSchema": {
-        "description": "Documentation-only schema of the wire shape of a resource name.\n\nThis is not a runtime response type: the profile carries\n`kernel::Hrn`, and this schema replicates its serialization exactly\n(six fields; `region` omitted when empty), pinned by\n`crates/hodei-evidence/tests/capsule_contract.rs`.",
+        "description": "Documentation-only schema of the wire shape of a resource name.\n\nThis is not a runtime response type: the profile carries\n`kernel::Hrn`, and this schema replicates its serialization exactly\n(six fields; `region` omitted when empty). The serialization it\nreplicates is pinned by the capsule contract; the generated schema\nitself is pinned by `hrn_schema_contract.rs`, which keeps the empty\nregion optional.",
         "properties": {
           "account_id": {
             "description": "The account the resource belongs to.",
@@ -8435,7 +8435,7 @@
                 }
               }
             },
-            "description": "La retrieval salió del alcance autorizado, o la investigación produjo una afirmación que no se sostiene o no se pudo leer; texto plano de la superficie compartida."
+            "description": "La retrieval salió del alcance autorizado: lo leído no es lo preguntado, y una lectura que se sale de su alcance no se arregla con una respuesta; texto plano de la superficie compartida."
           },
           "503": {
             "content": {
@@ -8634,7 +8634,7 @@
                 }
               }
             },
-            "description": "La comprobación de frescura no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida."
+            "description": "La comprobación de frescura no está disponible: la superficie está deshabilitada, el autenticador no respondió o el tenant del grafo no está configurado; los fallos de almacén no están aquí, entran en el veredicto unknown; texto plano de la superficie compartida."
           }
         },
         "security": [

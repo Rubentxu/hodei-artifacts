@@ -50,8 +50,10 @@ use utoipa::ToSchema;
 ///
 /// This is not a runtime response type: the profile carries
 /// `kernel::Hrn`, and this schema replicates its serialization exactly
-/// (six fields; `region` omitted when empty), pinned by
-/// `crates/hodei-evidence/tests/capsule_contract.rs`.
+/// (six fields; `region` omitted when empty). The serialization it
+/// replicates is pinned by the capsule contract; the generated schema
+/// itself is pinned by `hrn_schema_contract.rs`, which keeps the empty
+/// region optional.
 #[derive(ToSchema)]
 pub struct HrnSchema {
     /// The partition of the name, always `hodei`.

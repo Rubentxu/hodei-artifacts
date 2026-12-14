@@ -2402,8 +2402,10 @@ export interface components {
          *
          *     This is not a runtime response type: the profile carries
          *     `kernel::Hrn`, and this schema replicates its serialization exactly
-         *     (six fields; `region` omitted when empty), pinned by
-         *     `crates/hodei-evidence/tests/capsule_contract.rs`.
+         *     (six fields; `region` omitted when empty). The serialization it
+         *     replicates is pinned by the capsule contract; the generated schema
+         *     itself is pinned by `hrn_schema_contract.rs`, which keeps the empty
+         *     region optional.
          */
         HrnSchema: {
             /** @description The account the resource belongs to. */
@@ -5425,7 +5427,7 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
-            /** @description La retrieval salió del alcance autorizado, o la investigación produjo una afirmación que no se sostiene o no se pudo leer; texto plano de la superficie compartida. */
+            /** @description La retrieval salió del alcance autorizado: lo leído no es lo preguntado, y una lectura que se sale de su alcance no se arregla con una respuesta; texto plano de la superficie compartida. */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -5619,7 +5621,7 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
-            /** @description La comprobación de frescura no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida. */
+            /** @description La comprobación de frescura no está disponible: la superficie está deshabilitada, el autenticador no respondió o el tenant del grafo no está configurado; los fallos de almacén no están aquí, entran en el veredicto unknown; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
