@@ -69,6 +69,7 @@ pub mod ports;
 pub mod promotion;
 pub mod reasons;
 pub mod registry;
+pub mod risk_context;
 pub mod service;
 pub mod shadow;
 pub mod simulation;
@@ -77,6 +78,12 @@ pub mod studio;
 pub use context::{
     ExceptionFact, Exposure, RiskFacts, SubjectFact, TargetEnvironment, TrustContext,
     TrustContextBuilder, TRUST_CONTEXT_VERSION,
+};
+pub use risk_context::{
+    ATTENTION_CRITERIA, CodeReachabilityDimension, ContextualRisk, DatedSignal,
+    DependencyDimension, DimensionState, ExposureDimension, LapsedStatement, ObservedExposure,
+    ObservedReachability, RISK_CONTEXT_VERSION, RiskCoverage, RiskDimension, RiskReason,
+    RiskSource, StatementInForce,
 };
 pub use decision::{evaluate, Outcome, RequirementOutcome, TrustDecision};
 pub use exception::{ApprovalOutcome, ExceptionRequest, ExceptionState, RefusalReason};

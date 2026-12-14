@@ -454,6 +454,7 @@ impl TrustContextSource for EmptyContextSource {
                 vex_accepted: 0,
                 established: critical_reachable > 0,
                 risk_version: 0,
+                contextual: None,
             },
             exceptions: Vec::new(),
             evidence_ids: Vec::new(),

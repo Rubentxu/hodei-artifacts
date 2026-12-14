@@ -80,6 +80,17 @@ pub struct RiskFacts {
     /// could not be reproduced against the feed it actually saw.
     #[serde(default)]
     pub risk_version: u64,
+    /// The separated contextual dimensions, when the adapter could
+    /// name them: what the dependency graph says reaches the subject,
+    /// what code analyses observed, and what the in-force statements
+    /// say about exposure, each with its own sources and coverage.
+    ///
+    /// `None` is not an absence of risk: it is an adapter that did not
+    /// report the separation. The field is additive and defaulted, so
+    /// a payload written before the separation still reads, and a
+    /// context without the block still serializes to the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contextual: Option<crate::risk_context::ContextualRisk>,
 }
 
 impl Default for RiskFacts {
@@ -91,6 +102,7 @@ impl Default for RiskFacts {
             vex_accepted: 0,
             established: false,
             risk_version: 0,
+            contextual: None,
         }
     }
 }
