@@ -2933,10 +2933,12 @@ async fn composed_manifest_window_is_pinned_and_costs_only_its_blocks() {
     let offset = 777;
     let length = 4096;
     let mut window = source.the_window(offset, length).await.unwrap();
-    let mut served = window.the_next_chunk().await.unwrap().unwrap();
+    // The window hands out chunks as `Bytes`; the served body is accumulated
+    // in an owned buffer so later chunks can be appended to the first one.
+    let mut served: Vec<u8> = window.the_next_chunk().await.unwrap().unwrap().to_vec();
     fixture.journal.place_at(&fixture.digest, Phase::Origin);
     while let Some(chunk) = window.the_next_chunk().await.unwrap() {
-        served.extend(chunk);
+        served.extend_from_slice(&chunk);
     }
     assert_eq!(
         served,
