@@ -428,6 +428,70 @@ fn read_report(path: &Path) -> Value {
     serde_json::from_str(&text).expect("the report is JSON")
 }
 
+/// The durable receipt store of the fixture: active guarantees plus the
+/// append-only event history, read-only from the SQLite store the executor
+/// publishes into. Every referenced log object is re-hashed here so the
+/// assertions verify the evidence itself (`log_ok`), not the store's word
+/// about it.
+fn receipt_store(fixture: &Fixture) -> Value {
+    let store = fixture
+        .repository
+        .join("target/test-affected/receipts-v4/receipts.sqlite3");
+    let dump = r#"
+import hashlib, json, sqlite3, sys
+db = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+def evidence_ok(path, sha):
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest() == sha
+    except OSError:
+        return False
+guarantees = {}
+for gate, generation, owner, receipt in db.execute(
+        "SELECT gate, generation, owner, receipt FROM guarantees"):
+    entry = {"generation": generation, "owner": owner, "receipt": None}
+    if receipt:
+        parsed = json.loads(receipt)
+        parsed["log_ok"] = evidence_ok(parsed["log"], parsed["log_sha256"])
+        entry["receipt"] = parsed
+    guarantees[gate] = entry
+events = []
+for gate, generation, outcome, evidence in db.execute(
+        "SELECT gate, generation, outcome, evidence FROM events ORDER BY sequence"):
+    parsed = None
+    if evidence.startswith("{"):
+        try:
+            candidate = json.loads(evidence)
+            if isinstance(candidate, dict) and "log" in candidate:
+                candidate["log_ok"] = evidence_ok(
+                    candidate["log"], candidate["log_sha256"])
+                parsed = candidate
+        except ValueError:
+            parsed = None
+    events.append({
+        "gate": gate,
+        "generation": generation,
+        "outcome": outcome,
+        "evidence": parsed if parsed is not None else evidence,
+    })
+print(json.dumps({"guarantees": guarantees, "events": events}))
+"#;
+    let output = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(dump)
+        .arg(&store)
+        .output()
+        .expect("python runs");
+    assert!(
+        output.status.success(),
+        "the receipt store is readable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_str(&String::from_utf8_lossy(&output.stdout))
+        .expect("the receipt store dump is JSON")
+}
+
 fn names(report: &Value, field: &str) -> BTreeSet<String> {
     report[field]
         .as_array()
@@ -1376,12 +1440,15 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         "the note must declare the missing endpoint precondition: {kernel_gate}"
     );
 
-    let receipt_path = fixture
-        .repository
-        .join("target/test-affected/receipts/test_kernel_it.receipt.json");
+    let store = receipt_store(&fixture);
+    let guarantee = &store["guarantees"]["test:kernel:it"];
     assert!(
-        !receipt_path.exists(),
-        "a gate that skipped without running its check must never publish a receipt"
+        guarantee.is_object(),
+        "the integration gate is reserved in the durable store: {store}"
+    );
+    assert!(
+        guarantee["receipt"].is_null(),
+        "a gate that skipped without running its check must never hold an active receipt: {store}"
     );
 
     let ready_report = report_path(&fixture, "endpoint-present");
@@ -1415,12 +1482,34 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         fs::read_to_string(&marker).expect("execution marker"),
         "executed\n"
     );
+
+    let store = receipt_store(&fixture);
+    let receipt = store["guarantees"]["test:kernel:it"]["receipt"]
+        .as_object()
+        .unwrap_or_else(|| {
+            panic!("a passing integration gate publishes its receipt: {store}")
+        });
+    assert_eq!(receipt["status"], "PASS", "{store}");
+    assert_eq!(receipt["gate"], "test:kernel:it", "{store}");
     assert!(
-        receipt_path.exists(),
-        "a passing integration gate publishes its receipt"
+        receipt["reusable"].as_bool().unwrap_or(false),
+        "the published receipt must be a reusable publication, never a bare executed credit: {store}"
     );
-    let original_receipt = read_report(&receipt_path);
-    let original_log = fs::read(original_receipt["log"].as_str().unwrap()).unwrap();
+    assert!(
+        receipt["log_ok"].as_bool().unwrap_or(false),
+        "the receipt's log evidence must hash to its recorded digest: {store}"
+    );
+    let receipt_id = receipt["receipt_id"].as_str().expect("the receipt id").to_string();
+    assert!(!receipt_id.is_empty(), "the receipt is bound to inputs: {store}");
+    let receipt_log = PathBuf::from(receipt["log"].as_str().expect("the receipt log"));
+    let original_log = fs::read(&receipt_log).expect("the receipt log object is readable");
+    assert!(
+        String::from_utf8_lossy(&original_log).contains("requires_graph_endpoint"),
+        "the receipt accredits the real execution of the gated target, not a bare row: {original_log:?}"
+    );
+    let ready_generation = store["guarantees"]["test:kernel:it"]["generation"]
+        .as_u64()
+        .expect("the guarantee generation");
 
     let missing_report = report_path(&fixture, "endpoint-removed");
     let missing = Command::new("bash")
@@ -1445,37 +1534,53 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         .expect("integration gate present when the endpoint is removed");
     assert_eq!(missing_gate["status"], "NOT_RUN", "{missing_gate}");
     assert_eq!(missing_gate["accreditation"], "none", "{missing_gate}");
+
+    let store = receipt_store(&fixture);
     assert!(
-        !receipt_path.exists(),
-        "NOT_RUN must revoke the active receipt"
+        store["guarantees"]["test:kernel:it"]["receipt"].is_null(),
+        "NOT_RUN must revoke the active receipt: {store}"
     );
-    let history = receipt_path.parent().unwrap().join("history");
-    let archived = fs::read_dir(&history)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("test_kernel_it.")
-                && path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .ends_with(".receipt.json")
+    let publications: Vec<&Value> = store["events"]
+        .as_array()
+        .expect("the durable events are readable")
+        .iter()
+        .filter(|event| {
+            event["gate"] == "test:kernel:it"
+                && event["outcome"] == "PASS"
+                && event["evidence"].is_object()
         })
-        .expect("the prior receipt remains in history");
-    let archived_receipt = read_report(&archived);
+        .collect();
     assert_eq!(
-        archived_receipt["receipt_id"],
-        original_receipt["receipt_id"]
+        publications.len(),
+        1,
+        "exactly one publication precedes the revocation: {store}"
     );
+    let archived = &publications[0]["evidence"];
+    let archived_generation = publications[0]["generation"].as_u64().unwrap();
     assert_eq!(
-        archived_receipt["log_sha256"],
-        original_receipt["log_sha256"]
+        archived_generation, ready_generation,
+        "the archived publication is the one the passing run made: {store}"
     );
-    let archived_log = PathBuf::from(archived_receipt["log"].as_str().unwrap());
+    assert_eq!(archived["receipt_id"], receipt_id, "{store}");
+    assert_eq!(archived["log"], receipt["log"], "{store}");
+    assert_eq!(archived["log_sha256"], receipt["log_sha256"], "{store}");
+    assert!(
+        archived["log_ok"].as_bool().unwrap_or(false),
+        "the archived evidence stays verifiable while the receipt is revoked: {store}"
+    );
+    let archived_log = PathBuf::from(archived["log"].as_str().expect("the archived log"));
     assert_eq!(fs::read(&archived_log).unwrap(), original_log);
+    let last_event = store["events"]
+        .as_array()
+        .expect("the durable events are readable")
+        .iter()
+        .filter(|event| event["gate"] == "test:kernel:it")
+        .last()
+        .expect("the gate leaves a durable trail");
+    assert_eq!(
+        last_event["outcome"], "NOT_RUN",
+        "the revocation is the durable last word over the guarantee: {store}"
+    );
     assert_eq!(
         fs::read_to_string(&marker).expect("execution marker"),
         "executed\n"
@@ -1509,11 +1614,47 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         "{restored_gate}"
     );
     assert_eq!(fs::read_to_string(&marker).unwrap(), "executed\nexecuted\n");
-    assert_eq!(fs::read(&archived_log).unwrap(), original_log);
-    assert_eq!(
-        read_report(&archived)["receipt_id"],
-        original_receipt["receipt_id"]
+
+    let store = receipt_store(&fixture);
+    let restored_receipt = store["guarantees"]["test:kernel:it"]["receipt"]
+        .as_object()
+        .unwrap_or_else(|| {
+            panic!("the restored execution publishes its receipt again: {store}")
+        });
+    assert_eq!(restored_receipt["receipt_id"], receipt_id, "{store}");
+    assert!(
+        restored_receipt["reusable"].as_bool().unwrap_or(false),
+        "the restored execution publishes a reusable receipt: {store}"
     );
+    assert!(
+        restored_receipt["log_ok"].as_bool().unwrap_or(false),
+        "the restored receipt's log evidence hashes to its digest: {store}"
+    );
+    assert_ne!(
+        restored_receipt["log"], archived["log"],
+        "the restored execution captures a NEW log: the credit never substitutes it: {store}"
+    );
+
+    let publications: Vec<&Value> = store["events"]
+        .as_array()
+        .expect("the durable events are readable")
+        .iter()
+        .filter(|event| {
+            event["gate"] == "test:kernel:it"
+                && event["outcome"] == "PASS"
+                && event["evidence"].is_object()
+                && event["generation"].as_u64() == Some(archived_generation)
+        })
+        .collect();
+    assert_eq!(
+        publications.len(),
+        1,
+        "the prior publication stays in the history untouched: {store}"
+    );
+    let archived_again = &publications[0]["evidence"];
+    assert_eq!(archived_again["receipt_id"], receipt_id, "{store}");
+    assert_eq!(archived_again["log_sha256"], archived["log_sha256"], "{store}");
+    assert_eq!(fs::read(&archived_log).unwrap(), original_log);
 }
 
 /// The newest gate log the executor left under the fixture's plan directory.
@@ -1612,12 +1753,15 @@ fn a_skip_marker_without_an_endpoint_story_is_still_not_run() {
         "the note must name the undeclared omission: {kernel_gate}"
     );
 
-    let receipt_path = fixture
-        .repository
-        .join("target/test-affected/receipts/test_kernel.receipt.json");
+    let store = receipt_store(&fixture);
+    let guarantee = &store["guarantees"]["test:kernel"];
     assert!(
-        !receipt_path.exists(),
-        "a gate classified NOT_RUN must never publish a receipt"
+        guarantee.is_object(),
+        "the gate is reserved in the durable store: {store}"
+    );
+    assert!(
+        guarantee["receipt"].is_null(),
+        "a gate classified NOT_RUN must never hold an active receipt: {store}"
     );
 }
 
