@@ -346,16 +346,6 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         reason: PENDING_DERIVATION,
     },
     UnannouncedRoute {
-        path: "/api/v1/investigations",
-        methods: &["post"],
-        reason: CRATES_DOMAIN_TYPES,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/investigations/freshness",
-        methods: &["post"],
-        reason: CRATES_DOMAIN_TYPES,
-    },
-    UnannouncedRoute {
         path: "/api/v1/freezes/{id}/content/{*path}",
         methods: &["get"],
         reason: "the bytes of one frozen path: raw octet-stream content, not a JSON operation with a stable schema",

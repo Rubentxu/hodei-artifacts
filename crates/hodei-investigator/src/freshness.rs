@@ -30,6 +30,7 @@
 //! always.
 
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::read_set::{ReadKind, ReadSet};
 
@@ -54,7 +55,11 @@ pub const EVALUATION_SOURCE: &str = "slsa_evaluation";
 pub const INCOMPLETE_CONTENT_SOURCE: &str = "incomplete_evidence_content";
 
 /// What happened to a reference of the world.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The name in the served contract distinguishes itself from the other
+/// change kind of the same document, the one of the freeze comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = InvestigationChangeKind)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     /// The reference was added.
@@ -72,7 +77,7 @@ pub enum ChangeKind {
 /// It carries **the support that moved**, because the relation identity is not
 /// enough: a relation may have several supports, and what stops being
 /// supported is ONE support, not the whole relation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ChangedReference {
     /// The source that moved.
     pub source: String,

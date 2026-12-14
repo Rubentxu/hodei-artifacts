@@ -144,7 +144,7 @@ impl Default for FactStatus {
 ///
 /// A partial retrieval is DECLARED: a known but incomplete scope
 /// cannot be presented as an exhaustive answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Coverage {
     /// Everything that exists was delivered.

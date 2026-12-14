@@ -845,6 +845,39 @@
         ],
         "type": "string"
       },
+      "ChangedReference": {
+        "description": "A reference of the world that moved.\n\nIt carries **the support that moved**, because the relation identity is not\nenough: a relation may have several supports, and what stops being\nsupported is ONE support, not the whole relation.",
+        "properties": {
+          "evidence": {
+            "description": "The support that moved: the evidence that supported it.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReadKind",
+            "description": "What kind of reference it is."
+          },
+          "resource": {
+            "description": "The identity of the reference.",
+            "type": "string"
+          },
+          "source": {
+            "description": "The source that moved.",
+            "type": "string"
+          },
+          "what": {
+            "$ref": "#/components/schemas/InvestigationChangeKind",
+            "description": "What happened to it."
+          }
+        },
+        "required": [
+          "source",
+          "kind",
+          "resource",
+          "evidence",
+          "what"
+        ],
+        "type": "object"
+      },
       "CitationProvenance": {
         "description": "Recorded document provenance, not a claim that its producer is trusted.",
         "properties": {
@@ -1058,6 +1091,41 @@
           "retained_source_instance"
         ],
         "type": "string"
+      },
+      "Coverage": {
+        "description": "How much of what exists was delivered.\n\nA partial retrieval is DECLARED: a known but incomplete scope\ncannot be presented as an exhaustive answer.",
+        "oneOf": [
+          {
+            "description": "Everything that exists was delivered.",
+            "enum": [
+              "complete"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "A part was delivered. The count includes only authorized budget omissions;\nzero may also mean that coverage is unknown without disclosing why.",
+            "properties": {
+              "partial": {
+                "description": "A part was delivered. The count includes only authorized budget omissions;\nzero may also mean that coverage is unknown without disclosing why.",
+                "properties": {
+                  "omitted": {
+                    "description": "How many authorized facts were left out by the budget.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "omitted"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "partial"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "CreateBody": {
         "additionalProperties": false,
@@ -2074,6 +2142,17 @@
           }
         ]
       },
+      "FindingKind": {
+        "description": "The class of finding. The classes are not mixed: a model text\nwith a resolvable citation is NOT a verified fact, and an inference is NOT\na fact.",
+        "enum": [
+          "verified_fact",
+          "evidence_backed_claim",
+          "inference",
+          "uncertainty",
+          "recommendation"
+        ],
+        "type": "string"
+      },
       "FormatCapability": {
         "description": "What a format admits.",
         "properties": {
@@ -2239,6 +2318,51 @@
           "repository",
           "frozen",
           "changed"
+        ],
+        "type": "object"
+      },
+      "FreshnessRequest": {
+        "description": "What the client asks when it wants to know whether a report it holds\nstill rests on the world.",
+        "properties": {
+          "read_set": {
+            "$ref": "#/components/schemas/ReadSet",
+            "description": "The manifest of the report: the stamps of what was read and the\nversion of the world it was read at."
+          },
+          "subject": {
+            "description": "The subject the report is about.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "read_set"
+        ],
+        "type": "object"
+      },
+      "FreshnessView": {
+        "description": "The answer to the freshness of a report.",
+        "properties": {
+          "changed": {
+            "description": "The references that moved, when the report is stale.",
+            "items": {
+              "$ref": "#/components/schemas/ChangedReference"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why it could not be told, when it could not be told.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "The verdict: `current`, `stale` or `unknown`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
         ],
         "type": "object"
       },
@@ -2497,6 +2621,133 @@
         "required": [
           "error",
           "status"
+        ],
+        "type": "object"
+      },
+      "InvestigationChangeKind": {
+        "description": "What happened to a reference of the world.\n\nThe name in the served contract distinguishes itself from the other\nchange kind of the same document, the one of the freeze comparison.",
+        "enum": [
+          "added",
+          "removed",
+          "gone",
+          "changed"
+        ],
+        "type": "string"
+      },
+      "InvestigationFinding": {
+        "description": "A finding of the report.\n\nThe name in the served contract distinguishes itself from the other\nfinding of the same document, the one of the integrity scrub.",
+        "properties": {
+          "basis": {
+            "description": "What the state rests on: the origin and the limits of the finding.",
+            "type": "string"
+          },
+          "citations": {
+            "description": "The evidence that is cited.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FindingKind",
+            "description": "The class of the finding."
+          },
+          "statement": {
+            "description": "The statement, as stated by whoever said it.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/VerificationStatus",
+            "description": "The verification state."
+          }
+        },
+        "required": [
+          "kind",
+          "statement",
+          "citations",
+          "status",
+          "basis"
+        ],
+        "type": "object"
+      },
+      "InvestigationReport": {
+        "description": "The report of an investigation.\n\nIt is serializable and VERSIONED: a consumer knows which contract\nit is reading. It includes the finding types, the cited evidence,\nthe read-set with its versions and the coverage -- and it does NOT invent\nauthoritative decisions: the report describes, it does not decide.",
+        "properties": {
+          "coverage": {
+            "$ref": "#/components/schemas/Coverage",
+            "description": "How much of what exists was handed to the model."
+          },
+          "findings": {
+            "description": "The findings, in the order of the claims that produced them.",
+            "items": {
+              "$ref": "#/components/schemas/InvestigationFinding"
+            },
+            "type": "array"
+          },
+          "read_set": {
+            "$ref": "#/components/schemas/ReadSet",
+            "description": "The manifest of the reads, with their versions."
+          },
+          "schema_version": {
+            "description": "The version of the contract.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The subject that was investigated.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "subject",
+          "findings",
+          "coverage",
+          "read_set"
+        ],
+        "type": "object"
+      },
+      "InvestigationRequest": {
+        "description": "What the client asks for.",
+        "properties": {
+          "max_bytes": {
+            "description": "How many bytes of evidence content may be read. It can only narrow.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_evidence": {
+            "description": "How many evidence pieces may be read.\n\nIt can only **narrow** the limit of the deployment: a client that\nasks for less gets less, and a client that asks for more gets the\nlimit of the deployment.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_relations": {
+            "description": "How many relations may be read. It can only narrow.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "question": {
+            "description": "The question.\n\nIt is optional: without a model nobody answers it, and the report\ndeclares it unanswered. It is kept in the trace, so that whoever\nreads the report later knows what was asked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "The subject of the investigation: a canonical HRN of an artefact.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject"
         ],
         "type": "object"
       },
@@ -3476,6 +3727,73 @@
             "type": "object"
           }
         ]
+      },
+      "ReadKind": {
+        "description": "What kind of resource was read.",
+        "enum": [
+          "evidence",
+          "relation",
+          "policy"
+        ],
+        "type": "string"
+      },
+      "ReadSet": {
+        "description": "The manifest of the reads.\n\nThe generations are a VECTOR --(source, version)-- because there may be no\nsingle global cursor for everything that is read. The seals go\nin a stable order: the same set of reads gives the same\nmanifest, whatever order it is read in.",
+        "properties": {
+          "generations": {
+            "description": "The version of each source at the time of reading, without clocks.",
+            "items": {
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "format": "int64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "stamps": {
+            "description": "The seals of what was read.",
+            "items": {
+              "$ref": "#/components/schemas/ReadStamp"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generations",
+          "stamps"
+        ],
+        "type": "object"
+      },
+      "ReadStamp": {
+        "description": "The read of ONE resource, with the metadata that is enough to\ncheck its origin. It never carries the content: it carries the digest.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ReadKind",
+            "description": "What kind of resource it is."
+          },
+          "resource": {
+            "description": "The identifier of the resource: the evidence id, the identity\nof the relation or the policy id.",
+            "type": "string"
+          },
+          "verified_by": {
+            "description": "What the origin is verified with: the content digest, the\nidentity of the relation or the version of the policy.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "resource",
+          "verified_by"
+        ],
+        "type": "object"
       },
       "ReadinessResponse": {
         "description": "Readiness response",
@@ -5713,6 +6031,16 @@
             "type": "object"
           }
         ]
+      },
+      "VerificationStatus": {
+        "description": "The verification state of a finding.",
+        "enum": [
+          "verified",
+          "unverified",
+          "contradicted",
+          "unverifiable"
+        ],
+        "type": "string"
       }
     },
     "securitySchemes": {
@@ -5727,7 +6055,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 51 currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Partial, unstable catalog: only the 53 currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -7331,6 +7659,151 @@
         ]
       }
     },
+    "/api/v1/investigations": {
+      "post": {
+        "description": "The body names the subject and, optionally, the question. The answer is\nthe report of the investigator: the findings with their class and their\nverification status, the coverage of what was read, and the manifest of\nthe reads with their digests.\n\nThe method is a `POST` because the question travels in the body, and the\nbody of a query is not the body of a command: **nothing is written**,\nand the Cedar action of this surface is a read.",
+        "operationId": "investigate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvestigationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvestigationReport"
+                }
+              }
+            },
+            "description": "El informe versionado de la investigación: los hallazgos con su clase y su estado de verificación, la cobertura de lo leído y el manifiesto de lecturas con sus versiones."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no es un HRN canónico de artefacto, la pregunta excede el límite del deployment o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega investigar el sujeto, o el actor verificado no corresponde a la cuenta de la pregunta; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El mundo cambió mientras se leía y no queda instantánea coherente que presentar; pedir de nuevo la investigación; texto plano de la superficie compartida."
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler."
+          },
+          "415": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON no deserializa como InvestigationRequest; se rechaza antes de entrar al handler."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La retrieval salió del alcance autorizado, o la investigación produjo una afirmación que no se sostiene o no se pudo leer; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La investigación no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/investigations`",
+        "tags": [
+          "investigations"
+        ]
+      }
+    },
     "/api/v1/investigations/citations": {
       "post": {
         "description": "This is a new authorized read, not a dereference of a browser URL or a grant\nderived from a read-set. Missing and inaccessible identifiers are indistinguishable.\nJSON extraction precedes the handler's identity gates: malformed JSON, unsupported\nmedia types, incompatible shapes and bodies above the default 2 MiB limit are\nrejected without entering the handler or reading evidence.",
@@ -7390,6 +7863,131 @@
           }
         ],
         "summary": "Resolves an opaque citation through the same verified identity/account/Cedar gates.",
+        "tags": [
+          "investigations"
+        ]
+      }
+    },
+    "/api/v1/investigations/freshness": {
+      "post": {
+        "description": "The body names the subject and brings back the manifest of a report the\nclient holds. The answer says whether that report still rests on the\nworld: `current`, `stale` --with the references that moved--, or\n`unknown` when a source could not be consulted.\n\nIt is a **read**, like the rest of the surface: it compares what the\nclient says it read with what the world says now, and it writes\nnothing.",
+        "operationId": "freshness",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FreshnessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreshnessView"
+                }
+              }
+            },
+            "description": "El veredicto de frescura del informe: `current`, `stale` con las referencias que se movieron, o `unknown` con el motivo cuando una fuente no se pudo consultar."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no es un HRN canónico de artefacto o el autorizador no pudo decidir sobre el sujeto; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega investigar el sujeto, o el actor verificado no corresponde a la cuenta de la pregunta; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler."
+          },
+          "415": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON no deserializa como FreshnessRequest; se rechaza antes de entrar al handler."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La comprobación de frescura no está disponible: la superficie está sin servicio o un almacén no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/investigations/freshness`",
         "tags": [
           "investigations"
         ]
