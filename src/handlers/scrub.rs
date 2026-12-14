@@ -21,6 +21,22 @@ use axum::{
 use hodei_authz::VerifiedContext;
 
 /// The scrub of the whole registry.
+#[utoipa::path(
+    get,
+    path = "/api/v1/scrub",
+    tag = "scrub",
+    summary = "Ejecutar la verificación de integridad del registro",
+    description = "Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Lee cada blob del almacén y cada referencia del catálogo y responde los hallazgos: blob corrupto, referencia sin blob y blob sin referencias, cada uno con su causa y con lo que se puede hacer. Nunca escribe ni repara. Solo un scrub a la vez: un segundo simultáneo es 409. Un hallazgo corrupt o broken_reference es daño de datos; un orphan es solo espacio y lo recoge la recolección.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El informe del scrub: blobs, bytes y raíces verificadas, hallazgos ordenados por digest y totales.", body = ScrubReport, content_type = "application/json"),
+        (status = 400, description = "La verificación encontró una entrada que no puede interpretar.", body = ScrubErrorBody, content_type = "application/json"),
+        (status = 409, description = "Ya hay un scrub en curso.", body = ScrubErrorBody, content_type = "application/json"),
+        (status = 500, description = "El almacén o el catálogo fallaron durante la verificación.", body = ScrubErrorBody, content_type = "application/json"),
+        (status = 501, description = "El scrub necesita catálogo durable y un almacén que pueda listar sus blobs; el deployment no lo ofrece.", body = ScrubErrorBody, content_type = "application/json"),
+        (status = 503, description = "La verificación fue diferida por la capacidad de mantenimiento configurada.", body = ScrubErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn report(
     State(state): State<AppState>,
     Extension(_context): Extension<VerifiedContext>,
@@ -51,6 +67,18 @@ pub async fn report(
             Err(ScrubApiError::new(status, message))
         }
     }
+}
+
+/// Documentation-only schema of the JSON a scrub failure answers with.
+///
+/// This is not a runtime response type: `ScrubApiError` builds the body with
+/// `serde_json::json!`. The fields are the ones that response carries.
+#[derive(utoipa::ToSchema)]
+pub struct ScrubErrorBody {
+    /// The message of the failure.
+    pub error: String,
+    /// The numeric HTTP status of the response carrying this body.
+    pub status: u16,
 }
 
 /// How a failure of the scrub reaches the client.

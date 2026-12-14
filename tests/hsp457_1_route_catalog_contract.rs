@@ -1,0 +1,1013 @@
+//! The served route plan and the derived contract must agree in both directions.
+//!
+//! The plan is extracted from the production source of `src/router.rs` by
+//! slicing every route-builder function and reading each `.route` call with
+//! the methods it declares, applying the prefix the mount carries. The
+//! extractor fails closed: a route it cannot interpret, a mount it does not
+//! know, a second nest or a route served by a mechanism it does not model
+//! turns the suite red instead of guessing. Two routed paths are constants
+//! defined in other source files (`DOCUMENT_URL`, `TOKEN_PATH`); the
+//! extractor reads their values from their own files and refuses an unknown
+//! constant. Commented-out route declarations do not exist: comments are
+//! stripped before parsing, so a rejected route is neither served nor
+//! announced until someone wires it for real.
+//!
+//! The comparison runs against the derived authority, the document served at
+//! the documentation URL (`docs/openapi/served.json`):
+//!
+//! - every route the router serves must be announced by the document or be
+//!   declared unannounced here, each with its written justification;
+//! - every operation the document announces must be served by the router: a
+//!   phantom catalog entry is as red as a hidden route.
+//!
+//! The plan is the declared surface of the source. Conditional surfaces (raw
+//! content, packslip, the OCI distribution pull surface, the investigations)
+//! are extracted whole and their exclusions cover them entirely, so the
+//! comparison does not depend on which deployments enable them. The HEAD
+//! requests that axum answers automatically for a GET route are runtime
+//! behavior, not a declared operation, and they are not extracted.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+const ROUTER_SOURCE: &str = include_str!("../src/router.rs");
+const OPENAPI_SOURCE: &str = include_str!("../src/openapi/mod.rs");
+const OCI_TOKEN_SOURCE: &str = include_str!("../src/oci/token.rs");
+const SERVED_CONTRACT_SOURCE: &str = include_str!("../docs/openapi/served.json");
+
+/// The methods a route can declare and the document can announce.
+const HTTP_METHODS: [&str; 8] = ["delete", "get", "head", "options", "patch", "post", "put", "trace"];
+
+/// The prefix the administrative surface is nested under.
+const ADMIN_PREFIX: &str = "/api/v1";
+
+/// The route-builder functions of the production source, the prefix their
+/// routes are mounted under, and the exact number of `.route` calls the
+/// extractor must find in each one. A builder whose routes mount through a
+/// merge into a nested builder carries the prefix of its host. A drift in any
+/// count is red: either the extractor lost routes while slicing, or the
+/// served surface changed, and both demand a conscious update here.
+const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
+    ("build_router", "", 4),
+    ("documentation_routes", "", 1),
+    ("admin_v1_routes", ADMIN_PREFIX, 25),
+    ("policy_studio_routes", ADMIN_PREFIX, 7),
+    ("oci_routes", "", 3),
+    ("packslip_routes", "", 2),
+    ("raw_routes", "", 14),
+    ("mcp_routes", "", 6),
+    ("repository_v1_routes", ADMIN_PREFIX, 30),
+    ("investigation_route", ADMIN_PREFIX, 3),
+];
+
+/// The mounts each builder performs, as the extractor reads the argument of
+/// every `.merge` call. A name without a parenthesis must match the argument
+/// exactly (a variable of the builder); a name with one must prefix it (a
+/// direct call). An unknown merge is red: the extractor cannot vouch for the
+/// routes of a builder it does not slice.
+const EXPECTED_MERGES: &[(&str, &[&str])] = &[
+    (
+        "build_router",
+        &[
+            "health",
+            "raw",
+            "packslip",
+            "mcp",
+            "oci",
+            "documentation_routes(",
+            "repositories",
+        ],
+    ),
+    ("documentation_routes", &["SwaggerUi::new("]),
+    ("admin_v1_routes", &["policy_studio_routes("]),
+    ("repository_v1_routes", &["investigation_route("]),
+    ("policy_studio_routes", &[]),
+    ("oci_routes", &[]),
+    ("packslip_routes", &[]),
+    ("raw_routes", &[]),
+    ("mcp_routes", &[]),
+    ("investigation_route", &[]),
+];
+
+const DATA_PLANE_GRAMMAR: &str = "the data plane of a format dialect: the grammar of the ecosystem travels on catch-all paths and is not an administrative operation of this catalog";
+const OCI_PROTOCOL: &str = "the OCI distribution protocol: container clients speak its own specification, served by a surface of its own";
+const MCP_DIALECT: &str = "the descriptor registry dialect: the upstream contract of the MCP registry, which a client written for it expects verbatim";
+const WELL_KNOWN_CONTRACT: &str = "a well-known document of its own contract, read by clients that never consult this catalog";
+const PENDING_DERIVATION: &str = "not yet documented by the derived catalog: the gap stays visible and is closed by the following batches";
+
+/// A route the router serves and the derived document does not announce,
+/// with the written justification for the absence.
+struct UnannouncedRoute {
+    path: &'static str,
+    methods: &'static [&'static str],
+    reason: &'static str,
+}
+
+const UNANNOUNCED: &[UnannouncedRoute] = &[
+    // The served contract itself and the documentation UI.
+    UnannouncedRoute {
+        path: "/api-docs/openapi.json",
+        methods: &["get"],
+        reason: "the served contract document itself: its bytes are the authority this suite compares against",
+    },
+    UnannouncedRoute {
+        path: "/swagger-ui",
+        methods: &["get"],
+        reason: "the documentation UI mounted by SwaggerUi at its prefix, not an API operation",
+    },
+    // The well-known documents of their own contracts.
+    UnannouncedRoute {
+        path: "/.well-known/terraform.json",
+        methods: &["get"],
+        reason: WELL_KNOWN_CONTRACT,
+    },
+    UnannouncedRoute {
+        path: "/.well-known/packslip.json",
+        methods: &["get"],
+        reason: WELL_KNOWN_CONTRACT,
+    },
+    UnannouncedRoute {
+        path: "/.well-known/packslip/{*project}",
+        methods: &["get"],
+        reason: WELL_KNOWN_CONTRACT,
+    },
+    // The data plane of the format dialects.
+    UnannouncedRoute {
+        path: "/repository/{*target}",
+        methods: &["put", "get", "head", "delete"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/npm/{*target}",
+        methods: &["get", "head", "put", "delete"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/pypi/{*target}",
+        methods: &["get", "head", "post"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/cargo/{*target}",
+        methods: &["get", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/apt/{*target}",
+        methods: &["get", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/yum/{*target}",
+        methods: &["get", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/terraform/{*target}",
+        methods: &["get"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/conan/{*target}",
+        methods: &["get", "head", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/galaxy/{*target}",
+        methods: &["get", "head", "post"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/go/{*target}",
+        methods: &["get", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/hf/{*target}",
+        methods: &["get", "head", "post", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/apm/{*target}",
+        methods: &["get", "head", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/nuget/{*target}",
+        methods: &["get", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/helm/{*target}",
+        methods: &["get", "head", "put"],
+        reason: DATA_PLANE_GRAMMAR,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/packages/{repository}/{*path}",
+        methods: &["get"],
+        reason: "the artifact content data plane of the catalog: it serves bytes, not a JSON operation",
+    },
+    // The OCI distribution surface.
+    UnannouncedRoute {
+        path: "/v2/",
+        methods: &["get"],
+        reason: OCI_PROTOCOL,
+    },
+    UnannouncedRoute {
+        path: "/v2/{*target}",
+        methods: &["get", "head", "post", "patch", "put", "delete"],
+        reason: OCI_PROTOCOL,
+    },
+    UnannouncedRoute {
+        path: "/token",
+        methods: &["get", "post"],
+        reason: "the credential endpoint of the distribution surface: part of its protocol, opened and closed with it",
+    },
+    // The read dialect of the MCP descriptor registry.
+    UnannouncedRoute {
+        path: "/v0.1/ping",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/v0.1/version",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/v0.1/servers",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/v0.1/servers/{name}/versions",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/v0.1/servers/{name}/versions/{version}",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/v0.1/validate",
+        methods: &["post"],
+        reason: MCP_DIALECT,
+    },
+    // The publication and the private view of MCP descriptors.
+    UnannouncedRoute {
+        path: "/api/v1/mcp/servers/{name}/versions/{version}",
+        methods: &["put", "get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/mcp/mirror/sync",
+        methods: &["post"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/mcp/mirror/descriptors/{name}/versions/{version}",
+        methods: &["put"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/mcp/mirror/servers",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/mcp/mirror/servers/{name}/versions/{version}",
+        methods: &["get"],
+        reason: MCP_DIALECT,
+    },
+    // The operations the derived catalog has not documented yet.
+    UnannouncedRoute {
+        path: "/api/v1/advisories/accept",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/reactions/intents",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/migrations/inventory",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/migrations/import",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/revisions",
+        methods: &["get", "post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/head",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/validate",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/simulate",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/activate",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/rollback",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/policy-studio/history",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/capsules",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/catalog/repositories/{name}/freeze",
+        methods: &["put", "delete"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/search",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/publishers/exchange",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/provenance",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/trusted-publishers/{repository}",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/trusted-publishers/{repository}/{id}",
+        methods: &["put", "delete"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/execution-receipts",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/repair",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/storage/migrate",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/storage/relocate",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/storage/tiering/advice",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/passports/verify",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/mirror-metadata",
+        methods: &["get"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/mirror-metadata/reset",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/investigations",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/investigations/freshness",
+        methods: &["post"],
+        reason: PENDING_DERIVATION,
+    },
+    UnannouncedRoute {
+        path: "/api/v1/freezes/diff",
+        methods: &["get"],
+        reason: "the comparison of two freezes is answered by the time-machine handler, outside the annotated batch: pending derivation",
+    },
+    UnannouncedRoute {
+        path: "/api/v1/freezes/{id}/content/{*path}",
+        methods: &["get"],
+        reason: "the bytes of one frozen path: raw octet-stream content, not a JSON operation with a stable schema",
+    },
+];
+
+/// The source of one route-builder function, from its signature to the line
+/// its body closes at column zero, the way rustfmt lays a top-level item out.
+fn function_source(builder: &str) -> String {
+    let marker = format!("fn {builder}(");
+    let start = ROUTER_SOURCE
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the route builder {builder} is not defined in src/router.rs"));
+    let body = &ROUTER_SOURCE[start..];
+    let end = body.find("\n}").unwrap_or_else(|| {
+        panic!(
+            "the body of {builder} does not close at column zero; the extractor refuses to slice it"
+        )
+    });
+    body[..end].to_string()
+}
+
+/// Removes line and block comments without touching string literals.
+fn strip_comments(source: &str) -> String {
+    let mut clean = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            clean.push(c);
+            match c {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        clean.push(escaped);
+                    }
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                clean.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                while let Some(next) = chars.peek() {
+                    if *next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => clean.push(c),
+        }
+    }
+    clean
+}
+
+/// Reads one call: the text inside its parentheses and the offset after the
+/// closing one, honouring string literals and nested calls.
+fn balanced_inner<'a>(body: &'a str, builder: &str, what: &str) -> (&'a str, usize) {
+    let mut depth = 1usize;
+    let mut in_string = false;
+    for (offset, c) in body.char_indices() {
+        if in_string {
+            match c {
+                '\\' => {}
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (&body[..offset], offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the {what} call of {builder} never closes; the extractor refuses to guess");
+}
+
+/// Splits the two arguments of a `.route` call at its top-level comma.
+fn split_route_call<'a>(body: &'a str, builder: &str) -> (&'a str, &'a str, usize) {
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut comma = None;
+    for (offset, c) in body.char_indices() {
+        if in_string {
+            match c {
+                '\\' => {}
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = comma.unwrap_or_else(|| {
+                        panic!("the .route call of {builder} has one argument; the extractor refuses to guess")
+                    });
+                    return (&body[..end], body[end + 1..offset].trim(), offset + 1);
+                }
+            }
+            ',' if depth == 1 && comma.is_none() => comma = Some(offset),
+            _ => {}
+        }
+    }
+    panic!("the .route call of {builder} never closes; the extractor refuses to guess");
+}
+
+/// The value of a `const NAME: &str = "..."` definition in a source file.
+fn const_string_value(source: &str, name: &str, file: &str) -> String {
+    let marker = format!("const {name}: &str = ");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the constant {name} is not defined as a string in {file}"));
+    let rest = source[start + marker.len()..].trim_start();
+    let rest = rest
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("the constant {name} of {file} does not start a string literal"));
+    let end = rest.find('"').unwrap_or_else(|| {
+        panic!("the constant {name} of {file} does not close its string literal")
+    });
+    let value = &rest[..end];
+    assert!(
+        !value.contains('\\'),
+        "the constant {name} of {file} carries escapes; the extractor refuses to unescape it"
+    );
+    value.to_string()
+}
+
+/// The path of one route: a literal, or a constant the extractor resolves
+/// from the file that defines it. Anything else is red.
+fn route_path(expression: &str, builder: &str) -> String {
+    let expression = expression.trim();
+    if let Some(rest) = expression.strip_prefix('"') {
+        let end = rest
+            .find('"')
+            .unwrap_or_else(|| panic!("the path of a route of {builder} does not close its literal"));
+        let literal = &rest[..end];
+        assert!(
+            !literal.contains('\\'),
+            "the path \"{literal}\" of {builder} carries escapes; the extractor refuses to unescape it"
+        );
+        return normalize_path(literal);
+    }
+    let identifier: String = expression
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+        .collect();
+    assert!(
+        !identifier.is_empty() && identifier.len() == expression.len(),
+        "the path expression \"{expression}\" of {builder} is neither a literal nor a plain constant; the extractor refuses to guess"
+    );
+    let name = identifier.rsplit("::").next().unwrap_or(&identifier);
+    let value = match name {
+        "DOCUMENT_URL" => const_string_value(OPENAPI_SOURCE, "DOCUMENT_URL", "src/openapi/mod.rs"),
+        "TOKEN_PATH" => const_string_value(OCI_TOKEN_SOURCE, "TOKEN_PATH", "src/oci/token.rs"),
+        other => panic!(
+            "the path constant {other} of {builder} is not one the extractor resolves; teach it or use a literal"
+        ),
+    };
+    normalize_path(&value)
+}
+
+/// Converts the legacy `:name` parameter style to the `{name}` style the
+/// derived document uses, so both sides compare equal.
+fn normalize_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        let after_slash = out.chars().next_back().map_or(false, |last| last == '/');
+        if c == ':' && after_slash {
+            let mut name = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    name.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if name.is_empty() {
+                out.push(':');
+            } else {
+                out.push('{');
+                out.push_str(&name);
+                out.push('}');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The HTTP methods one method chain declares. A chain call whose name is a
+/// known method registers it; `fallback`, `layer` and friends register
+/// nothing. A route without methods is refused.
+fn chain_methods(chain: &str, builder: &str, path: &str) -> BTreeSet<String> {
+    let mut methods = BTreeSet::new();
+    let mut identifier = String::new();
+    let mut depth = 0usize;
+    for c in chain.chars() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    let name = identifier.rsplit("::").next().unwrap_or(&identifier);
+                    if HTTP_METHODS.contains(&name) {
+                        methods.insert(name.to_owned());
+                    }
+                }
+                depth += 1;
+                identifier.clear();
+            }
+            ')' => {
+                depth -= 1;
+                identifier.clear();
+            }
+            _ if depth > 0 => {}
+            c if c.is_ascii_alphanumeric() || c == '_' || c == ':' => identifier.push(c),
+            _ => identifier.clear(),
+        }
+    }
+    assert!(
+        !methods.is_empty(),
+        "the route {path} of {builder} declares no HTTP method; the extractor refuses to guess"
+    );
+    methods
+}
+
+/// The served plan: every path the production source routes, with the methods
+/// it declares, under the prefix its mount carries.
+fn the_served_plan() -> BTreeMap<String, BTreeSet<String>> {
+    let mut plan: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (builder, prefix, expected_count) in ROUTE_BUILDERS {
+        let body = strip_comments(&function_source(builder));
+        let mut found = 0usize;
+        let mut cursor = 0usize;
+        while let Some(at) = body[cursor..].find(".route(") {
+            let call = cursor + at + ".route(".len();
+            let (path_expression, chain, consumed) = split_route_call(&body[call..], builder);
+            cursor = call + consumed;
+            let path = format!("{prefix}{}", route_path(path_expression, builder));
+            let methods = chain_methods(chain, builder, &path);
+            for method in methods {
+                let previous = plan
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(method.clone());
+                assert!(
+                    previous,
+                    "the operation {method} {path} is declared twice: {builder} and another builder"
+                );
+            }
+            found += 1;
+        }
+        assert_eq!(
+            found, *expected_count,
+            "the builder {builder} declares {found} routes and the extractor expects {expected_count}; either the surface changed or the slice is wrong"
+        );
+        // The documentation UI is mounted by a merge of the SwaggerUi type,
+        // which carries no `.route` call of its own: the extractor pins the
+        // mount and declares the prefix of the UI as a served route.
+        if *builder == "documentation_routes" {
+            assert!(
+                body.contains("SwaggerUi::new(\"/swagger-ui\")"),
+                "the documentation UI is not mounted at /swagger-ui where the extractor expects it"
+            );
+            plan.entry("/swagger-ui".to_string())
+                .or_default()
+                .insert("get".to_owned());
+        }
+    }
+    assert!(!plan.is_empty(), "the extracted plan is empty");
+    plan
+}
+
+/// The mounts the builders perform, pinned against the source.
+fn assert_mounts(plan_builders: &[(String, String, usize)]) {
+    let _ = plan_builders;
+    let build = strip_comments(&function_source("build_router"));
+    let nest_at = build.find(".nest(\"/api/v1\", api)").unwrap_or_else(|| {
+        panic!("the administrative API is not nested under {ADMIN_PREFIX}; the extractor refuses to guess the prefixes")
+    });
+    assert!(
+        build.contains("let admin_api = admin_v1_routes(app_state.clone())"),
+        "the administrative surface is not built by admin_v1_routes where the extractor expects it"
+    );
+    assert!(
+        build.contains("let repositories")
+            && build.contains("repository_v1_routes(app_state.clone()"),
+        "the repository surface is not built by repository_v1_routes where the extractor expects it"
+    );
+    assert!(
+        build.contains("let api = admin_api.merge(repositories)"),
+        "the two surfaces under the nest are not the administrative and the repository one"
+    );
+    for pinned in [".merge(raw)", ".merge(packslip)", ".merge(mcp)", ".merge(oci)"] {
+        let at = build
+            .find(pinned)
+            .unwrap_or_else(|| panic!("the mount {pinned} is missing from build_router"));
+        assert!(
+            at > nest_at,
+            "the mount {pinned} moved before the nest; the prefix model no longer holds"
+        );
+    }
+    // Exactly one nest across the whole production source, and it is the
+    // administrative one: a second nest would change the prefixes.
+    let mut nests = 0usize;
+    for (builder, _, _) in ROUTE_BUILDERS {
+        let body = strip_comments(&function_source(builder));
+        nests += body.matches(".nest(").count();
+    }
+    assert_eq!(
+        nests, 1,
+        "the production source performs {nests} nests and the extractor models one"
+    );
+}
+
+/// The merge targets of one builder, as the extractor reads them.
+fn merge_targets(builder: &str) -> Vec<String> {
+    let body = strip_comments(&function_source(builder));
+    let mut targets = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(at) = body[cursor..].find(".merge(") {
+        let call = cursor + at + ".merge(".len();
+        let (inner, consumed) = balanced_inner(&body[call..], builder, ".merge");
+        cursor = call + consumed;
+        targets.push(inner.trim().to_string());
+    }
+    targets
+}
+
+/// Every builder merges exactly what the extractor knows about: an unknown
+/// merge would mount routes the extractor cannot see.
+fn assert_known_merges_only() {
+    for (builder, expected) in EXPECTED_MERGES {
+        let targets = merge_targets(builder);
+        assert_eq!(
+            targets.len(),
+            expected.len(),
+            "the builder {builder} performs {} merges and the extractor knows {}",
+            targets.len(),
+            expected.len()
+        );
+        let mut matched = vec![false; expected.len()];
+        for target in &targets {
+            let hit = expected.iter().position(|name| {
+                if name.ends_with('(') {
+                    target.starts_with(name)
+                } else {
+                    target == name
+                }
+            });
+            assert!(
+                hit.map_or(false, |at| !matched[at]),
+                "the builder {builder} merges \"{target}\" and the extractor does not know it"
+            );
+            if let Some(at) = hit {
+                matched[at] = true;
+            }
+        }
+    }
+}
+
+/// The mechanisms that serve routes the extractor does not model.
+fn assert_no_unmodelled_mechanism() {
+    for (builder, _, _) in ROUTE_BUILDERS {
+        let body = strip_comments(&function_source(builder));
+        for forbidden in [".route_layer(", ".nest_service(", "MethodRouter::new"] {
+            assert!(
+                !body.contains(forbidden),
+                "the builder {builder} uses {forbidden}; the extractor does not model it and refuses to guess"
+            );
+        }
+    }
+}
+
+/// The operations one contract document announces: path to methods.
+fn the_announced_plan_of(document: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
+    let paths = document
+        .get("paths")
+        .and_then(|paths| paths.as_object())
+        .expect("the contract document declares paths");
+    let mut announced: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, item) in paths {
+        for method in HTTP_METHODS {
+            if item.get(method).is_some() {
+                announced
+                    .entry(normalize_path(path))
+                    .or_default()
+                    .insert(method.to_owned());
+            }
+        }
+    }
+    announced
+}
+
+/// The document the binary serves, as the extracted plan models it: path to
+/// the operations it announces.
+fn the_announced_plan() -> BTreeMap<String, BTreeSet<String>> {
+    let document: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
+        .expect("docs/openapi/served.json is a JSON document");
+    let announced = the_announced_plan_of(&document);
+    assert!(!announced.is_empty(), "the served contract announces nothing");
+    announced
+}
+
+fn declared_unannounced(path: &str, method: &str) -> bool {
+    UNANNOUNCED
+        .iter()
+        .any(|entry| entry.path == path && entry.methods.contains(&method))
+}
+
+#[test]
+fn the_extractor_reads_the_whole_declared_surface() {
+    let plan = the_served_plan();
+    assert_mounts(&[]);
+    assert_known_merges_only();
+    assert_no_unmodelled_mechanism();
+    // The announced subset must agree with the plan in shape: the document
+    // only announces paths the router serves under the same normalization.
+    let announced = the_announced_plan();
+    for path in announced.keys() {
+        assert!(
+            plan.contains_key(path),
+            "the document announces {path} and the extractor did not extract it"
+        );
+    }
+}
+
+#[test]
+fn every_served_route_is_announced_or_declared_unannounced() {
+    let plan = the_served_plan();
+    let announced = the_announced_plan();
+    let mut hidden = Vec::new();
+    for (path, methods) in &plan {
+        for method in methods {
+            let is_announced = announced
+                .get(path)
+                .map_or(false, |operations| operations.contains(method));
+            if !is_announced && !declared_unannounced(path, method) {
+                hidden.push(format!("{method} {path}"));
+            }
+        }
+    }
+    assert!(
+        hidden.is_empty(),
+        "routes served by the router are neither announced in docs/openapi/served.json nor declared unannounced with a justification: {}",
+        hidden.join(", ")
+    );
+}
+
+#[test]
+fn every_announced_operation_is_served_by_the_router() {
+    let plan = the_served_plan();
+    let announced = the_announced_plan();
+    let mut phantom = Vec::new();
+    for (path, operations) in &announced {
+        match plan.get(path) {
+            None => {
+                for method in operations {
+                    phantom.push(format!("{method} {path}"));
+                }
+            }
+            Some(served) => {
+                for method in operations {
+                    if !served.contains(method) {
+                        phantom.push(format!("{method} {path}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        phantom.is_empty(),
+        "the served contract announces operations the router does not declare: {}",
+        phantom.join(", ")
+    );
+}
+
+#[test]
+fn every_declared_unannounced_route_is_still_served() {
+    let plan = the_served_plan();
+    let mut stale = Vec::new();
+    for entry in UNANNOUNCED {
+        let served = plan.get(entry.path);
+        let covered = entry
+            .methods
+            .iter()
+            .any(|method| served.map_or(false, |methods| methods.contains(*method)));
+        if !covered {
+            stale.push(entry.path);
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "declared unannounced entries cover no served route anymore; remove them from the list: {}",
+        stale.join(", ")
+    );
+}
+
+#[test]
+fn every_unannounced_entry_carries_a_written_justification() {
+    let mut empty = Vec::new();
+    for entry in UNANNOUNCED {
+        if entry.reason.trim().is_empty() {
+            empty.push(entry.path);
+        }
+    }
+    assert!(
+        empty.is_empty(),
+        "unannounced entries without a written justification: {}",
+        empty.join(", ")
+    );
+}
+
+#[test]
+fn the_embedded_contract_is_the_fresh_derivation() {
+    let fresh: serde_json::Value =
+        serde_json::from_slice(&hodei_artifacts_api::openapi::export_api_doc().expect("the catalog derives"))
+            .expect("the fresh derivation is a JSON document");
+    let embedded: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
+        .expect("docs/openapi/served.json is a JSON document");
+    let fresh_operations = the_announced_plan_of(&fresh);
+    let embedded_operations = the_announced_plan_of(&embedded);
+    assert!(
+        !fresh_operations.is_empty(),
+        "the fresh derivation announces nothing"
+    );
+    let mut stale = Vec::new();
+    for (path, operations) in &embedded_operations {
+        for method in operations {
+            if fresh_operations
+                .get(path)
+                .map_or(true, |served| !served.contains(method))
+            {
+                stale.push(format!("{method} {path}"));
+            }
+        }
+    }
+    let mut missing = Vec::new();
+    for (path, operations) in &fresh_operations {
+        for method in operations {
+            if embedded_operations
+                .get(path)
+                .map_or(true, |served| !served.contains(method))
+            {
+                missing.push(format!("{method} {path}"));
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "the embedded contract announces operations the derivation no longer declares; regenerate docs/openapi/served.json: {}",
+        stale.join(", ")
+    );
+    assert!(
+        missing.is_empty(),
+        "the derivation declares operations the embedded contract does not announce; regenerate docs/openapi/served.json: {}",
+        missing.join(", ")
+    );
+}

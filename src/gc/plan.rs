@@ -27,18 +27,20 @@ use hodei_catalog::{ContentHold, ContentRoot, HoldScope};
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::StoredBlob;
 use serde::Serialize;
+use utoipa::ToSchema;
 
 /// The causes listed per blob. A blob shared by a thousand
 /// repositories need not produce a thousand-line report.
 pub const MAX_REASONS: usize = 8;
 
 /// Why a blob is kept.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reason {
     /// A catalog row references it.
     Root {
         /// Which row: asset, reference, version or subject.
+        #[schema(value_type = String)]
         root: &'static str,
         /// The account.
         account: String,
@@ -63,7 +65,7 @@ pub enum Reason {
 }
 
 /// What the plan says about a blob.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
     /// It is kept.
@@ -97,7 +99,7 @@ pub enum Verdict {
 }
 
 /// The verdict of a blob.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Entry {
     /// The content, as `sha256:<hex>`.
     pub digest: String,
@@ -109,7 +111,7 @@ pub struct Entry {
 }
 
 /// The summary of a plan.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Summary {
     /// How many blobs are in the store.
     pub total: u64,
@@ -126,7 +128,7 @@ pub struct Summary {
 }
 
 /// The complete plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Plan {
     /// The grace period it was computed with, in seconds.
     pub grace_secs: u64,

@@ -423,6 +423,17 @@ pipeline {
                                     // cursor coherente al corte y las lecturas agrupadas
                                     // del espejo; medida con el catalogo sonda.
                                     "--test hsp394_mcp_islatest_bounded",
+                                    // HSP-457: el plano servido por el router y el documento
+                                    // derivado se comparan en ambas direcciones, sin
+                                    // contenedores: el extractor lee el fuente de las
+                                    // funciones de produccion del router, resuelve las
+                                    // constantes de ruta desde sus ficheros y falla
+                                    // cerrado ante cualquier ruta que no interprete.
+                                    "--test hsp457_1_route_catalog_contract",
+                                    // Two pre-existing in-memory targets the ci_suites guard
+                                    // found unregistered.
+                                    "--test hsp469_coverage",
+                                    "--test ingestion_contract",
                                 ).joinToString(" "),
                             )
                         )

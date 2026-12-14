@@ -94,8 +94,23 @@ impl IntoResponse for FreezeFailure {
     }
 }
 
+/// Documentation-only schema of the JSON the freeze-specific failures answer with.
+///
+/// This is not a runtime response type: `FreezeFailure` builds the body with
+/// `serde_json::json!` as `{ "error": <code>, "message": <text> }`. The errors
+/// of the shared surface (`FreezeFailure::Surface`) answer with plain text
+/// instead, and the annotations describe them as such.
+#[derive(utoipa::ToSchema)]
+pub struct FreezeErrorBody {
+    /// The stable code of the failure, e.g. `E_MISSING_DEPENDENCY`,
+    /// `E_WITHHELD`, `E_FREEZE_EXPIRED`, `E_FREEZE_LIMIT` or `E_FREEZE`.
+    pub error: String,
+    /// The text that explains the failure.
+    pub message: String,
+}
+
 /// The body of `POST /api/v1/freezes`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBody {
     /// The origin repository.
@@ -109,7 +124,7 @@ pub struct CreateBody {
 }
 
 /// The answer of a creation.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct CreateResponse {
     /// The identity of the freeze (digest of its manifest).
     pub id: String,
@@ -122,7 +137,7 @@ pub struct CreateResponse {
 }
 
 /// The body of `POST /api/v1/freezes/unpin`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UnpinBody {
     /// The freeze to release.
@@ -130,7 +145,7 @@ pub struct UnpinBody {
 }
 
 /// The answer of a release.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct UnpinResponse {
     /// The freeze released.
     pub id: String,
@@ -276,6 +291,28 @@ pub(crate) async fn the_origin(
 }
 
 /// `POST /api/v1/freezes`
+#[utoipa::path(
+    post,
+    path = "/api/v1/freezes",
+    tag = "freezes",
+    summary = "Crear una vista inmutable del contenido de un repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze.",
+    security(("bearer_auth" = [])),
+    request_body(content = CreateBody, content_type = "application/json"),
+    responses(
+        (status = 201, description = "El freeze creado: su identificador (el digest del manifiesto), cuántas rutas nombra, cuántos contenidos fija y cuándo expira.", body = CreateResponse, content_type = "application/json"),
+        (status = 400, description = "El cuerpo supera 16 KiB, no es un pedido de freeze válido o el TTL no es una vida utilizable; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 403, description = "Cedar deniega `ManageDependencyFreeze` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, no es servible en esta entrega, o un digest nombrado no está en el almacén al verificar: este último caso es el objeto JSON con error E_MISSING_DEPENDENCY; los demás, texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "La cuenta ya tiene el máximo de freezes activos; objeto JSON con error E_FREEZE_LIMIT.", body = FreezeErrorBody, content_type = "application/json"),
+        (status = 413, description = "El freeze nombraría demasiadas rutas: congela un prefijo más estrecho; puede ser el objeto JSON con error E_FREEZE o el texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El repositorio no tiene nada bajo ese prefijo, o guarda contenido que no es sha256 y no se puede congelar; objeto JSON con error E_FREEZE.", body = FreezeErrorBody, content_type = "application/json"),
+        (status = 500, description = "Error interno de la superficie compartida o del manifiesto; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Solo se congelan repositorios hosted en esta entrega, o el deployment no ofrece la recolección que un freeze necesita; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Catálogo, almacén, ledger o canal de confianza no disponible; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -467,6 +504,27 @@ async fn place_and_check(
 }
 
 /// `GET /api/v1/freezes/{id}`
+#[utoipa::path(
+    get,
+    path = "/api/v1/freezes/{id}",
+    tag = "freezes",
+    summary = "Leer el manifiesto de un freeze",
+    description = "Requiere Bearer verificado y permiso Cedar `DownloadAsset` sobre el repositorio origen del freeze. El freeze solo existe para quien su retención de registro nombra en su propia cuenta: el de otra cuenta no se distingue de su ausencia (404). El manifiesto es la vista `(path, package, version) -> digest` que el freeze fijó, y no cambia jamás: leerlo nunca resuelve contra el catálogo vivo ni contra latest. Un freeze vencido es 410 y no sirve ni su manifiesto.",
+    security(("bearer_auth" = [])),
+    params(
+        ("id" = String, Path, description = "El digest del manifiesto del freeze, tal como lo devolvió la creación."),
+    ),
+    responses(
+        (status = 200, description = "El manifiesto completo: version del formato, cuenta, repositorio, prefijo, autor, fechas y rutas resueltas.", body = FreezeManifest, content_type = "application/json"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 403, description = "Cedar deniega `DownloadAsset` sobre el repositorio origen; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 410, description = "El freeze pasó su vida y ya no protege ni sirve su contenido; objeto JSON con error E_FREEZE_EXPIRED.", body = FreezeErrorBody, content_type = "application/json"),
+        (status = 500, description = "Una retención registrada tiene un manifiesto que no verifica; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no ofrece la recolección que registra los freezes; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Catálogo, almacén o ledger no disponible; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn manifest(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -574,6 +632,24 @@ async fn reader_gate(
 ///   conservative rule applies: only the principal who created the freeze may
 ///   release it here. Anyone else needs the administrative hold release
 ///   (`/api/v1/gc/holds/release`), which is its own gated resource.
+#[utoipa::path(
+    post,
+    path = "/api/v1/freezes/unpin",
+    tag = "freezes",
+    summary = "Liberar un freeze y sus retenciones",
+    description = "Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.",
+    security(("bearer_auth" = [])),
+    request_body(content = UnpinBody, content_type = "application/json"),
+    responses(
+        (status = 200, description = "El freeze liberado y cuántas retenciones se retiraron.", body = UnpinResponse, content_type = "application/json"),
+        (status = 400, description = "El cuerpo supera 4 KiB o no es un pedido de liberación válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 403, description = "Cedar deniega `ManageDependencyFreeze`, o el freeze quedó huérfano y el solicitante no es quien lo creó; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no ofrece la recolección que registra los freezes; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Catálogo, almacén o ledger no disponible; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn unpin(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use hodei_catalog::{ContentLedger, ContentRoot};
 use hodei_hub::{BlobError, BlobStore, StoredBlob};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::gc::plan::{Plan, Verdict};
 use crate::gc::{GcError, GcService};
@@ -33,9 +34,10 @@ use super::RecoveryError;
 use super::transfer::{StreamVerdict, verify_the_stream};
 
 /// A catalog row that references a content.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
 pub struct RootRef {
     /// Which row: asset, reference, version or subject.
+    #[schema(value_type = String)]
     pub root: &'static str,
     /// The account.
     pub account: String,
@@ -49,7 +51,7 @@ pub struct RootRef {
 ///
 /// It is a suggestion for the person operating, not an action that the scrub
 /// executes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RepairAction {
     /// Give the bytes back from a backup whose hash matches
@@ -63,7 +65,7 @@ pub enum RepairAction {
 }
 
 /// A scrub finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
     /// The bytes do not have the digest of their name.
@@ -120,7 +122,7 @@ impl Finding {
 }
 
 /// The totals of a scrub.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ScrubSummary {
     /// Blobs with changed bytes.
     pub corrupt: u64,
@@ -133,7 +135,7 @@ pub struct ScrubSummary {
 }
 
 /// The report of a scrub.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ScrubReport {
     /// How many blobs were read and checked.
     pub blobs_checked: u64,

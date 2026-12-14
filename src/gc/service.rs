@@ -37,6 +37,7 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::{BlobError, BlobReclaim, BlobStore, ReadPolicy, Reclaimed, StoredBlob};
 use serde::Serialize;
 use tokio::sync::Mutex;
+use utoipa::ToSchema;
 
 use super::pass::{CoordinatedPass, PassConfig, ROOT_PAGE_LIMIT};
 use super::plan::{self, EdgeError, Input, Plan, Verdict};
@@ -86,7 +87,7 @@ pub(crate) struct ReferenceScan {
 }
 
 /// The result of a sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct SweepReport {
     /// The pass.
     pub run_id: String,
