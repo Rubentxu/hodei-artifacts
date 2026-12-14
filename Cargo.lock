@@ -2738,6 +2738,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "hodei-evidence",
+ "hodei-evidence-storage",
+ "hodei-graph-client",
  "kernel",
  "regex",
  "serde",

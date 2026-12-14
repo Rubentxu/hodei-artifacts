@@ -195,4 +195,97 @@ pub trait ImpactMaterializer: Send + Sync {
     /// Recomputes ONLY the advisories the delta touches and answers with
     /// them.
     async fn apply_delta(&self, delta: &RelationDelta) -> Result<Vec<Hrn>, String>;
+
+    /// The advisories whose routes the versioned trust-evaluation change
+    /// invalidates: the route moves from the evaluation it was computed
+    /// under (`previous`) to the one the deployment runs now (`current`).
+    ///
+    /// Only routes that DECLARE the evaluation they were computed under
+    /// are answered. The default answers none: an adapter whose routes
+    /// do not declare the dependency is never invalidated by it -- the
+    /// change of a source foreign to the route does not invalidate the
+    /// route. An adapter that starts keying its routes on the evaluation
+    /// implements this question over the same selection rule
+    /// [`invalidated_routes_by_evaluation`] states.
+    async fn invalidated_by_evaluation(
+        &self,
+        previous: &str,
+        current: &str,
+    ) -> Result<Vec<Hrn>, String> {
+        let _ = (previous, current);
+        Ok(Vec::new())
+    }
+}
+
+/// Which routes a versioned trust-evaluation change invalidates, said
+/// ONCE for every adapter that keeps the declaration: a route is
+/// invalidated when it declares the evaluation the deployment ran
+/// BEFORE; a route that declares another evaluation or declares none is
+/// REUSED. What a route did not declare cannot expire what it says.
+///
+/// `routes` is `(advisory, the evaluation the route declares, if any)`.
+pub fn invalidated_routes_by_evaluation<'a>(
+    routes: impl IntoIterator<Item = (&'a Hrn, Option<&'a str>)>,
+    previous: &str,
+    current: &str,
+) -> Vec<Hrn> {
+    let _ = current;
+    routes
+        .into_iter()
+        .filter(|(_, declared)| declared.is_some_and(|declared| declared == previous))
+        .map(|(advisory, _)| advisory.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod evaluation_selection_tests {
+    use super::*;
+
+    /// The advisory of the route, as an HRN.
+    fn advisory(name: &str) -> Hrn {
+        Hrn::from_string(&format!(
+            "hrn:hodei:artifacts:eu-west-1:acme:Advisory/{name}"
+        ))
+        .expect("a valid advisory HRN")
+    }
+
+    /// The evaluation moved: only the routes that declare the evaluation
+    /// the deployment ran BEFORE are invalidated; the routes that
+    /// declare another one or declare none are reused.
+    #[test]
+    fn only_the_routes_that_declared_the_previous_evaluation_move() {
+        let first = advisory("CVE-1");
+        let second = advisory("CVE-2");
+        let third = advisory("CVE-3");
+        let routes = [
+            (&first, Some("spec=v1.2|evaluator=assessor/2")),
+            (&second, Some("spec=v1.2|evaluator=assessor/9")),
+            (&third, None),
+        ];
+        let invalidated = invalidated_routes_by_evaluation(
+            routes,
+            "spec=v1.2|evaluator=assessor/2",
+            "spec=v1.2|evaluator=assessor/3",
+        );
+        assert_eq!(invalidated.len(), 1, "solo la que declaro la anterior");
+        assert_eq!(invalidated[0], first);
+    }
+
+    /// Nobody declared the previous evaluation: the change invalidates
+    /// nothing -- a foreign source does not invalidate everything.
+    #[test]
+    fn a_change_nobody_declared_invalidates_nothing() {
+        let first = advisory("CVE-1");
+        let second = advisory("CVE-2");
+        let routes = [
+            (&first, Some("spec=v1.2|evaluator=assessor/2")),
+            (&second, None),
+        ];
+        let invalidated = invalidated_routes_by_evaluation(
+            routes,
+            "spec=v1.3|evaluator=assessor/2",
+            "spec=v1.3|evaluator=assessor/3",
+        );
+        assert!(invalidated.is_empty());
+    }
 }
