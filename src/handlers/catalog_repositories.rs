@@ -398,7 +398,7 @@ pub async fn create_repository(
 }
 
 /// The freeze of a repository as the client reads it back.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct FreezeView {
     /// The repository.
     pub repository: String,
@@ -518,6 +518,27 @@ async fn the_freeze_write(
 /// repository. The body is the declaration (`scope`, `reason`, optional
 /// `until`); it is validated with the same rules that serve it, and nothing is
 /// written when it is unreadable.
+#[utoipa::path(
+    put,
+    path = "/api/v1/catalog/repositories/{name}/freeze",
+    operation_id = "put_repository_freeze",
+    tag = "catalog-repositories",
+    summary = "Declarar la congelación de publicación de un repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. El cuerpo es la declaración (scope, reason y until opcional), se lee después de la autenticación con un límite de 64 KiB y se valida con las mismas reglas que la sirven: una declaración ilegible no escribe nada y responde 400. La declaración sustituye a la anterior; el repositorio queda congelado y la escritura queda auditada.",
+    security(("bearer_auth" = [])),
+    params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
+    request_body(content = Value, content_type = "application/json", description = "La declaración del freeze en JSON abierto, validada en tiempo de ejecución con las reglas del freeze: alcance, motivo y vencimiento opcional."),
+    responses(
+        (status = 200, description = "El freeze quedó declarado: repository, frozen a true y changed a true.", body = FreezeView, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es legible (límite de 64 KiB) o no es una declaración de freeze válida, o el freeze no se admite en ese formato o modalidad; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El lector o el escritor del catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn put_freeze(
     State(state): State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
@@ -568,6 +589,26 @@ pub async fn put_freeze(
 ///
 /// Releases the freeze. Releasing a repository that declares none answers `200`
 /// with `changed: false` and writes nothing (idempotent).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/catalog/repositories/{name}/freeze",
+    operation_id = "delete_repository_freeze",
+    tag = "catalog-repositories",
+    summary = "Liberar la congelación de publicación de un repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente).",
+    security(("bearer_auth" = [])),
+    params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
+    responses(
+        (status = 200, description = "El freeze quedó liberado (changed a true) o no había ninguno que liberar (changed a false, sin escritura): repository, frozen a false y changed.", body = FreezeView, content_type = "application/json"),
+        (status = 400, description = "El freeze no se admite en ese formato o modalidad de repositorio; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El lector o el escritor del catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn delete_freeze(
     State(state): State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,

@@ -68,6 +68,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/catalog/repositories/{name}/freeze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Declarar la congelación de publicación de un repositorio
+         * @description Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. El cuerpo es la declaración (scope, reason y until opcional), se lee después de la autenticación con un límite de 64 KiB y se valida con las mismas reglas que la sirven: una declaración ilegible no escribe nada y responde 400. La declaración sustituye a la anterior; el repositorio queda congelado y la escritura queda auditada.
+         */
+        put: operations["put_repository_freeze"];
+        post?: never;
+        /**
+         * Liberar la congelación de publicación de un repositorio
+         * @description Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente).
+         */
+        delete: operations["delete_repository_freeze"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/freezes": {
         parameters: {
             query?: never;
@@ -933,6 +957,86 @@ export interface paths {
          * @description Requiere Bearer verificado y permiso Cedar sobre su propio recurso de ruta. Lee cada blob del almacén y cada referencia del catálogo y responde los hallazgos: blob corrupto, referencia sin blob y blob sin referencias, cada uno con su causa y con lo que se puede hacer. Nunca escribe ni repara. Solo un scrub a la vez: un segundo simultáneo es 409. Un hallazgo corrupt o broken_reference es daño de datos; un orphan es solo espacio y lo recoge la recolección.
          */
         get: operations["report"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Buscar en el catálogo lo que el principal puede leer
+         * @description Requiere Bearer verificado; la cuenta viene del principal verificado, nunca de la petición. El propio catálogo responde: no hay motor aparte que sincronizar. Cedar nombra los repositorios que el principal puede leer, uno por uno; los denegados no salen ni se cuentan en el total. Todos los filtros son opcionales y se combinan con and; cada uno se nombra una vez y un filtro que no existe es un 400. El texto libre va contra el índice de trigramas nativo del catálogo sobre nombre de paquete y ruta de asset: una consulta con menos de 3 caracteres recortados se rechaza con 400. El cursor es la clave opaca que la página anterior entregó y sustituye al offset: con cursor y offset a la vez la petición se rechaza, y una página pedida por cursor que el motor no sirvió como tal se rechaza por su nombre en vez de deslizarse a un offset.
+         */
+        get: operations["search_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage/migrate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Migrar blobs verificados al almacén destino configurado
+         * @description Requiere Bearer verificado y permiso Cedar ManageStorageMigration sobre el repositorio. El destino lo configura el deployment: la petición nunca nombra uno. Copia los blobs nombrados del almacén de contenido al destino verificando los bytes por hash antes de escribirlos y releyéndolos después; el origen nunca se escribe ni se borra. Repetir la petición es inocuo y reanuda lo que quedó (deferred o un destino que falló): lo ya verificado se reporta como already_present. La petición nombra entre 1 y 64 digests, cada uno referenciado por una fila del propio repositorio, y el cuerpo se limita a 32 KiB. El trabajo corre en una tarea propia y auditada: un cliente que corta deja traza y ningún puesto tomado.
+         */
+        post: operations["storage_migrate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage/relocate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Conmutar las lecturas de un digest o retirar la copia de origen
+         * @description Requiere Bearer verificado y permiso Cedar ManageStorageRelocation sobre el repositorio. La ubicación viaja por el diario de localizaciones: switch manda las lecturas al destino que el deployment configuró (la copia de origen queda intacta), retire aparta la copia de origen sin borrarla (solo cuando las lecturas ya van al destino), rollback devuelve las lecturas al origen. Todo fallo de cierre deja el origen exactamente como estaba: la copia de origen nunca se borra. Cada digest nombrado debe estar referenciado por una fila del propio repositorio; el trabajo corre en una tarea propia y auditada, todo falla cerrado y el coste queda acotado (digests por petición, bytes por blob, una operación por cuenta y un plazo global).
+         */
+        post: operations["storage_relocate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage/tiering/advice": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consejo de asignación de niveles, de solo lectura
+         * @description Requiere Bearer verificado y permiso Cedar ExploreStorageTiering sobre el repositorio, decidido antes de leer el diario o el almacén. Para cada digest que el repositorio referencia recomienda el nivel de la escalera que el deployment configuró y cita todo hecho usado (tamaño, edad, referencias y coste). Las observaciones de uso locales del proceso se citan aparte con cobertura parcial; la frecuencia global de acceso y la recencia siguen faltando (missing_facts). Un guard de uso configurado explícitamente puede diferir el consejo frío o declararlo desconocido; sin él, las reglas de elegibilidad legacy no cambian. Nada se coloca. La escalera, el catálogo durable y el almacén tienen que estar configurados; el coste queda acotado (digests por respuesta, filas por petición, bytes de la respuesta y plazo).
+         */
+        get: operations["storage_tiering_advice"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1928,6 +2032,15 @@ export interface components {
              */
             version: number;
         };
+        /** @description The freeze of a repository as the client reads it back. */
+        FreezeView: {
+            /** @description Whether the request changed anything (a release of nothing is `false`). */
+            changed: boolean;
+            /** @description Whether a freeze is declared after the request. */
+            frozen: boolean;
+            /** @description The repository. */
+            repository: string;
+        };
         /**
          * @description Documentation-only schema of the JSON a collection failure answers with.
          *
@@ -2107,6 +2220,58 @@ export interface components {
          * @enum {string}
          */
         LoadSchemaStatus: "active" | "no_active_schema";
+        /** @description The body of `POST /api/v1/storage/migrate`. */
+        MigrateBody: {
+            /** @description The contents, each `sha256:<hex>`. */
+            digests: string[];
+            /** @description The repository whose blobs are migrated. */
+            repository: string;
+        };
+        /** @description One entry of the report. */
+        MigrationEntry: components["schemas"]["Moved"] & {
+            /** @description The content, `sha256:<hex>`. */
+            digest: string;
+        };
+        /**
+         * @description Documentation-only schema of the JSON a refused migration answers with.
+         *
+         *     This is not a runtime response type: `refused` builds the body with
+         *     `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+         */
+        MigrationRefusal: {
+            /** @description The stable code of the refusal, e.g. `E_MIGRATE_BUSY`. */
+            error: string;
+            /** @description The text that explains the refusal. */
+            message: string;
+        };
+        /** @description What a migration did, digest by digest. */
+        MigrationReport: {
+            /** @description Digests that were already verified in the destination. */
+            already_present: number;
+            /**
+             * Format: int64
+             * @description Bytes copied by this request.
+             */
+            bytes_copied: number;
+            /**
+             * @description Whether the deadline of the request passed: what was not done is
+             *     `deferred`.
+             */
+            deadline_exceeded: boolean;
+            /**
+             * Format: int64
+             * @description How long it took, in milliseconds.
+             */
+            elapsed_ms: number;
+            /** @description One entry per digest asked for, in the order asked. */
+            entries: components["schemas"]["MigrationEntry"][];
+            /** @description Digests copied and verified by this request. */
+            migrated: number;
+            /** @description Digests that are not verified in the destination after this request. */
+            pending: number;
+            /** @description Always `true`: a migration never deletes or writes the origin. */
+            source_retained: boolean;
+        };
         MigrationRequest: {
             /**
              * @description Optional destination mapping: `[{"source_repository":
@@ -2158,6 +2323,50 @@ export interface components {
              */
             unavailable_reason?: string | null;
         };
+        /** @description What happened to one digest. */
+        Moved: {
+            /**
+             * Format: int64
+             * @description The bytes copied.
+             */
+            bytes: number;
+            /** @enum {string} */
+            outcome: "migrated";
+        } | {
+            /** @enum {string} */
+            outcome: "already_present";
+        } | {
+            /** @enum {string} */
+            outcome: "source_absent";
+        } | {
+            /** @enum {string} */
+            outcome: "source_corrupt";
+        } | {
+            /** @enum {string} */
+            outcome: "source_failed";
+        } | {
+            /**
+             * Format: int64
+             * @description The ceiling.
+             */
+            max: number;
+            /** @enum {string} */
+            outcome: "too_large";
+        } | {
+            /** @enum {string} */
+            outcome: "deferred";
+        } | {
+            /** @enum {string} */
+            outcome: "destination_damaged";
+        } | {
+            /** @enum {string} */
+            outcome: "destination_failed";
+        };
+        /**
+         * @description What is asked of a digest.
+         * @enum {string}
+         */
+        Operation: "switch" | "retire" | "rollback";
         /** @description Pagination information */
         PageInfo: {
             has_next_page: boolean;
@@ -2450,6 +2659,140 @@ export interface components {
         ReleaseHoldResponse: {
             /** @description The hold that was released. */
             id: string;
+        };
+        /** @description The body of `POST /api/v1/storage/relocate`. */
+        RelocateBody: {
+            /** @description The contents, each `sha256:<hex>`. */
+            digests: string[];
+            /** @description What to do with them. */
+            operation: components["schemas"]["Operation"];
+            /** @description The repository whose blobs are relocated. */
+            repository: string;
+        };
+        /** @description What happened to one digest. */
+        Relocated: {
+            /** @enum {string} */
+            outcome: "switched";
+        } | {
+            /** @description The origin held no copy to move (it was already gone). */
+            origin_already_absent: boolean;
+            /** @enum {string} */
+            outcome: "retired";
+        } | {
+            /** @enum {string} */
+            outcome: "rolled_back";
+        } | {
+            /** @enum {string} */
+            outcome: "unchanged";
+        } | {
+            /** @enum {string} */
+            outcome: "not_switched";
+        } | {
+            /** @enum {string} */
+            outcome: "destination_absent";
+        } | {
+            /** @enum {string} */
+            outcome: "destination_corrupt";
+        } | {
+            /** @enum {string} */
+            outcome: "destination_failed";
+        } | {
+            /**
+             * Format: int64
+             * @description The ceiling.
+             */
+            max: number;
+            /** @enum {string} */
+            outcome: "too_large";
+        } | {
+            /**
+             * @description The identifier of the hold, only when the hold belongs to the
+             *     caller's own account (a repository or account hold of it). A hold of
+             *     another account, or a digest hold (which names no account), is
+             *     reported without its identifier: the digest is shared across
+             *     accounts and the id must not leak.
+             */
+            hold?: string | null;
+            /** @enum {string} */
+            outcome: "held";
+        } | {
+            /** @description The identifier of the hold, under the same rule as [`Self::Held`]. */
+            hold?: string | null;
+            /** @enum {string} */
+            outcome: "held_origin_aside";
+        } | {
+            /** @enum {string} */
+            outcome: "origin_aside";
+        } | {
+            /** @enum {string} */
+            outcome: "holds_unreadable";
+        } | {
+            /** @enum {string} */
+            outcome: "not_referenced";
+        } | {
+            /** @enum {string} */
+            outcome: "unsupported";
+        } | {
+            /** @enum {string} */
+            outcome: "raced";
+        } | {
+            /** @enum {string} */
+            outcome: "origin_failed";
+        } | {
+            /** @enum {string} */
+            outcome: "nothing_to_restore";
+        } | {
+            /** @enum {string} */
+            outcome: "origin_corrupt";
+        } | {
+            /** @enum {string} */
+            outcome: "busy";
+        } | {
+            /** @enum {string} */
+            outcome: "fenced";
+        } | {
+            /** @enum {string} */
+            outcome: "journal_failed";
+        } | {
+            /** @enum {string} */
+            outcome: "deferred";
+        };
+        /** @description One entry of the report. */
+        RelocationEntry: components["schemas"]["Relocated"] & {
+            /** @description The content, `sha256:<hex>`. */
+            digest: string;
+        };
+        /**
+         * @description Documentation-only schema of the JSON a refused relocation answers with.
+         *
+         *     This is not a runtime response type: `refused` builds the body with
+         *     `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+         */
+        RelocationRefusal: {
+            /** @description The stable code of the refusal, e.g. `E_RELOCATE_BUSY`. */
+            error: string;
+            /** @description The text that explains the refusal. */
+            message: string;
+        };
+        /** @description What a request did, digest by digest. */
+        RelocationReport: {
+            /** @description Whether the deadline of the request passed. */
+            deadline_exceeded: boolean;
+            /**
+             * Format: int64
+             * @description How long it took, in milliseconds.
+             */
+            elapsed_ms: number;
+            /** @description One entry per digest, in the order asked and without duplicates. */
+            entries: components["schemas"]["RelocationEntry"][];
+            /** @description The operation. */
+            operation: components["schemas"]["Operation"];
+            /** @description Always `false`: nothing here deletes an origin copy. */
+            origin_deleted: boolean;
+            /** @description Digests that are not. */
+            pending: number;
+            /** @description Digests that are where the operation leads. */
+            succeeded: number;
         };
         /**
          * @description What can be done with a finding.
@@ -2780,6 +3123,86 @@ export interface components {
              */
             orphans_in_grace: number;
         };
+        /**
+         * @description Documentation-only schema of the wire shape of a content digest.
+         *
+         *     This is not a runtime response type: the hit carries
+         *     `hodei_evidence::ContentDigest`, and this schema replicates its
+         *     serialization exactly (`{"algorithm": "sha256", "value": "<hex>"}`),
+         *     pinned by `tests/hsp113_search_e2e.rs`.
+         */
+        SearchHitDigest: {
+            /** @description The algorithm that produced the digest, e.g. `sha256`. */
+            algorithm: string;
+            /** @description The digest value, in lowercase hexadecimal. */
+            value: string;
+        };
+        /** @description An asset found by the search. */
+        SearchHitView: {
+            /** @description The path of the asset inside the repository. */
+            asset_path: string;
+            /** @description The digest of the content. */
+            digest: components["schemas"]["SearchHitDigest"];
+            /** @description The format of the repository. */
+            format: string;
+            /** @description The package name. */
+            package_name: string;
+            /** @description The package version. */
+            package_version: string;
+            /** @description The repository. */
+            repository: string;
+            /**
+             * Format: int64
+             * @description The bytes the content has.
+             */
+            size_bytes: number;
+            /** @description The trust state of the content in this repository. */
+            trust_state: string;
+            /**
+             * Format: date-time
+             * @description When it moved last.
+             */
+            updated_at: string;
+        };
+        /** @description The page of results that the API returns. */
+        SearchView: {
+            /**
+             * @description The cursor this page was asked with, when it was.
+             *
+             *     It is the opaque key of HSP-191 that came in the query. A page
+             *     that did not ask by cursor does not echo one: the field is absent
+             *     and the answer is the one the surface has always given.
+             */
+            cursor?: string | null;
+            /** @description How many results the page brings. */
+            limit: number;
+            /** @description Whether there are more results after the page. */
+            more: boolean;
+            /**
+             * @description The cursor of the page that follows, when there are more results.
+             *
+             *     It is the key of the last result of this page: asking with it
+             *     starts the next page **after** that key, so a row that lands
+             *     before it neither skips a result nor repeats one. It is absent
+             *     when there is nothing after. An engine that does not serve the
+             *     cursor is held to the answer of the page that carries it: the
+             *     page asked with it fails by name, it does not slide back to an
+             *     offset.
+             */
+            next_cursor?: string | null;
+            /** @description How many results are left behind. */
+            offset: number;
+            /** @description The results of the page. */
+            results: components["schemas"]["SearchHitView"][];
+            /**
+             * @description How many results there are in total, when they could be counted.
+             *
+             *     It is `null` when there are more matches than are counted: there
+             *     is more, and how much is not said because counting it would cost
+             *     what walking the whole catalog would cost.
+             */
+            total?: number | null;
+        };
         /** @description What a manifest says about itself. */
         Side: {
             /**
@@ -2976,6 +3399,18 @@ export interface components {
          *     without touching the handler.
          */
         SweepResponseContract: components["schemas"]["DryRunResponse"] | components["schemas"]["ExecutedResponse"];
+        /**
+         * @description Documentation-only schema of the JSON a refused advice answers with.
+         *
+         *     This is not a runtime response type: `refusal` builds the body with
+         *     `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+         */
+        TieringRefusal: {
+            /** @description The stable code of the refusal, e.g. `E_TIERING_BUSY`. */
+            error: string;
+            /** @description The text that explains the refusal. */
+            message: string;
+        };
         Unmeasured: {
             /** @enum {string} */
             status: "not_measured";
@@ -3318,6 +3753,187 @@ export interface operations {
                 };
             };
             /** @description The catalog writer is missing or unavailable, the catalog could not answer, or the authentication provider is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    put_repository_freeze: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El nombre del repositorio dentro de la cuenta verificada. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        /** @description La declaración del freeze en JSON abierto, validada en tiempo de ejecución con las reglas del freeze: alcance, motivo y vencimiento opcional. */
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description El freeze quedó declarado: repository, frozen a true y changed a true. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeView"];
+                };
+            };
+            /** @description El cuerpo no es legible (límite de 64 KiB) o no es una declaración de freeze válida, o el freeze no se admite en ese formato o modalidad; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El lector o el escritor del catálogo no están disponibles; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    delete_repository_freeze: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El nombre del repositorio dentro de la cuenta verificada. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El freeze quedó liberado (changed a true) o no había ninguno que liberar (changed a false, sin escritura): repository, frozen a false y changed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreezeView"];
+                };
+            };
+            /** @description El freeze no se admite en ese formato o modalidad de repositorio; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o Cedar falló de forma indeterminada; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El lector o el escritor del catálogo no están disponibles; texto plano. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4683,7 +5299,7 @@ export interface operations {
                     "application/json": components["schemas"]["ActivationResponse"];
                 };
             };
-            /** @description La revisión o su contexto no pasan la validación estricta, o su esquema no es el que esta lee (error `invalid_policy`); objeto JSON del studio. */
+            /** @description La revisión guardada no se lee con su esquema actual (error `invalid_policy`, revisión corrupta); objeto JSON del studio. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4701,7 +5317,7 @@ export interface operations {
                     "application/json": components["schemas"]["StudioErrorBody"];
                 };
             };
-            /** @description La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`) o la historia alcanzó su máximo (error `history_full`); objeto JSON del studio. */
+            /** @description La cabeza se movió bajo el llamador (error `stale_head`, con `found_head`); objeto JSON del studio. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5628,6 +6244,456 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScrubErrorBody"];
+                };
+            };
+        };
+    };
+    search_catalog: {
+        parameters: {
+            query?: {
+                /** @description Filtra por el nombre del repositorio. */
+                repository?: string;
+                /** @description Filtra por el nombre del paquete. */
+                package?: string;
+                /** @description Filtra por la versión del paquete. */
+                version?: string;
+                /** @description Filtra por digest, con su algoritmo: sha256:<hexadecimal>. */
+                digest?: string;
+                /** @description Filtra por la etiqueta del asset. */
+                tag?: string;
+                /** @description Filtra por atributo nombre=valor: format=pypi, mode=hosted o channel=trusted. */
+                attribute?: string;
+                /** @description Búsqueda libre de texto por nombre de paquete y ruta de asset; al menos 3 caracteres recortados. */
+                text?: string;
+                /** @description Tamaño máximo de la página. */
+                limit?: number;
+                /** @description Resultados que se saltan; no va con cursor. */
+                offset?: number;
+                /** @description Clave opaca de la página anterior: la página empieza después de esa clave y sustituye al offset. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La página de resultados: total (null cuando contar costaría recorrer todo el catálogo), more, limit, offset, el cursor pedido (si lo fue), next_cursor cuando hay más resultados y los aciertos con repositorio, formato, ruta, paquete, versión, digest, bytes, estado de confianza y última actualización. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchView"];
+                };
+            };
+            /** @description La consulta no dice lo que dice: filtro repetido o inexistente, digest, cursor, limit u offset ilegibles, cursor con offset, texto más corto que el mínimo, o el motor no sirvió la página de clave; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Una fila del catálogo no se puede leer (corrupción), o Cedar no pudo decidir y la búsqueda no rellena el silencio con una página vacía; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo no está disponible para responder, o un repositorio del canal confiado no tiene libro mayor de grants; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    storage_migrate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Repositorio de la cuenta verificada y digests a migrar, cada uno como sha256:<64 hex>. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MigrateBody"];
+            };
+        };
+        responses: {
+            /** @description Todo lo pedido quedó verificado en el destino; el cuerpo es siempre el informe: entradas por digest con su resultado, recuentos, bytes copiados y source_retained a true. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MigrationReport"];
+                };
+            };
+            /** @description Algunos digests quedaron verificados y otros no; el informe dice cuáles, entrada por entrada. */
+            207: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MigrationReport"];
+                };
+            };
+            /** @description El cuerpo no es un pedido interpretable (rechazo del extractor), supera los 32 KiB, no nombra entre 1 y 64 digests, o algún digest no es sha256:<64 hex>; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar denegó ManageStorageMigration sobre el repositorio; la denegación queda auditada; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta verificada o no se sirve en esta entrega, o algún digest no está referenciado por ninguna fila del repositorio: la ausencia es indistinguible y nada se mueve, así que la ruta no puede sondear otras cuentas; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Ningún digest quedó verificado por una razón que no es un fallo de almacén (origen ausente o corrupto, blob por encima del techo); el informe dice qué pasó con cada uno. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MigrationReport"];
+                };
+            };
+            /** @description Ya corren las migraciones concurrentes máximas o la cuenta ya tiene una: se rechaza sin empezar nada. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MigrationRefusal"];
+                };
+            };
+            /** @description Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no tiene destino configurado ni catálogo durable: una migración que no puede verificar sus bytes no se ofrece; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Ningún digest quedó verificado y un almacén falló; el informe dice qué quedó pendiente. Si el fallo es de la tarea o de la superficie compartida (autenticación o catálogo no disponibles), el cuerpo puede ser {error, message} o texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MigrationReport"];
+                };
+            };
+            /** @description El plazo de la petición se agotó: lo verificado queda así, el resto se reporta deferred y la petición puede repetirse; el cuerpo es el informe. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MigrationReport"];
+                };
+            };
+        };
+    };
+    storage_relocate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Repositorio de la cuenta verificada, operación (switch, retire o rollback) y digests, cada uno como sha256:<64 hex>. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RelocateBody"];
+            };
+        };
+        responses: {
+            /** @description Todo lo pedido quedó donde la operación conduce; el cuerpo es el informe: operación, entrada por digest con su resultado (outcome), recuentos y origin_deleted siempre a false. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocationReport"];
+                };
+            };
+            /** @description Algunos digests quedaron donde la operación conduce y otros no; el informe dice cuáles, entrada por entrada. */
+            207: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocationReport"];
+                };
+            };
+            /** @description El cuerpo no es un pedido interpretable (rechazo del extractor), supera los 32 KiB, no nombra entre 1 y 64 digests, o algún digest no es sha256:<64 hex>; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar denegó ManageStorageRelocation sobre el repositorio; la denegación queda auditada; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta verificada o no se sirve en esta entrega, o algún digest no está referenciado por ninguna fila del repositorio: la ausencia es indistinguible y nada se toca; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Ningún digest quedó donde la operación conduce por una razón que no es un fallo de almacén (un hold, un destino que no verifica, un lease de otro escritor); el informe dice qué pasó con cada uno. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocationReport"];
+                };
+            };
+            /** @description Ya corren las reubicaciones concurrentes máximas o la cuenta ya tiene una: se rechaza sin empezar nada. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocationRefusal"];
+                };
+            };
+            /** @description Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no tiene destino configurado, diario de localizaciones ni catálogo durable; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Ningún digest quedó donde la operación conduce y un almacén, el diario o los holds fallaron; el informe dice qué quedó pendiente. Si el fallo es de la tarea o de la superficie compartida (autenticación o catálogo no disponibles), el cuerpo puede ser {error, message} o texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocationReport"];
+                };
+            };
+            /** @description El plazo de la petición se agotó: lo hecho queda así y el resto se reporta deferred; el cuerpo es el informe. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocationReport"];
+                };
+            };
+        };
+    };
+    storage_tiering_advice: {
+        parameters: {
+            query: {
+                /** @description The repository to advise on. */
+                repository: string;
+                /** @description Resume after this digest (the `next_after` of a truncated answer). */
+                after?: string | null;
+                /** @description At most this many digests (never above the configured bound). */
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El sobre del consejo: repositorio, escalera de niveles con su unidad de coste, entrada por digest con el nivel recomendado y los hechos citados (read_facts, observed_usage), truncated y su causa, next_after para reanudar, rows_read y missing_facts; una entrada cuyo blob falta en el almacén se reporta blob_missing en vez de un nivel. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description El after no es sha256:<64 hex> o el limit es 0; texto plano. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar denegó ExploreStorageTiering sobre el repositorio; la denegación queda auditada; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta verificada o no se sirve en esta entrega; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Una sola entrada no cabe en el max_response_bytes configurado. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TieringRefusal"];
+                };
+            };
+            /** @description Ya corren los consejos concurrentes máximos; se rechaza sin leer nada. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TieringRefusal"];
+                };
+            };
+            /** @description Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no tiene escalera de niveles, catálogo durable y almacén configurados, o el diario no se puede leer página a página. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TieringRefusal"];
+                };
+            };
+            /** @description Las referencias, el almacén o la escalera fallaron y el consejo no se puede dar. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TieringRefusal"];
+                };
+            };
+            /** @description El consejo no terminó dentro de su plazo configurado. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TieringRefusal"];
                 };
             };
         };

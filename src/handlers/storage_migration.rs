@@ -46,13 +46,25 @@ use crate::recovery::{MigrateError, Moved};
 use crate::resolution::{ResolutionError, the_context, the_repository_in};
 
 /// The body of `POST /api/v1/storage/migrate`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MigrateBody {
     /// The repository whose blobs are migrated.
     pub repository: String,
     /// The contents, each `sha256:<hex>`.
     pub digests: Vec<String>,
+}
+
+/// Documentation-only schema of the JSON a refused migration answers with.
+///
+/// This is not a runtime response type: `refused` builds the body with
+/// `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+#[derive(utoipa::ToSchema)]
+pub struct MigrationRefusal {
+    /// The stable code of the refusal, e.g. `E_MIGRATE_BUSY`.
+    pub error: String,
+    /// The text that explains the refusal.
+    pub message: String,
 }
 
 fn parse_digest(text: &str) -> Option<ContentDigest> {
@@ -65,6 +77,30 @@ fn parse_digest(text: &str) -> Option<ContentDigest> {
 }
 
 /// `POST /api/v1/storage/migrate`
+#[utoipa::path(
+    post,
+    path = "/api/v1/storage/migrate",
+    operation_id = "storage_migrate",
+    tag = "storage",
+    summary = "Migrar blobs verificados al almacén destino configurado",
+    description = "Requiere Bearer verificado y permiso Cedar ManageStorageMigration sobre el repositorio. El destino lo configura el deployment: la petición nunca nombra uno. Copia los blobs nombrados del almacén de contenido al destino verificando los bytes por hash antes de escribirlos y releyéndolos después; el origen nunca se escribe ni se borra. Repetir la petición es inocuo y reanuda lo que quedó (deferred o un destino que falló): lo ya verificado se reporta como already_present. La petición nombra entre 1 y 64 digests, cada uno referenciado por una fila del propio repositorio, y el cuerpo se limita a 32 KiB. El trabajo corre en una tarea propia y auditada: un cliente que corta deja traza y ningún puesto tomado.",
+    security(("bearer_auth" = [])),
+    request_body(content = MigrateBody, content_type = "application/json", description = "Repositorio de la cuenta verificada y digests a migrar, cada uno como sha256:<64 hex>."),
+    responses(
+        (status = 200, description = "Todo lo pedido quedó verificado en el destino; el cuerpo es siempre el informe: entradas por digest con su resultado, recuentos, bytes copiados y source_retained a true.", body = crate::recovery::MigrationReport, content_type = "application/json"),
+        (status = 207, description = "Algunos digests quedaron verificados y otros no; el informe dice cuáles, entrada por entrada.", body = crate::recovery::MigrationReport, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es un pedido interpretable (rechazo del extractor), supera los 32 KiB, no nombra entre 1 y 64 digests, o algún digest no es sha256:<64 hex>; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar denegó ManageStorageMigration sobre el repositorio; la denegación queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega, o algún digest no está referenciado por ninguna fila del repositorio: la ausencia es indistinguible y nada se mueve, así que la ruta no puede sondear otras cuentas; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Ningún digest quedó verificado por una razón que no es un fallo de almacén (origen ausente o corrupto, blob por encima del techo); el informe dice qué pasó con cada uno.", body = crate::recovery::MigrationReport, content_type = "application/json"),
+        (status = 429, description = "Ya corren las migraciones concurrentes máximas o la cuenta ya tiene una: se rechaza sin empezar nada.", body = MigrationRefusal, content_type = "application/json"),
+        (status = 500, description = "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no tiene destino configurado ni catálogo durable: una migración que no puede verificar sus bytes no se ofrece; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Ningún digest quedó verificado y un almacén falló; el informe dice qué quedó pendiente. Si el fallo es de la tarea o de la superficie compartida (autenticación o catálogo no disponibles), el cuerpo puede ser {error, message} o texto plano.", body = crate::recovery::MigrationReport, content_type = "application/json"),
+        (status = 504, description = "El plazo de la petición se agotó: lo verificado queda así, el resto se reporta deferred y la petición puede repetirse; el cuerpo es el informe.", body = crate::recovery::MigrationReport, content_type = "application/json")
+    )
+)]
 pub async fn migrate(
     State(state): State<AppState>,
     headers: HeaderMap,

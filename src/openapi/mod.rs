@@ -44,7 +44,9 @@ use utoipa::OpenApi;
         (name = "scrub", description = "Verificación de integridad de solo lectura entre el catálogo y el almacén"),
         (name = "freezes", description = "Vistas inmutables de un repositorio y sus retenciones"),
         (name = "policy-studio", description = "Edición, validación, simulación y activación de la política de confianza sobre su ciclo de vida durable"),
-        (name = "migrations", description = "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen")
+        (name = "migrations", description = "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen"),
+        (name = "storage", description = "Migración verificada, reubicación de lecturas y consejo de niveles del almacén de contenido: el destino lo configura el deployment y el origen nunca se borra"),
+        (name = "search", description = "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer")
     ),
     paths(
         // Health endpoints
@@ -54,6 +56,8 @@ use utoipa::OpenApi;
 
         crate::handlers::catalog_repositories::list_repositories,
         crate::handlers::catalog_repositories::create_repository,
+        crate::handlers::catalog_repositories::put_freeze,
+        crate::handlers::catalog_repositories::delete_freeze,
         crate::handlers::capabilities::get_capabilities,
         crate::handlers::quota::get_usage,
         crate::handlers::metrics::snapshot,
@@ -95,6 +99,14 @@ use utoipa::OpenApi;
         crate::handlers::migration::inventory,
         crate::handlers::migration::import,
 
+        // Verified storage migration, relocation and tiering advice
+        crate::handlers::storage_migration::migrate,
+        crate::handlers::storage_relocation::relocate,
+        crate::handlers::storage_tiering::advice,
+
+        // The catalog search
+        crate::handlers::search::get_search,
+
         // Schema management endpoints
         crate::handlers::schemas::build_schema,
         crate::handlers::schemas::load_schema,
@@ -131,6 +143,7 @@ use utoipa::OpenApi;
             crate::handlers::catalog_repositories::RepositoryList,
             crate::handlers::catalog_repositories::RepositorySummary,
             crate::handlers::catalog_repositories::CreateRepositoryBody,
+            crate::handlers::catalog_repositories::FreezeView,
 
             crate::handlers::promotions::PromoteRequestBody,
             crate::handlers::promotions::PromoteResponse,
@@ -257,6 +270,29 @@ use utoipa::OpenApi;
             crate::handlers::migration::MigrationRequest,
             crate::migration::SourceConfig,
             crate::migration::SourceKind,
+
+            // Storage migration schemas
+            crate::handlers::storage_migration::MigrateBody,
+            crate::handlers::storage_migration::MigrationRefusal,
+            crate::recovery::MigrationReport,
+            crate::recovery::Moved,
+            crate::recovery::migrate::Entry,
+
+            // Storage relocation schemas
+            crate::handlers::storage_relocation::RelocateBody,
+            crate::handlers::storage_relocation::RelocationRefusal,
+            crate::recovery::RelocationReport,
+            crate::recovery::Relocated,
+            crate::recovery::RelocateOperation,
+            crate::recovery::relocate::Entry,
+
+            // Storage tiering schemas
+            crate::handlers::storage_tiering::TieringRefusal,
+
+            // Catalog search schemas
+            crate::handlers::search::SearchView,
+            crate::handlers::search::SearchHitView,
+            crate::handlers::search::SearchHitDigest,
         )
     )
 )]

@@ -52,6 +52,7 @@ use hodei_hub::blob::{BlobReadSession, CommitExpectation, ReadRequest};
 use hodei_hub::reclaim::ConditionalOutcome;
 use hodei_hub::{BlobError, BlobStore};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use super::transfer;
 
@@ -71,7 +72,7 @@ pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(300);
 pub const DEFAULT_LEASE: Duration = Duration::from_secs(90);
 
 /// What is asked of a digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     /// Make the destination the place reads go to (origin copy intact).
@@ -94,7 +95,7 @@ impl Operation {
 }
 
 /// What happened to one digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Relocated {
     /// Reads go to the destination now.
@@ -210,7 +211,8 @@ enum OriginHolds {
 }
 
 /// One entry of the report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = RelocationEntry)]
 pub struct Entry {
     /// The content, `sha256:<hex>`.
     pub digest: String,
@@ -220,7 +222,7 @@ pub struct Entry {
 }
 
 /// What a request did, digest by digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct RelocationReport {
     /// The operation.
     pub operation: Operation,

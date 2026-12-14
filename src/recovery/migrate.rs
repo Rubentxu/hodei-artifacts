@@ -40,6 +40,7 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobReadSession, BlobWriteSession, CommitExpectation, ReadRequest};
 use hodei_hub::{BlobError, BlobStore};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::transfer;
 
@@ -56,7 +57,7 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(300);
 
 /// What happened to one digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Moved {
     /// The destination now holds the bytes and they hash to the digest.
@@ -96,7 +97,8 @@ impl Moved {
 }
 
 /// One entry of the report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = MigrationEntry)]
 pub struct Entry {
     /// The content, `sha256:<hex>`.
     pub digest: String,
@@ -106,7 +108,7 @@ pub struct Entry {
 }
 
 /// What a migration did, digest by digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct MigrationReport {
     /// One entry per digest asked for, in the order asked.
     pub entries: Vec<Entry>,
