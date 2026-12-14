@@ -57,23 +57,30 @@ pub async fn wire_graph_reactor(
                 format!("the decision store of the reactor could not open: {error}")
             })?,
     );
-    let reactor = Arc::new(
-        VulnerabilityReactor::over_dgraph_with_ledger(
-            DgraphReactorParts {
-                client: graph.client.clone(),
-                namespace: graph.tenant.as_str().to_string(),
-                trust,
-                decisions,
-                plane,
-                evidence: state.evidence_reader.clone(),
-                risk_facts: state.risk_facts.clone(),
-                limits: config.investigation.clone(),
-            },
-            ledger,
-        )
-        .await
-        .map_err(|error| format!("the reactive cycle could not be built: {error}"))?,
-    );
+    let reactor = VulnerabilityReactor::over_dgraph_with_ledger(
+        DgraphReactorParts {
+            client: graph.client.clone(),
+            namespace: graph.tenant.as_str().to_string(),
+            trust,
+            decisions,
+            plane,
+            evidence: state.evidence_reader.clone(),
+            risk_facts: state.risk_facts.clone(),
+            limits: config.investigation.clone(),
+        },
+        ledger,
+    )
+    .await
+    .map_err(|error| format!("the reactive cycle could not be built: {error}"))?;
+    let reactor = if let Some(blobs) = state.content_store.clone() {
+        let records = hodei_evidence_storage::DgraphEvidenceStore::open(graph.client.clone())
+            .await
+            .map_err(|error| format!("the inventory evidence store could not open: {error}"))?;
+        reactor.with_inventory_writer(Arc::new(records), blobs)
+    } else {
+        reactor
+    };
+    let reactor = Arc::new(reactor);
     let resume = reactor.resume(chrono::Utc::now()).await;
     // The periodic sweep: the validity that lapses and the policy that is
     // superseded are reevaluated here, not at serving time. `0` disables

@@ -385,6 +385,7 @@ impl IntentOutbox for InMemoryIntentOutbox {
         }))
     }
 
+
     async fn put_pending(&self, intent: &Intent) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("the outbox is not poisoned");
         inner

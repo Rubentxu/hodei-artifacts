@@ -585,6 +585,51 @@ fn s8_the_version_of_the_normalizer_is_part_of_the_facts() {
     assert_eq!(spdx.normalizer_version, "1.0.0");
 }
 
+#[test]
+fn cyclonedx_preserves_explicit_empty_dependencies_but_not_undeclared_ones() {
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"dependencies":[{"ref":"empty","dependsOn":[]},{"ref":"unknown"},{"ref":"root","dependsOn":["empty"]}]}"#;
+    let inventory = read_cyclonedx_17(document).unwrap();
+    assert_eq!(inventory.declared_dependencies_of("empty"), Some(&[][..]));
+    assert_eq!(inventory.declared_dependencies_of("unknown"), None);
+    assert_eq!(inventory.declared_dependencies_of("absent"), None);
+    assert_eq!(inventory.dependencies_of("root"), vec!["empty"]);
+    let roundtrip = serde_json::from_str::<hodei_evidence::domain::standards::sbom::Sbom>(
+        &serde_json::to_string(&inventory).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(roundtrip.declared_dependencies_of("empty"), Some(&[][..]));
+    assert_eq!(roundtrip.declared_dependencies_of("unknown"), None);
+    assert_eq!(
+        roundtrip.source_digest,
+        hodei_evidence::ContentDigest::of_bytes(document.as_bytes())
+    );
+}
+
+#[test]
+fn cyclonedx_rejects_a_malformed_dependency_row_instead_of_dropping_it() {
+    use hodei_evidence::standards::inventory::InventoryError;
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"dependencies":[{"ref":"empty","dependsOn":[]},{"ref":"invalid","dependsOn":[null]},{"ref":"root","dependsOn":["empty"]}]}"#;
+    assert!(matches!(
+        read_cyclonedx_17(document),
+        Err(InventoryError::InvalidDependencyDeclaration)
+    ));
+}
+
+#[test]
+fn cyclonedx_compositions_keep_subject_and_scope_without_inferring_completeness() {
+    use hodei_evidence::standards::inventory::read_cyclonedx_compositions;
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"compositions":[{"aggregate":"incomplete","assemblies":["root"]},{"aggregate":"complete","dependencies":["other"]},{"aggregate":"complete","assemblies":[null]}]}"#;
+    let compositions = read_cyclonedx_compositions(document).unwrap();
+    assert_eq!(compositions.len(), 2);
+    assert_eq!(compositions[0].aggregate, "incomplete");
+    assert_eq!(compositions[0].assemblies, ["root"]);
+    assert!(compositions[0].dependencies.is_empty());
+    assert_eq!(compositions[1].aggregate, "complete");
+    assert!(compositions[1].assemblies.is_empty());
+    assert_eq!(compositions[1].dependencies, ["other"]);
+    assert!(read_cyclonedx_compositions(CYCLONEDX).unwrap().is_empty());
+}
+
 /// S9 Each ecosystem is read by its own rule.
 ///
 /// The table is the corpus the conformance suite relies on: the canonical

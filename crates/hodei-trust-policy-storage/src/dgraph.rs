@@ -404,6 +404,30 @@ pub fn aggregate_key(account: &str, repository: &str, digest: &ContentDigest) ->
     )
 }
 
+fn grant_operation_id(aggregate: &str, decision: &str) -> Result<OperationId, DgraphTrustError> {
+    use hodei_graph_client::{idempotency::OperationError, identity::KEY_SEPARATOR};
+    let legacy = format!("grant-{aggregate}-{decision}");
+    match OperationId::new(&legacy) {
+        Ok(operation) => Ok(operation),
+        Err(OperationError::InvalidId {
+            reason: "it exceeds the maximum id length",
+            ..
+        }) if legacy
+            .chars()
+            .all(|character| character.is_ascii_graphic() && character != KEY_SEPARATOR) =>
+        {
+            // Short keys keep their exact persisted identity. An oversized key
+            // could never have been stored; compact that same composite fact.
+            OperationId::new(&format!(
+                "grant-v2-{}",
+                ContentDigest::of_bytes(legacy.as_bytes()).value
+            ))
+            .map_err(|error| DgraphTrustError::Corrupt(error.to_string()))
+        }
+        Err(error) => Err(DgraphTrustError::Corrupt(error.to_string())),
+    }
+}
+
 /// The N-Quads that write one grant row as a blank node.
 fn grant_nquads(grant: &TrustGrant, node: &str) -> String {
     let mut quads = format!(
@@ -709,12 +733,10 @@ impl DgraphTrustStore {
         expected_revision: u64,
     ) -> Result<GrantActivation, DgraphTrustError> {
         let scope = self.aggregate_scope(&grant.account, &grant.repository, &grant.digest)?;
-        let operation = OperationId::new(&format!(
-            "grant-{aggregate}-{decision}",
-            aggregate = aggregate_key(&grant.account, &grant.repository, &grant.digest),
-            decision = grant.decision_id,
-        ))
-        .map_err(|error| DgraphTrustError::Corrupt(error.to_string()))?;
+        let operation = grant_operation_id(
+            &aggregate_key(&grant.account, &grant.repository, &grant.digest),
+            &grant.decision_id,
+        )?;
         let parent = parent_gate(expected_revision);
         let now = Utc::now();
         let effect = GuardedEffect {
@@ -984,6 +1006,7 @@ impl DgraphTrustStore {
         account: &str,
         filter: &str,
         scope_tag: &str,
+        fence_scope: Option<&GuardScope>,
         actor: &str,
         reason: &str,
         at: DateTime<Utc>,
@@ -1001,8 +1024,9 @@ impl DgraphTrustStore {
         );
         let now = dql_string(&rfc3339(at));
         let event_key = dql_string(&format!(
-            "revoked|{account}|{scope_tag}|{actor}|{}",
-            rfc3339(at)
+            "revoked|{account}|{scope_tag}|{actor}|{}|{}",
+            rfc3339(at),
+            ContentDigest::of_bytes(reason.as_bytes()).value
         ));
         let event = format!(
             "_:event <dgraph.type> \"{EVENT_TYPE}\" .\n\
@@ -1012,8 +1036,7 @@ impl DgraphTrustStore {
              _:event <hodei.trust.event.actor> {actor} .\n\
              _:event <hodei.trust.event.reason> {reason} .\n\
              _:event <hodei.trust.event.at> {now} .\n\
-             _:event <hodei.trust.event.payload> {payload} .\n\
-             _:event <hodei.trust.event.grant> uid(live) .\n",
+             _:event <hodei.trust.event.payload> {payload} .\n",
             account = dql_string(account),
             actor = dql_string(actor),
             reason = dql_string(reason),
@@ -1033,11 +1056,61 @@ impl DgraphTrustStore {
         let update = format!(
             "uid(live) <hodei.trust.grant.revoked_at> {now} .\n\
              uid(live) <hodei.trust.grant.revoked_by> {actor} .\n\
-             uid(live) <hodei.trust.grant.revoke_reason> {reason} .\n",
+             uid(live) <hodei.trust.grant.revoke_reason> {reason} .\n\
+             _:event <hodei.trust.event.grant> uid(live) .\n",
             now = now,
             actor = dql_string(actor),
             reason = dql_string(reason),
         );
+        if let Some(scope) = fence_scope {
+            // Reuse the aggregate guard and this revocation's existing event identity.
+            // Even an empty live set invalidates snapshots taken before this admission.
+            let operation = OperationId::new(&format!(
+                "revoke-{}",
+                ContentDigest::of_bytes(event_key.as_bytes()).value
+            ))
+            .map_err(|error| DgraphTrustError::Corrupt(error.to_string()))?;
+            let lines = query
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .to_string();
+            self.guards
+                .execute_guarded_composite(
+                    scope,
+                    &operation,
+                    RevisionDemand::Advance,
+                    GuardedEffect {
+                        query_lines: vec![lines],
+                        set_nquads: event.clone(),
+                        recorded_result: event_key.clone(),
+                    },
+                    &|revision| {
+                        vec![GraphMutationBlock::set_if(
+                            format!("{} AND gt(len(live), 0)", parent_gate(revision)),
+                            update.clone(),
+                        )]
+                    },
+                )
+                .await?;
+            // An event without grant edges still exists. Selecting its UID keeps
+            // Dgraph from pruning an otherwise empty projection of that event.
+            let response = query_json(&self.client, &format!(
+                "{{ q(func: eq(hodei.trust.event.key, {event_key})) {{ uid hodei.trust.event.grant {{ uid }} }} }}"
+            )).await?;
+            let events = response.get("q").and_then(Value::as_array).ok_or_else(|| {
+                DgraphTrustError::Corrupt("the revocation event did not answer".into())
+            })?;
+            if events.len() != 1 {
+                return Err(DgraphTrustError::Corrupt(
+                    "the revocation event is not unique".into(),
+                ));
+            }
+            return Ok(events[0]
+                .get("hodei.trust.event.grant")
+                .and_then(Value::as_array)
+                .map_or(0, |grants| grants.len() as u64));
+        }
         let json = upsert_retrying(&self.client, &|| GraphUpsertTransaction {
             query: query.clone(),
             blocks: vec![GraphMutationBlock::set_if(
@@ -1051,8 +1124,352 @@ impl DgraphTrustStore {
     }
 }
 
+fn exact_key_set(expected: &[String], actual: &[String]) -> bool {
+    let left: std::collections::BTreeSet<_> = expected.iter().collect();
+    let right: std::collections::BTreeSet<_> = actual.iter().collect();
+    left.len() == expected.len() && right.len() == actual.len() && left == right
+}
+
+async fn verify_grant_inputs(
+    client: &GraphClient,
+    grants: &[TrustGrant],
+    fence: &hodei_catalog::trust::GrantFence,
+) -> Result<(), CatalogError> {
+    let first = grants
+        .first()
+        .ok_or_else(|| CatalogError::unavailable("no grants to verify"))?;
+    // Replay confirms the exact immutable activation inputs. Revocation
+    // is later history: ignore it for attribution, never clear it on disk.
+    let response = query_json(client, &format!(
+        "{{ q(func: eq(hodei.trust.grant.decision_id, {}), first: {}) @filter(eq(hodei.trust.grant.account, {}) AND eq(hodei.trust.grant.repository, {})) {{ {GRANT_FIELDS} }} }}",
+        dql_string(&first.decision_id), grants.len().saturating_add(1),
+        dql_string(&fence.account), dql_string(&fence.repository)
+    )).await?;
+    let rows = response
+        .get("q")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CatalogError::unavailable("the committed grant rows did not answer"))?;
+    let expected: Vec<_> = grants.iter().map(grant_key).collect();
+    let actual = rows
+        .iter()
+        .map(|row| required_text(row, "hodei.trust.grant.key"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !exact_key_set(&expected, &actual) {
+        return Err(CatalogError::unavailable(
+            "the replay does not name the exact committed grant set",
+        ));
+    }
+    for grant in grants {
+        let key = grant_key(grant);
+        let row = rows
+            .iter()
+            .find(|row| text_of(row, "hodei.trust.grant.key").as_deref() == Some(key.as_str()))
+            .ok_or_else(|| {
+                CatalogError::unavailable("the replay names an uncommitted grant row")
+            })?;
+        let mut recorded = grant_of(row)?;
+        let mut requested = grant.clone();
+        recorded.revoked_at = None;
+        recorded.revoked_by = None;
+        recorded.revoke_reason = None;
+        requested.revoked_at = None;
+        requested.revoked_by = None;
+        requested.revoke_reason = None;
+        if grant_nquads(&recorded, "_:row") != grant_nquads(&requested, "_:row") {
+            return Err(CatalogError::unavailable(
+                "the replay activation inputs differ from the committed grant",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_complete_publication_page(rows: &[Value], limit: usize) -> Result<(), CatalogError> {
+    if rows.len() > limit {
+        return Err(CatalogError::unavailable(
+            "the publication operation page is truncated",
+        ));
+    }
+    if !publication_is_stable(rows)? {
+        return Err(CatalogError::unavailable(
+            "the snapshot publication is incomplete",
+        ));
+    }
+    Ok(())
+}
+
+fn publication_is_stable(rows: &[Value]) -> Result<bool, CatalogError> {
+    let mut pending = std::collections::BTreeSet::new();
+    let mut published = std::collections::BTreeSet::new();
+    for row in rows {
+        let result = row
+            .get("hodei.operation.result")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CatalogError::unavailable("an operation has no recorded result"))?;
+        if let Some(cause) = result.strip_prefix("snapshot-publication:pending:") {
+            if !ContentDigest::sha256(cause).is_well_formed() {
+                return Err(CatalogError::unavailable(
+                    "the publication cause is malformed",
+                ));
+            }
+            pending.insert(cause);
+        } else if let Some(cause) = result.strip_prefix("snapshot-publication:published:") {
+            if !ContentDigest::sha256(cause).is_well_formed() {
+                return Err(CatalogError::unavailable(
+                    "the publication cause is malformed",
+                ));
+            }
+            published.insert(cause);
+        } else if result.starts_with("snapshot-publication:") {
+            return Err(CatalogError::unavailable(
+                "the publication phase is unsupported",
+            ));
+        }
+    }
+    Ok(pending.is_subset(&published))
+}
+
 #[async_trait]
 impl TrustLedger for DgraphTrustStore {
+    async fn grant_fence(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+    ) -> Result<hodei_catalog::trust::GrantFence, CatalogError> {
+        let revision = self.aggregate_revision(account, repository, digest).await?;
+        let scope = self.aggregate_scope(account, repository, digest)?;
+        // Bounded to this aggregate, never a global operation scan. Legacy
+        // activation results are not phase markers and need no parity inference.
+        const MAX_SCOPE_OPERATIONS: usize = 2048;
+        let response = query_json(&self.client, &format!(
+            "{{ q(func: eq(hodei.operation.scope, {}), first: {}) {{ hodei.operation.result }} }}",
+            dql_string(&hodei_graph_client::guard::guard_key(&scope)), MAX_SCOPE_OPERATIONS + 1
+        )).await?;
+        let rows = response
+            .get("q")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CatalogError::unavailable("the publication state did not answer"))?;
+        require_complete_publication_page(rows, MAX_SCOPE_OPERATIONS)?;
+        if self.aggregate_revision(account, repository, digest).await? != revision {
+            return Err(CatalogError::unavailable(
+                "the snapshot publication changed during the fence read",
+            ));
+        }
+        Ok(hodei_catalog::trust::GrantFence {
+            account: account.into(),
+            repository: repository.into(),
+            digest: digest.clone(),
+            revision,
+        })
+    }
+
+    async fn invalidate_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let scope = self.aggregate_scope(account, repository, digest)?;
+        let event_key = format!(
+            "invalidated|{}|{cause}",
+            aggregate_key(account, repository, digest)
+        );
+        let operation = OperationId::new(&format!(
+            "invalidate-{}",
+            ContentDigest::of_bytes(event_key.as_bytes()).value
+        ))
+        .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let event = format!(
+            "_:event <dgraph.type> \"{EVENT_TYPE}\" .\n\
+             _:event <hodei.trust.event.key> {} .\n\
+             _:event <hodei.trust.event.kind> \"invalidated\" .\n\
+             _:event <hodei.trust.event.account> {} .\n\
+             _:event <hodei.trust.event.repository> {} .\n\
+             _:event <hodei.trust.event.digest> {} .\n\
+             _:event <hodei.trust.event.at> {} .\n\
+             _:event <hodei.trust.event.payload> {} .\n",
+            dql_string(&event_key),
+            dql_string(account),
+            dql_string(repository),
+            dql_string(&digest.to_string()),
+            dql_string(&rfc3339(at)),
+            dql_string(
+                &serde_json::json!({"kind":"invalidated", "cause":cause,
+                "account":account, "repository":repository, "digest":digest.to_string()})
+                .to_string()
+            )
+        );
+        self.guards
+            .execute_guarded(
+                &scope,
+                &operation,
+                RevisionDemand::Advance,
+                GuardedEffect {
+                    query_lines: Vec::new(),
+                    set_nquads: event,
+                    recorded_result: format!(
+                        "snapshot-publication:pending:{}",
+                        ContentDigest::of_bytes(event_key.as_bytes()).value
+                    ),
+                },
+            )
+            .await
+            .map_err(DgraphTrustError::from)?;
+        Ok(())
+    }
+
+    async fn publish_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        _at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let scope = self.aggregate_scope(account, repository, digest)?;
+        let event_key = format!(
+            "invalidated|{}|{cause}",
+            aggregate_key(account, repository, digest)
+        );
+        let identity = ContentDigest::of_bytes(event_key.as_bytes()).value;
+        let begin = OperationId::new(&format!("invalidate-{identity}"))
+            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let recorded = self
+            .guards
+            .find_operation(&begin)
+            .await
+            .map_err(DgraphTrustError::from)?
+            .ok_or_else(|| CatalogError::unavailable("the publication has no durable beginning"))?;
+        if recorded.scope != hodei_graph_client::guard::guard_key(&scope)
+            || recorded.result != format!("snapshot-publication:pending:{identity}")
+        {
+            return Err(CatalogError::unavailable(
+                "the publication beginning does not match this scope",
+            ));
+        }
+        let operation = OperationId::new(&format!("publish-{identity}"))
+            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        self.guards
+            .execute_guarded(
+                &scope,
+                &operation,
+                RevisionDemand::Advance,
+                GuardedEffect {
+                    query_lines: Vec::new(),
+                    set_nquads: String::new(),
+                    recorded_result: format!("snapshot-publication:published:{identity}"),
+                },
+            )
+            .await
+            .map_err(DgraphTrustError::from)?;
+        Ok(())
+    }
+
+    async fn grant_fenced(
+        &self,
+        grants: &[TrustGrant],
+        fence: &hodei_catalog::trust::GrantFence,
+    ) -> Result<(), CatalogError> {
+        let first = grants
+            .first()
+            .ok_or_else(|| CatalogError::unavailable("no grants to activate"))?;
+        if grants.iter().any(|grant| {
+            grant.account != fence.account
+                || grant.repository != fence.repository
+                || grant.decision_id != first.decision_id
+        }) {
+            return Err(CatalogError::unavailable(
+                "the grants do not share the fenced decision scope",
+            ));
+        }
+        let keys: Vec<_> = grants.iter().map(grant_key).collect();
+        if !exact_key_set(&keys, &keys) {
+            return Err(CatalogError::unavailable(
+                "duplicate grants are not an activation set",
+            ));
+        }
+        let scope = self.aggregate_scope(&fence.account, &fence.repository, &fence.digest)?;
+        let operation = grant_operation_id(
+            &aggregate_key(&fence.account, &fence.repository, &fence.digest),
+            &first.decision_id,
+        )?;
+        if let Some(record) = self
+            .guards
+            .find_operation(&operation)
+            .await
+            .map_err(DgraphTrustError::from)?
+        {
+            if record.scope != hodei_graph_client::guard::guard_key(&scope)
+                || record.result != first.decision_id
+            {
+                return Err(CatalogError::unavailable(
+                    "the grant receipt does not match this scope and decision",
+                ));
+            }
+            return verify_grant_inputs(&self.client, grants, fence).await;
+        }
+        let current = self
+            .grant_fence(&fence.account, &fence.repository, &fence.digest)
+            .await?;
+        if current.revision != fence.revision {
+            return Err(CatalogError::unavailable(
+                "the grant snapshot fence is stale",
+            ));
+        }
+        let mut lines = Vec::new();
+        let mut blocks = Vec::new();
+        for (index, grant) in grants.iter().enumerate() {
+            let variable = format!("gk{index}");
+            let row = format!("_:grantrow{index}");
+            let event = format!("_:grantevent{index}");
+            lines.push(format!(
+                "{variable} as var(func: eq(hodei.trust.grant.key, {}))",
+                dql_string(&grant_key(grant))
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{} AND eq(len({variable}), 0)", parent_gate(fence.revision)),
+                format!(
+                    "{}{}",
+                    grant_nquads(grant, &row),
+                    event_nquads(
+                        "granted",
+                        &format!("granted|{}", grant_key(grant)),
+                        grant,
+                        None,
+                        grant.granted_at,
+                        &row,
+                        &event
+                    )
+                ),
+            ));
+        }
+        let outcome = self
+            .guards
+            .execute_guarded_composite(
+                &scope,
+                &operation,
+                RevisionDemand::At(fence.revision),
+                GuardedEffect {
+                    query_lines: lines,
+                    set_nquads: String::new(),
+                    recorded_result: first.decision_id.clone(),
+                },
+                &|_| blocks.clone(),
+            )
+            .await
+            .map_err(DgraphTrustError::from)?;
+        if outcome.scope != hodei_graph_client::guard::guard_key(&scope)
+            || outcome.recorded_result != first.decision_id
+        {
+            return Err(CatalogError::unavailable(
+                "the grant outcome does not match this scope and decision",
+            ));
+        }
+        verify_grant_inputs(&self.client, grants, fence).await
+    }
     async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
         self.write_grants(grants).await.map_err(Into::into)
     }
@@ -1076,6 +1493,7 @@ impl TrustLedger for DgraphTrustStore {
             account,
             &filter,
             &format!("decision:{decision_id}"),
+            None,
             actor,
             reason,
             at,
@@ -1100,6 +1518,7 @@ impl TrustLedger for DgraphTrustStore {
             account,
             &filter,
             &format!("decision:{decision_id}"),
+            None,
             actor,
             reason,
             at,
@@ -1129,6 +1548,7 @@ impl TrustLedger for DgraphTrustStore {
             account,
             &filter,
             &format!("digest:{}", digest),
+            Some(&self.aggregate_scope(account, repository, digest)?),
             actor,
             reason,
             at,
@@ -1186,7 +1606,7 @@ impl TrustLedger for DgraphTrustStore {
     async fn revocation_watermark(&self) -> Result<Option<u64>, CatalogError> {
         let response = query_json(
             &self.client,
-            "{ q(func: eq(hodei.trust.event.kind, \"revoked\")) { total: count(uid) } }",
+            "{ q(func: eq(hodei.trust.event.kind, [\"revoked\", \"invalidated\"])) { total: count(uid) } }",
         )
         .await
         .map_err(CatalogError::from)?;
@@ -1642,9 +2062,7 @@ pub enum DgraphIntentError {
     /// A receipt arrived while the intent is still claimed but its lease
     /// is dead: the claim does not exist any more, whatever the state
     /// field says.
-    #[error(
-        "the claim of intent {identity} has no live lease, so nobody can receive this receipt"
-    )]
+    #[error("the claim of intent {identity} has no live lease, so nobody can receive this receipt")]
     LeaseDead {
         /// The intent the receipt spoke about.
         identity: String,
@@ -2772,5 +3190,472 @@ impl ExecutionStore for DgraphIntentStore {
         let mut records = self.the_executions().await.unwrap_or_default();
         records.sort_by_key(|record| record.started_at);
         records
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn grant_operation_keys_preserve_legacy_ids_and_compact_only_oversized_valid_composites() {
+        let short = grant_operation_id("account/repository/sha256/digest", "decision").unwrap();
+        assert_eq!(
+            short.as_str(),
+            "grant-account/repository/sha256/digest-decision"
+        );
+        let long = format!("account/repository/sha256/{}", "a".repeat(64));
+        let decision = "d".repeat(64);
+        let compact = grant_operation_id(&long, &decision).unwrap();
+        assert!(compact.as_str().starts_with("grant-v2-"));
+        assert_eq!(compact, grant_operation_id(&long, &decision).unwrap());
+        assert_ne!(compact, grant_operation_id(&long, &"e".repeat(64)).unwrap());
+        assert!(grant_operation_id(&long, &format!("{}|unsafe", decision)).is_err());
+        assert!(grant_operation_id(&long, &format!("{} unsafe", decision)).is_err());
+    }
+
+    #[test]
+    fn grant_operation_keys_keep_the_exact_128_byte_boundary_and_compact_129_bytes() {
+        const REGISTRY_ID_LIMIT: usize = 128;
+        let aggregate = "a/b/c/d";
+        let prefix = format!("grant-{aggregate}-");
+        let decision = "d".repeat(REGISTRY_ID_LIMIT - prefix.len());
+        let at_limit = grant_operation_id(aggregate, &decision).unwrap();
+        assert_eq!(at_limit.as_str(), format!("{prefix}{decision}"));
+        assert_eq!(at_limit.as_str().len(), REGISTRY_ID_LIMIT);
+        let oversized = format!("{decision}d");
+        assert_eq!(format!("{prefix}{oversized}").len(), REGISTRY_ID_LIMIT + 1);
+        let compact = grant_operation_id(aggregate, &oversized).unwrap();
+        assert!(compact.as_str().len() <= REGISTRY_ID_LIMIT);
+        assert!(
+            !compact.as_str().contains('/'),
+            "compact keys cannot equal a legacy aggregate composition"
+        );
+    }
+
+    #[test]
+    fn grant_replay_requires_a_bijection_of_unique_keys() {
+        let expected = vec!["g1".to_string(), "g2".to_string()];
+        assert!(exact_key_set(&expected, &vec!["g2".into(), "g1".into()]));
+        assert!(!exact_key_set(&expected, &vec!["g1".into(), "g1".into()]));
+        assert!(!exact_key_set(&vec!["g1".into(), "g1".into()], &expected));
+        assert!(!exact_key_set(&expected, &vec!["g1".into()]));
+    }
+
+    fn marker(phase: &str, cause: &str) -> Value {
+        serde_json::json!({"hodei.operation.result": format!("snapshot-publication:{phase}:{cause}")})
+    }
+
+    #[test]
+    fn legacy_results_do_not_encode_phases_and_every_pending_cause_needs_its_own_terminal() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let legacy = serde_json::json!({"hodei.operation.result":"dec-historical"});
+        assert!(publication_is_stable(&[legacy.clone()]).unwrap());
+        assert!(!publication_is_stable(&[legacy, marker("pending", &a)]).unwrap());
+        assert!(
+            !publication_is_stable(&[
+                marker("pending", &a),
+                marker("pending", &b),
+                marker("published", &a)
+            ])
+            .unwrap()
+        );
+        assert!(
+            publication_is_stable(&[
+                marker("pending", &a),
+                marker("pending", &b),
+                marker("published", &a),
+                marker("published", &b)
+            ])
+            .unwrap()
+        );
+        assert!(publication_is_stable(&[marker("unsupported", &a)]).is_err());
+        assert!(publication_is_stable(&[marker("pending", "malformed")]).is_err());
+    }
+
+    #[test]
+    fn a_truncated_scope_page_is_never_a_stable_snapshot() {
+        let rows = vec![serde_json::json!({"hodei.operation.result":"dec-old"}); 2];
+        assert!(require_complete_publication_page(&rows, 1).is_err());
+        assert!(require_complete_publication_page(&rows, 2).is_ok());
+        assert!(require_complete_publication_page(&[serde_json::json!({})], 1).is_err());
+    }
+
+    async fn current_client() -> Arc<GraphClient> {
+        use hodei_graph_client::{
+            GraphClientConfig,
+            schema::{
+                BootDecision, decide_boot, hodei_schema, read_stored_schema, verify_predicates,
+            },
+        };
+        let endpoint = std::env::var("HODEI_GRAPH_IT_ENDPOINT").expect("explicit lab endpoint");
+        let user = std::env::var("HODEI_GRAPH_IT_USER").expect("explicit lab ACL user");
+        let password = std::env::var("HODEI_GRAPH_IT_PASSWORD").expect("explicit lab ACL password");
+        let config = GraphClientConfig::from_toml_str(&format!(
+            "endpoint = {endpoint:?}\n[tls]\nenabled = false\nca_cert_path = \"\"\n[credentials]\nuserid = {user:?}\npassword = {password:?}\n"
+        ))
+        .unwrap_or_else(|_| panic!("the lab configuration is invalid"));
+        let mut client = GraphClient::connect(config).await.expect("lab connection");
+        client.login().await.expect("ACL login");
+        let client = Arc::new(client);
+        let schema = hodei_schema();
+        let decision = decide_boot(
+            read_stored_schema(&client).await.expect("schema metadata"),
+            schema.version(),
+            &schema.hash(),
+        )
+        .expect("schema guard");
+        assert_eq!(
+            decision,
+            BootDecision::AcceptCurrent,
+            "no bootstrap or migration is permitted"
+        );
+        let verified = verify_predicates(&client, &schema)
+            .await
+            .expect("current core predicates");
+        let specs: Vec<_> = TRUST_SCHEMA_DQL
+            .lines()
+            .filter(|line| line.starts_with("hodei."))
+            .collect();
+        let names: Vec<_> = specs
+            .iter()
+            .map(|line| line.split_once(':').unwrap().0)
+            .collect();
+        let response = query_json(
+            &client,
+            &format!(
+                "schema(pred: [{}]) {{ predicate type index tokenizer list reverse upsert }}",
+                names.join(",")
+            ),
+        )
+        .await
+        .expect("trust predicate read");
+        let rows = response
+            .get("schema")
+            .and_then(Value::as_array)
+            .expect("schema answer");
+        for spec in &specs {
+            let (name, definition) = spec.split_once(':').unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row.get("predicate").and_then(Value::as_str) == Some(name))
+                .expect("required trust predicate exists");
+            let expected = definition.split_whitespace().next().unwrap();
+            assert_eq!(
+                row.get("type").and_then(Value::as_str),
+                Some(expected.trim_matches(['[', ']']))
+            );
+            if definition.contains("@upsert") {
+                assert_eq!(row.get("upsert").and_then(Value::as_bool), Some(true));
+            }
+            if definition.contains("@index(exact)") {
+                assert!(
+                    row.get("tokenizer")
+                        .and_then(Value::as_array)
+                        .unwrap()
+                        .iter()
+                        .any(|value| value == "exact")
+                );
+            }
+        }
+        eprintln!(
+            "READINESS AcceptCurrent core_predicates={verified} trust_predicates={} login=PASS schema_writes=0",
+            names.len()
+        );
+        client
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the owned existing lab and explicit read-only readiness admission"]
+    async fn current_schema_readiness() {
+        current_client().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit fixture mutation admission after current readiness"]
+    async fn pending_publications_reject_stale_grants_and_close_only_their_own_cause() {
+        let client = current_client().await;
+        let guards = GuardStore::open(client.clone())
+            .await
+            .expect("current schema guard");
+        assert!(!guards.boot_report().applied);
+        let store = Arc::new(DgraphTrustStore {
+            client,
+            guards,
+            tenant: Tenant::new("hodei").unwrap(),
+        });
+        let account = format!(
+            "hsp468-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        );
+        eprintln!(
+            "FIXTURE account={account} repository=publication max_scopes=1 max_grants=2 max_operation_markers=16 max_audit_events=8 preserved=true"
+        );
+        let now = Utc::now();
+        let digest = ContentDigest::of_bytes(account.as_bytes());
+        let first = store
+            .grant_fence(&account, "publication", &digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .revoke_digest(
+                    &account,
+                    "publication",
+                    &digest,
+                    "fixture",
+                    "empty invalidation",
+                    now
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        let baseline = store
+            .grant_fence(&account, "publication", &digest)
+            .await
+            .unwrap();
+        assert!(baseline.revision > first.revision);
+        let grant = TrustGrant {
+            account: account.clone(),
+            repository: "publication".into(),
+            digest: digest.clone(),
+            decision_id: format!("dec-{account}"),
+            actor: "fixture".into(),
+            granted_at: now,
+            revoked_at: None,
+            revoked_by: None,
+            revoke_reason: None,
+            subject: Some(format!(
+                "hrn:hodei:artifacts:eu:{account}:artifact/publication/sha256-{}",
+                digest.value
+            )),
+            policy_version: Some("fixture".into()),
+            capsule_hash: None,
+            risk_version: Some(0),
+            valid_until: Some(now + chrono::Duration::minutes(5)),
+        };
+        assert!(
+            store
+                .grant_fenced(std::slice::from_ref(&grant), &first)
+                .await
+                .is_err()
+        );
+        let began = Arc::new(tokio::sync::Barrier::new(2));
+        let finish = Arc::new(tokio::sync::Barrier::new(2));
+        let publisher = {
+            let (store, began, finish, account, digest) = (
+                store.clone(),
+                began.clone(),
+                finish.clone(),
+                account.clone(),
+                digest.clone(),
+            );
+            tokio::spawn(async move {
+                store
+                    .invalidate_snapshot(&account, "publication", &digest, "publisher-a", now)
+                    .await
+                    .unwrap();
+                began.wait().await;
+                finish.wait().await;
+                store
+                    .publish_snapshot(&account, "publication", &digest, "publisher-a", now)
+                    .await
+                    .unwrap();
+            })
+        };
+        began.wait().await;
+        assert!(
+            store
+                .grant_fence(&account, "publication", &digest)
+                .await
+                .is_err(),
+            "a snapshot cannot start during publication"
+        );
+        let during = hodei_catalog::trust::GrantFence {
+            revision: store
+                .aggregate_revision(&account, "publication", &digest)
+                .await
+                .unwrap(),
+            ..baseline.clone()
+        };
+        assert!(
+            store
+                .grant_fenced(std::slice::from_ref(&grant), &during)
+                .await
+                .is_err()
+        );
+        store
+            .invalidate_snapshot(&account, "publication", &digest, "publisher-b", now)
+            .await
+            .unwrap();
+        finish.wait().await;
+        publisher.await.unwrap();
+        assert!(
+            store
+                .grant_fence(&account, "publication", &digest)
+                .await
+                .is_err(),
+            "finishing a must not finish b"
+        );
+        store
+            .publish_snapshot(&account, "publication", &digest, "publisher-b", now)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .grant_fenced(std::slice::from_ref(&grant), &during)
+                .await
+                .is_err(),
+            "publication completion invalidates the paused old snapshot"
+        );
+        assert!(
+            store
+                .active_grant(&account, "publication", &digest, now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let stable = store
+            .grant_fence(&account, "publication", &digest)
+            .await
+            .unwrap();
+        store
+            .grant_fenced(std::slice::from_ref(&grant), &stable)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .active_grant(&account, "publication", &digest, Utc::now())
+                .await
+                .unwrap()
+                .is_some(),
+            "all publications terminal and a fresh fence permit an unexpired active grant"
+        );
+        let committed_revision = store
+            .aggregate_revision(&account, "publication", &digest)
+            .await
+            .unwrap();
+        store
+            .grant_fenced(std::slice::from_ref(&grant), &stable)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .aggregate_revision(&account, "publication", &digest)
+                .await
+                .unwrap(),
+            committed_revision,
+            "replaying a committed operation does not advance the guard"
+        );
+        assert_eq!(
+            store
+                .grants_of(&account, "publication")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut extra = grant.clone();
+        extra.digest = ContentDigest::of_bytes(b"not part of the committed grant set");
+        assert!(
+            store
+                .grant_fenced(&[grant.clone(), extra], &stable)
+                .await
+                .is_err(),
+            "a replay cannot report an additional uncommitted row as applied"
+        );
+        let mut changed_inputs = grant.clone();
+        changed_inputs.policy_version = Some("another-policy-version".into());
+        assert!(
+            store
+                .grant_fenced(std::slice::from_ref(&changed_inputs), &stable)
+                .await
+                .is_err(),
+            "a matching key alone does not confirm different activation inputs"
+        );
+        store
+            .invalidate_snapshot(&account, "publication", &digest, "cancelled", now)
+            .await
+            .unwrap();
+        let revision = store
+            .aggregate_revision(&account, "publication", &digest)
+            .await
+            .unwrap();
+        store
+            .invalidate_snapshot(&account, "publication", &digest, "cancelled", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .aggregate_revision(&account, "publication", &digest)
+                .await
+                .unwrap(),
+            revision,
+            "exact retry does not begin a second publication"
+        );
+        assert!(
+            store
+                .grant_fence(&account, "publication", &digest)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .active_grant(&account, "publication", &digest, now)
+                .await
+                .unwrap()
+                .is_some(),
+            "invalidation is not a new revocation policy"
+        );
+        store
+            .publish_snapshot(&account, "publication", &digest, "cancelled", now)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .grant_fence(&account, "publication", &digest)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .revoke_digest(
+                    &account,
+                    "publication",
+                    &digest,
+                    "fixture",
+                    "after commit",
+                    Utc::now()
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let revoked_revision = store
+            .aggregate_revision(&account, "publication", &digest)
+            .await
+            .unwrap();
+        store
+            .grant_fenced(std::slice::from_ref(&grant), &stable)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .aggregate_revision(&account, "publication", &digest)
+                .await
+                .unwrap(),
+            revoked_revision
+        );
+        assert!(
+            store
+                .active_grant(&account, "publication", &digest, Utc::now())
+                .await
+                .unwrap()
+                .is_none(),
+            "replaying a committed operation never reactivates a revoked grant"
+        );
     }
 }

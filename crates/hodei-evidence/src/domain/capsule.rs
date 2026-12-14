@@ -62,6 +62,8 @@ pub enum DimensionName {
     BuilderTrust,
     /// How complete the inventory is.
     InventoryCompleteness,
+    /// Whether content claims have been checked for contradiction.
+    ContentContradiction,
     /// What is known about the signatures.
     SignatureState,
     /// How old the evidence is.
@@ -96,6 +98,7 @@ impl DimensionName {
             Self::BuildProvenance => "build_provenance",
             Self::BuilderTrust => "builder_trust",
             Self::InventoryCompleteness => "inventory_completeness",
+            Self::ContentContradiction => "content_contradiction",
             Self::SignatureState => "signature_state",
             Self::EvidenceFreshness => "evidence_freshness",
             Self::TestEvidence => "test_evidence",
@@ -212,6 +215,9 @@ pub struct EvidenceLink {
     pub source: SourceRef,
     /// When Hodei learned about it.
     pub observed_at: DateTime<Utc>,
+    /// Producer-declared inventory scope, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_scope: Option<crate::domain::evidence::InventoryScope>,
 }
 
 impl EvidenceLink {
@@ -225,6 +231,7 @@ impl EvidenceLink {
             normalizer_version: evidence.normalization().version.clone(),
             source: evidence.source().clone(),
             observed_at: evidence.observed_at(),
+            inventory_scope: evidence.inventory_scope().cloned(),
         }
     }
 }

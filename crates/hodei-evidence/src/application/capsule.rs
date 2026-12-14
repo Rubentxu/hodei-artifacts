@@ -100,11 +100,14 @@ impl CapsuleAssembler {
 
         let mut dimensions = Vec::with_capacity(by_dimension.len());
         for (name, links) in &by_dimension {
-            dimensions.push(self.dimension_of(name.clone(), links.clone(), now));
+            dimensions.push(self.dimension_of(name.clone(), links.clone(), evidence, now));
         }
 
         // The freshness of the evidence is its own dimension, and it says
-        // whether the reading is current at all.
+        // whether the reading is current at all. It carries no evidence
+        // links of its own: every link already belongs to the dimension
+        // it speaks about, and duplicating them here would double-count
+        // them in contexts that read the profile dimension by dimension.
         let oldest = evidence.iter().map(|record| record.observed_at()).min();
         let freshness = match oldest {
             Some(oldest) if now.signed_duration_since(oldest) > self.freshness.maximum_age => {
@@ -151,16 +154,17 @@ impl CapsuleAssembler {
     /// The state of one dimension, read from the evidence that holds it up.
     ///
     /// Verification outcomes do not establish inventory coverage or content
-    /// contradictions. Inventory records therefore leave completeness unknown,
-    /// and mixed successful and failed verification leaves other dimensions
-    /// unknown too. Every source link and verification stays visible.
-    ///
-    /// Other dimensions retain invalid, stale, verified and unverified states.
-    /// Freshness is also reported independently of completeness.
+    /// contradictions. Mixed successful and failed verification leaves the
+    /// dimension unknown, and every source link and verification stays
+    /// visible. Inventory completeness reads only what the producer
+    /// DECLARED through a composition scope, and only an incomplete
+    /// declaration surfaces (as partial); anything undetermined stays
+    /// unknown. Freshness is reported independently of completeness.
     fn dimension_of(
         &self,
         name: DimensionName,
         mut links: Vec<EvidenceLink>,
+        evidence: &[EvidenceRecord],
         now: DateTime<Utc>,
     ) -> Dimension {
         if links.is_empty() {
@@ -189,7 +193,9 @@ impl CapsuleAssembler {
         let age = now.signed_duration_since(oldest);
         let old = age > self.freshness.maximum_age;
 
-        let state = if name == DimensionName::InventoryCompleteness || (does_not_hold && holds) {
+        let state = if name == DimensionName::InventoryCompleteness {
+            inventory_coverage(&links, evidence)
+        } else if does_not_hold && holds {
             DimensionState::Unknown
         } else if does_not_hold {
             DimensionState::Invalid
@@ -213,6 +219,12 @@ impl CapsuleAssembler {
                 humandays(self.freshness.maximum_age)
             )),
             DimensionState::Unverified => Some("the evidence was not checked".to_string()),
+            DimensionState::Partial => Some(
+                "the producer declares incomplete structural coverage for the inventory subject; verification is reported on each evidence link".to_string(),
+            ),
+            DimensionState::Complete if name == DimensionName::InventoryCompleteness => Some(
+                "the producer declares complete structural coverage for the inventory subject; this does not establish dependency coverage or verification".to_string(),
+            ),
             DimensionState::Unknown if does_not_hold && holds => Some(
                 if name == DimensionName::InventoryCompleteness {
                     "verification outcomes differ; content contradiction has not been evaluated, and inventory coverage cannot be evaluated from evidence records"
@@ -236,6 +248,56 @@ impl CapsuleAssembler {
             reason,
         }
     }
+}
+
+fn inventory_coverage(links: &[EvidenceLink], records: &[EvidenceRecord]) -> DimensionState {
+    let mut result = None;
+    for link in links {
+        let Some(scope) = &link.inventory_scope else {
+            let legacy = records
+                .iter()
+                .find(|record| record.id() == &link.evidence_id);
+            let has_recovered_reading = legacy.is_some_and(|legacy| {
+                records.iter().any(|candidate| {
+                    candidate.evidence_type() == legacy.evidence_type()
+                        && candidate.tenant_hrn() == legacy.tenant_hrn()
+                        && candidate.subject_refs() == legacy.subject_refs()
+                        && candidate.content().digest == legacy.content().digest
+                        && candidate.inventory_scope().is_some()
+                })
+            });
+            if has_recovered_reading {
+                continue;
+            }
+            return DimensionState::Unknown;
+        };
+        if scope.subject_reference.is_empty() {
+            return DimensionState::Unknown;
+        }
+        let mut found = None;
+        for composition in &scope.compositions {
+            if !composition.assemblies.contains(&scope.subject_reference) {
+                continue;
+            }
+            let state = match composition.aggregate.as_str() {
+                "complete" => DimensionState::Unknown,
+                "incomplete" => DimensionState::Partial,
+                _ => DimensionState::Unknown,
+            };
+            if found.is_some_and(|previous| previous != state) {
+                return DimensionState::Unknown;
+            }
+            found = Some(state);
+        }
+        let Some(found) = found else {
+            return DimensionState::Unknown;
+        };
+        if result.is_some_and(|previous| previous != found) {
+            return DimensionState::Unknown;
+        }
+        result = Some(found);
+    }
+    result.unwrap_or(DimensionState::Unknown)
 }
 
 /// The dimensions that M2 covers.
@@ -324,6 +386,14 @@ pub fn hash_of_inputs(profile: &TrustProfile, evidence: &[EvidenceRecord]) -> Co
             bytes.extend_from_slice(link.normalizer_version.as_bytes());
             bytes.push(b'|');
             bytes.extend_from_slice(link.source.external_id.as_deref().unwrap_or("").as_bytes());
+            if let Some(scope) = &link.inventory_scope {
+                bytes.push(b'|');
+                bytes.extend_from_slice(
+                    serde_json::to_string(scope)
+                        .expect("inventory scope serializes")
+                        .as_bytes(),
+                );
+            }
             bytes.push(b'\n');
         }
     }

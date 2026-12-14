@@ -244,8 +244,8 @@ impl EvidenceVerification {
     /// Whether the evidence can be weighed as a proof.
     ///
     /// Only verified evidence is a proof. Unverified evidence is a claim,
-    /// and invalid evidence is a contradiction: both exist in the record, and
-    /// neither counts as a verification.
+    /// and invalid evidence failed verification; neither establishes a
+    /// contradiction between contents or counts as a verification.
     pub fn proves(&self) -> bool {
         self.status == VerificationStatus::Verified
     }
@@ -282,6 +282,18 @@ impl Normalization {
     }
 }
 
+/// The inventory's own subject reference and declared coverage scopes.
+///
+/// These are producer assertions; verification of the bytes does not make
+/// the stated coverage true or complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryScope {
+    /// Subject reference as written in the inventory.
+    pub subject_reference: String,
+    /// Compositions declared for references in the inventory.
+    pub compositions: Vec<crate::domain::standards::sbom::InventoryComposition>,
+}
+
 /// The record of an accepted piece of evidence.
 ///
 /// The record is immutable once accepted: the fields are private and there
@@ -304,6 +316,8 @@ pub struct EvidenceRecord {
     recorded_at: DateTime<Utc>,
     verification: EvidenceVerification,
     normalization: Normalization,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_scope: Option<InventoryScope>,
     correlation_id: Option<String>,
 }
 
@@ -328,6 +342,7 @@ impl EvidenceRecord {
             recorded_at: Utc::now(),
             verification: EvidenceVerification::unverified(),
             normalization: Normalization::new("none", "0"),
+            inventory_scope: None,
             correlation_id: None,
         }
     }
@@ -407,6 +422,11 @@ impl EvidenceRecord {
         &self.normalization
     }
 
+    /// Coverage declared by the inventory, when captured at admission.
+    pub fn inventory_scope(&self) -> Option<&InventoryScope> {
+        self.inventory_scope.as_ref()
+    }
+
     /// The correlation of the request that brought it.
     pub fn correlation_id(&self) -> Option<&str> {
         self.correlation_id.as_deref()
@@ -465,6 +485,7 @@ pub struct EvidenceRecordBuilder {
     recorded_at: DateTime<Utc>,
     verification: EvidenceVerification,
     normalization: Normalization,
+    inventory_scope: Option<InventoryScope>,
     correlation_id: Option<String>,
 }
 
@@ -542,6 +563,12 @@ impl EvidenceRecordBuilder {
         self
     }
 
+    /// Records the inventory's declared scope without verifying its claims.
+    pub fn inventory_scope(mut self, scope: InventoryScope) -> Self {
+        self.inventory_scope = Some(scope);
+        self
+    }
+
     /// The correlation of the request that brought it.
     pub fn correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
         self.correlation_id = Some(correlation_id.into());
@@ -566,6 +593,7 @@ impl EvidenceRecordBuilder {
             recorded_at: self.recorded_at,
             verification: self.verification,
             normalization: self.normalization,
+            inventory_scope: self.inventory_scope,
             correlation_id: self.correlation_id,
         }
     }

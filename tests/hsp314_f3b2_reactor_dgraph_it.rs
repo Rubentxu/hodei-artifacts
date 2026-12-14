@@ -538,6 +538,20 @@ async fn an_accepted_advisory_opens_the_case_measures_the_facts_and_takes_back_t
         return;
     };
     let stack = stack(connect_to(&endpoint).await, "acc").await;
+    // The admission carries an inventory document, so the durable
+    // evidence writer must be wired: an inventory that is admitted is
+    // persisted, not only projected.
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(blobs_dir.path()).unwrap());
+    let stack = Stack {
+        reactor: stack.reactor.with_inventory_writer(records, blobs),
+        ..stack
+    };
     let promoted = promote(&stack, "releases", false, None).await;
     assert!(
         active(&stack, &promoted).await.is_some(),
@@ -622,6 +636,652 @@ async fn an_accepted_advisory_opens_the_case_measures_the_facts_and_takes_back_t
     assert!(again.duplicate, "a redelivery is not a new event");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reactor_admission_preserves_inventory_and_scoped_coverage() {
+    use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+    use hodei_evidence::domain::evidence::{
+        EvidenceRecord, EvidenceType, EvidenceVerification, Normalization,
+    };
+    use hodei_evidence::ports::EvidenceStore;
+    use hodei_hub::BlobStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut stack = stack(connect_to(&endpoint).await, "sbom").await;
+    let promoted = promote(&stack, "releases", false, None).await;
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    let mut json: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
+    let root = json["metadata"]["component"]["bom-ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    json["compositions"] = serde_json::json!([{"aggregate":"incomplete","assemblies":[root]}]);
+    let document = json.to_string();
+    let raw_digest = ContentDigest::of_bytes(document.as_bytes());
+    let legacy = EvidenceRecord::builder(
+        EvidenceId::new(format!("legacy-{}", stack.account)),
+        stack.tenant.clone(),
+    )
+    .subjects(vec![promoted.subject.clone()])
+    .evidence_type(EvidenceType::Sbom)
+    .content(hodei_evidence::ContentRef::by_digest(raw_digest.clone()))
+    .verification(EvidenceVerification::verified("signature"))
+    .normalization(Normalization::new("cyclonedx", "1.0.0"))
+    .build();
+    records.put(legacy.clone()).await.unwrap();
+    stack.reactor = stack
+        .reactor
+        .with_inventory_writer(records.clone(), blobs.clone());
+    for _ in 0..2 {
+        stack
+            .reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &promoted.digest,
+                &osv(&stack.advisory_id),
+                Some(&document),
+            )
+            .await
+            .expect("admission succeeds");
+    }
+    assert_eq!(blobs.get(&raw_digest).await.unwrap(), document.as_bytes());
+    let found = records
+        .evidence_of_subject(&stack.account, &promoted.subject)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.len(),
+        2,
+        "retry adds no duplicate and preserves historical evidence"
+    );
+    assert_eq!(records.get(legacy.id()).await.unwrap(), Some(legacy));
+    let new = found
+        .iter()
+        .find(|r| r.normalization().version == "2.0.0")
+        .unwrap();
+    assert_eq!(new.verification(), &EvidenceVerification::unverified());
+    let capsule = CapsuleAssembler::new().assemble(&promoted.subject, &found, Utc::now());
+    assert_eq!(
+        capsule
+            .profile
+            .dimension(&DimensionName::InventoryCompleteness)
+            .unwrap()
+            .state,
+        DimensionState::Partial
+    );
+    assert!(
+        records
+            .evidence_of_subject("another-account", &promoted.subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graph_failure_does_not_publish_inventory_evidence() {
+    use hodei_evidence::ports::EvidenceStore;
+    use hodei_hub::BlobStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut relay = Relay::to(endpoint.clone()).await;
+    let mut stack = stack(connect_to(&relay.endpoint).await, "sbomfail").await;
+    let direct = connect_to(&endpoint).await;
+    let records = Arc::new(DgraphEvidenceStore::open(direct).await.unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    stack.reactor = stack
+        .reactor
+        .with_inventory_writer(records.clone(), blobs.clone());
+    let digest = ContentDigest::of_bytes(b"graph-failure-artifact");
+    let subject = artifact_hrn(REGION, &stack.account, "releases", &digest);
+    let inventory_digest = ContentDigest::of_bytes(INVENTORY.as_bytes());
+    relay.cut();
+    let failure = stack
+        .reactor
+        .admit_advisory(
+            &stack.account,
+            REGION,
+            "releases",
+            &digest,
+            &osv(&stack.advisory_id),
+            Some(INVENTORY),
+        )
+        .await;
+    assert!(matches!(failure, Err(ReactorError::Unavailable(_))));
+    assert!(
+        records
+            .evidence_of_subject(&stack.account, &subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        blobs.get(&inventory_digest).await,
+        Err(hodei_hub::blob::BlobError::NotFound)
+    ));
+}
+
+struct FailFirstEvidenceWrite {
+    inner: Arc<DgraphEvidenceStore>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl hodei_evidence::ports::EvidenceStore for FailFirstEvidenceWrite {
+    async fn put(
+        &self,
+        evidence: hodei_evidence::EvidenceRecord,
+    ) -> Result<EvidenceId, hodei_evidence::StoreError> {
+        if self.first.swap(false, Ordering::SeqCst) {
+            return Err(hodei_evidence::StoreError::Unavailable(
+                "injected write failure".into(),
+            ));
+        }
+        self.inner.put(evidence).await
+    }
+    async fn get(
+        &self,
+        id: &EvidenceId,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.get(id).await
+    }
+    async fn find_by_external_id(
+        &self,
+        producer: &hodei_evidence::Producer,
+        external_id: &str,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.find_by_external_id(producer, external_id).await
+    }
+    async fn evidence_of_subject(
+        &self,
+        account: &str,
+        subject: &Hrn,
+    ) -> Result<Vec<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.evidence_of_subject(account, subject).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writer_failure_after_graph_write_is_recovered_by_retry() {
+    use hodei_evidence::ports::EvidenceStore;
+    use hodei_hub::BlobStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut stack = stack(connect_to(&endpoint).await, "sbomretry").await;
+    let promoted = promote(&stack, "releases", false, None).await;
+    assert!(
+        active(&stack, &promoted).await.is_some(),
+        "the grant serves before the failure"
+    );
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let failing = Arc::new(FailFirstEvidenceWrite {
+        inner: records.clone(),
+        first: std::sync::atomic::AtomicBool::new(true),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    stack.reactor = stack.reactor.with_inventory_writer(failing, blobs.clone());
+    let advisory = osv(&stack.advisory_id);
+    let first = stack
+        .reactor
+        .admit_advisory(
+            &stack.account,
+            REGION,
+            "releases",
+            &promoted.digest,
+            &advisory,
+            Some(INVENTORY),
+        )
+        .await;
+    assert!(matches!(first, Err(ReactorError::Unavailable(_))));
+    assert!(
+        records
+            .evidence_of_subject(&stack.account, &promoted.subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        blobs
+            .get(&ContentDigest::of_bytes(INVENTORY.as_bytes()))
+            .await
+            .unwrap(),
+        INVENTORY.as_bytes()
+    );
+    assert!(
+        active(&stack, &promoted).await.is_none(),
+        "the vulnerable grant is revoked before the writer retry"
+    );
+    let grants = stack
+        .trust
+        .grants_of(&stack.account, "releases")
+        .await
+        .unwrap();
+    let revoked = grants
+        .iter()
+        .find(|grant| grant.decision_id == promoted.grant.decision_id)
+        .unwrap();
+    assert!(revoked.revoke_reason.is_some());
+    assert!(
+        !stack
+            .view
+            .rows_reaching(&stack.tenant, &promoted.subject)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the graph was written before the writer failed"
+    );
+    for _ in 0..2 {
+        stack
+            .reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &promoted.digest,
+                &advisory,
+                Some(INVENTORY),
+            )
+            .await
+            .expect("retry converges");
+    }
+    assert_eq!(
+        records
+            .evidence_of_subject(&stack.account, &promoted.subject)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+struct PausedEvidenceWrite {
+    inner: Arc<DgraphEvidenceStore>,
+    first: std::sync::atomic::AtomicBool,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait]
+impl hodei_evidence::ports::EvidenceStore for PausedEvidenceWrite {
+    async fn put(
+        &self,
+        evidence: hodei_evidence::EvidenceRecord,
+    ) -> Result<EvidenceId, hodei_evidence::StoreError> {
+        if self.first.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.put(evidence).await
+    }
+    async fn get(
+        &self,
+        id: &EvidenceId,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.get(id).await
+    }
+    async fn find_by_external_id(
+        &self,
+        producer: &hodei_evidence::Producer,
+        external_id: &str,
+    ) -> Result<Option<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.find_by_external_id(producer, external_id).await
+    }
+    async fn evidence_of_subject(
+        &self,
+        account: &str,
+        subject: &Hrn,
+    ) -> Result<Vec<hodei_evidence::EvidenceRecord>, hodei_evidence::StoreError> {
+        self.inner.evidence_of_subject(account, subject).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_blocked_inventory_writer_cannot_delay_security_reaction() {
+    use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
+    use hodei_evidence::ports::EvidenceStore;
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    let mut stack = stack(connect_to(&endpoint).await, "sbomblocked").await;
+    let target = promote(&stack, "releases", false, None).await;
+    assert!(active(&stack, &target).await.is_some());
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let blocked = Arc::new(PausedEvidenceWrite {
+        inner: records.clone(),
+        first: std::sync::atomic::AtomicBool::new(true),
+        entered: entered.clone(),
+        release: Arc::new(tokio::sync::Notify::new()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+    stack.reactor = stack.reactor.with_inventory_writer(blocked, blobs);
+    let advisory = osv(&stack.advisory_id);
+    {
+        let pending = stack.reactor.admit_advisory(
+            &stack.account,
+            REGION,
+            "releases",
+            &target.digest,
+            &advisory,
+            Some(INVENTORY),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut pending => panic!("writer did not block: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("writer was not reached"),
+        }
+        assert!(
+            records
+                .evidence_of_subject(&stack.account, &target.subject)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let capsule = CapsuleAssembler::new().assemble(&target.subject, &[], Utc::now());
+        assert_eq!(
+            capsule
+                .profile
+                .dimension(&DimensionName::InventoryCompleteness)
+                .unwrap()
+                .state,
+            DimensionState::Missing
+        );
+        assert!(
+            active(&stack, &target).await.is_none(),
+            "the critical-risk policy revoked before the writer was released"
+        );
+        let history = stack
+            .decisions
+            .list_for_subject(&stack.account, &target.subject.to_string())
+            .await
+            .unwrap();
+        assert!(
+            history.iter().any(|d| d.outcome == Outcome::Deny),
+            "the reaction issued a conservative denial with no new inventory metadata"
+        );
+    }
+    assert!(
+        records
+            .evidence_of_subject(&stack.account, &target.subject)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        stack
+            .reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &target.digest,
+                &advisory,
+                Some(INVENTORY),
+            )
+            .await
+            .expect("retry converges");
+    }
+    assert_eq!(
+        records
+            .evidence_of_subject(&stack.account, &target.subject)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(active(&stack, &target).await.is_none());
+}
+
+struct FailedRebuild;
+#[async_trait]
+impl ImpactMaterializer for FailedRebuild {
+    async fn rebuild_advisory(&self, _: &Hrn, _: &Hrn) -> Result<ImpactSnapshot, String> {
+        Err("injected rebuild failure".into())
+    }
+    async fn invalidated_by(&self, _: &RelationDelta) -> Result<Vec<Hrn>, String> {
+        Err("injected rebuild failure".into())
+    }
+    async fn apply_delta(&self, _: &RelationDelta) -> Result<Vec<Hrn>, String> {
+        Err("injected rebuild failure".into())
+    }
+}
+
+struct FailedOutbox(Arc<AtomicUsize>);
+#[async_trait]
+impl hodei_reactive::intent::IntentOutbox for FailedOutbox {
+    async fn status(
+        &self,
+        _: &str,
+    ) -> Result<Option<hodei_reactive::intent::IntentStatus>, String> {
+        Err("injected outbox failure".into())
+    }
+    async fn put_pending(&self, _: &hodei_reactive::intent::Intent) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("injected outbox failure".into())
+    }
+    async fn claim(
+        &self,
+        _: &str,
+        _: &str,
+        _: chrono::DateTime<Utc>,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Option<hodei_reactive::intent::Intent>, String> {
+        Err("injected outbox failure".into())
+    }
+    async fn record_receipt(
+        &self,
+        _: &str,
+        _: &hodei_reactive::intent::Receipt,
+    ) -> Result<(), String> {
+        Err("injected outbox failure".into())
+    }
+    async fn recover_pending(
+        &self,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<hodei_reactive::intent::Intent>, String> {
+        Err("injected outbox failure".into())
+    }
+    async fn reconcile(&self, _: &str) -> Result<(), String> {
+        Err("injected outbox failure".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_rebuild_or_dispatch_never_reaches_inventory_writer() {
+    let Some(endpoint) = endpoint() else {
+        return;
+    };
+    for fail_rebuild in [true, false] {
+        let stack = stack(
+            connect_to(&endpoint).await,
+            if fail_rebuild { "sfview" } else { "sfdispatch" },
+        )
+        .await;
+        let target = promote(&stack, "releases", false, None).await;
+        let other = promote(&stack, "other", false, None).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let view: Arc<dyn ImpactMaterializer> = if fail_rebuild {
+            Arc::new(FailedRebuild)
+        } else {
+            stack.view.clone()
+        };
+        let catalog: Arc<dyn AdvisoryCatalog> = Arc::new(MemoryCatalog::new([(
+            stack.advisory.to_string(),
+            AdvisorySeverity::Critical,
+        )]));
+        let facts: Arc<dyn RiskFactsReader> =
+            Arc::new(DgraphRiskFacts::new(stack.view.clone(), catalog));
+        let mut ports = reactor_ports(&stack, view, facts).await;
+        if !fail_rebuild {
+            ports.outbox = Arc::new(FailedOutbox(calls.clone()));
+        }
+        let records = Arc::new(
+            DgraphEvidenceStore::open(stack.client.clone())
+                .await
+                .unwrap(),
+        );
+        let failing = Arc::new(FailFirstEvidenceWrite {
+            inner: records,
+            first: std::sync::atomic::AtomicBool::new(true),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+        let reactor =
+            VulnerabilityReactor::from_ports(ports).with_inventory_writer(failing.clone(), blobs);
+        assert!(active(&stack, &target).await.is_some());
+        assert!(active(&stack, &other).await.is_some());
+        let result = reactor
+            .admit_advisory(
+                &stack.account,
+                REGION,
+                "releases",
+                &target.digest,
+                &osv(&stack.advisory_id),
+                Some(INVENTORY),
+            )
+            .await;
+        assert!(matches!(result, Err(ReactorError::Unavailable(_))));
+        assert!(
+            failing.first.load(Ordering::SeqCst),
+            "writer was not reached"
+        );
+        assert!(
+            active(&stack, &other).await.is_some(),
+            "another repository and digest remain untouched"
+        );
+        if !fail_rebuild {
+            assert!(
+                calls.load(Ordering::SeqCst) > 0,
+                "dispatch actually reached the failed outbox"
+            );
+        }
+    }
+}
+
+struct PendingProbePlanner;
+#[async_trait]
+impl hodei_reactive::intent::PlanningBehavior for PendingProbePlanner {
+    fn name(&self) -> &str {
+        "pending_probe"
+    }
+    fn subscription(&self) -> hodei_reactive::events::Subscription {
+        hodei_reactive::events::Subscription::to(
+            hodei_reactive::events::EventKind::VulnerabilityAccepted,
+        )
+    }
+    fn guard(&self, _: &hodei_reactive::events::Event) -> hodei_reactive::behavior::GuardOutcome {
+        hodei_reactive::behavior::GuardOutcome::Pass
+    }
+    async fn plan(
+        &self,
+        event: &hodei_reactive::events::Event,
+        scope: &hodei_reactive::intent::ReadScope,
+    ) -> Result<hodei_reactive::intent::Plan, hodei_reactive::behavior::BehaviorError> {
+        let origin =
+            hodei_reactive::intent::IntentOrigin::of(self.name(), event, &scope.origin.causation);
+        let intent = hodei_reactive::intent::Intent::new(
+            origin,
+            &scope.tenant,
+            "probe",
+            "one",
+            "one",
+            serde_json::json!({}),
+        );
+        Ok(hodei_reactive::intent::Plan {
+            intents: vec![intent],
+            events: vec![],
+        })
+    }
+}
+struct PendingProbeExecutor(AtomicUsize);
+#[async_trait]
+impl hodei_reactive::intent::IntentExecutor for PendingProbeExecutor {
+    async fn apply(&self, _: &hodei_reactive::intent::Intent) -> hodei_reactive::intent::Receipt {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            hodei_reactive::intent::Receipt::Failed {
+                reason: "injected transient failure".into(),
+                retryable: true,
+            }
+        } else {
+            hodei_reactive::intent::Receipt::Applied
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_delivery_finishes_the_recorded_pending_intent() {
+    use hodei_reactive::events::{Event, EventKind};
+    use hodei_reactive::execution::{Budget, ExecutionOutcome};
+    use hodei_reactive::intent::InMemoryIntentOutbox;
+    use hodei_reactive::runtime::{InMemoryExecutionStore, ReactiveRuntime};
+    let outbox = Arc::new(InMemoryIntentOutbox::empty());
+    let executor = Arc::new(PendingProbeExecutor(AtomicUsize::new(0)));
+    let mut runtime =
+        ReactiveRuntime::new(Arc::new(InMemoryExecutionStore::empty()), Budget::default())
+            .with_tenant("acme");
+    runtime.with_outbox(outbox.clone());
+    runtime.register_planned(Arc::new(PendingProbePlanner), executor.clone());
+    let at = Utc::now();
+    let event = Event::new(
+        "pending-probe",
+        EventKind::VulnerabilityAccepted,
+        serde_json::json!({}),
+        at,
+    );
+    let first = runtime.dispatch_planned(event.clone(), at).await.unwrap();
+    assert!(
+        first
+            .executions
+            .iter()
+            .any(|e| matches!(e.outcome, ExecutionOutcome::Failed { .. }))
+    );
+    let identity = "intent:pending_probe:pending-probe:one";
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("pending"));
+    let second = runtime.dispatch_planned(event, at).await.unwrap();
+    assert!(!second.duplicates.is_empty());
+    assert!(second.executions.iter().all(|e| !matches!(
+        e.outcome,
+        ExecutionOutcome::Failed { .. }
+            | ExecutionOutcome::Unknown { .. }
+            | ExecutionOutcome::Cut { .. }
+    )));
+    assert!(second.incomplete.is_empty());
+    assert_eq!(second.applied.len(), 1);
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("applied"));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        runtime
+            .resume(at + Duration::seconds(1))
+            .await
+            .unwrap()
+            .applied
+            .len(),
+        0
+    );
+    assert_eq!(outbox.state_of(identity).as_deref(), Some("applied"));
+}
+
 /// HSP-318 (M6-UAT-01): a new CVE does not rewrite the past. The prior ALLOW
 /// stays in the history and a NEW DENY decision is written next to it that
 /// names the decision it supersedes (its correlation is the prior id).
@@ -631,6 +1291,20 @@ async fn a_new_cve_writes_a_deny_that_supersedes_the_prior_allow_and_keeps_it() 
         return;
     };
     let stack = stack(connect_to(&endpoint).await, "sup").await;
+    // The admission carries an inventory document, so the durable
+    // evidence writer must be wired: an inventory that is admitted is
+    // persisted, not only projected.
+    let records = Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .unwrap(),
+    );
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(blobs_dir.path()).unwrap());
+    let stack = Stack {
+        reactor: stack.reactor.with_inventory_writer(records, blobs),
+        ..stack
+    };
     let promoted = promote(&stack, "releases", false, None).await;
     let prior_id = promoted.grant.decision_id.clone();
 

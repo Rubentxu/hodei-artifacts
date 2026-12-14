@@ -766,9 +766,115 @@ pub struct VulnerabilityReactor {
     grants: Arc<dyn GrantSweepSource>,
     plane: Arc<TrustPlane>,
     decisions: Arc<dyn DecisionStore>,
+    ledger: Arc<dyn TrustLedger>,
     limits: InvestigationConfig,
     /// The read side of the outbox, when the store has one (HSP-323).
     status: Option<Arc<dyn IntentStatusSource>>,
+    inventory_writer: Option<InventoryWriter>,
+}
+
+struct InventoryWriter {
+    records: Arc<dyn hodei_evidence::ports::EvidenceStore>,
+    blobs: Arc<dyn hodei_hub::BlobStore>,
+}
+
+impl InventoryWriter {
+    async fn persist(
+        &self,
+        tenant: &Hrn,
+        subject: &Hrn,
+        document: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), ReactorError> {
+        use hodei_evidence::domain::evidence::{
+            EvidenceRecord, EvidenceType, EvidenceVerification, InventoryScope, Normalization,
+            Producer, SourceRef,
+        };
+        use hodei_evidence::standards::inventory::{
+            CYCLONEDX_NORMALIZER_VERSION, read_cyclonedx_compositions,
+        };
+        let inventory = read_cyclonedx_17(document)
+            .map_err(|error| ReactorError::BadRequest(error.to_string()))?;
+        let subject_reference = inventory
+            .subject
+            .ok_or_else(|| ReactorError::BadRequest("inventory has no subject".into()))?
+            .reference;
+        let scope = InventoryScope {
+            subject_reference,
+            compositions: read_cyclonedx_compositions(document)
+                .map_err(|error| ReactorError::BadRequest(error.to_string()))?,
+        };
+        let digest = ContentDigest::of_bytes(document.as_bytes());
+        let key = serde_json::to_vec(&(
+            tenant.to_string(),
+            subject.to_string(),
+            digest.to_string(),
+            CYCLONEDX_NORMALIZER_VERSION,
+        ))
+        .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        let id = EvidenceId::new(format!(
+            "inventory-reading-{}",
+            ContentDigest::of_bytes(&key).value
+        ));
+        let matches = |record: &EvidenceRecord| {
+            record.tenant_hrn() == tenant
+                && record.subject_refs() == [subject.clone()]
+                && record.content().digest == digest
+                && record.evidence_type() == &EvidenceType::Sbom
+                && record.inventory_scope() == Some(&scope)
+                && record.producer() == &Producer::new("service", "advisory-inventory")
+                && record.source().external_id.as_deref() == Some(id.as_str())
+                && record.verification() == &EvidenceVerification::unverified()
+                && record.normalization().normalizer == "cyclonedx"
+                && record.normalization().version == CYCLONEDX_NORMALIZER_VERSION
+        };
+        let stored_digest = self
+            .blobs
+            .put(document.as_bytes())
+            .await
+            .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        if stored_digest != digest {
+            return Err(ReactorError::Unavailable(
+                "inventory content digest mismatch".into(),
+            ));
+        }
+        if let Some(record) = self
+            .records
+            .get(&id)
+            .await
+            .map_err(|error| ReactorError::Unavailable(error.to_string()))?
+        {
+            return if matches(&record) {
+                Ok(())
+            } else {
+                Err(ReactorError::Unavailable(
+                    "inventory reading identity conflict".into(),
+                ))
+            };
+        }
+        let record = EvidenceRecord::builder(id.clone(), tenant.clone())
+            .subjects(vec![subject.clone()])
+            .evidence_type(EvidenceType::Sbom)
+            .producer(Producer::new("service", "advisory-inventory"))
+            .source(SourceRef::by_external_id(id.to_string()))
+            .content(hodei_evidence::ContentRef::by_digest(digest.clone()))
+            .observed_at(at)
+            .recorded_at(at)
+            .verification(EvidenceVerification::unverified())
+            .normalization(Normalization::new(
+                "cyclonedx",
+                CYCLONEDX_NORMALIZER_VERSION,
+            ))
+            .inventory_scope(scope.clone())
+            .build();
+        match self.records.put(record).await {
+            Ok(_) => Ok(()),
+            Err(error) => match self.records.get(&id).await {
+                Ok(Some(record)) if matches(&record) => Ok(()),
+                _ => Err(ReactorError::Unavailable(error.to_string())),
+            },
+        }
+    }
 }
 
 /// Everything the cycle touches, as ports.
@@ -972,9 +1078,21 @@ impl VulnerabilityReactor {
             grants,
             plane,
             decisions,
+            ledger,
             limits,
             status: None,
+            inventory_writer: None,
         }
+    }
+
+    /// Enables durable inventory evidence through the existing stores.
+    pub fn with_inventory_writer(
+        mut self,
+        records: Arc<dyn hodei_evidence::ports::EvidenceStore>,
+        blobs: Arc<dyn hodei_hub::BlobStore>,
+    ) -> Self {
+        self.inventory_writer = Some(InventoryWriter { records, blobs });
+        self
     }
 
     /// Gives the cycle the read side of its outbox.
@@ -1174,6 +1292,25 @@ impl VulnerabilityReactor {
                     ))
             }
         };
+        if inventory_document.is_some() && self.inventory_writer.is_none() {
+            return Err(ReactorError::Unavailable(
+                "inventory evidence persistence is not wired".into(),
+            ));
+        }
+        let publication_cause = inventory_document.map(|document| {
+            format!(
+                "{event_id}:{}",
+                ContentDigest::of_bytes(document.as_bytes()).value
+            )
+        });
+        if let Some(cause) = publication_cause.as_deref() {
+            // A durable pending publication blocks new snapshots and advances
+            // the same guard that rejects snapshots already in flight.
+            self.ledger
+                .invalidate_snapshot(account, repository, digest, cause, at)
+                .await
+                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        }
         self.graph
             .apply(changes.with_cause(event_id.clone()))
             .await
@@ -1212,6 +1349,43 @@ impl VulnerabilityReactor {
             .dispatch_planned(event, at)
             .await
             .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        if !report.is_complete() {
+            return Err(ReactorError::Unavailable(
+                "the security reaction did not complete".into(),
+            ));
+        }
+        // The security reaction must finish before the evidence write can
+        // block or be cancelled. Failed evidence storage is still reported.
+        let inventory_result =
+            if let (Some(writer), Some(document)) = (&self.inventory_writer, inventory_document) {
+                writer.persist(&tenant, &subject, document, at).await
+            } else {
+                Ok(())
+            };
+        if inventory_result.is_err() {
+            self.ledger
+                .revoke_digest(
+                    account,
+                    repository,
+                    digest,
+                    "reactor",
+                    "inventory evidence persistence failed",
+                    at,
+                )
+                .await
+                .map_err(|error| {
+                    ReactorError::Unavailable(format!(
+                        "inventory evidence failed and the safety revocation failed: {error}"
+                    ))
+                })?;
+        }
+        inventory_result?;
+        if let Some(cause) = publication_cause.as_deref() {
+            self.ledger
+                .publish_snapshot(account, repository, digest, cause, at)
+                .await
+                .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+        }
 
         Ok(AdvisoryAdmission {
             advisory: advisory_hrn.to_string(),
@@ -1324,6 +1498,12 @@ impl VulnerabilityReactor {
                 .dispatch_planned(event, now)
                 .await
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+            // A renewal whose receipt is not terminal is retried by a
+            // LATER pass — the same subject is lapsed again then — and
+            // only a terminal `Applied` receipt is counted as renewed.
+            // The book is shared and a foreign subject can be
+            // unrepeatable here; failing the whole sweep for it would
+            // stop renewing everybody else.
             if report.duplicates.is_empty() {
                 counters.expired_reevaluated += 1;
             } else {
@@ -1376,6 +1556,9 @@ impl VulnerabilityReactor {
                     .dispatch_planned(event, now)
                     .await
                     .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
+                // Same discipline as the lapsed loop: only a terminal
+                // `Applied` receipt counts as renewed; a non-terminal one
+                // is retried by a later pass of the same set.
                 if report.duplicates.is_empty() {
                     counters.superseded_reevaluated += 1;
                 } else {
@@ -2890,6 +3073,97 @@ mod port_tests {
     use hodei_risk_storage::RiskError;
 
     use super::*;
+
+    #[tokio::test]
+    async fn inventory_writer_persists_separate_reading_and_deduplicates() {
+        use hodei_evidence::domain::evidence::{
+            EvidenceRecord, EvidenceType, EvidenceVerification, Normalization,
+        };
+        use hodei_evidence::ports::EvidenceStore;
+        use hodei_hub::BlobStore;
+        let Ok(endpoint) = std::env::var("HODEI_GRAPH_IT_ENDPOINT") else {
+            eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+            return;
+        };
+        let ca = std::env::var("HODEI_GRAPH_IT_CA").unwrap_or_default();
+        let server_name = std::env::var("HODEI_GRAPH_IT_SERVER_NAME").unwrap_or_default();
+        let user = std::env::var("HODEI_GRAPH_IT_USER").unwrap_or_default();
+        let password = std::env::var("HODEI_GRAPH_IT_PASSWORD").unwrap_or_default();
+        let mut config = format!(
+            "endpoint = \"{endpoint}\"\n\n[tls]\nenabled = {}\nca_cert_path = \"{ca}\"\n",
+            !ca.is_empty()
+        );
+        if !server_name.is_empty() {
+            config.push_str(&format!("server_name = \"{server_name}\"\n"));
+        }
+        if !user.is_empty() {
+            config.push_str(&format!(
+                "\n[credentials]\nuserid = \"{user}\"\npassword = \"{password}\"\n"
+            ));
+        }
+        let mut client = GraphClient::connect(
+            hodei_graph_client::GraphClientConfig::from_toml_str(&config).unwrap(),
+        )
+        .await
+        .unwrap();
+        client.login().await.unwrap();
+        let records = Arc::new(
+            hodei_evidence_storage::DgraphEvidenceStore::open(Arc::new(client))
+                .await
+                .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(hodei_hub::blob::FileBlobStore::new(dir.path()).unwrap());
+        let writer = InventoryWriter {
+            records: records.clone(),
+            blobs: blobs.clone(),
+        };
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap();
+        let subject = Hrn::from_string(&format!(
+            "hrn:hodei:artifacts:eu:acme:Artifact/hsp468-{nonce}"
+        ))
+        .unwrap();
+        let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"compositions":[{"aggregate":"incomplete","assemblies":["root"]}]}"#;
+        let digest = ContentDigest::of_bytes(document.as_bytes());
+        let old =
+            EvidenceRecord::builder(EvidenceId::new(format!("legacy-{nonce}")), subject.clone())
+                .subjects(vec![subject.clone()])
+                .evidence_type(EvidenceType::Sbom)
+                .content(hodei_evidence::ContentRef::by_digest(digest.clone()))
+                .verification(EvidenceVerification::verified("signature"))
+                .normalization(Normalization::new("cyclonedx", "1.0.0"))
+                .build();
+        records.put(old.clone()).await.unwrap();
+        let (first, second) = tokio::join!(
+            writer.persist(&subject, &subject, document, Utc::now()),
+            writer.persist(&subject, &subject, document, Utc::now())
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(blobs.get(&digest).await.unwrap(), document.as_bytes());
+        let found = records.evidence_of_subject("acme", &subject).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(records.get(old.id()).await.unwrap(), Some(old));
+        let new = found
+            .iter()
+            .find(|r| r.normalization().version == "2.0.0")
+            .unwrap();
+        assert_eq!(new.verification(), &EvidenceVerification::unverified());
+        assert_eq!(
+            new.inventory_scope().unwrap().compositions[0].aggregate,
+            "incomplete"
+        );
+        let profile =
+            CapsuleAssembler::new().assemble(&subject, std::slice::from_ref(new), Utc::now());
+        assert_eq!(
+            profile
+                .profile
+                .dimension(&hodei_evidence::domain::capsule::DimensionName::InventoryCompleteness)
+                .unwrap()
+                .state,
+            hodei_evidence::domain::capsule::DimensionState::Partial
+        );
+    }
 
     const ADVISORY: &str = "hrn:hodei:artifacts:eu:acme:Vulnerability/GHSA-0001";
 

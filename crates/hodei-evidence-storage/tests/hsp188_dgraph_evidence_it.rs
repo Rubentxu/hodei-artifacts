@@ -278,6 +278,70 @@ async fn evidence_receipt_and_cas_content_survive_a_new_connection() {
     );
 }
 
+#[tokio::test]
+async fn inventory_readings_coexist_without_rewriting_legacy_evidence() {
+    use hodei_evidence::ContentRef;
+    use hodei_evidence::domain::evidence::{EvidenceId, EvidenceRecord, InventoryScope};
+    use hodei_evidence::standards::inventory::{read_cyclonedx_17, read_cyclonedx_compositions};
+    let _serial = SERIAL.lock().await;
+    let Some(client) = connect().await else {
+        return;
+    };
+    let store = DgraphEvidenceStore::open(client)
+        .await
+        .expect("schema ready");
+    let document = r#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"bom-ref":"root","name":"root"}},"compositions":[{"aggregate":"incomplete","assemblies":["root"]}]}"#;
+    let inventory = read_cyclonedx_17(document).unwrap();
+    let scope = InventoryScope {
+        subject_reference: inventory.subject.unwrap().reference,
+        compositions: read_cyclonedx_compositions(document).unwrap(),
+    };
+    let unique = nonce();
+    let time = chrono::Utc::now();
+    let build = |id: String, version: &str| {
+        EvidenceRecord::builder(EvidenceId::new(id), account())
+            .subjects(vec![account()])
+            .evidence_type(EvidenceType::Sbom)
+            .producer(producer())
+            .content(ContentRef::by_digest(inventory.source_digest.clone()))
+            .normalization(Normalization::new("cyclonedx", version))
+            .observed_at(time)
+            .recorded_at(time)
+    };
+    let legacy = build(format!("hsp468-v1-{unique}"), "1.0.0").build();
+    let reading = build(format!("hsp468-v2-{unique}"), "2.0.0")
+        .inventory_scope(scope.clone())
+        .build();
+    store.put(legacy.clone()).await.expect("legacy stored");
+    let (a, b) = tokio::join!(store.put(reading.clone()), store.put(reading.clone()));
+    assert_eq!(a.unwrap(), *reading.id());
+    assert_eq!(b.unwrap(), *reading.id());
+    assert_eq!(store.get(legacy.id()).await.unwrap(), Some(legacy.clone()));
+    assert_eq!(
+        store.get(reading.id()).await.unwrap(),
+        Some(reading.clone())
+    );
+    let conflict = build(reading.id().to_string(), "2.0.0").build();
+    assert!(matches!(
+        store.put(conflict).await,
+        Err(StoreError::InvalidRecord(_))
+    ));
+    drop(store);
+    let reopened = DgraphEvidenceStore::open(connect().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reopened.get(legacy.id()).await.unwrap(), Some(legacy));
+    assert_eq!(
+        reopened
+            .get(reading.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .inventory_scope(),
+        Some(&scope)
+    );
+}
+
 /// A declared digest with corrupt or absent bytes is rejected before a
 /// verified receipt can be written to the graph.
 #[tokio::test]

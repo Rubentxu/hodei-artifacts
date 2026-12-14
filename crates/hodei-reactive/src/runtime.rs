@@ -67,9 +67,27 @@ pub struct DispatchReport {
     pub cut: Option<String>,
     /// The events that were delivered and were already known.
     pub duplicates: Vec<String>,
+    /// Planned intents without a confirmed durable `Applied` receipt.
+    /// Pending, claimed, failed and unknown intents are never successful effects.
+    pub incomplete: Vec<String>,
 }
 
 impl DispatchReport {
+    /// Whether every attempted effect has a confirmed terminal result.
+    /// A duplicate plan alone is not evidence that its intents finished.
+    pub fn is_complete(&self) -> bool {
+        self.cut.is_none()
+            && self.incomplete.is_empty()
+            && self.executions.iter().all(|execution| {
+                !matches!(
+                    execution.outcome,
+                    ExecutionOutcome::Failed { .. }
+                        | ExecutionOutcome::Unknown { .. }
+                        | ExecutionOutcome::Cut { .. }
+                )
+            })
+    }
+
     /// The execution of a behaviour.
     pub fn execution_of(&self, behavior: &str) -> Option<&ExecutionRecord> {
         self.executions
@@ -235,6 +253,22 @@ impl ReactiveRuntime {
         &self.store
     }
 
+    /// Reads one intent already named by an execution trace, without draining
+    /// or planning anything. Missing outboxes and storage failures are errors.
+    pub async fn intent_status(
+        &self,
+        identity: &str,
+    ) -> Result<Option<crate::intent::IntentStatus>, RuntimeError> {
+        let outbox = self
+            .outbox
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Unavailable("the runtime has no intent outbox".into()))?;
+        outbox
+            .status(identity)
+            .await
+            .map_err(RuntimeError::Unavailable)
+    }
+
     /// Delivers an event and runs what reacts to it.
     ///
     /// The chain is walked in breadth, with the budget counting, and every
@@ -336,6 +370,8 @@ impl ReactiveRuntime {
                 if let Some(previous) = self.store.execution_of(&key).await {
                     match previous.outcome {
                         ExecutionOutcome::Completed => {
+                            // Recover only the intents already recorded for this event.
+                            // Replanning or draining the outbox would change the scope.
                             report.duplicates.push(current.id.clone());
                             self.recover_plan_intents(
                                 &previous,
@@ -680,7 +716,9 @@ impl ReactiveRuntime {
             }
             Ok(None) => {
                 // Losing a claim is not completion. Only a terminal receipt
-                // for the authoritative stored DTO can certify suppression.
+                // for the authoritative stored DTO can certify suppression;
+                // anything else that is not a hard failure stays fenced as
+                // incomplete, never fabricated as applied or suppressed.
                 match outbox.status(&intent.identity).await {
                     Ok(Some(status))
                         if status.intent.identity == intent.identity
@@ -696,7 +734,7 @@ impl ReactiveRuntime {
                         self.record_intent_failure(intent, reason, now, report)
                             .await
                     }
-                    _ => {}
+                    _ => report.incomplete.push(intent.identity.clone()),
                 }
                 return;
             }
