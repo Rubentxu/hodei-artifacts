@@ -3816,7 +3816,10 @@ async fn capabilities_contract_matches_the_authenticated_discovery_surface() {
                 .contains(&method.as_str()))
                 .count())
             .sum::<usize>(),
-        19
+        // The pin is a conscious-change tripwire: it moves when the
+        // served surface grows, and the growth itself carries the
+        // review (the route-catalog comparator keeps it honest).
+        34
     );
 }
 
