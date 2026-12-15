@@ -42,6 +42,7 @@ const capabilitiesOf = (
   declared: Array<{ name: string; operations: ModeCapability[] }>
 ): CanonicalCapabilitiesResponse => ({
   formats: [],
+  actions: [],
   declared_formats: declared.map(format => ({
     name: format.name,
     modes: format.operations

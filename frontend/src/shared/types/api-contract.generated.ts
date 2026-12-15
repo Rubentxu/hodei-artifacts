@@ -1770,6 +1770,53 @@ export interface components {
              */
             retry_after_secs: number;
         };
+        /** @description What the server requires of a caller before the handler of an operation runs. */
+        ActionConditions: {
+            /**
+             * @description The Cedar action the server asks, when it asks one, in the exact
+             *     form the authorizer evaluates.
+             */
+            cedar_action?: string | null;
+            /**
+             * @description What the Cedar decision is made on, when a decision is asked: the
+             *     administrative surface is decided on a resource the gate derives
+             *     from the method and the route, and everything else is decided on
+             *     the HRN the handler resolves from the request.
+             */
+            cedar_resource?: string | null;
+            /** @description The configuration gate that closes the surface when it is disabled. */
+            config_gate?: string | null;
+            /** @description The credential the operation asks for: `bearer` or `none`. */
+            credential: string;
+            /**
+             * @description The deployment features the operation needs to be served; what each
+             *     key means is what `deployment` says about the same key.
+             */
+            deployment_features?: string[];
+            /** @description What a single field of the conditions cannot say. */
+            note?: string | null;
+        };
+        /** @description The bounds the server applies to one operation. */
+        ActionLimits: {
+            /**
+             * Format: int64
+             * @description The most bytes of a request body the server reads: the bound the
+             *     route enforces itself, or the framework default every body carries.
+             */
+            body_max_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description The largest page the handler serves, when the operation is a page.
+             */
+            page_max?: number | null;
+        };
+        /** @description The component schemas of the served contract that describe one operation. */
+        ActionSchemas: {
+            /** @description The component schemas of the request body, when the contract names any. */
+            request?: string[];
+            /** @description The component schemas of the success answer, when the contract names any. */
+            response?: string[];
+        };
         /** @description The activation of a saved revision — the real lifecycle CAS. */
         ActivateRequest: {
             /**
@@ -2116,6 +2163,13 @@ export interface components {
         };
         /** @description What can be created and operated in this deployment. */
         Capabilities: {
+            /**
+             * @description Every operation of the served contract, with the conditions the
+             *     server applies to it. The list says what the server will require;
+             *     it never grants anything: what the caller may do is decided by the
+             *     server, on the resource, when the caller asks for it.
+             */
+            actions: components["schemas"]["OperationAction"][];
             /**
              * @description Complete matrix over every format in the catalog vocabulary. Each
              *     operation separately states release support, deployment availability,
@@ -4152,6 +4206,46 @@ export interface components {
          * @enum {string}
          */
         Operation: "switch" | "retire" | "rollback";
+        /**
+         * @description One operation of the served contract, and what the server asks for it.
+         *
+         *     The identity, the path and the schemas are read from the served document
+         *     itself, so they cannot drift from the contract the deployment serves. The
+         *     conditions are the gates the router runs in front of the handler. The
+         *     entry declares what the server will require; it never grants anything:
+         *     the authorization is decided by the server, on the resource, when the
+         *     caller asks for it, and no annotation of this list substitutes it.
+         */
+        OperationAction: {
+            /** @description What the server requires before the handler runs. */
+            conditions: components["schemas"]["ActionConditions"];
+            /** @description The version of the contract the operation belongs to. */
+            contract_version: string;
+            /**
+             * @description The URL of the operation with the runtime prefix: the origin the
+             *     request came through, or the public base the deployment declares.
+             *     When neither can be resolved, the prefix is the caller's own and the
+             *     href is the plain path. The placeholders stay as they are: the href
+             *     names the operation, never one concrete resource.
+             */
+            href: string;
+            /** @description The bounds the server applies to the operation, when it applies any. */
+            limits: components["schemas"]["ActionLimits"];
+            /** @description The HTTP method of the operation. */
+            method: string;
+            /** @description The operationId of the served contract, exactly as the document carries it. */
+            operation_id: string;
+            /** @description The path template of the operation, placeholders included. */
+            path: string;
+            /** @description The surface the operation lives in (`admin`, `tenant` or `public`). */
+            profile: string;
+            /**
+             * @description The component schemas the contract declares for the operation, when
+             *     it declares any; an operation whose body or answer the contract
+             *     describes without a named component omits the side.
+             */
+            schema: components["schemas"]["ActionSchemas"];
+        };
         /** @description What the work of an operation produced: one shape per kind, typed. */
         OperationResultView: components["schemas"]["PlanResultView"] | components["schemas"]["PlacementResultView"] | components["schemas"]["ReevaluationResultView"];
         /**
