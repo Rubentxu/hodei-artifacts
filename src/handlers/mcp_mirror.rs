@@ -105,6 +105,13 @@ pub struct ReviewRequest {
     /// Why, if the reviewer says so.
     #[serde(default)]
     reason: Option<String>,
+    /// The document digest the reviewer inspected, as the review queue served
+    /// it. When it is declared, the decision only lands on the record whose
+    /// document still carries that digest: approving (or revoking) anything
+    /// other than what was inspected is refused with a `409` and nothing is
+    /// written. Omitted, the decision reads the record as it is now.
+    #[serde(default)]
+    pub expected_digest: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +820,7 @@ pub async fn review(
             "the version of the path is not a version and not a range",
         ));
     }
-    let (decision, reason) = the_decision(request).await?;
+    let (decision, reason, expected_digest) = the_decision(request).await?;
     let (reader, _) = the_catalog(&state)?;
     let Some(repository) = the_mirror_repository_of(&state, &context).await? else {
         return Err(Failure::not_found("there is no such mirrored descriptor"));
@@ -841,6 +848,19 @@ pub async fn review(
     let mut attempts = 0usize;
     let revision: Result<(), Failure> = loop {
         attempts += 1;
+        // The decision is bound to the digest the reviewer inspected, at
+        // every attempt: a synchronization that moved the document between
+        // the inspection and the write makes this record a different one,
+        // and the decision refuses it instead of landing on what was never
+        // inspected.
+        if let Some(inspected) = &expected_digest
+            && record.provenance.document_digest != *inspected
+        {
+            break Err(Failure::conflict(format!(
+                "the digest of the descriptor is not the one inspected: the record carries {}, the decision was bound to {inspected}",
+                record.provenance.document_digest
+            )));
+        }
         match decision {
             Decision::Approve => record.approval.approve(&actor, now),
             Decision::Revoke => record.approval.revoke(&actor, now, reason.as_deref()),
@@ -897,16 +917,20 @@ enum Decision {
 /// The decision of a revision, as it arrives.
 async fn the_decision(
     request: axum::extract::Request<Body>,
-) -> Result<(Decision, Option<String>), Failure> {
+) -> Result<(Decision, Option<String>, Option<String>), Failure> {
     let bytes = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES)
         .await
         .map_err(|_| Failure::bad_request("the body could not be read"))?;
     let parsed: ReviewRequest = serde_json::from_slice(&bytes)
         .map_err(|_| Failure::bad_request("the body is not a document of a revision"))?;
     let reason = parsed.reason.filter(|reason| !reason.trim().is_empty());
+    let digest = parsed
+        .expected_digest
+        .map(|digest| digest.trim().to_string())
+        .filter(|digest| !digest.is_empty());
     match parsed.decision.as_str() {
-        "approve" => Ok((Decision::Approve, reason)),
-        "revoke" => Ok((Decision::Revoke, reason)),
+        "approve" => Ok((Decision::Approve, reason, digest)),
+        "revoke" => Ok((Decision::Revoke, reason, digest)),
         other => Err(Failure::bad_request(format!(
             "the decision {other:?} is not one of the two of the revision"
         ))),
@@ -916,6 +940,150 @@ async fn the_decision(
 // ---------------------------------------------------------------------------
 // The reading
 // ---------------------------------------------------------------------------
+
+/// `GET /api/v1/mcp/mirror/descriptors`
+///
+/// The review queue of the mirror: the descriptors that wait for a decision,
+/// with their full detail for the inspection that a decision is bound to.
+///
+/// The private listing (`/mcp/mirror/servers`) answers with what is
+/// **approved**; this one answers with what is **pending** — the worklist
+/// the review acts on. A descriptor nobody approved is not in the private
+/// listing, and a reviewer that cannot see it cannot decide on it.
+#[utoipa::path(
+    get,
+    path = "/api/v1/mcp/mirror/descriptors",
+    operation_id = "list_mirror_descriptors",
+    tag = "mcp-mirror-review",
+    summary = "La cola de descriptores pendientes de revisión del espejo MCP",
+    description = "Operación administrativa: requiere Bearer verificado y el permiso Cedar de la superficie administrativa sobre la ruta. Responde los descriptores del espejo de la cuenta cuyo estado de revisión es pending, con su detalle completo para la inspección previa a la decisión: nombre y versión (la identidad), procedencia (upstream, estado declarado por el fabricante, momentos, digest del documento), revisión, estado de los paquetes, validez y el documento del fabricante, verbatim. La cola muestra también lo que el upstream retiró y lo que su validez venció: el revisor decide con lo que hay, no con lo que sirve el listado privado. Paginada por identidad (name:version) con limit y cursor, y acotada por un presupuesto de filas examinadas. Una fila cuya identidad no cuadra con su registro no se sirve a medias: el espejo declara que no concuerda. El cuerpo de los fallos es un problema JSON (application/problem+json) construido en el handler.",
+    security(("bearer_auth" = [])),
+    params(
+        ("limit" = Option<String>, Query, description = "Cuántos descriptores trae la página."),
+        ("cursor" = Option<String>, Query, description = "La identidad que la página empieza detrás de, como la nombró el metadata de la página anterior (name:version).")
+    ),
+    responses(
+        (status = 200, description = "La cola de los pendientes, en el orden de su identidad. Cada entrada lleva name, version, provenance (upstream_id, upstream_base, status, status_message, published_at, is_latest, updated_at, retrieved_at, document_digest), approval, packages, valid_until, fresh y document (el documento del fabricante, verbatim). metadata lleva count y nextCursor cuando la cola continúa.", body = Object, content_type = "application/json"),
+        (status = 400, description = "El limit no es un número dentro de su rango o el cursor no es un cursor de este espejo; problema JSON.", body = Object, content_type = "application/problem+json"),
+        (status = 503, description = "El catálogo, el almacén de contenido o la autorización no están disponibles, o el espejo no concuerda con sus registros; problema JSON.", body = Object, content_type = "application/problem+json")
+    )
+)]
+pub async fn list_descriptors(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    query: Result<Query<MirrorParameters>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let _ = headers;
+    let Query(parameters) = query.map_err(|rejection| the_malformed("query", rejection))?;
+    let limit = the_limit(parameters.limit.as_deref())?;
+    // The cursor is read **before** anything is served, exactly as the
+    // private listing reads it: the cursor is the identity, and a page that
+    // follows it starts where the page before stopped.
+    let mut after = match parameters.cursor.as_deref() {
+        None | Some("") => None,
+        Some(text) => {
+            let cursor = mcp::Cursor::parse(text)
+                .ok_or_else(|| Failure::bad_request("the cursor is not a cursor of this mirror"))?;
+            Some((cursor.name, cursor.version))
+        }
+    };
+    let Some(repository) = the_mirror_repository_of(&state, &context).await? else {
+        return Ok(Json(json!({ "descriptors": [], "metadata": { "count": 0 } })));
+    };
+    let (reader, _) = the_catalog(&state)?;
+    let account = context.account().as_str();
+    let now = state.identity.now();
+    // The request pays a **budget of examined rows**, like the private
+    // listing does: a mirror flooded with rows that are not pending cannot
+    // make one request read the whole mirror. The walk cuts at the frontier
+    // the window names, and the cursor keeps the rest reachable.
+    let budget = crate::handlers::mcp::the_walk_budget(limit);
+    let mut examined = 0usize;
+    let mut descriptors = Vec::new();
+    let mut last_served: Option<(String, String)> = None;
+    let mut continuation: Option<(String, String)> = None;
+    loop {
+        let page = reader
+            .assets_page(
+                account,
+                &repository.repo_key,
+                mirror::THE_DOCUMENTS_PREFIX,
+                after
+                    .as_ref()
+                    .map(|(name, version)| (name.as_str(), version.as_str())),
+                limit - descriptors.len(),
+            )
+            .await
+            .map_err(|error| the_catalog_error(&error))?;
+        examined += page.items.len();
+        for asset in page.items {
+            after = Some((
+                asset.coordinates.package_name.clone(),
+                asset.coordinates.package_version.clone(),
+            ));
+            let Some((name, version)) = mirror::the_document_at(&asset.asset_path) else {
+                continue;
+            };
+            if name != asset.coordinates.package_name
+                || version != asset.coordinates.package_version
+            {
+                continue;
+            }
+            let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
+            let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+            let Some(record) =
+                the_record(&state, reader.as_ref(), account, &record_path).await?
+            else {
+                continue;
+            };
+            if record.name != name || record.version != version {
+                continue;
+            }
+            if record.provenance.document_digest != asset.digest.value {
+                return Err(the_divergent_identity());
+            }
+            // The worklist is the **pending** one: an approved descriptor is
+            // in the private listing, a revoked one carries its decision
+            // already. Only what waits for a decision is inspected here.
+            if !matches!(record.approval, Approval::Pending) {
+                continue;
+            }
+            let document = the_document(&state, &record.provenance.document_digest).await?;
+            let mut entry = the_record_view(&record, now);
+            entry["document"] = document;
+            descriptors.push(entry);
+            last_served = Some((record.name.clone(), record.version.clone()));
+            if descriptors.len() == limit {
+                break;
+            }
+        }
+        if descriptors.len() == limit {
+            if page.more {
+                continuation = last_served.clone();
+            }
+            break;
+        }
+        // The budget is spent before the page is full: the walk cuts, and
+        // the cursor it names is the frontier the window leaves — the
+        // identity of the last row it examined, served or not.
+        if examined >= budget && page.more {
+            continuation = after.clone();
+            break;
+        }
+        if !page.more {
+            break;
+        }
+    }
+    let mut metadata = json!({ "count": descriptors.len() });
+    if let Some((name, version)) = continuation {
+        metadata["nextCursor"] = Value::String(mcp::Cursor::of(&name, &version).as_str());
+    }
+    Ok(Json(json!({
+        "descriptors": descriptors,
+        "metadata": metadata,
+    })))
+}
 
 /// `GET /api/v1/mcp/mirror/servers`
 ///

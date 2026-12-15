@@ -724,6 +724,41 @@ pub trait CatalogWriter: Send + Sync {
         config: RepositoryConfig,
     ) -> Result<RepositoryDescriptor, CatalogError>;
 
+    /// Changes the repository configuration only while the stored version is
+    /// still the one the caller read.
+    ///
+    /// `expected_version` is the configuration version the caller read before
+    /// building `config`. The write only lands while the durable stored
+    /// configuration still carries that version: a caller that read version N
+    /// and writes while another writer moved the repository to N+1 is refused
+    /// with [`CatalogError::PreconditionFailed`] and nothing is written — the
+    /// stale expectation never degrades into an overwrite of what it did not
+    /// see. `None` carries no expectation and behaves exactly like
+    /// [`CatalogWriter::update_config`].
+    ///
+    /// The default refuses every conditional write: a store that cannot
+    /// decide the expectation inside its own write says so instead of
+    /// pretending to honor it. The production store overrides this method and
+    /// decides the expectation against the durable row, re-checking it on
+    /// every attempt of its guarded transaction.
+    async fn update_config_expected(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+        expected_version: Option<u64>,
+        config: RepositoryConfig,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        match expected_version {
+            None => self
+                .update_config(principal_account, repo_key, config)
+                .await,
+            Some(_) => Err(CatalogError::Unavailable {
+                detail: "this catalog store does not honor an expected configuration version"
+                    .to_string(),
+            }),
+        }
+    }
+
     /// Publishes content: version, asset, reference and tags, in a
     /// single operation.
     async fn publish(

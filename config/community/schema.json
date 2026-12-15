@@ -148,6 +148,16 @@
           ]
         }
       },
+      "ManageRepositoryConfiguration": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User"
+          ],
+          "resourceTypes": [
+            "Artifacts::Repository"
+          ]
+        }
+      },
       "ManageRepositoryAdmission": {
         "appliesTo": {
           "principalTypes": [

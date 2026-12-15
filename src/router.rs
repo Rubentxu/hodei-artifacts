@@ -1819,6 +1819,13 @@ fn admin_v1_routes(app_state: AppState) -> Router {
         // deployment, and it decides what enters the catalog of the
         // account.
         .route("/mcp/mirror/sync", post(crate::handlers::mcp_mirror::sync))
+        // The review queue of the mirror (the pending descriptors and their
+        // full detail): the inspection a decision of the revision is bound
+        // to. It reads, it writes nothing; the revision below decides.
+        .route(
+            "/mcp/mirror/descriptors",
+            get(crate::handlers::mcp_mirror::list_descriptors),
+        )
         .route(
             "/mcp/mirror/descriptors/{name}/versions/{version}",
             put(crate::handlers::mcp_mirror::review),
@@ -2177,6 +2184,14 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             "/catalog/repositories/{name}/freeze",
             axum::routing::put(crate::handlers::catalog_repositories::put_freeze)
                 .delete(crate::handlers::catalog_repositories::delete_freeze),
+        )
+        // Reading and editing the declared configuration of a catalog
+        // repository: the redacted view and the partial, conditional edit
+        // (the new Cedar action `ManageRepositoryConfiguration`).
+        .route(
+            "/catalog/repositories/{name}/configuration",
+            get(crate::handlers::catalog_repositories::get_configuration)
+                .patch(crate::handlers::catalog_repositories::patch_configuration),
         )
         // What can be created. The console offers the modalities that the
         // API serves, and it learns them here instead of keeping a table

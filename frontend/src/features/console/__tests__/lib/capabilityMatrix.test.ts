@@ -74,6 +74,8 @@ const capabilitiesOf = (
     investigations: { available: true },
     mcp_registry: { available: true },
     mcp_mirror: { available: true },
+    repository_configuration: { available: true },
+    mcp_mirror_review: { available: true },
   },
 });
 

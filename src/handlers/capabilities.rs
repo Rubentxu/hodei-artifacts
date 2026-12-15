@@ -169,6 +169,14 @@ pub struct DeploymentCapabilities {
     /// deployment declares an upstream to mirror, and it has the catalog
     /// and the content store to keep what it mirrors.
     pub mcp_mirror: DeploymentFeatureCapability,
+    /// Whether the declared configuration of a catalog repository can be
+    /// read and edited (`catalog_reader` + `catalog_writer`): the redacted
+    /// view and the partial, conditional edit.
+    pub repository_configuration: DeploymentFeatureCapability,
+    /// Whether the review queue of the mirror is readable
+    /// (`catalog_reader` + `content_store`): the pending descriptors and
+    /// their full detail, which a decision of the review is bound to.
+    pub mcp_mirror_review: DeploymentFeatureCapability,
 }
 
 /// Operational status of one `(format, mode)` cell in this deployment.
@@ -710,6 +718,19 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
                 && wiring.catalog_reader
                 && wiring.content_store,
             "the MCP registry mirror is not configured in this deployment",
+        ),
+        // The configuration surface reads the repository and writes its
+        // declared settings: it needs both ports of the catalog.
+        repository_configuration: DeploymentFeatureCapability::from_flag(
+            wiring.catalog_reader && wiring.catalog_writer,
+            "the catalog of repositories is not configured in this deployment",
+        ),
+        // The review queue reads the records the synchronization kept and
+        // the documents beside them: it needs the catalog and the content
+        // store, and it does not need the upstream to be reachable now.
+        mcp_mirror_review: DeploymentFeatureCapability::from_flag(
+            wiring.catalog_reader && wiring.content_store,
+            "the catalog and the content store are not configured in this deployment",
         ),
     }
 }

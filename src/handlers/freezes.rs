@@ -58,6 +58,10 @@ pub enum FreezeFailure {
     Expired,
     /// A bound of the feature was reached (`E_FREEZE_LIMIT`).
     Limit(String),
+    /// The origin repository moved under the caller: the configuration
+    /// version it expected is not the version that is stored, and nothing
+    /// was written (`E_VERSION_STALE`).
+    Stale { expected: u64, current: u64 },
     /// A status and a reason.
     Plain(StatusCode, &'static str),
 }
@@ -87,6 +91,13 @@ impl IntoResponse for FreezeFailure {
                     .to_string(),
             ),
             Self::Limit(message) => (StatusCode::CONFLICT, "E_FREEZE_LIMIT", message),
+            Self::Stale { expected, current } => (
+                StatusCode::PRECONDITION_FAILED,
+                "E_VERSION_STALE",
+                format!(
+                    "the repository is at configuration version {current}, not the expected version {expected}; nothing was written"
+                ),
+            ),
             Self::Plain(status, message) => (status, "E_FREEZE", message.to_string()),
         };
         let body = serde_json::json!({ "error": code, "message": message });
@@ -121,6 +132,14 @@ pub struct CreateBody {
     /// How long the freeze pins its blobs. Without it, until released.
     #[serde(default)]
     pub ttl_secs: Option<i64>,
+    /// The configuration version of the origin repository the caller read.
+    /// When it is declared, the freeze is only placed while the stored
+    /// repository still carries that version: a stale expectation is refused
+    /// with `E_VERSION_STALE` before anything is pinned, and nothing is
+    /// written. Omitted (the shape every existing caller sends), no
+    /// expectation is demanded.
+    #[serde(default)]
+    pub expected_version: Option<u64>,
 }
 
 /// The answer of a creation.
@@ -142,6 +161,13 @@ pub struct CreateResponse {
 pub struct UnpinBody {
     /// The freeze to release.
     pub id: String,
+    /// The configuration version of the origin repository the caller read.
+    /// When it is declared and the repository still exists, the release only
+    /// proceeds while the stored repository carries that version: a stale
+    /// expectation is refused with `E_VERSION_STALE` and no hold is released.
+    /// Omitted, no expectation is demanded.
+    #[serde(default)]
+    pub expected_version: Option<u64>,
 }
 
 /// The answer of a release.
@@ -296,11 +322,12 @@ pub(crate) async fn the_origin(
     path = "/api/v1/freezes",
     tag = "freezes",
     summary = "Crear una vista inmutable del contenido de un repositorio",
-    description = "Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze.",
+    description = "Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze. Con `expected_version` en el cuerpo, el freeze solo se coloca mientras el repositorio guardado lleva la versión de configuración que el llamante leyó; desfasada responde 412 con error E_VERSION_STALE y no coloca nada.",
     security(("bearer_auth" = [])),
     request_body(content = CreateBody, content_type = "application/json"),
     responses(
         (status = 201, description = "El freeze creado: su identificador (el digest del manifiesto), cuántas rutas nombra, cuántos contenidos fija y cuándo expira.", body = CreateResponse, content_type = "application/json"),
+        (status = 412, description = "El cuerpo nombró una expected_version distinta de la configuración guardada del repositorio origen: el repositorio se movió bajo el llamante y no se colocó ninguna retención; objeto JSON con error E_VERSION_STALE.", body = FreezeErrorBody, content_type = "application/json"),
         (status = 400, description = "El cuerpo supera 16 KiB, no es un pedido de freeze válido o el TTL no es una vida utilizable; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 403, description = "Cedar deniega `ManageDependencyFreeze` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
@@ -327,6 +354,17 @@ pub async fn create(
         .map_err(|_| ResolutionError::BadRequest("the body is not a valid freeze request"))?;
     let gc = gc_of(&state)?.clone();
     let origin = the_origin(&state, &context, &body.repository).await?;
+    // The expectation is decided before anything is pinned: a caller that
+    // read a stale configuration is refused with nothing placed, never with
+    // the freeze placed over what it did not see.
+    if let Some(expected) = body.expected_version
+        && origin.config.version != expected
+    {
+        return Err(FreezeFailure::Stale {
+            expected,
+            current: origin.config.version,
+        });
+    }
     let action = crate::actions::manage_dependency_freeze();
     gate(&state, &context, &origin, action.clone(), &correlation)?;
 
@@ -637,11 +675,12 @@ async fn reader_gate(
     path = "/api/v1/freezes/unpin",
     tag = "freezes",
     summary = "Liberar un freeze y sus retenciones",
-    description = "Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.",
+    description = "Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. Con `expected_version` en el cuerpo, la liberación solo procede mientras el repositorio guardado lleva la versión de configuración que el llamante leyó; desfasada responde 412 con error E_VERSION_STALE y no retira ninguna retención. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.",
     security(("bearer_auth" = [])),
     request_body(content = UnpinBody, content_type = "application/json"),
     responses(
         (status = 200, description = "El freeze liberado y cuántas retenciones se retiraron.", body = UnpinResponse, content_type = "application/json"),
+        (status = 412, description = "El cuerpo nombró una expected_version distinta de la configuración guardada del repositorio origen, o el repositorio ya no existe y no puede honrar una versión esperada: no se retiró ninguna retención; objeto JSON con error E_VERSION_STALE o E_FREEZE.", body = FreezeErrorBody, content_type = "application/json"),
         (status = 400, description = "El cuerpo supera 4 KiB o no es un pedido de liberación válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 403, description = "Cedar deniega `ManageDependencyFreeze`, o el freeze quedó huérfano y el solicitante no es quien lo creó; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
@@ -670,8 +709,26 @@ pub async fn unpin(
         Err(_) => None,
     };
     match origin {
-        Some(origin) => gate(&state, &context, &origin, action.clone(), &correlation)?,
+        Some(origin) => {
+            // The expectation is decided before any hold is released: a
+            // caller that read a stale configuration releases nothing.
+            if let Some(expected) = body.expected_version
+                && origin.config.version != expected
+            {
+                return Err(FreezeFailure::Stale {
+                    expected,
+                    current: origin.config.version,
+                });
+            }
+            gate(&state, &context, &origin, action.clone(), &correlation)?
+        }
         None => {
+            if body.expected_version.is_some() {
+                return Err(FreezeFailure::Plain(
+                    StatusCode::PRECONDITION_FAILED,
+                    "the origin repository does not exist anymore and cannot honor an expected configuration version",
+                ));
+            }
             if hold.actor != context.principal().subject().as_str() {
                 audit(
                     &state,

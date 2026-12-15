@@ -422,6 +422,8 @@ const capabilitiesPayload = (
       investigations: { available: true },
       mcp_registry: { available: true },
       mcp_mirror: { available: true },
+      repository_configuration: { available: true },
+      mcp_mirror_review: { available: true },
       proxy: { available: true },
       apt_snapshots: { available: true },
       rpm_snapshots: { available: true },
