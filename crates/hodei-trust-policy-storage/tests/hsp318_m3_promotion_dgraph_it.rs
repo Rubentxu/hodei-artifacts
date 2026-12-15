@@ -190,10 +190,16 @@ fn production_policy() -> TrustPolicy {
                 DimensionName::Integrity,
                 DimensionState::Verified,
             )),
-            Requirement::denying(dimension(
-                DimensionName::InventoryCompleteness,
-                DimensionState::Complete,
-            )),
+            // Since capsule version 2 the assembler never claims that an
+            // inventory is complete: checking an SBOM document does not
+            // measure what it covers, so every inventory with evidence
+            // reads as Unknown. The policy accepts that honest reading
+            // while an inventory with no evidence at all still denies
+            // below.
+            Requirement::denying(RequirementKind::Dimension {
+                dimension: DimensionName::InventoryCompleteness,
+                accepts: vec![DimensionState::Complete, DimensionState::Unknown],
+            }),
             Requirement::denying(dimension(
                 DimensionName::BuildProvenance,
                 DimensionState::Verified,
@@ -296,19 +302,40 @@ async fn decision_row(client: &GraphClient, id: &DecisionId) -> serde_json::Valu
     rows[0].clone()
 }
 
+/// Readiness of the durable decision store against the shared lab: the
+/// schema is already current and the store opens without writing any
+/// schema. Gated on HODEI_GRAPH_IT_ENDPOINT like every IT of the stack;
+/// against a fresh lab it fails loudly, because opening would have to
+/// apply a schema and this probe never writes.
 #[tokio::test]
-#[ignore = "requires an explicitly admitted existing lab; read-only"]
 async fn current_decision_store_readiness() {
+    if config_from_env().is_none() {
+        eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+        return;
+    }
     let (_client, _store) = current_store().await;
     eprintln!("READINESS decision_store=open_current core_and_eight_decision_predicates=PASS schema_writes=0");
 }
 
+/// The immutability oracle against an explicitly admitted fixture: the
+/// fixture id comes from HODEI_GRAPH_IT_DECISION_FIXTURE and the lab from
+/// HODEI_GRAPH_IT_ENDPOINT; with either absent the test skips itself, and
+/// at most one decision row and no other data.
 #[tokio::test]
-#[ignore = "requires explicit fixture admission; at most one decision row and no other data"]
 async fn immutable_decision_confirmation_lab_oracle() {
     use hodei_trust_policy::ports::DecisionStoreError;
 
-    let scope = std::env::var("HODEI_GRAPH_IT_DECISION_FIXTURE").expect("explicit fixture id");
+    if config_from_env().is_none() {
+        eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+        return;
+    }
+    let scope = match std::env::var("HODEI_GRAPH_IT_DECISION_FIXTURE") {
+        Ok(scope) => scope,
+        Err(_) => {
+            eprintln!("SKIP: HODEI_GRAPH_IT_DECISION_FIXTURE is not set");
+            return;
+        }
+    };
     let id = DecisionId::new(format!("{scope}-decision"));
     let at: chrono::DateTime<Utc> = "2026-12-12T00:00:00Z".parse().unwrap();
     let context = TrustContext::builder(&complete_capsule(&scope))
