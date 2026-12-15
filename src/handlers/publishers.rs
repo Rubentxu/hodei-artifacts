@@ -249,6 +249,7 @@ fn service(state: &AppState) -> Result<&crate::publishers::PublishersService, Re
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
         (status = 403, description = "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El catálogo o el registro de publicadores no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
@@ -289,6 +290,7 @@ pub async fn list(
         (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 422, description = "El cuerpo JSON no deserializa como PublisherSpec; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El catálogo o el registro de publicadores no respondieron; nada queda registrado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
@@ -368,6 +370,7 @@ pub async fn put_publisher(
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
         (status = 403, description = "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio no existe en la cuenta, es ajeno a ella, no es raw ni Maven2, o el publicador con ese id no está; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El catálogo o el registro de publicadores no respondieron; nada queda retirado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )

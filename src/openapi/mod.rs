@@ -170,8 +170,10 @@ use utoipa::OpenApi;
             crate::handlers::reactions::ReactionsErrorBody,
 
             // Trusted publishers, execution receipts, repair, passports
-            // and the mirror metadata (the verdict and the mirror answers
-            // are free JSON built in the handlers)
+            // and the mirror metadata: the repair verdict is said by the
+            // typed enum of the recovery crate beside the digest the
+            // handler adds; the passport verdict and the mirror answers
+            // are free JSON built in the handlers
             crate::handlers::publishers::ExchangeRequest,
             crate::handlers::publishers::ExchangeResponse,
             crate::handlers::publishers::ExchangeScope,
@@ -183,7 +185,10 @@ use utoipa::OpenApi;
             crate::execution_receipt::ExecutionReceiptV1,
             crate::execution_receipt::ReceiptProducer,
             crate::handlers::repair::RepairBody,
+            crate::handlers::repair::RepairAnswer,
             crate::handlers::repair::RepairErrorBody,
+            crate::recovery::RepairOutcome,
+            crate::recovery::Was,
             crate::passport_verify::PassportDocument,
             crate::passport_verify::DocumentBlob,
             crate::handlers::mirror_metadata::ResetBody,

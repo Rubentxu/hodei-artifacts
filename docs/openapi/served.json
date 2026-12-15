@@ -5567,6 +5567,27 @@
         ],
         "type": "string"
       },
+      "RepairAnswer": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RepairOutcome",
+            "description": "What the repair did, tagged by `outcome`: `already_sound`, or\n`repaired` with what was wrong, the bytes written, whether the\ndamaged bytes were kept under a quarantine name and how long the\nrepair took."
+          },
+          {
+            "properties": {
+              "digest": {
+                "description": "The digest of the blob the repair named, `sha256:<hex>`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "digest"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Documentation-only schema of the JSON the repair answers with.\n\nThis is not a runtime response type: the handler serializes the typed\n[`crate::recovery::RepairOutcome`] and adds the requested digest beside\nit, which is exactly the composition this schema says."
+      },
       "RepairBody": {
         "additionalProperties": false,
         "description": "The body of `POST /api/v1/repair`.",
@@ -5608,6 +5629,65 @@
           "digest"
         ],
         "type": "object"
+      },
+      "RepairOutcome": {
+        "description": "What a repair did.",
+        "oneOf": [
+          {
+            "description": "The blob already verified: nothing was read from the source and\nnothing was written.",
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "already_sound"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The blob was given its bytes back and verifies now.",
+            "properties": {
+              "bytes_written": {
+                "description": "The bytes that were written.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "elapsed_ms": {
+                "description": "How long the repair took, in milliseconds.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome": {
+                "enum": [
+                  "repaired"
+                ],
+                "type": "string"
+              },
+              "quarantined": {
+                "description": "Whether the damaged bytes were kept under a quarantine name.",
+                "type": "boolean"
+              },
+              "was": {
+                "$ref": "#/components/schemas/Was",
+                "description": "What was wrong with it."
+              }
+            },
+            "required": [
+              "was",
+              "bytes_written",
+              "quarantined",
+              "elapsed_ms",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "RepositoryList": {
         "description": "The repositories of the account.",
@@ -7242,6 +7322,14 @@
           "VERIFIED",
           "UNVERIFIED",
           "INVALID"
+        ],
+        "type": "string"
+      },
+      "Was": {
+        "description": "What was wrong with the blob that was repaired.",
+        "enum": [
+          "corrupt",
+          "absent"
         ],
         "type": "string"
       }
@@ -10157,13 +10245,13 @@
           },
           "400": {
             "content": {
-              "text/plain; charset=utf-8": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object"
                 }
               }
             },
-            "description": "Falta el parámetro repository, el cuerpo no es un documento de pasaporte o no se pudo leer; texto plano de la superficie compartida, o el objeto JSON con veredicto none en este último caso."
+            "description": "El cuerpo no se pudo leer; objeto JSON con veredicto none. Falta el parámetro repository o el cuerpo no es un documento de pasaporte: texto plano de la superficie compartida."
           },
           "401": {
             "content": {
@@ -11633,7 +11721,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/RepairAnswer"
                 }
               }
             },
@@ -11729,23 +11817,23 @@
           },
           "501": {
             "content": {
-              "text/plain; charset=utf-8": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/RepairErrorBody"
                 }
               }
             },
-            "description": "El deployment no ofrece el autorreparo (falta fuente de reparo o catálogo durable), o el almacén no puede reemplazar un blob dañado de forma segura; texto plano de la superficie compartida, o el objeto JSON con error `E_REPAIR_UNSUPPORTED` en este último caso."
+            "description": "El almacén no puede reemplazar un blob dañado de forma segura; objeto JSON con error `E_REPAIR_UNSUPPORTED`. El deployment sin fuente de reparo o sin catálogo durable no ofrece el autorreparo y responde texto plano de la superficie compartida."
           },
           "503": {
             "content": {
-              "text/plain; charset=utf-8": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/RepairErrorBody"
                 }
               }
             },
-            "description": "Las referencias no se pudieron leer, el presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`, o texto plano de la superficie compartida."
+            "description": "El presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`. Las referencias no se pudieron leer o la superficie no está disponible: texto plano de la superficie compartida."
           },
           "504": {
             "content": {
@@ -12895,6 +12983,16 @@
             },
             "description": "El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
           },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
+          },
           "501": {
             "content": {
               "text/plain; charset=utf-8": {
@@ -12991,6 +13089,16 @@
               }
             },
             "description": "El repositorio no existe en la cuenta, es ajeno a ella, no es raw ni Maven2, o el publicador con ese id no está; texto plano de la superficie compartida."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
           },
           "501": {
             "content": {
@@ -13153,6 +13261,16 @@
               }
             },
             "description": "El cuerpo JSON no deserializa como PublisherSpec; se rechaza antes de entrar al handler."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
           },
           "501": {
             "content": {

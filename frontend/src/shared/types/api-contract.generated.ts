@@ -3654,6 +3654,17 @@ export interface components {
          * @enum {string}
          */
         RepairAction: "restore_from_backup" | "republish_or_retire" | "reclaim_with_gc";
+        /**
+         * @description Documentation-only schema of the JSON the repair answers with.
+         *
+         *     This is not a runtime response type: the handler serializes the typed
+         *     [`crate::recovery::RepairOutcome`] and adds the requested digest beside
+         *     it, which is exactly the composition this schema says.
+         */
+        RepairAnswer: components["schemas"]["RepairOutcome"] & {
+            /** @description The digest of the blob the repair named, `sha256:<hex>`. */
+            digest: string;
+        };
         /** @description The body of `POST /api/v1/repair`. */
         RepairBody: {
             /** @description The content, `sha256:<hex>`. */
@@ -3680,6 +3691,28 @@ export interface components {
             error: string;
             /** @description The text that explains the failure. */
             message: string;
+        };
+        /** @description What a repair did. */
+        RepairOutcome: {
+            /** @enum {string} */
+            outcome: "already_sound";
+        } | {
+            /**
+             * Format: int64
+             * @description The bytes that were written.
+             */
+            bytes_written: number;
+            /**
+             * Format: int64
+             * @description How long the repair took, in milliseconds.
+             */
+            elapsed_ms: number;
+            /** @enum {string} */
+            outcome: "repaired";
+            /** @description Whether the damaged bytes were kept under a quarantine name. */
+            quarantined: boolean;
+            /** @description What was wrong with it. */
+            was: components["schemas"]["Was"];
         };
         /** @description The repositories of the account. */
         RepositoryList: {
@@ -4462,6 +4495,11 @@ export interface components {
          * @enum {string}
          */
         VerificationStatus: "VERIFIED" | "UNVERIFIED" | "INVALID";
+        /**
+         * @description What was wrong with the blob that was repaired.
+         * @enum {string}
+         */
+        Was: "corrupt" | "absent";
     };
     responses: never;
     parameters: never;
@@ -6817,13 +6855,13 @@ export interface operations {
                     "application/json": Record<string, never>;
                 };
             };
-            /** @description Falta el parámetro repository, el cuerpo no es un documento de pasaporte o no se pudo leer; texto plano de la superficie compartida, o el objeto JSON con veredicto none en este último caso. */
+            /** @description El cuerpo no se pudo leer; objeto JSON con veredicto none. Falta el parámetro repository o el cuerpo no es un documento de pasaporte: texto plano de la superficie compartida. */
             400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/plain; charset=utf-8": string;
+                    "application/json": Record<string, never>;
                 };
             };
             /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
@@ -7938,7 +7976,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["RepairAnswer"];
                 };
             };
             /** @description El cuerpo supera 4 KiB, no es un pedido de reparación válido o el digest no es `sha256:` más 64 hexadecimales; texto plano de la superficie compartida. */
@@ -8015,22 +8053,22 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
-            /** @description El deployment no ofrece el autorreparo (falta fuente de reparo o catálogo durable), o el almacén no puede reemplazar un blob dañado de forma segura; texto plano de la superficie compartida, o el objeto JSON con error `E_REPAIR_UNSUPPORTED` en este último caso. */
+            /** @description El almacén no puede reemplazar un blob dañado de forma segura; objeto JSON con error `E_REPAIR_UNSUPPORTED`. El deployment sin fuente de reparo o sin catálogo durable no ofrece el autorreparo y responde texto plano de la superficie compartida. */
             501: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/plain; charset=utf-8": string;
+                    "application/json": components["schemas"]["RepairErrorBody"];
                 };
             };
-            /** @description Las referencias no se pudieron leer, el presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`, o texto plano de la superficie compartida. */
+            /** @description El presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`. Las referencias no se pudieron leer o la superficie no está disponible: texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/plain; charset=utf-8": string;
+                    "application/json": components["schemas"]["RepairErrorBody"];
                 };
             };
             /** @description La fuente de reparo o el almacén no contestaron a tiempo; nada se reclama; objeto JSON con error `E_REPAIR_TIMEOUT`. */
@@ -8870,6 +8908,15 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
             /** @description Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida. */
             501: {
                 headers: {
@@ -8991,6 +9038,15 @@ export interface operations {
                     "text/plain; charset=utf-8": string;
                 };
             };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
             /** @description Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida. */
             501: {
                 headers: {
@@ -9054,6 +9110,15 @@ export interface operations {
             };
             /** @description El repositorio no existe en la cuenta, es ajeno a ella, no es raw ni Maven2, o el publicador con ese id no está; texto plano de la superficie compartida. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
