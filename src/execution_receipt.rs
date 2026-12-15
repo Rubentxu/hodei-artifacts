@@ -79,8 +79,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_evidence::domain::standards::attestation::{
-    AttestationStatement, AttestationVerification, SignatureFailure, IN_TOTO_PAYLOAD_TYPE,
-    IN_TOTO_STATEMENT_TYPE, SLSA_PROVENANCE_PREDICATE_TYPE,
+    AttestationStatement, AttestationVerification, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_TYPE,
+    SLSA_PROVENANCE_PREDICATE_TYPE, SignatureFailure,
 };
 use hodei_evidence::ports::EvidenceStore;
 use hodei_evidence::standards::{ExpectedIdentity, TrustRoots, cosign_verify};
@@ -508,7 +508,9 @@ pub fn verify_provenance(
     let payload_type = document
         .get("payloadType")
         .and_then(serde_json::Value::as_str)
-        .ok_or(ProvenanceError::Unreadable(malformed("it has no payload type")))?;
+        .ok_or(ProvenanceError::Unreadable(malformed(
+            "it has no payload type",
+        )))?;
     if payload_type != IN_TOTO_PAYLOAD_TYPE {
         return Err(ProvenanceError::NotTheContract);
     }
@@ -548,16 +550,18 @@ pub fn verify_provenance(
     if statement.predicate.builder_id != trust.builder_id {
         // The chain refuses a named builder outside the pin; a statement
         // that names none is refused here, and never admitted.
-        return Err(ProvenanceError::Refused(SignatureFailure::IdentityMismatch {
-            expected: trust.builder_id.clone(),
-            found: statement.predicate.builder_id.clone(),
-        }));
+        return Err(ProvenanceError::Refused(
+            SignatureFailure::IdentityMismatch {
+                expected: trust.builder_id.clone(),
+                found: statement.predicate.builder_id.clone(),
+            },
+        ));
     }
     if statement.predicate.invocation_id != receipt.run_id {
         return Err(ProvenanceError::Unbound);
     }
-    let source_revision = source_revision_of(&statement, receipt)
-        .ok_or(ProvenanceError::UnknownSource)?;
+    let source_revision =
+        source_revision_of(&statement, receipt).ok_or(ProvenanceError::UnknownSource)?;
     let finished = statement
         .predicate
         .finished_on
@@ -590,11 +594,14 @@ fn malformed(reason: impl std::fmt::Display) -> SignatureFailure {
 fn unreadable_reason(error: hodei_evidence::standards::AttestationError) -> SignatureFailure {
     use hodei_evidence::standards::AttestationError;
     match error {
-        AttestationError::MalformedJson(reason) | AttestationError::MalformedEnvelope(reason)
+        AttestationError::MalformedJson(reason)
+        | AttestationError::MalformedEnvelope(reason)
         | AttestationError::MalformedStatement(reason) => {
             SignatureFailure::IncompleteBundle(reason)
         }
-        AttestationError::UnsupportedStatement(name) => SignatureFailure::UnsupportedStatement(name),
+        AttestationError::UnsupportedStatement(name) => {
+            SignatureFailure::UnsupportedStatement(name)
+        }
     }
 }
 
@@ -937,10 +944,7 @@ impl ReceiptIngestor {
             observed_at,
             valid_from: None,
             verification: verification.clone(),
-            normalization: Normalization::new(
-                PROVENANCE_NORMALIZER,
-                PROVENANCE_NORMALIZER_VERSION,
-            ),
+            normalization: Normalization::new(PROVENANCE_NORMALIZER, PROVENANCE_NORMALIZER_VERSION),
             correlation_id: correlation_id.clone(),
             relation_claim: Some(claim),
             signature: String::new(),
@@ -1119,7 +1123,11 @@ impl ClaimLinked {
     /// The id of the evidence record the claim ended with.
     pub fn evidence_id(&self) -> &str {
         match self {
-            Self::Created(id) | Self::Existing(id) | Self::Revised { evidence_id: id, .. } => id,
+            Self::Created(id)
+            | Self::Existing(id)
+            | Self::Revised {
+                evidence_id: id, ..
+            } => id,
         }
     }
 }
@@ -1594,14 +1602,13 @@ mod tests {
         // materials name another revision, and nothing is invented.
         let mut other = provenance_receipt();
         other.source_revision = "f".repeat(40);
-        let error = verify_provenance(
-            PROVENANCE_GOOD,
-            &other,
-            &trust,
-            verification_moment(),
-        )
-        .expect_err("an unresolved revision is refused");
-        assert_eq!(error, ProvenanceError::UnknownSource, "the refusal: {error}");
+        let error = verify_provenance(PROVENANCE_GOOD, &other, &trust, verification_moment())
+            .expect_err("an unresolved revision is refused");
+        assert_eq!(
+            error,
+            ProvenanceError::UnknownSource,
+            "the refusal: {error}"
+        );
     }
 
     /// The identity of a build and of a source revision is derived from the
@@ -1614,7 +1621,9 @@ mod tests {
         let revision = source_revision_hrn(&subject, PROVENANCE_REVISION);
 
         assert!(
-            build.to_string().ends_with(&format!("Build/{PROVENANCE_RUN}")),
+            build
+                .to_string()
+                .ends_with(&format!("Build/{PROVENANCE_RUN}")),
             "the build is named by the run: {build}"
         );
         assert!(

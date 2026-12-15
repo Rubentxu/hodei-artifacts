@@ -47,16 +47,16 @@
 use std::sync::Arc;
 
 use hodei_artifacts_api::execution_receipt::{
-    ExecutionReceiptV1, ProvenanceError, ProvenanceIngestError, ProvenanceTrust,
-    ReceiptIngestor, PINNED_PIPELINEK_VERSION,
+    ExecutionReceiptV1, PINNED_PIPELINEK_VERSION, ProvenanceError, ProvenanceIngestError,
+    ProvenanceTrust, ReceiptIngestor,
 };
 use hodei_evidence::application::capsule::CapsuleAssembler;
 use hodei_evidence::domain::capsule::{DimensionName, DimensionState};
 use hodei_evidence::ports::graph::{GraphQuery, GraphWriter};
-use hodei_evidence::ports::{EvidenceStore, EventLedger, LedgerCursor};
+use hodei_evidence::ports::{EventLedger, EvidenceStore, LedgerCursor};
 use hodei_evidence::{
-    ContentDigest, EvidenceGraphProjector, EvidenceType, GraphChangeSet, GraphProjector,
-    Producer, VerificationStatus,
+    ContentDigest, EvidenceGraphProjector, EvidenceType, GraphChangeSet, GraphProjector, Producer,
+    VerificationStatus,
 };
 use hodei_evidence_storage::{DgraphEventLedger, DgraphEvidenceStore, DgraphGraphStore};
 use hodei_graph_client::GraphClient;
@@ -211,9 +211,8 @@ async fn mount() -> Option<Lab> {
         .expect("the ledger opens");
     let graph = Arc::new(DgraphGraphStore::new(client.clone()));
     let tmp = tempfile::tempdir().expect("temp dir");
-    let content = Arc::new(
-        FileBlobStore::new(tmp.path().join("cas")).expect("the content store opens"),
-    );
+    let content =
+        Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the content store opens"));
     let ingestor =
         ReceiptIngestor::new(evidence.clone(), client).with_producer_trust(producer_trust());
     Some(Lab {
@@ -263,9 +262,7 @@ async fn project(lab: &Lab) -> usize {
             .expect("the ledger answers");
         let done = page.next_cursor.is_none();
         for event in &page.events {
-            let changes: GraphChangeSet = projector
-                .project(event)
-                .expect("the event projects");
+            let changes: GraphChangeSet = projector.project(event).expect("the event projects");
             if !changes.is_empty() {
                 lab.graph
                     .apply(changes)
@@ -318,7 +315,10 @@ async fn support_evidences(
         from_hrn = dql(from.to_string()),
         to_hrn = dql(to.to_string()),
     );
-    let response = client.execute_dql(&query).await.expect("the records answer");
+    let response = client
+        .execute_dql(&query)
+        .await
+        .expect("the records answer");
     response
         .json
         .get("q")
@@ -449,7 +449,10 @@ async fn the_signed_provenance_is_admitted_and_projected_onto_the_lineage() {
         .find(|record| record.evidence_type() == &EvidenceType::BuildMetadata)
         .expect("the receipt record is there");
     assert_eq!(receipt_record.id().as_str(), receipt_evidence_id);
-    assert_eq!(receipt_record.verification().status, VerificationStatus::Unverified);
+    assert_eq!(
+        receipt_record.verification().status,
+        VerificationStatus::Unverified
+    );
     assert_eq!(
         receipt_record.verification().method.as_deref(),
         Some("exporter-declared")
@@ -472,7 +475,7 @@ async fn the_signed_provenance_is_admitted_and_projected_onto_the_lineage() {
             .dimensions
             .iter()
             .find(|dimension| &dimension.name == name)
-            .map(|dimension| dimension.state.clone())
+            .map(|dimension| dimension.state)
             .expect("the dimension is always part of the profile")
     };
     assert_eq!(
@@ -504,10 +507,7 @@ async fn the_signed_provenance_is_admitted_and_projected_onto_the_lineage() {
         lineage.builds
     );
     assert!(
-        lineage
-            .revisions
-            .iter()
-            .any(|node| node.id == revision),
+        lineage.revisions.iter().any(|node| node.id == revision),
         "the build used the revision: {:?}",
         lineage.revisions
     );
@@ -742,7 +742,8 @@ async fn the_revision_withdraws_only_the_support_it_replaces() {
         .await
         .expect("the revision is admitted");
     let old_digest = statement_digest(PROVENANCE_GOOD);
-    let claim_supersedes = |claim: &hodei_artifacts_api::execution_receipt::ClaimLinked| match claim {
+    let claim_supersedes = |claim: &hodei_artifacts_api::execution_receipt::ClaimLinked| match claim
+    {
         hodei_artifacts_api::execution_receipt::ClaimLinked::Revised { supersedes, .. } => {
             supersedes.clone()
         }

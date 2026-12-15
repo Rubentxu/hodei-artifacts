@@ -298,9 +298,12 @@ fn revision_event() -> EventEnvelope {
         to_kind: NodeKind::Artifact,
     };
     let payload = EvidencePayload {
-        evidence_id: EvidenceId::new("sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        evidence_id: EvidenceId::new(
+            "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
         tenant_hrn: account(),
-        content_digest: "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        content_digest: "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
         supersedes: Some(EvidenceId::new(
             "evd-provenance-pipelinek-acme/run-01/sha256:old-sha256:aa99999999999999999999999999999999999999999999999999999999999999",
         )),
@@ -394,9 +397,7 @@ fn p7_a_revision_leaves_every_other_support_where_it_was() {
     })
     .expect("the payload serializes")
     .build();
-    let used_changes = projector
-        .project(&used_source)
-        .expect("the event projects");
+    let used_changes = projector.project(&used_source).expect("the event projects");
     assert_eq!(
         used_changes.relations.len(),
         1,
