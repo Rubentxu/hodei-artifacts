@@ -80,6 +80,31 @@ convierte ese texto en un DTO JSON público ni se cambia el runtime para
 ajustar la documentación. El registro en memoria no acredita persistencia
 durable.
 
+## Honestidad del transporte
+
+Tres garantías del cable acompañan a las 79 operaciones y no añaden
+ninguna:
+
+- **`HEAD` no lleva cuerpo, tampoco en error.** Toda superficie de
+  contenido que atiende `HEAD` responde con el estado y las cabeceras del
+  `GET` que refleja --tipo, `ETag`, longitud declarada--, y ni un byte de
+  él. La respuesta correcta describe sin materializar; la de error es un
+  estado, no un cuerpo. La disponibilidad se lee del catálogo: una
+  dirección sin contenido es un rechazo honesto, nunca un `200` que
+  represente que la ruta existe.
+- **El preflight del navegador se responde antes de cualquier puerta.**
+  La capa CORS contesta `OPTIONS` con los métodos y cabeceras que usan
+  los clientes nuevos --`PATCH`, `Idempotency-Key`, la edición
+  condicional con `If-Match`-- y expone `ETag` y `Location` para que un
+  navegador pueda leerlos. La respuesta de la capa CORS no abre la
+  superficie: la puerta administrativa sigue guardando la operación.
+- **`use_schema` está declarado con su semántica real.** El esquema de
+  `ValidatePolicyRequest` declara la bandera como opcional, con
+  `default: true`, y `false` como comprobación solo de sintaxis que no
+  lee el almacenamiento de esquemas. El runtime honra esa declaración; el
+  contrato es la promesa de compatibilidad para quien la omite y para
+  quien la envía.
+
 ## Validación y regeneración
 
 La etapa `contract (openapi)` de `pipeline.kts` ejecuta

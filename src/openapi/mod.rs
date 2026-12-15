@@ -750,4 +750,47 @@ mod tests {
         assert!(json_str.contains("paths"));
         assert!(json_str.contains("components"));
     }
+
+    /// The schema flag of the validate operation is declared with its real
+    /// semantics: accepted, optional, defaulting to the configured schema
+    /// policy, and with `false` meaning a syntax-only check that never
+    /// reads the schema storage. A caller that omits it and a caller that
+    /// sends `false` both get what the contract says, so the declaration
+    /// is the compatibility promise for the flag.
+    #[test]
+    fn the_validate_operation_declares_the_schema_flag_with_its_semantics() {
+        let document = serde_json::to_value(create_api_doc()).unwrap();
+        let request = &document["components"]["schemas"]["ValidatePolicyRequest"];
+        let flag = &request["properties"]["use_schema"];
+        assert_eq!(flag["type"], "boolean", "the flag is declared as a boolean");
+        let required: Vec<&str> = request["required"]
+            .as_array()
+            .map(|values| values.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            !required.contains(&"use_schema"),
+            "the flag is optional: a caller that omits it keeps the default"
+        );
+        let description = flag["description"]
+            .as_str()
+            .expect("the flag declares its semantics");
+        assert!(
+            description.contains("default: true"),
+            "the declaration states the default: {description}"
+        );
+        assert!(
+            description.contains("syntax only"),
+            "the declaration states what false means: {description}"
+        );
+        assert!(
+            description.contains("without reading schema storage"),
+            "the declaration states the false mode never touches the storage: {description}"
+        );
+        let operation = &document["paths"]["/api/v1/policies/validate"]["post"];
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ValidatePolicyRequest",
+            "the operation announces the declared request schema"
+        );
+    }
 }

@@ -2495,3 +2495,341 @@ fn policy_studio_routes() -> Router<AppState> {
             crate::handlers::policy_studio::STUDIO_BODY_LIMIT,
         ))
 }
+
+// The honesty of the wire, beyond one dialect: what a response carries is
+// decided by the method, not by whichever route answered.
+//
+// - `HEAD` mirrors the status and the protocol headers of the read it
+//   describes and carries not one byte of its body -- on a success and on
+//   an error alike. The emptiness is enforced at dispatch by the router;
+//   what the handlers owe is the parity of the headers that describe the
+//   content.
+// - An address with no content is an honest refusal: availability is read
+//   from the catalog, never from the mere existence of the route.
+// - The browser preflight (`OPTIONS`) is answered by the CORS layer before
+//   any gate: an origin that may ask is never met by a gate it cannot
+//   reach, and the gate still guards the operation itself.
+#[cfg(test)]
+mod wire_honesty_tests {
+    use super::*;
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+    use axum::body::to_bytes;
+    use hodei_catalog::RepositoryFormat;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "test-token";
+
+    fn harness(format: RepositoryFormat, repo: &str) -> UploadTestHarness {
+        UploadTestHarness::new(
+            format,
+            repo,
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        )
+    }
+
+    async fn send(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Vec<u8>>,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .body(body.map(Body::from).unwrap_or_else(Body::empty))
+            .expect("the request is well formed");
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router must always produce a response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("the body")
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    /// Every content surface that routes `HEAD` to its own handler answers
+    /// an absent address with the same status as `GET` and not one byte:
+    /// the read is refused from the catalog, and the refusal of a `HEAD`
+    /// is a status, not a body.
+    #[tokio::test]
+    async fn head_error_on_every_content_surface_mirrors_the_get_without_a_body() {
+        for (format, repo, path) in [
+            (RepositoryFormat::Raw, "wire-raw", "/repository/wire-raw/absent.bin"),
+            (RepositoryFormat::Npm, "wire-npm", "/npm/wire-npm/ghost-package"),
+            (RepositoryFormat::PyPi, "wire-pypi", "/pypi/wire-pypi/ghost-project/"),
+            (
+                RepositoryFormat::Conan,
+                "wire-conan",
+                "/conan/wire-conan/v2/ghost/recipe",
+            ),
+            (
+                RepositoryFormat::Galaxy,
+                "wire-galaxy",
+                "/galaxy/wire-galaxy/api/v3/collections/ghost/none/",
+            ),
+            (
+                // The versions document of the APM dialect answers a
+                // package with nothing published with an **empty** list:
+                // that empty document is the honest declaration of the
+                // dialect, so the refusal pin here is the download of an
+                // address with no archive behind it.
+                RepositoryFormat::Apm,
+                "wire-apm",
+                "/apm/wire-apm/v1/packages/ghost/none/versions/1.0.0/download",
+            ),
+            (
+                RepositoryFormat::Helm,
+                "wire-helm",
+                "/helm/wire-helm/ghost-1.0.0.tgz",
+            ),
+        ] {
+            let harness = harness(format, repo);
+            let (get_status, get_headers, get_body) =
+                send(&harness.router, Method::GET, path, None, &[]).await;
+            let (head_status, head_headers, head_body) =
+                send(&harness.router, Method::HEAD, path, None, &[]).await;
+            assert!(
+                get_status.is_client_error() || get_status.is_server_error(),
+                "{path}: the GET of an absent address is refused, got {get_status}"
+            );
+            assert!(
+                !get_body.is_empty(),
+                "{path}: the GET refusal carries its reason"
+            );
+            assert_eq!(
+                head_status, get_status,
+                "{path}: the HEAD of an absent address answers the same status"
+            );
+            assert!(
+                head_body.is_empty(),
+                "{path}: the HEAD refusal carries no body"
+            );
+            assert_eq!(
+                head_headers.get(header::CONTENT_TYPE),
+                get_headers.get(header::CONTENT_TYPE),
+                "{path}: the HEAD keeps the content type of the read it mirrors"
+            );
+            if let Some(retry_after) = get_headers.get(header::RETRY_AFTER) {
+                assert_eq!(
+                    head_headers.get(header::RETRY_AFTER),
+                    Some(retry_after),
+                    "{path}: the HEAD keeps the retry advice"
+                );
+            }
+        }
+    }
+
+    /// The `HEAD` of a published address describes the `GET`: the same
+    /// status, the same digest, the same type, the length the `GET` would
+    /// carry, and no byte of it.
+    #[tokio::test]
+    async fn head_of_raw_content_describes_the_get_without_materializing_it() {
+        let harness = harness(RepositoryFormat::Raw, "wire-raw");
+        let content = b"wire-body".to_vec();
+        let path = "/repository/wire-raw/wire/file.bin";
+        let (put_status, _, _) = send(
+            &harness.router,
+            Method::PUT,
+            path,
+            Some(content.clone()),
+            &[(header::CONTENT_TYPE.as_str(), "application/octet-stream")],
+        )
+        .await;
+        assert_eq!(put_status, StatusCode::CREATED, "the publication is created");
+
+        let (get_status, get_headers, get_body) =
+            send(&harness.router, Method::GET, path, None, &[]).await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(get_body, content, "the GET carries the published bytes");
+        let get_etag = get_headers
+            .get(header::ETAG)
+            .expect("the GET carries the digest as ETag")
+            .clone();
+
+        let (head_status, head_headers, head_body) =
+            send(&harness.router, Method::HEAD, path, None, &[]).await;
+        assert_eq!(head_status, StatusCode::OK);
+        assert!(head_body.is_empty(), "the HEAD carries no byte");
+        assert_eq!(
+            head_headers.get(header::ETAG),
+            Some(&get_etag),
+            "the HEAD carries the digest of the content"
+        );
+        assert_eq!(
+            head_headers.get(header::CONTENT_TYPE),
+            get_headers.get(header::CONTENT_TYPE),
+            "the HEAD keeps the type of the content"
+        );
+        let described: usize = head_headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .expect("the HEAD declares the length of the GET");
+        assert_eq!(
+            described,
+            content.len(),
+            "the HEAD declares the length the GET carries"
+        );
+    }
+
+    /// Availability is answered from the catalog: a `HEAD` that finds no
+    /// content is a `404`, never a `200` that stands for the route being
+    /// wired. The one discriminator is the same address with content,
+    /// which does answer `200`.
+    #[tokio::test]
+    async fn availability_comes_from_the_content_not_from_the_route_existing() {
+        let harness = harness(RepositoryFormat::Raw, "wire-raw");
+        let absent = "/repository/wire-raw/never-published.bin";
+        let (head_status, _, head_body) =
+            send(&harness.router, Method::HEAD, absent, None, &[]).await;
+        assert_eq!(head_status, StatusCode::NOT_FOUND);
+        assert!(head_body.is_empty());
+
+        let content = b"present".to_vec();
+        let present = "/repository/wire-raw/present.bin";
+        let (put_status, _, _) = send(
+            &harness.router,
+            Method::PUT,
+            present,
+            Some(content),
+            &[(header::CONTENT_TYPE.as_str(), "application/octet-stream")],
+        )
+        .await;
+        assert_eq!(put_status, StatusCode::CREATED);
+        let (head_status, _, head_body) =
+            send(&harness.router, Method::HEAD, present, None, &[]).await;
+        assert_eq!(head_status, StatusCode::OK);
+        assert!(head_body.is_empty());
+    }
+
+    /// The preflight of the browser is answered by the CORS layer before
+    /// any gate, with the methods and headers the new clients ask for
+    /// (`PATCH`, `Idempotency-Key`, the conditional edit of the
+    /// configuration), and the gate still guards the operation itself: an
+    /// allowed origin reaches the preflight, not the disabled surface.
+    #[tokio::test]
+    async fn preflight_is_answered_before_any_gate_and_the_gate_still_guards_the_operation() {
+        let origin = "https://console.example.com";
+        let harness = harness(RepositoryFormat::Raw, "wire-cors");
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.security.cors_allowed_origins = vec![origin.to_string()];
+        // `admin_api_enabled` stays false: the gate of the administrative
+        // plane is closed for this router.
+        let router = build_router(harness.state.clone(), &config);
+
+        let (_, preflight_headers, preflight_body) = send(
+            &router,
+            Method::OPTIONS,
+            "/api/v1/policies/validate",
+            None,
+            &[
+                (header::ORIGIN.as_str(), origin),
+                (header::ACCESS_CONTROL_REQUEST_METHOD.as_str(), "POST"),
+                (
+                    header::ACCESS_CONTROL_REQUEST_HEADERS.as_str(),
+                    "content-type, idempotency-key",
+                ),
+            ],
+        )
+        .await;
+        assert!(
+            preflight_body.is_empty(),
+            "the preflight is answered by the CORS layer, not by a gate"
+        );
+        assert_eq!(
+            preflight_headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(origin)),
+            "the allowed origin gets the answer of the preflight"
+        );
+        let methods: Vec<String> = preflight_headers
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(',').map(str::trim).map(String::from).collect())
+            .unwrap_or_default();
+        assert!(
+            methods.iter().any(|method| method.eq_ignore_ascii_case("post")),
+            "the preflight declares POST among the allowed methods"
+        );
+        let allowed_headers: Vec<String> = preflight_headers
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(',').map(str::trim).map(String::from).collect())
+            .unwrap_or_default();
+        assert!(
+            allowed_headers
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("idempotency-key")),
+            "the preflight declares Idempotency-Key among the allowed headers"
+        );
+
+        // The conditional edit of the configuration is a `PATCH` with
+        // `If-Match`: a browser must be able to ask for both.
+        let (_, patch_preflight_headers, _) = send(
+            &router,
+            Method::OPTIONS,
+            "/api/v1/catalog/repositories/wire-cors/configuration",
+            None,
+            &[
+                (header::ORIGIN.as_str(), origin),
+                (header::ACCESS_CONTROL_REQUEST_METHOD.as_str(), "PATCH"),
+                (
+                    header::ACCESS_CONTROL_REQUEST_HEADERS.as_str(),
+                    "content-type, if-match",
+                ),
+            ],
+        )
+        .await;
+        let patch_headers: Vec<String> = patch_preflight_headers
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(',').map(str::trim).map(String::from).collect())
+            .unwrap_or_default();
+        assert!(
+            patch_headers
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("if-match")),
+            "the preflight declares If-Match for the conditional edit"
+        );
+
+        // The same origin against the operation itself meets the gate: the
+        // answer of the CORS layer is not an opening of the surface.
+        let (post_status, post_headers, post_body) = send(
+            &router,
+            Method::POST,
+            "/api/v1/policies/validate",
+            Some(br#"{"content":"permit(principal, action, resource);"}"#.to_vec()),
+            &[
+                (header::ORIGIN.as_str(), origin),
+                (header::CONTENT_TYPE.as_str(), "application/json"),
+                ("idempotency-key", "wire-preflight-probe"),
+            ],
+        )
+        .await;
+        assert_eq!(post_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post_body,
+            b"administrative API disabled",
+            "the gate, not the handler, answered the operation"
+        );
+        assert_eq!(
+            post_headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(origin)),
+            "the actual response still carries the CORS answer for the allowed origin"
+        );
+    }
+}
