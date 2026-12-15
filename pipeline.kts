@@ -652,6 +652,13 @@ pipeline {
                         "--test hsp323_reaction_crash_it",
                         "--test hsp314_f3c_investigation_wiring_it",
                         "--test hsp220_drain_outbox_it",
+                        // La entrega durable de auditoria: su IT de reinicio mata y
+                        // relanza el alpha de un laboratorio PROPIO (nunca toca el
+                        // servidor compartido) y comprueba que la entrega se recupera
+                        // sin duplicar efectos y sin tocar la evidencia de la otra
+                        // cuenta. Sin el guard del carril propio se salta a si misma
+                        // de forma visible, como el resto del stack.
+                        "--test hsp472_audit_outbox_it",
                         "--test hsp314_surface_probe",
                         // HSP-314 F4 S3: catalogo y formatos sobre Dgraph real (la paridad
                         // con el motor embebido, retirado, es ya una asercion directa).

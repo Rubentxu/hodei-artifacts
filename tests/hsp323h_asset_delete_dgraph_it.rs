@@ -779,7 +779,7 @@ async fn outbox_deletions(v: &Vertical) -> Vec<(String, Option<String>)> {
     use hodei_audit::AuditOutbox;
     let outbox = hodei_catalog_storage::DgraphAuditOutbox::new(v.tenant.client().await);
     let mut events: Vec<(String, Option<String>)> = outbox
-        .pending(Utc::now())
+        .pending(Utc::now(), 500)
         .await
         .expect("the outbox answers")
         .into_iter()

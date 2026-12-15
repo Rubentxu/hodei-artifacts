@@ -52,5 +52,5 @@ pub mod sink;
 
 pub use dispatcher::{AuditDispatcher, DispatchOutcome, DispatchReport};
 pub use event::{AuditContext, AuditEvent, AuditResult, sanitize_text};
-pub use outbox::{AuditEntry, AuditOutbox, EntryState, InMemoryAuditOutbox};
+pub use outbox::{AuditEntry, AuditOutbox, EntryState, InMemoryAuditOutbox, OutboxQueue};
 pub use sink::{AuditError, AuditSink, FailingAuditSink, InMemoryAuditSink, TracingAuditSink};

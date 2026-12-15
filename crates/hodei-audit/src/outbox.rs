@@ -177,21 +177,54 @@ pub trait AuditOutbox: Send + Sync {
     ) -> Result<(), AuditError>;
 
     /// The events that are waiting: the `pending` ones and the `claimed` ones whose
-    /// lease expired.
+    /// lease expired, **up to the budget**.
     ///
-    /// **The census is unbounded**: it brings every entry with its full `AuditEvent`.
-    /// On a shared server that does not drain, the response
-    /// grows until it overflows the transport's message limit (4 MiB
-    /// in Dgraph; HSP-194 proved it). A production consumer
-    /// (`AuditDispatcher::dispatch_pending`) that calls it against that
-    /// server needs pagination or periodic draining (HSP-220 left the
-    /// laboratory drain and the per-tenant census for the ITs; the
-    /// pagination of the global census remains as a follow-up decision of the
-    /// supervisor).
-    async fn pending(&self, now: DateTime<Utc>) -> Result<Vec<AuditEntry>, AuditError>;
+    /// The budget is the pagination of the census: a read brings at most
+    /// `budget` entries with their full `AuditEvent`, in the order of their
+    /// identifiers. The waiting set can be bigger than the budget: the caller
+    /// that needs to drain it comes back, one page at a time, instead of
+    /// naming the whole census in one answer (on a server that does not
+    /// drain, that answer grows until it overflows the transport's message
+    /// limit). A budget of zero admits nothing: it names a read that carries
+    /// no entry at all.
+    async fn pending(
+        &self,
+        now: DateTime<Utc>,
+        budget: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError>;
+
+    /// The queue, said in numbers instead of entries.
+    ///
+    /// The queue is observable without listing it: how many events are
+    /// waiting (the `pending` ones and the `claimed` ones whose lease
+    /// expired), how old the oldest waiting one is (the **lag**: a queue
+    /// that nobody drains grows at its head), and the largest attempt count
+    /// among the waiting ones (the **retries**: an event that keeps failing
+    /// is visible as a number, not as a line of the census). A consumer that
+    /// asks for the queue costs the store a count, never a listing.
+    async fn queue(&self, now: DateTime<Utc>) -> Result<OutboxQueue, AuditError>;
 
     /// The entry of an event, for whoever asks what became of it.
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError>;
+}
+
+/// The queue of the outbox, said in numbers.
+///
+/// Three numbers, each one a fact about the waiting set: the **queue** (how
+/// many are waiting), the **lag** (how long the oldest has been waiting) and
+/// the **retries** (how many attempts the worst waiting event has spent).
+/// None of them carries an entry: the census is not listed to be counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxQueue {
+    /// How many events are waiting: `pending`, plus the `claimed` ones whose
+    /// lease expired.
+    pub waiting: u64,
+    /// The age, in seconds, of the oldest waiting event. `None` when the
+    /// queue is empty: an empty queue has no lag.
+    pub oldest_waiting_secs: Option<i64>,
+    /// The largest attempt count among the waiting events. Zero when none of
+    /// them has ever been returned to the market.
+    pub max_attempts: u32,
 }
 
 /// The in-memory outbox: the reference material of the port.
@@ -350,7 +383,11 @@ impl AuditOutbox for InMemoryAuditOutbox {
         Ok(())
     }
 
-    async fn pending(&self, now: DateTime<Utc>) -> Result<Vec<AuditEntry>, AuditError> {
+    async fn pending(
+        &self,
+        now: DateTime<Utc>,
+        budget: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
         let inner = self.inner.lock().expect("the audit outbox is not poisoned");
         let mut entries: Vec<AuditEntry> = inner
             .values()
@@ -362,7 +399,33 @@ impl AuditOutbox for InMemoryAuditOutbox {
             .cloned()
             .collect();
         entries.sort_by(|left, right| left.event.event_id.cmp(&right.event.event_id));
+        entries.truncate(budget);
         Ok(entries)
+    }
+
+    async fn queue(&self, now: DateTime<Utc>) -> Result<OutboxQueue, AuditError> {
+        let inner = self.inner.lock().expect("the audit outbox is not poisoned");
+        let waiting: Vec<&AuditEntry> = inner
+            .values()
+            .filter(|entry| {
+                entry.state == EntryState::Pending
+                    || (entry.state == EntryState::Claimed
+                        && entry.lease_until.is_some_and(|until| until <= now))
+            })
+            .collect();
+        let oldest_waiting_secs = waiting
+            .iter()
+            .map(|entry| (now - entry.event.timestamp).num_seconds())
+            .max();
+        Ok(OutboxQueue {
+            waiting: waiting.len() as u64,
+            oldest_waiting_secs,
+            max_attempts: waiting
+                .iter()
+                .map(|entry| entry.attempts)
+                .max()
+                .unwrap_or(0),
+        })
     }
 
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError> {
@@ -519,7 +582,14 @@ mod tests {
         assert_eq!(entry.state, EntryState::Pending);
         assert_eq!(entry.attempts, 1);
         assert_eq!(entry.last_error.as_deref(), Some("the sink is down"));
-        assert!(outbox.pending(the_moment()).await.expect("pending").len() == 1);
+        assert!(
+            outbox
+                .pending(the_moment(), 100)
+                .await
+                .expect("pending")
+                .len()
+                == 1
+        );
     }
 
     #[tokio::test]
@@ -538,7 +608,7 @@ mod tests {
 
         assert!(
             outbox
-                .pending(the_moment())
+                .pending(the_moment(), 100)
                 .await
                 .expect("pending")
                 .is_empty()
@@ -546,5 +616,85 @@ mod tests {
         let entry = outbox.entry("e-1").await.expect("entry").expect("entry");
         assert_eq!(entry.state, EntryState::Delivered);
         assert!(entry.delivered_at.is_some());
+    }
+
+    /// The budget is the pagination: a page carries at most the budget, even
+    /// when more events are waiting, and a budget of zero carries nothing.
+    #[tokio::test]
+    async fn a_page_of_the_census_carries_at_most_the_budget() {
+        let outbox = InMemoryAuditOutbox::empty();
+        for identifier in ["e-1", "e-2", "e-3"] {
+            outbox
+                .put_pending(&the_event(identifier))
+                .await
+                .expect("put");
+        }
+
+        let full = outbox
+            .pending(the_moment(), 100)
+            .await
+            .expect("pending");
+        assert_eq!(full.len(), 3);
+        let page = outbox
+            .pending(the_moment(), 2)
+            .await
+            .expect("pending");
+        assert_eq!(page.len(), 2, "the page stops at the budget");
+        assert_eq!(page[0].event.event_id, "e-1");
+        assert_eq!(page[1].event.event_id, "e-2");
+        assert!(
+            outbox
+                .pending(the_moment(), 0)
+                .await
+                .expect("pending")
+                .is_empty(),
+            "a budget of zero admits nothing"
+        );
+    }
+
+    /// The queue is said in numbers: how many wait, how old the oldest wait
+    /// is, and the worst attempt count. An entry with a live lease is not
+    /// waiting; a delivered entry is not waiting either.
+    #[tokio::test]
+    async fn the_queue_is_numbers_not_a_census() {
+        let outbox = InMemoryAuditOutbox::empty();
+        let queue = outbox.queue(the_moment()).await.expect("queue");
+        assert_eq!(queue.waiting, 0);
+        assert_eq!(queue.oldest_waiting_secs, None);
+        assert_eq!(queue.max_attempts, 0);
+
+        // The first event is old and has been returned to the market once;
+        // the second is fresh and never failed.
+        let mut failed = the_event("e-1");
+        failed.timestamp = the_moment() - chrono::Duration::seconds(90);
+        outbox.put_pending(&failed).await.expect("put");
+        let until = the_moment() + chrono::Duration::minutes(1);
+        outbox
+            .claim("e-1", "worker-1", until, the_moment())
+            .await
+            .expect("claim");
+        outbox
+            .mark_undelivered("e-1", "worker-1", "the sink is down")
+            .await
+            .expect("mark");
+        outbox.put_pending(&the_event("e-2")).await.expect("put");
+
+        let queue = outbox.queue(the_moment()).await.expect("queue");
+        assert_eq!(queue.waiting, 2);
+        assert_eq!(
+            queue.oldest_waiting_secs,
+            Some(90),
+            "the lag is the age of the oldest waiting event"
+        );
+        assert_eq!(queue.max_attempts, 1, "the retries are the worst count");
+
+        // An event held under a live lease is not part of the waiting queue:
+        // it is claimed, and its claim has not died.
+        outbox
+            .claim("e-2", "worker-1", the_moment() + chrono::Duration::minutes(1), the_moment())
+            .await
+            .expect("claim");
+        let queue = outbox.queue(the_moment()).await.expect("queue");
+        assert_eq!(queue.waiting, 1);
     }
 }
