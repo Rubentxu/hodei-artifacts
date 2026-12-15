@@ -1465,6 +1465,19 @@ static GATES: &[OperationGate] = &[
         None,
         None,
     ),
+    gate(
+        "mcp_tools",
+        Surface::Tenant,
+        None,
+        None,
+        None,
+        &[],
+        Some(
+            "the JSON-RPC endpoint serves tools/list and tools/call; the decision for a call is the gate of the delegated operation, which the actions entries of those operations describe",
+        ),
+        None,
+        None,
+    ),
     // --- The health surface: served without a credential.
     gate("health_check", Surface::Public, None, None, None, &[], None, None, None),
     gate("liveness", Surface::Public, None, None, None, &[], None, None, None),

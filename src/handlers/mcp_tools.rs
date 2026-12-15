@@ -518,7 +518,7 @@ fn the_contract_operations() -> &'static BTreeMap<String, ContractOperation> {
                     })
                     .unwrap_or_default();
                 let request_schema = operation
-                    .pointer("/requestBody/content/application/json/schema")
+                    .pointer("/requestBody/content/application~1json/schema")
                     .map(|schema| the_dereferenced(schema, &document, 0));
                 operations.insert(
                     id.clone(),
@@ -668,8 +668,14 @@ async fn the_call(
     let operation = the_contract_operations()
         .get(binding.operation_id)
         .expect("the catalog is paired with the contract by test");
-    if let Some(failure) = the_declared_arguments(&arguments, operation) {
-        return the_error_envelope(id, Code::InvalidParams, &failure);
+    // The parameters of the contract are checked when the operation takes
+    // parameters: an operation whose question travels in the body takes
+    // its arguments as the body, and the shape of that body is what the
+    // delegated handler deserializes and refuses.
+    if operation.request_schema.is_none() {
+        if let Some(failure) = the_declared_arguments(&arguments, operation) {
+            return the_error_envelope(id, Code::InvalidParams, &failure);
+        }
     }
 
     let correlation = correlation_id(&headers, &state.identity);
