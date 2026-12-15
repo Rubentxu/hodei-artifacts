@@ -134,10 +134,30 @@ impl CounterfactualService {
         fork: &SimulationFork,
         now: DateTime<Utc>,
     ) -> Result<CounterfactualReport, CounterfactualError> {
+        Ok(self
+            .answer_with_reads(counterfactual, scope, question, fork, now)
+            .await?
+            .0)
+    }
+
+    /// Answers ONCE and returns the report TOGETHER with the read
+    /// manifest of the one simulation execution the answer carries.
+    ///
+    /// The report and the manifest are two views of ONE evaluation: a
+    /// caller that lost the manifest declares the loss instead of
+    /// simulating a second time to fake a new one.
+    pub async fn answer_with_reads(
+        &self,
+        counterfactual: &str,
+        scope: &RetrievalScope,
+        question: &str,
+        fork: &SimulationFork,
+        now: DateTime<Utc>,
+    ) -> Result<(CounterfactualReport, hodei_investigator::read_set::ReadSet), CounterfactualError> {
         // 1. The hypothesis first: a rejection spends no reads.
-        let simulation = self
+        let (simulation, simulation_reads) = self
             .simulation
-            .simulate_result(fork, now)
+            .simulate_result_with_reads(fork, now)
             .await
             .map_err(the_rejection)?;
 
@@ -157,13 +177,14 @@ impl CounterfactualService {
         }
 
         // 4. Compose, without deciding.
-        Ok(build_report(
+        let report = build_report(
             counterfactual,
             question,
             &investigation.report,
             &simulation,
             seal,
-        ))
+        );
+        Ok((report, simulation_reads))
     }
 }
 

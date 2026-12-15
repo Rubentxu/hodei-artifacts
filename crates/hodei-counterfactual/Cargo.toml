@@ -12,6 +12,7 @@ hodei-simulation = { path = "../hodei-simulation" }
 hodei-trust-policy = { path = "../hodei-trust-policy" }
 kernel = { path = "../kernel" }
 serde = { workspace = true }
+utoipa = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

@@ -54,7 +54,7 @@ pub const SIMULATION_RESULT_VERSION: &str = "1.0.0";
 ///
 /// It is what travels instead of the policy: what is needed to know
 /// which rules were applied, without dragging the whole object along.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PolicyStamp {
     /// The ruleset's identifier.
     pub id: String,
@@ -77,7 +77,7 @@ impl PolicyStamp {
 ///
 /// The digest is what allows checking the origin: if the evidence
 /// changes content, the digest changes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EvidenceStamp {
     /// The evidence's identifier.
     pub id: String,
@@ -86,7 +86,7 @@ pub struct EvidenceStamp {
 }
 
 /// The version of a read source.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SourceStamp {
     /// The source: the graph, the evidence, the policy.
     pub source: String,
@@ -98,7 +98,7 @@ pub struct SourceStamp {
 ///
 /// It is what makes the result auditable: without it, an answer says
 /// what would happen and does not say over which version of the truth.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct BaseStamp {
     /// The account the simulation belongs to.
     pub account: String,
@@ -120,7 +120,7 @@ pub struct BaseStamp {
 /// The OBSERVED: the real state, as it was read.
 ///
 /// What is here was in the world. What is not here, was not.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ObservedState {
     /// The observed relations, in canonical order and without duplicates.
     pub relations: Vec<RelationFact>,
@@ -134,7 +134,7 @@ pub struct ObservedState {
 ///
 /// It is a hypothetical and says so: it travels in its own field and is never
 /// mixed with the observed relations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Hypothesis {
     /// The simulation the hypothetical belongs to.
     pub simulation: String,
@@ -143,6 +143,7 @@ pub struct Hypothesis {
     /// What the hypothetical says.
     pub kind: HypothesisKind,
     /// The subjects the hypothetical touches.
+    #[schema(value_type = Vec<String>)]
     pub subjects: Vec<Hrn>,
 }
 
@@ -150,7 +151,7 @@ pub struct Hypothesis {
 ///
 /// And in none of the variants does the full policy travel: the
 /// policy hypothetical carries its stamp.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HypothesisKind {
     /// A relation that would exist.
@@ -158,8 +159,10 @@ pub enum HypothesisKind {
         /// Which relation it is.
         relation: RelationType,
         /// The node it starts from.
+        #[schema(value_type = String)]
         from: Hrn,
         /// The node it arrives at.
+        #[schema(value_type = String)]
         to: Hrn,
         /// The identity of the relation it REPLACES, if it replaces
         /// any.
@@ -168,6 +171,7 @@ pub enum HypothesisKind {
     /// A risk that there would be.
     Risk {
         /// The subject it reaches.
+        #[schema(value_type = String)]
         subject: Hrn,
         /// The vulnerability.
         advisory: String,
@@ -183,6 +187,7 @@ pub enum HypothesisKind {
         /// The end of the window.
         to: DateTime<Utc>,
         /// The subjects the window reaches.
+        #[schema(value_type = Vec<String>)]
         subjects: Vec<Hrn>,
     },
     /// A policy that would be in force.
@@ -237,11 +242,13 @@ impl Hypothesis {
 ///
 /// A result that does not say what it has not seen seems complete, and a
 /// result that seems complete gets used as if it were.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Coverage {
     /// The DECLARED subjects: those someone named.
+    #[schema(value_type = Vec<String>)]
     pub declared_subjects: Vec<Hrn>,
     /// The EVALUATED subjects: the declared ones and those brought by the facts.
+    #[schema(value_type = Vec<String>)]
     pub evaluated_subjects: Vec<Hrn>,
     /// The relations that were read from the real graph.
     pub relations_read: usize,
@@ -255,9 +262,10 @@ pub struct Coverage {
 }
 
 /// What was left out of coverage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Omission {
     /// The subject that was left out, if it is known which one it is.
+    #[schema(value_type = String)]
     pub subject: Option<Hrn>,
     /// The reason.
     pub reason: String,
@@ -268,18 +276,19 @@ pub struct Omission {
 /// A conflict is not a failure: it is a contradiction in the scenario that is
 /// stated instead of being hidden. An overlay that closes a cycle and presents
 /// itself as a normal overlay is an overlay nobody can read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Conflict {
     /// The conflict's kind.
     pub kind: ConflictKind,
     /// The detail, as text.
     pub detail: String,
     /// The subjects the conflict touches.
+    #[schema(value_type = Vec<String>)]
     pub subjects: Vec<Hrn>,
 }
 
 /// The conflict kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
     /// The overlay closes a cycle.
@@ -291,7 +300,7 @@ pub enum ConflictKind {
 }
 
 /// The versioned contract of a simulation's result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SimulationResult {
     /// The contract version.
     pub version: String,

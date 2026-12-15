@@ -141,13 +141,15 @@ impl HypotheticalClaim {
 }
 
 /// A relation, with the shape the diff needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RelationFact {
     /// Which relation it is.
     pub relation: RelationType,
     /// The node it starts from.
+    #[schema(value_type = String)]
     pub from: Hrn,
     /// The node it arrives at.
+    #[schema(value_type = String)]
     pub to: Hrn,
     /// The evidence that supports it, if known.
     ///
