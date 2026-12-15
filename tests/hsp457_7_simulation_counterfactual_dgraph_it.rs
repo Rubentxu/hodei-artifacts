@@ -54,15 +54,17 @@ use hodei_authz::{
 };
 use hodei_catalog::{CatalogReader, CatalogWriter};
 use hodei_evidence::application::projection::ProjectionDelivery;
+use hodei_evidence::domain::delta::RelationDeltaLedger;
 use hodei_evidence::domain::evidence::{
     EvidenceRecord, EvidenceType, EvidenceVerification, Normalization, Producer, SourceRef,
 };
 use hodei_evidence::domain::graph::{
     GraphChangeSet, GraphNode, GraphRelation, NodeKind, RelationType,
 };
-use hodei_evidence::domain::delta::RelationDeltaLedger;
 use hodei_evidence::{ContentRef, EvidenceStore};
-use hodei_evidence_storage::{DgraphDeltaLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier};
+use hodei_evidence_storage::{
+    DgraphDeltaLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
+};
 use hodei_hub::blob::{BlobStore, FileBlobStore};
 use hodei_trust_policy::{PolicyRegistry, TrustPolicy};
 use kernel::Hrn;
@@ -216,7 +218,8 @@ async fn mount() -> Option<SimulationWorld> {
         graph: graph.clone(),
         client: client.clone(),
         blob: cas.clone(),
-        profiles: hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default(),
+        profiles: hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default(
+        ),
     });
     let state = state
         .with_knowledge(knowledge)
@@ -269,8 +272,10 @@ permit(principal == Iam::User::"hrn:hodei:iam::other:User/mallory",
 const ACCOUNT: &str = "acme";
 
 fn artifact(name: &str) -> Hrn {
-    Hrn::from_string(&format!("hrn:hodei:artifacts:{REGION}:{ACCOUNT}:artifact/{name}"))
-        .expect("an artifact HRN")
+    Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:{REGION}:{ACCOUNT}:artifact/{name}"
+    ))
+    .expect("an artifact HRN")
 }
 
 type Seeded = (Hrn, Hrn, Hrn, Hrn);
@@ -310,10 +315,7 @@ async fn seed(
     .normalization(Normalization::new("cyclonedx", "1.0.0"))
     .producer(Producer::new("connector", "simulation-it").with_version("1.0.0"))
     .build();
-    evidence
-        .put(record)
-        .await
-        .expect("the evidence is stored");
+    evidence.put(record).await.expect("the evidence is stored");
 
     let now = Utc::now();
     let changes = GraphChangeSet::empty()
@@ -471,14 +473,22 @@ async fn the_simulation_answers_with_one_manifest_and_the_world_does_not_move() 
     let alice = format!("alice@{ACCOUNT}");
     let (status, body, _) = simulate(&world, Some(&alice), the_question(&world)).await;
     assert_eq!(status, StatusCode::OK, "the simulation answers: {body}");
-    assert_eq!(body["applied"], json!(false), "the simulation never applies");
     assert_eq!(
-        body["result"]["structural"]["appeared"].as_array().map(Vec::len),
+        body["applied"],
+        json!(false),
+        "the simulation never applies"
+    );
+    assert_eq!(
+        body["result"]["structural"]["appeared"]
+            .as_array()
+            .map(Vec::len),
         Some(1),
         "the hypothesis replaces one relation: {body}"
     );
     assert_eq!(
-        body["result"]["structural"]["disappeared"].as_array().map(Vec::len),
+        body["result"]["structural"]["disappeared"]
+            .as_array()
+            .map(Vec::len),
         Some(1)
     );
     assert_eq!(
@@ -488,11 +498,11 @@ async fn the_simulation_answers_with_one_manifest_and_the_world_does_not_move() 
     );
     // The manifest of the one execution: the graph source is named with
     // the version it was read at, beside the result.
-    let generations = body["read_set"]["generations"].as_array().expect("the manifest");
+    let generations = body["read_set"]["generations"]
+        .as_array()
+        .expect("the manifest");
     assert!(
-        generations
-            .iter()
-            .any(|source| source[0] == json!("graph")),
+        generations.iter().any(|source| source[0] == json!("graph")),
         "the manifest names the graph: {generations:?}"
     );
     // The baseline is honest: the deployment wires the SAME impact view
@@ -531,7 +541,9 @@ async fn the_counterfactual_joins_the_cause_with_the_hypothesis() {
     assert_eq!(status, StatusCode::OK, "the counterfactual answers: {body}");
     assert_eq!(body["applied"], json!(false));
     assert_eq!(body["report"]["version"], json!("1.0.0"));
-    let statements = body["report"]["statements"].as_array().expect("the statements");
+    let statements = body["report"]["statements"]
+        .as_array()
+        .expect("the statements");
     assert!(
         statements
             .iter()
@@ -573,7 +585,11 @@ async fn the_gates_hold() {
 
     let bob = format!("bob@{ACCOUNT}");
     let (status, _, _) = simulate(&world, Some(&bob), the_question(&world)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "no Cedar permission, no simulation");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "no Cedar permission, no simulation"
+    );
 
     let alice = format!("alice@{ACCOUNT}");
     let foreign = json!({
@@ -588,11 +604,20 @@ async fn the_gates_hold() {
         "a foreign subject is the same absence"
     );
 
-    let (status, _, _) = counterfactual(&world, Some(&bob), json!({
-        "subject": world.subject.to_string(),
-        "question": "why?",
-    })).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "no Cedar permission, no counterfactual");
+    let (status, _, _) = counterfactual(
+        &world,
+        Some(&bob),
+        json!({
+            "subject": world.subject.to_string(),
+            "question": "why?",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "no Cedar permission, no counterfactual"
+    );
 }
 
 /// The decision store of the plane: it holds what it is given and
@@ -606,10 +631,7 @@ impl hodei_trust_policy::DecisionStore for InMemoryDecisions {
         &self,
         decision: &hodei_trust_policy::PromotionDecision,
     ) -> Result<(), hodei_trust_policy::DecisionStoreError> {
-        self.0
-            .lock()
-            .expect("the decisions")
-            .push(decision.clone());
+        self.0.lock().expect("the decisions").push(decision.clone());
         Ok(())
     }
 

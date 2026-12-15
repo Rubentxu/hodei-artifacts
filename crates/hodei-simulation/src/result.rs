@@ -31,10 +31,10 @@
 //! stamps and never with policy objects.
 
 use chrono::{DateTime, Utc};
+use hodei_evidence::domain::capsule::HrnSchema;
 use hodei_evidence::domain::graph::RelationType;
 use hodei_evidence::domain::read_set::{ReadKind, ReadSet};
 use hodei_trust_policy::TrustPolicy;
-use hodei_evidence::domain::capsule::HrnSchema;
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,9 @@ pub const SIMULATION_RESULT_VERSION: &str = "1.0.0";
 ///
 /// It is what travels instead of the policy: what is needed to know
 /// which rules were applied, without dragging the whole object along.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
 pub struct PolicyStamp {
     /// The ruleset's identifier.
     pub id: String,
@@ -78,7 +80,9 @@ impl PolicyStamp {
 ///
 /// The digest is what allows checking the origin: if the evidence
 /// changes content, the digest changes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
 pub struct EvidenceStamp {
     /// The evidence's identifier.
     pub id: String,
@@ -87,7 +91,9 @@ pub struct EvidenceStamp {
 }
 
 /// The version of a read source.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
 pub struct SourceStamp {
     /// The source: the graph, the evidence, the policy.
     pub source: String,
@@ -289,7 +295,9 @@ pub struct Conflict {
 }
 
 /// The conflict kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
     /// The overlay closes a cycle.

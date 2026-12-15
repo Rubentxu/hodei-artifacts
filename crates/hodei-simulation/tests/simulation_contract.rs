@@ -607,7 +607,8 @@ impl TheCountingGraph {
     }
 
     fn the_generation_reads(&self) -> usize {
-        self.generation_reads.load(std::sync::atomic::Ordering::SeqCst)
+        self.generation_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -657,7 +658,10 @@ impl DecisionEvaluator for TheStampedEvaluator {
         _now: chrono::DateTime<chrono::Utc>,
     ) -> Result<TheDecision, String> {
         let mut read_set = ReadSet::empty();
-        read_set.read(ReadStamp::evidence("ev-1".to_string(), "digest-1".to_string()));
+        read_set.read(ReadStamp::evidence(
+            "ev-1".to_string(),
+            "digest-1".to_string(),
+        ));
         Ok(TheDecision {
             outcome: Outcome::Allow,
             policy: policy.clone(),
@@ -667,7 +671,10 @@ impl DecisionEvaluator for TheStampedEvaluator {
 
     async fn the_reads_of(&self, _subject: &Hrn) -> Result<ReadSet, String> {
         let mut read_set = ReadSet::empty();
-        read_set.read(ReadStamp::evidence("ev-1".to_string(), "digest-1".to_string()));
+        read_set.read(ReadStamp::evidence(
+            "ev-1".to_string(),
+            "digest-1".to_string(),
+        ));
         Ok(read_set)
     }
 }
@@ -684,10 +691,7 @@ async fn one_execution_produces_the_result_and_its_manifest() {
         subject(),
         component_v1(),
     )]);
-    let service = SimulationService::new(
-        graph.clone(),
-        std::sync::Arc::new(TheStampedEvaluator),
-    );
+    let service = SimulationService::new(graph.clone(), std::sync::Arc::new(TheStampedEvaluator));
 
     let fork = the_fork(the_policy("1.0.0")).with_subjects(vec![subject()]);
     let (result, reads) = service

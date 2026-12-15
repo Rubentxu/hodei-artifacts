@@ -21,7 +21,9 @@ pub const COUNTERFACTUAL_REPORT_VERSION: &str = "1.0.0";
 /// The classes are not mixed: what is verified is verified by the deterministic
 /// verifier, what is hypothetical is so under the declared hypothesis, and the
 /// recommendation is stated by whoever asks -- never by the policy engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EpistemicLabel {
     /// The deterministic verifier verified it against the current

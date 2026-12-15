@@ -621,5 +621,8 @@ async fn the_answer_carries_the_manifest_of_its_one_execution() {
     }
     // And the seal of the answer was computed against that same
     // manifest's world: coherent, with the shared sources named.
-    assert!(report.seal.coherent, "el sello de la respuesta es coherente");
+    assert!(
+        report.seal.coherent,
+        "el sello de la respuesta es coherente"
+    );
 }

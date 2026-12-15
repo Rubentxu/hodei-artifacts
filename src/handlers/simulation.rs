@@ -53,16 +53,18 @@ use axum::{
 use chrono::{DateTime, Utc};
 use hodei_authz::VerifiedContext;
 use hodei_counterfactual::report::{CounterfactualReport, build_report, the_seal_coherence};
+use hodei_evidence::domain::delta::RelationDeltaLedger;
 use hodei_evidence::domain::graph::{NodeKind, RelationType};
 use hodei_evidence::domain::read_set::ReadSet;
-use hodei_evidence::ports::graph::GraphQuery;
-use hodei_evidence::domain::delta::RelationDeltaLedger;
 use hodei_evidence::ports::EvidenceStore;
+use hodei_evidence::ports::graph::GraphQuery;
 use hodei_evidence_storage::{DgraphDeltaLedger, DgraphGraphStore, DgraphProjectionFrontier};
 use hodei_investigator::scope::{RetrievalBudget, RetrievalScope};
 use hodei_risk_storage::subject_risk::SubjectFacts;
 use hodei_simulation::SimulationFork;
-use hodei_simulation::hypothetical::{Hypothetical, HypotheticalClaim, RelationFact, SimulationTag};
+use hodei_simulation::hypothetical::{
+    Hypothetical, HypotheticalClaim, RelationFact, SimulationTag,
+};
 use hodei_simulation::ports::SimulationGraph;
 use hodei_simulation::result::SimulationResult;
 use hodei_simulation::service::{SimulationError, SimulationService};
@@ -158,9 +160,10 @@ impl IntoResponse for SimulationApiError {
         };
         let mut response = (status, body).into_response();
         if status == StatusCode::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static("Bearer"),
+            );
         }
         response
     }
@@ -424,7 +427,11 @@ impl ReadBudget {
     /// The coarse account count, bounded by the scan cap: the walk
     /// stops and the simulation refuses instead of counting an account
     /// the budget was never sized for.
-    fn allow_scan_step(&self, nodes_visited: usize, relations_counted: usize) -> Result<(), String> {
+    fn allow_scan_step(
+        &self,
+        nodes_visited: usize,
+        relations_counted: usize,
+    ) -> Result<(), String> {
         if nodes_visited > self.max_account_scan || relations_counted > self.max_account_scan {
             return Err(format!(
                 "the coarse count of the account exceeded the read budget of the simulation: the \
@@ -629,7 +636,12 @@ pub(crate) async fn run_simulation(
     .await?;
     let now = Utc::now();
     let fork = question
-        .the_fork(state, context.account().as_str(), &TheNarrowing::from(request), now)
+        .the_fork(
+            state,
+            context.account().as_str(),
+            &TheNarrowing::from(request),
+            now,
+        )
         .await?;
     let service = question.the_service(state, now)?;
     let (result, reads) = match service.simulate_result_with_reads(&fork, now).await {
@@ -720,7 +732,12 @@ pub(crate) async fn run_counterfactual(
     .await?;
     let now = Utc::now();
     let fork = question
-        .the_fork(state, context.account().as_str(), &TheNarrowing::of(request), now)
+        .the_fork(
+            state,
+            context.account().as_str(),
+            &TheNarrowing::of(request),
+            now,
+        )
         .await?;
     let service = question.the_service(state, now)?;
 
@@ -742,9 +759,9 @@ pub(crate) async fn run_counterfactual(
             max_objects: request
                 .max_evidence
                 .map_or(limits.max_evidence, |asked| asked.min(limits.max_evidence)),
-            max_relations: request
-                .max_relations
-                .map_or(limits.max_relations, |asked| asked.min(limits.max_relations)),
+            max_relations: request.max_relations.map_or(limits.max_relations, |asked| {
+                asked.min(limits.max_relations)
+            }),
             max_bytes: request
                 .max_bytes
                 .map_or(limits.max_bytes, |asked| asked.min(limits.max_bytes)),
@@ -756,7 +773,13 @@ pub(crate) async fn run_counterfactual(
         .investigation
         .as_ref()
         .ok_or(SimulationApiError::Unavailable)?
-        .investigate(&state.identity.new_id(), context, &scope, &question_text, now)
+        .investigate(
+            &state.identity.new_id(),
+            context,
+            &scope,
+            &question_text,
+            now,
+        )
         .await
         .map_err(|error| {
             the_investigation_error(state, context, &question.subject, &error, correlation)
@@ -916,10 +939,13 @@ impl TheQuestion {
             .knowledge
             .as_ref()
             .ok_or(SimulationApiError::NotEnabled)?;
-        let tenant = state.investigation_limits.the_graph_tenant(&subject).ok_or({
-            tracing::warn!("the graph tenant template does not name an HRN");
-            SimulationApiError::Unavailable
-        })?;
+        let tenant = state
+            .investigation_limits
+            .the_graph_tenant(&subject)
+            .ok_or({
+                tracing::warn!("the graph tenant template does not name an HRN");
+                SimulationApiError::Unavailable
+            })?;
 
         // The checkpoint is the server's: the generation the graph's
         // story has reached NOW, declared so the answer can be checked
@@ -978,8 +1004,7 @@ impl TheQuestion {
             }
         };
 
-        let (max_hypotheticals, max_subjects) =
-            the_limits_of(narrowing, self.touched.len())?;
+        let (max_hypotheticals, max_subjects) = the_limits_of(narrowing, self.touched.len())?;
 
         let id = state.identity.new_id();
         let checkpoint = hodei_simulation::Checkpoint::new(
@@ -1008,7 +1033,11 @@ impl TheQuestion {
     /// The service the question runs on: the anchored reader behind the
     /// budget and the permissions, with the evaluator that decides with
     /// the subject's own capsule.
-    fn the_service(&self, state: &AppState, now: DateTime<Utc>) -> Result<SimulationService, SimulationApiError> {
+    fn the_service(
+        &self,
+        state: &AppState,
+        now: DateTime<Utc>,
+    ) -> Result<SimulationService, SimulationApiError> {
         let stores = state
             .knowledge
             .as_ref()
@@ -1073,8 +1102,9 @@ fn parse_subject(text: &str, account: &str) -> Result<Hrn, SimulationApiError> {
             "the subject is not within the bounds of the deployment".to_string(),
         ));
     }
-    let subject = Hrn::from_string(trimmed)
-        .ok_or_else(|| SimulationApiError::BadRequest("the subject is not a canonical HRN".to_string()))?;
+    let subject = Hrn::from_string(trimmed).ok_or_else(|| {
+        SimulationApiError::BadRequest("the subject is not a canonical HRN".to_string())
+    })?;
     if subject.partition() != "hodei"
         || subject.service() != "artifacts"
         || subject.resource_type() != "artifact"
@@ -1184,7 +1214,9 @@ fn parse_plain_subject(text: &str) -> Result<Hrn, SimulationApiError> {
         ));
     }
     Hrn::from_string(trimmed).ok_or_else(|| {
-        SimulationApiError::BadRequest("a subject of a hypothesis is not a canonical HRN".to_string())
+        SimulationApiError::BadRequest(
+            "a subject of a hypothesis is not a canonical HRN".to_string(),
+        )
     })
 }
 
@@ -1302,7 +1334,9 @@ fn the_limits_of(
         .map_or(MAX_HYPOTHETICALS, |asked| asked.min(MAX_HYPOTHETICALS));
     let max_subjects = narrowing
         .max_subjects
-        .map_or(MAX_AFFECTED_SUBJECTS, |asked| asked.min(MAX_AFFECTED_SUBJECTS));
+        .map_or(MAX_AFFECTED_SUBJECTS, |asked| {
+            asked.min(MAX_AFFECTED_SUBJECTS)
+        });
     if max_hypotheticals == 0 || max_subjects == 0 {
         return Err(SimulationApiError::BadRequest(
             "the limits of a question must be above zero".to_string(),
@@ -1402,7 +1436,8 @@ mod tests {
     /// names the permission, and the inner reader was never touched.
     #[tokio::test]
     async fn a_subject_outside_the_question_is_not_read() {
-        let inner = CountingGraph::new(vec![one_relation(&the_subject("app"), &the_subject("lib"))]);
+        let inner =
+            CountingGraph::new(vec![one_relation(&the_subject("app"), &the_subject("lib"))]);
         let allowed = BTreeSet::from([the_subject("app").to_string()]);
         let graph = TheBudgetedGraph::new(
             inner.clone(),
@@ -1414,7 +1449,9 @@ mod tests {
         let refused = graph.relations_of(&the_subject("other")).await;
         assert!(refused.is_err(), "an undeclared subject is not read");
         assert!(
-            refused.unwrap_err().contains("does not hold the permission"),
+            refused
+                .unwrap_err()
+                .contains("does not hold the permission"),
             "the refusal names the permission"
         );
         assert_eq!(inner.the_reads(), 0, "the inner reader was never asked");
@@ -1448,7 +1485,8 @@ mod tests {
     /// answered from a census of the account.
     #[tokio::test]
     async fn the_whole_account_read_is_refused() {
-        let inner = CountingGraph::new(vec![one_relation(&the_subject("app"), &the_subject("lib"))]);
+        let inner =
+            CountingGraph::new(vec![one_relation(&the_subject("app"), &the_subject("lib"))]);
         let graph = TheBudgetedGraph::new(
             inner,
             Arc::new(TheFixedScan(1)),
@@ -1459,7 +1497,9 @@ mod tests {
         let refused = graph.all_relations().await;
         assert!(refused.is_err(), "the whole-account read is refused");
         assert!(
-            refused.unwrap_err().contains("does not read the whole account"),
+            refused
+                .unwrap_err()
+                .contains("does not read the whole account"),
             "the refusal names the bound"
         );
     }
@@ -1503,7 +1543,8 @@ mod tests {
             parse_subject("not-an-hrn", ACCOUNT).is_err(),
             "a non-HRN is a bad request"
         );
-        let foreign = Hrn::from_string("hrn:hodei:artifacts:eu:other:Artifact/app").expect("an HRN");
+        let foreign =
+            Hrn::from_string("hrn:hodei:artifacts:eu:other:Artifact/app").expect("an HRN");
         assert!(
             matches!(
                 parse_subject(&foreign.to_string(), ACCOUNT),
@@ -1554,35 +1595,69 @@ mod tests {
         assert_eq!(facts[0].tag.simulation, simulation);
         assert!(matches!(
             facts[0].claim,
-            HypotheticalClaim::Relation { replaces: Some(_), .. }
+            HypotheticalClaim::Relation {
+                replaces: Some(_),
+                ..
+            }
         ));
-        assert!(matches!(facts[1].claim, HypotheticalClaim::Risk { critical: true, reachable: true, .. }));
+        assert!(matches!(
+            facts[1].claim,
+            HypotheticalClaim::Risk {
+                critical: true,
+                reachable: true,
+                ..
+            }
+        ));
 
-        assert!(the_facts(simulation, &[HypothesisBody::UntrustedWindow {
-            from: "2026-01-02T00:00:00Z".to_string(),
-            to: "2026-01-01T00:00:00Z".to_string(),
-            subjects: vec![the_subject("app").to_string()],
-        }])
-        .is_err(), "a window that ends before it starts refuses");
-        assert!(the_facts(simulation, &[HypothesisBody::UntrustedWindow {
-            from: "not-a-moment".to_string(),
-            to: "2026-01-01T00:00:00Z".to_string(),
-            subjects: vec![the_subject("app").to_string()],
-        }])
-        .is_err(), "a moment that is not RFC 3339 refuses");
-        assert!(the_facts(simulation, &[HypothesisBody::UntrustedWindow {
-            from: "2026-01-01T00:00:00Z".to_string(),
-            to: "2026-01-02T00:00:00Z".to_string(),
-            subjects: Vec::new(),
-        }])
-        .is_err(), "a window that names nobody refuses");
-        assert!(the_facts(simulation, &[HypothesisBody::Risk {
-            subject: the_subject("app").to_string(),
-            advisory: "  ".to_string(),
-            critical: false,
-            reachable: false,
-        }])
-        .is_err(), "a risk without an advisory refuses");
+        assert!(
+            the_facts(
+                simulation,
+                &[HypothesisBody::UntrustedWindow {
+                    from: "2026-01-02T00:00:00Z".to_string(),
+                    to: "2026-01-01T00:00:00Z".to_string(),
+                    subjects: vec![the_subject("app").to_string()],
+                }]
+            )
+            .is_err(),
+            "a window that ends before it starts refuses"
+        );
+        assert!(
+            the_facts(
+                simulation,
+                &[HypothesisBody::UntrustedWindow {
+                    from: "not-a-moment".to_string(),
+                    to: "2026-01-01T00:00:00Z".to_string(),
+                    subjects: vec![the_subject("app").to_string()],
+                }]
+            )
+            .is_err(),
+            "a moment that is not RFC 3339 refuses"
+        );
+        assert!(
+            the_facts(
+                simulation,
+                &[HypothesisBody::UntrustedWindow {
+                    from: "2026-01-01T00:00:00Z".to_string(),
+                    to: "2026-01-02T00:00:00Z".to_string(),
+                    subjects: Vec::new(),
+                }]
+            )
+            .is_err(),
+            "a window that names nobody refuses"
+        );
+        assert!(
+            the_facts(
+                simulation,
+                &[HypothesisBody::Risk {
+                    subject: the_subject("app").to_string(),
+                    advisory: "  ".to_string(),
+                    critical: false,
+                    reachable: false,
+                }]
+            )
+            .is_err(),
+            "a risk without an advisory refuses"
+        );
     }
 
     /// The limits are the deployment's, narrowed by the request, and a
@@ -1593,7 +1668,10 @@ mod tests {
             max_hypotheticals: None,
             max_subjects: None,
         };
-        assert_eq!(the_limits_of(&defaults, 1).expect("the defaults"), (MAX_HYPOTHETICALS, MAX_AFFECTED_SUBJECTS));
+        assert_eq!(
+            the_limits_of(&defaults, 1).expect("the defaults"),
+            (MAX_HYPOTHETICALS, MAX_AFFECTED_SUBJECTS)
+        );
         let narrowed = TheNarrowing {
             max_hypotheticals: Some(1),
             max_subjects: Some(2),
@@ -1607,7 +1685,10 @@ mod tests {
             the_limits_of(&widened, 1).expect("a widening is capped"),
             (MAX_HYPOTHETICALS, MAX_AFFECTED_SUBJECTS)
         );
-        assert!(the_limits_of(&narrowed, 3).is_err(), "a question past its own limit refuses");
+        assert!(
+            the_limits_of(&narrowed, 3).is_err(),
+            "a question past its own limit refuses"
+        );
         let zero = TheNarrowing {
             max_hypotheticals: Some(0),
             max_subjects: None,
@@ -1733,7 +1814,10 @@ mod tests {
         ] {
             let operation = &document["paths"][path]["post"];
             assert_eq!(operation["operationId"], operation_id, "{path}");
-            assert_eq!(operation["security"], serde_json::json!([{"bearer_auth": []}]));
+            assert_eq!(
+                operation["security"],
+                serde_json::json!([{"bearer_auth": []}])
+            );
             assert_eq!(operation["requestBody"]["required"], true);
             assert_eq!(
                 operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
@@ -1761,18 +1845,30 @@ mod tests {
             let shape = &document["components"]["schemas"][schema];
             assert_eq!(shape["properties"]["applied"]["type"], "boolean");
             assert!(
-                shape["required"].as_array().expect("required").iter().any(|field| field == "applied"),
+                shape["required"]
+                    .as_array()
+                    .expect("required")
+                    .iter()
+                    .any(|field| field == "applied"),
                 "{schema} always declares applied"
             );
         }
         let simulation_answer = &document["components"]["schemas"]["SimulationResponse"];
         assert!(
-            simulation_answer["required"].as_array().expect("required").iter().any(|field| field == "read_set"),
+            simulation_answer["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|field| field == "read_set"),
             "the answer carries the manifest of the one execution"
         );
         let counterfactual_answer = &document["components"]["schemas"]["CounterfactualResponse"];
         assert!(
-            counterfactual_answer["required"].as_array().expect("required").iter().any(|field| field == "simulation_read_set"),
+            counterfactual_answer["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|field| field == "simulation_read_set"),
             "the counterfactual carries the manifest of its one simulation execution"
         );
         // The hypotheses are typed in the served schema: the relation

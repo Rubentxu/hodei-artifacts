@@ -4,10 +4,10 @@
 //! appear and which relations disappear, and which decisions change, without
 //! having to deploy anything to find out.
 
+use hodei_evidence::domain::capsule::HrnSchema;
 use hodei_evidence::domain::read_set::ReadSet;
 use hodei_trust_policy::TrustPolicy;
 use hodei_trust_policy::decision::Outcome;
-use hodei_evidence::domain::capsule::HrnSchema;
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 

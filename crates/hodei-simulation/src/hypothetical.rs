@@ -11,9 +11,9 @@
 //! graph.
 
 use chrono::{DateTime, Utc};
+use hodei_evidence::domain::capsule::HrnSchema;
 use hodei_evidence::domain::graph::RelationType;
 use hodei_trust_policy::TrustPolicy;
-use hodei_evidence::domain::capsule::HrnSchema;
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 

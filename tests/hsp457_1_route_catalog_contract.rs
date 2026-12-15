@@ -85,7 +85,10 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
     ),
     ("documentation_routes", &["SwaggerUi::new("]),
     ("admin_v1_routes", &["policy_studio_routes("]),
-    ("repository_v1_routes", &["investigation_route(", "knowledge_route(", "simulation_route("]),
+    (
+        "repository_v1_routes",
+        &["investigation_route(", "knowledge_route(", "simulation_route("],
+    ),
     ("policy_studio_routes", &[]),
     ("oci_routes", &[]),
     ("packslip_routes", &[]),

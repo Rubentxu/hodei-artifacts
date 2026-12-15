@@ -2340,10 +2340,7 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
 fn simulation_route(app_state: AppState, enabled: bool) -> axum::Router {
     if enabled {
         axum::Router::new()
-            .route(
-                "/simulations",
-                post(crate::handlers::simulation::simulate),
-            )
+            .route("/simulations", post(crate::handlers::simulation::simulate))
             .route(
                 "/counterfactuals",
                 post(crate::handlers::simulation::counterfactual),

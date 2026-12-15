@@ -153,7 +153,8 @@ impl CounterfactualService {
         question: &str,
         fork: &SimulationFork,
         now: DateTime<Utc>,
-    ) -> Result<(CounterfactualReport, hodei_investigator::read_set::ReadSet), CounterfactualError> {
+    ) -> Result<(CounterfactualReport, hodei_investigator::read_set::ReadSet), CounterfactualError>
+    {
         // 1. The hypothesis first: a rejection spends no reads.
         let (simulation, simulation_reads) = self
             .simulation
