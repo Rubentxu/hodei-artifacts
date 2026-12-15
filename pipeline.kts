@@ -435,6 +435,12 @@ pipeline {
                                     // constantes de ruta desde sus ficheros y falla
                                     // cerrado ante cualquier ruta que no interprete.
                                     "--test hsp457_1_route_catalog_contract",
+                                    // HSP-457.3: la configuracion declarada del
+                                    // repositorio de catalogo y la cola de revision
+                                    // del espejo, probadas en memoria (catalogo con
+                                    // la escritura versionada que decide la tienda
+                                    // real y upstream del espejo en proceso).
+                                    "--test hsp457_3_catalog_configuration",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
@@ -610,6 +616,12 @@ pipeline {
                         "--test hsp321k_passport_verify_dgraph_it",
                         // HSP-322 tramo 2 (HSP-161): publication freeze on hosted npm/raw, dedicated Cedar action, by the real router.
                         "--test hsp322b_freeze_dgraph_it",
+                        // HSP-457.3: la edicion condicional de la configuracion del
+                        // repositorio la decide la version durable del grafo (la
+                        // espera desfasada es un 412 del almacen y no escribe nada),
+                        // con la vista redactada y los writers de freeze existentes
+                        // llevando la misma espera, sobre el router real y Dgraph.
+                        "--test hsp457_3_catalog_configuration_dgraph_it",
                         // HSP-321 tramo j: trusted publishers (HSP-152) de extremo a extremo por el router real y Dgraph.
                         "--test hsp321j_publishers_dgraph_it",
                         // HSP-320 tramo 1: two independent nodes over one Dgraph; a revocation by A stops B within the watermark lease, fail-closed on partition.
