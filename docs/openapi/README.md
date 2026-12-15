@@ -12,7 +12,7 @@ deterministas. El build incrusta esos bytes y los entrega en
 `x-openapi-sha256`; Swagger consume ese mismo recurso. El gate contrasta
 exportación, snapshot y documento HTTP, byte a byte.
 
-El alcance actual es **66 operaciones anunciadas**: el catálogo derivado está
+El alcance actual es **69 operaciones anunciadas**: el catálogo derivado está
 **completo para el plano JSON administrativo**, versión de contrato
 `0.1.0-preview.1` sobre OpenAPI 3.1.0, separado de la versión del binario.
 Cada ruta que el router sirve queda anunciada o excluida con justificación
@@ -22,6 +22,17 @@ no son operaciones JSON de este catálogo. El comparador de catálogo de rutas
 (`tests/hsp457_1_route_catalog_contract.rs`) mantiene esa verdad a la vista en
 ambas direcciones: ninguna ruta servida sin anunciar ni sin exclusión
 escrita, y ninguna operación anunciada que el router no sirva.
+
+De las 69, tres son del corte de configuración y revisión: la lectura y la
+edición parcial y condicional de la configuración declarada de un
+repositorio de catálogo (`GET`/`PATCH
+/api/v1/catalog/repositories/{name}/configuration`, con la vista redactada:
+las claves que nombran una credencial muestran que existen, nunca su valor) y
+la cola administrativa de revisión del espejo MCP (`GET
+/api/v1/mcp/mirror/descriptors`, los descriptores pendientes con su detalle
+completo para la inspección previa a la decisión). El `PUT` de revisión del
+espejo sigue excluido con el dialecto del registro: su decisión se liga al
+digest inspeccionado en el propio cuerpo.
 
 Las formas y parámetros se describen desde los tipos y el parser reales. Los
 errores de la superficie compartida son `String` con
