@@ -782,3 +782,79 @@ async fn lineage_walks_the_native_edges() {
     assert_eq!(deployments.len(), 1);
     store.clear().await.expect("the graph empties");
 }
+
+/// A revision changeset re-asserts a relation with the support that
+/// replaces the withdrawn one, in ONE transaction. The relation gains
+/// supports here, so the transaction carries no decision blocks for it —
+/// and the query must not bind the remaining-support variables those
+/// blocks would read, or the upsert validator rejects the whole plan
+/// before anything is written. What survives: the replaced support is
+/// gone, the new one is live, the relation stays asserted and navigable.
+#[tokio::test]
+async fn a_revision_changeset_reasserts_and_withdraws_the_same_identity() {
+    let Some(client) = connect().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let store = DgraphGraphStore::new(client.clone());
+    let tenant = tenant(&format!("rv{}", &nonce()[..6]));
+    let build = hrn_of(&tenant, "Build", "b-rv");
+    let artifact = hrn_of(&tenant, "Artifact", "a-rv");
+
+    // The relation lives with its first support.
+    let seed = GraphChangeSet::empty()
+        .with_node(node(&tenant, NodeKind::Build, "b-rv"))
+        .with_node(node(&tenant, NodeKind::Artifact, "a-rv"))
+        .with_node(node(&tenant, NodeKind::Evidence, "ev-rv1"))
+        .with_relation(relation(
+            &tenant,
+            RelationType::Produced,
+            &build,
+            &artifact,
+            "ev-rv1",
+        ));
+    store.apply(seed).await.expect("the seed commits");
+    let identity = format!("produced|{build}|{artifact}");
+    assert_eq!(stored_status(&client, &tenant, &identity).await, "asserted");
+    assert_eq!(stored_support_count(&client, &tenant, &identity).await, 1);
+
+    // The revision: one changeset re-asserts the relation with the new
+    // support and withdraws the support it replaces.
+    let revision = GraphChangeSet::empty()
+        .with_node(node(&tenant, NodeKind::Evidence, "ev-rv2"))
+        .with_relation(relation(
+            &tenant,
+            RelationType::Produced,
+            &build,
+            &artifact,
+            "ev-rv2",
+        ))
+        .with_withdrawal(withdrawal(
+            &tenant,
+            RelationType::Produced,
+            &build,
+            &artifact,
+            "ev-rv1",
+        ));
+    store
+        .apply(revision)
+        .await
+        .expect("the revision changeset commits without a validator rejection");
+    assert_eq!(stored_status(&client, &tenant, &identity).await, "asserted");
+    assert_eq!(
+        stored_support_count(&client, &tenant, &identity).await,
+        1,
+        "the replaced support is gone and the new one is live"
+    );
+    assert_eq!(
+        stored_relation_node_count(&client, &tenant, &identity).await,
+        1,
+        "the revision never duplicates the relation"
+    );
+    assert_eq!(
+        store.relations_from(&tenant, &build).await.unwrap().len(),
+        1,
+        "the edge survives the revision"
+    );
+    store.clear().await.expect("the graph empties");
+}

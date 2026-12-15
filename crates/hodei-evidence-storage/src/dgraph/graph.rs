@@ -602,6 +602,15 @@ impl DgraphGraphStore {
     /// IS a live one, so the only possible overcount still answers
     /// `asserted`, and every live support is counted by at least one of
     /// the two terms.
+    ///
+    /// A relation that gains supports here carries no decision blocks at
+    /// all: the add blocks already wrote `asserted` and the edges. The
+    /// remaining-support bindings of its withdrawal are therefore not
+    /// emitted either — the upsert validator rejects a plan whose query
+    /// defines a variable no block reads, and such a changeset (a
+    /// revision: re-assert a relation, withdraw the support it replaces)
+    /// would be rejected whole before anything is written.
+    ///
     /// The upsert transaction of one changeset, for the projection the
     /// caller names. The frontier composes it into the guarded
     /// transaction that also carries the deltas and the checkpoint, so
@@ -612,6 +621,24 @@ impl DgraphGraphStore {
         projection: &str,
     ) -> GraphUpsertTransaction {
         let plan = plan_changeset(changes, prefix);
+        // The withdrawals whose relation does NOT gain supports in this
+        // same changeset: the only ones whose decision blocks get built,
+        // so the only ones whose remaining-support bindings the query
+        // may define.
+        let recomputed: BTreeSet<usize> = plan
+            .withdrawals
+            .iter()
+            .filter(|(_index, identity, _withdrawal, evidences)| {
+                changes
+                    .relations
+                    .iter()
+                    .filter(|added| added.identity() == *identity)
+                    .filter(|added| !evidences.contains(&added.evidence_id.as_str().to_owned()))
+                    .count()
+                    == 0
+            })
+            .map(|(index, _, _, _)| *index)
+            .collect();
         let mut query = String::from("{\n");
         let mut blocks: Vec<GraphMutationBlock> = Vec::new();
 
@@ -686,22 +713,28 @@ impl DgraphGraphStore {
                     ))
                 ));
             }
-            query.push_str(&format!(
-                "  var(func: uid({rel_var})) {{ wsup{index} as hodei.graph.supports }}\n"
-            ));
-            let mut filter = String::new();
-            for (position, evidence) in evidences.iter().enumerate() {
-                if position > 0 {
-                    filter.push_str(" AND ");
+            // The remaining-support bindings only exist for the
+            // withdrawals that keep their decision blocks; a relation
+            // that gains supports here would leave them defined and
+            // unread, and the upsert validator rejects that plan.
+            if recomputed.contains(index) {
+                query.push_str(&format!(
+                    "  var(func: uid({rel_var})) {{ wsup{index} as hodei.graph.supports }}\n"
+                ));
+                let mut filter = String::new();
+                for (position, evidence) in evidences.iter().enumerate() {
+                    if position > 0 {
+                        filter.push_str(" AND ");
+                    }
+                    filter.push_str(&format!(
+                        "NOT eq(hodei.graph.support.evidence, {})",
+                        dql_string(evidence)
+                    ));
                 }
-                filter.push_str(&format!(
-                    "NOT eq(hodei.graph.support.evidence, {})",
-                    dql_string(evidence)
+                query.push_str(&format!(
+                    "  wleft{index} as var(func: uid(wsup{index})) @filter({filter})\n"
                 ));
             }
-            query.push_str(&format!(
-                "  wleft{index} as var(func: uid(wsup{index})) @filter({filter})\n"
-            ));
         }
         query.push_str("}\n");
 
@@ -867,14 +900,9 @@ impl DgraphGraphStore {
             // The relation gains supports in this same transaction: its
             // add blocks already wrote `asserted` and the edges, and
             // the client-folded count is what keeps the answer right —
-            // no recomputation here.
-            let added_here = changes
-                .relations
-                .iter()
-                .filter(|added| added.identity() == *identity)
-                .filter(|added| !evidences.contains(&added.evidence_id.as_str().to_owned()))
-                .count();
-            if added_here > 0 {
+            // no recomputation here (and no remaining-support bindings
+            // in the query, which would be left unread).
+            if !recomputed.contains(index) {
                 continue;
             }
 
@@ -2595,11 +2623,66 @@ mod tests {
         );
     }
 
+    /// The variables a transaction's query defines (`x as var(...)` and
+    /// the `{ x as predicate }` reads): the names the upsert validator
+    /// will hold the plan to.
+    fn defined_query_variables(transaction: &GraphUpsertTransaction) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in transaction.query.lines() {
+            let Some((left, _right)) = line.split_once(" as ") else {
+                continue;
+            };
+            let name: String = left
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// The upsert validator rejects a plan whose query defines a
+    /// variable nothing reads, so the query shape is part of the
+    /// contract: every defined variable is consumed through `uid(...)`
+    /// or `len(...)` in the query or in a mutation block. A test that
+    /// only inspects the blocks can miss a query that drifted.
+    fn assert_every_defined_variable_is_used(transaction: &GraphUpsertTransaction) {
+        let mut consumed = transaction.query.clone();
+        for block in &transaction.blocks {
+            if let Some(condition) = &block.cond {
+                consumed.push('\n');
+                consumed.push_str(condition);
+            }
+            consumed.push('\n');
+            consumed.push_str(&block.set_nquads);
+            consumed.push('\n');
+            consumed.push_str(&block.delete_nquads);
+        }
+        for name in defined_query_variables(transaction) {
+            let read = consumed.contains(&format!("uid({name})"))
+                || consumed.contains(&format!("len({name})"));
+            assert!(
+                read,
+                "the query defines {name} and nothing reads it: the upsert \
+                 validator rejects the plan before anything is written:\n{}",
+                transaction.query
+            );
+        }
+    }
+
     /// A changeset that both re-asserts a relation and withdraws one of
     /// its supports carries NO recomputation blocks: the add blocks
     /// already wrote `asserted`, and the client-folded remaining count
     /// (the support added here is not visible to the query) is what
-    /// keeps the answer right.
+    /// keeps the answer right. The query then carries no remaining-
+    /// support bindings either: a variable the blocks would never read
+    /// makes the validator reject the whole plan.
     #[test]
     fn a_relation_that_gains_supports_here_is_not_recomputed() {
         let from = "hrn:hodei:artifacts:eu-west-1:acme:Build/b1";
@@ -2626,6 +2709,40 @@ mod tests {
             !blocks.contains("wleft"),
             "no recomputation blocks when the relation gains supports here: {blocks}"
         );
+        assert!(
+            !transaction.query.contains("wleft"),
+            "the query binds no remaining-support variable for a relation \
+             that gains supports here: {}",
+            transaction.query
+        );
+        assert_every_defined_variable_is_used(&transaction);
+    }
+
+    /// A withdrawal that does NOT share its changeset with a re-assertion
+    /// keeps the full decision shape: the query resolves what remains and
+    /// both branches read it. The shape check passes there — every
+    /// variable the query defines is read.
+    #[test]
+    fn a_plain_withdrawal_resolves_what_remains_and_reads_it() {
+        let from = "hrn:hodei:artifacts:eu-west-1:acme:Build/b1";
+        let to = "hrn:hodei:artifacts:eu-west-1:acme:Artifact/a1";
+        let now = chrono::Utc::now();
+        let changes = GraphChangeSet::empty().with_withdrawal(GraphRelationWithdrawal::new(
+            RelationType::Produced,
+            hrn(from),
+            hrn(to),
+            tenant(),
+            EvidenceId::new("ev-1".to_owned()),
+            now,
+        ));
+        let transaction =
+            DgraphGraphStore::changeset_upsert_scoped(&changes, "", ACTIVE_PROJECTION);
+        assert!(
+            transaction.query.contains("wleft0"),
+            "the decision is computed from what remains: {}",
+            transaction.query
+        );
+        assert_every_defined_variable_is_used(&transaction);
     }
 
     /// The native edges are written in presence branches: for a relation
