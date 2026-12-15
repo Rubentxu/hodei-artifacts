@@ -3642,6 +3642,8 @@ fn capability_shape_matches(value: &Value, schema: &Value, document: &Value) -> 
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
         "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
         "array" => value.as_array().is_some_and(|items| {
             items
                 .iter()
@@ -3841,15 +3843,18 @@ fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
     let required = |name: &str| -> BTreeSet<String> {
         schemas[name]["required"]
             .as_array()
-            .expect("required fields")
-            .iter()
-            .map(|value| value.as_str().unwrap().to_string())
-            .collect()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|value| value.as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     };
     for (name, fields) in [
         (
             "Capabilities",
-            vec!["formats", "declared_formats", "profiles", "deployment"],
+            vec!["formats", "declared_formats", "profiles", "deployment", "actions"],
         ),
         ("FormatCapability", vec!["name", "modes", "operations"]),
         (
@@ -3901,6 +3906,23 @@ fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
             "CaseConformance",
             vec!["suite", "case", "client", "modality", "status"],
         ),
+        (
+            "OperationAction",
+            vec![
+                "operation_id",
+                "method",
+                "path",
+                "href",
+                "profile",
+                "contract_version",
+                "conditions",
+                "schema",
+                "limits",
+            ],
+        ),
+        ("ActionConditions", vec!["credential"]),
+        ("ActionSchemas", vec![]),
+        ("ActionLimits", vec![]),
     ] {
         assert_eq!(schemas[name]["type"], "object", "opaque {name}");
         assert_eq!(
@@ -3919,6 +3941,7 @@ fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
             "DeploymentCapabilities",
             false,
         ),
+        ("Capabilities", "actions", "OperationAction", true),
         ("FormatCapability", "operations", "ModeCapability", true),
         ("CellConformance", "cases", "CaseConformance", true),
         (
@@ -3965,6 +3988,19 @@ fn capabilities_contract_schemas_preserve_serialized_optional_fields() {
         ("DeploymentFeatureCapability", vec!["reason"]),
         ("CellConformance", vec!["deployment_commit", "reason"]),
         ("CaseConformance", vec!["reason", "client_version", "route"]),
+        ("Capabilities", vec!["public_base_url"]),
+        (
+            "ActionConditions",
+            vec![
+                "cedar_action",
+                "cedar_resource",
+                "config_gate",
+                "deployment_features",
+                "note",
+            ],
+        ),
+        ("ActionSchemas", vec!["request", "response"]),
+        ("ActionLimits", vec!["body_max_bytes", "page_max"]),
     ] {
         for field in fields {
             assert!(
