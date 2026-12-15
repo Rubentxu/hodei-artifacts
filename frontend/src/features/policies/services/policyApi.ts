@@ -1,5 +1,4 @@
 import { apiService } from '@/shared/api/client';
-import type { Policy, NewPolicy, UpdatePolicy } from '../types/policy.types';
 
 // IAM policies are addressed by canonical HRN; the trust-policy studio is a separate surface.
 export interface IamPolicySummary {
@@ -59,23 +58,4 @@ export const iamPolicyService = {
     apiService.delete<{ deleted_hrn: string }>(`${path}/delete`, {
       data: { policy_hrn },
     }),
-};
-
-// The legacy model does not represent the IAM contract and must not report success.
-const unavailable = (): never => {
-  throw new Error('Use IAM policy management instead.');
-};
-export const policyService = {
-  async getPolicies(): Promise<Policy[]> {
-    return unavailable();
-  },
-  async createPolicy(_data: NewPolicy): Promise<Policy> {
-    return unavailable();
-  },
-  async updatePolicy(_id: string, _data: UpdatePolicy): Promise<Policy> {
-    return unavailable();
-  },
-  async deletePolicy(_id: string): Promise<void> {
-    return unavailable();
-  },
 };

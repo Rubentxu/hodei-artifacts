@@ -4,9 +4,14 @@ import type {
   CreatedApiToken,
 } from '../types/token.types';
 
-// The service exposes no credential issuance or revocation contract.
+// The served contract carries no credential issuance, listing or revocation
+// operation: the identity provider of the deployment owns those credentials.
+// A success the API never produced would be a fabricated credential, so the
+// service states its unavailability and answers nothing else.
 const unavailable = (): never => {
-  throw new Error('Token management is not available in this deployment.');
+  throw new Error(
+    'La gestión de tokens de API no está disponible en este despliegue: el servicio no ofrece emisión, listado ni revocación de credenciales.'
+  );
 };
 class TokenService {
   async getTokens(): Promise<ApiToken[]> {

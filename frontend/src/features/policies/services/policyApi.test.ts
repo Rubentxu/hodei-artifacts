@@ -60,9 +60,14 @@ describe('IAM policy contract', () => {
   });
   it('never creates simulated users or credentials', async () => {
     await expect(userService.getUsers()).rejects.toThrow('not available');
-    await expect(tokenService.getTokens()).rejects.toThrow('not available');
+    await expect(tokenService.getTokens()).rejects.toThrow(
+      'no está disponible'
+    );
+    await expect(tokenService.createToken({ name: 'x', scopes: [] })).rejects.toThrow(
+      'no está disponible'
+    );
     await expect(tokenService.revokeToken('x')).rejects.toThrow(
-      'not available'
+      'no está disponible'
     );
   });
 });
