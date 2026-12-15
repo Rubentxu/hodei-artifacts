@@ -624,6 +624,14 @@ pipeline {
                         // con la vista redactada y los writers de freeze existentes
                         // llevando la misma espera, sobre el router real y Dgraph.
                         "--test hsp457_3_catalog_configuration_dgraph_it",
+                        // La vertical de la evidencia original y la consulta de
+                        // conocimiento: la admision por perfil de productor sobre
+                        // contenido ya almacenado, la proyeccion de la relacion
+                        // acreditada, la consulta acotada con sus cinco dimensiones
+                        // y la continuacion por cursor, y la cita que resuelve al
+                        // registro original, sobre el router real, Cedar real y
+                        // Dgraph real.
+                        "--test evidence_knowledge_vertical_dgraph_it",
                         // HSP-321 tramo j: trusted publishers (HSP-152) de extremo a extremo por el router real y Dgraph.
                         "--test hsp321j_publishers_dgraph_it",
                         // HSP-320 tramo 1: two independent nodes over one Dgraph; a revocation by A stops B within the watermark lease, fail-closed on partition.
