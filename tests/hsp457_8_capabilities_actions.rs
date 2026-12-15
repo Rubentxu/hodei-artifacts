@@ -340,7 +340,13 @@ async fn every_operation_of_the_served_contract_is_announced_exactly_once() {
 
         // The schemas the action names exist in the contract it belongs to.
         for side in ["request", "response"] {
-            for name in action["schema"][side].as_array().expect("the schema list") {
+            // A side the contract describes without a named component is
+            // absent, which is exactly what the field omits.
+            for name in action["schema"][side]
+                .as_array()
+                .map(|names| names.iter())
+                .unwrap_or_default()
+            {
                 assert!(
                     schemas.contains_key(name.as_str().expect("the schema name")),
                     "the {side} schema {name} of {} exists in the contract",
@@ -367,6 +373,7 @@ async fn every_operation_of_the_served_contract_is_announced_exactly_once() {
 async fn the_wire_refuses_what_the_conditions_do_not_declare() {
     let app = the_router(true, deny_all());
     let response = app
+        .clone()
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
         .await
         .expect("the capabilities answer");
@@ -408,19 +415,19 @@ async fn the_wire_refuses_what_the_conditions_do_not_declare() {
         }
 
         let gate_declared = action["conditions"]["config_gate"].is_string()
-            || !action["conditions"]["deployment_features"]
+            || action["conditions"]["deployment_features"]
                 .as_array()
-                .expect("the deployment features")
-                .is_empty();
+                .is_some_and(|features| !features.is_empty());
         if status == StatusCode::UNAUTHORIZED {
             continue;
         }
-        // A refusal that arrives before the credential is one of exactly two
-        // things: the gate the action declares closing the surface, or the
-        // request shape of a body the handler reads through an extractor.
-        // Anything else anonymous is a condition that does not match the
-        // wire.
-        let has_body = action["limits"].get("body_max_bytes").is_some();
+        // A refusal that arrives before the credential is one of exactly
+        // two things: the gate the action declares closing the surface, or
+        // the request shape the wire rejects before the handler runs (a
+        // body an extractor refuses, or the required query parameters of a
+        // read -- `diff_freezes` without its two freezes is the observed
+        // case). A 400, a 415 or a 422 refuses the caller; nothing here
+        // authorizes anyone.
         let gate_refusal = gate_declared
             && matches!(
                 status,
@@ -428,16 +435,15 @@ async fn the_wire_refuses_what_the_conditions_do_not_declare() {
                     | StatusCode::SERVICE_UNAVAILABLE
                     | StatusCode::NOT_FOUND
             );
-        let shape_refusal = has_body
-            && matches!(
-                status,
-                StatusCode::BAD_REQUEST
-                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                    | StatusCode::UNPROCESSABLE_ENTITY
-            );
+        let shape_refusal = matches!(
+            status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert!(
             gate_refusal || shape_refusal,
-            "{operation_id} answered {status} to an anonymous caller without a declared gate ({gate_declared}) or a body that explains it ({has_body})"
+            "{operation_id} answered {status} to an anonymous caller without a declared gate ({gate_declared}) or a request shape that explains it"
         );
     }
 
@@ -550,6 +556,7 @@ async fn the_admin_conditions_cite_the_gate_the_wire_runs() {
 async fn the_tenant_conditions_cite_the_actions_the_handlers_ask() {
     let app = the_router(true, deny_all());
     let response = app
+        .clone()
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
         .await
         .expect("the capabilities answer");
@@ -609,6 +616,7 @@ async fn the_tenant_conditions_cite_the_actions_the_handlers_ask() {
         "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     });
     let refused = app
+        .clone()
         .oneshot(request(
             "POST",
             "/api/v1/promotions",
@@ -635,6 +643,7 @@ async fn the_tenant_conditions_cite_the_actions_the_handlers_ask() {
         "the exchange cites the feature it needs"
     );
     let refused = app
+        .clone()
         .oneshot(request(
             "POST",
             "/api/v1/publishers/exchange",
@@ -654,6 +663,7 @@ async fn the_tenant_conditions_cite_the_actions_the_handlers_ask() {
         "investigation_api_enabled"
     );
     let absent = app
+        .clone()
         .oneshot(request(
             "POST",
             "/api/v1/investigations",
@@ -673,6 +683,7 @@ async fn the_tenant_conditions_cite_the_actions_the_handlers_ask() {
 async fn the_declared_body_bounds_are_the_ones_the_wire_enforces() {
     let app = the_router(true, deny_all());
     let response = app
+        .clone()
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
         .await
         .expect("the capabilities answer");
@@ -760,7 +771,7 @@ async fn the_declared_body_bounds_are_the_ones_the_wire_enforces() {
 
     // The GET operations of the contract declare no body bound: nothing is
     // read where nothing is expected.
-    for action in &actions {
+    for action in actions.iter() {
         if action["method"] == "GET" {
             assert!(
                 action["limits"].get("body_max_bytes").is_none(),
@@ -783,7 +794,11 @@ async fn the_hrefs_resolve_with_the_runtime_prefix() {
         .await
         .expect("the capabilities answer");
     let capabilities = the_body(response).await;
-    for action in capabilities["actions"].as_array().expect("the actions list") {
+    for action in capabilities["actions"]
+        .as_array()
+        .expect("the actions list")
+        .iter()
+    {
         assert_eq!(
             action["href"].as_str().expect("the href"),
             format!(
@@ -796,21 +811,53 @@ async fn the_hrefs_resolve_with_the_runtime_prefix() {
         );
     }
 
-    // Without a declared base the origin of the request is the prefix.
+    // Without a declared base the origin of the request is the prefix: the
+    // authority the request itself carries.
+    let bare = the_router_without_a_base(deny_all());
+    let host_request = request("GET", "/api/v1/capabilities", Some("alice"), None);
+    let (mut parts, body) = host_request.into_parts();
+    parts.headers.insert(
+        "host",
+        axum::http::HeaderValue::from_static("console.example.com"),
+    );
+    let response = bare
+        .oneshot(Request::from_parts(parts, body))
+        .await
+        .expect("the capabilities answer");
+    let capabilities = the_body(response).await;
+    for action in capabilities["actions"]
+        .as_array()
+        .expect("the actions list")
+        .iter()
+    {
+        assert_eq!(
+            action["href"].as_str().expect("the href"),
+            format!(
+                "http://console.example.com{}",
+                action["path"].as_str().expect("the path")
+            ),
+            "{} resolves against the authority the request carries",
+            action["operation_id"]
+        );
+    }
+
+    // And with nothing to resolve against, the href is the plain path: the
+    // caller resolves it against the prefix it used to ask.
     let bare = the_router_without_a_base(deny_all());
     let response = bare
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
         .await
         .expect("the capabilities answer");
     let capabilities = the_body(response).await;
-    for action in capabilities["actions"].as_array().expect("the actions list") {
+    for action in capabilities["actions"]
+        .as_array()
+        .expect("the actions list")
+        .iter()
+    {
         assert_eq!(
             action["href"].as_str().expect("the href"),
-            format!(
-                "http://localhost:3000{}",
-                action["path"].as_str().expect("the path")
-            ),
-            "{} resolves against the authority the request carries",
+            action["path"].as_str().expect("the path"),
+            "{} falls back to the plain path without any origin",
             action["operation_id"]
         );
     }

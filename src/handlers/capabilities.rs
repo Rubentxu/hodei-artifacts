@@ -1125,7 +1125,7 @@ static GATES: &[OperationGate] = &[
         None,
     ),
     gate(
-        "get_search",
+        "search_catalog",
         Surface::Tenant,
         Some(crate::actions::download_asset),
         Some("each repository of the account, one by one"),
