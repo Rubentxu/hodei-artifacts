@@ -9,8 +9,15 @@
 //!
 //! It only projects the events that change the graph. A rejection is history
 //! and not a change, and the projector says so by projecting nothing.
+//!
+//! A revision is a replacement, not an accumulation: an accepted evidence
+//! that names the one it revises withdraws the previous support of the
+//! relation it claims, in the same change set that adds its own. One
+//! relation, one previous support, and nothing else: the supports of the
+//! relations other evidence holds up stay exactly where they were.
 
 use crate::domain::event::{EventEnvelope, EventType, EvidencePayload};
+use crate::domain::evidence::EvidenceId;
 use crate::domain::graph::{GraphChangeSet, GraphNode, GraphRelation, GraphRelationWithdrawal};
 use crate::ports::graph::GraphProjector;
 
@@ -77,7 +84,7 @@ impl GraphProjector for EvidenceGraphProjector {
                 claim.from,
                 claim.to,
                 payload.tenant_hrn.clone(),
-                superseded,
+                superseded_support(&superseded),
                 event.occurred_at(),
             )));
         }
@@ -128,6 +135,48 @@ impl GraphProjector for EvidenceGraphProjector {
                 event.occurred_at(),
             ));
 
+        // A revision REPLACES the support of the relation it revises: the
+        // previous support goes away with this same change set, and every
+        // other support of every other relation stays. The withdrawal names
+        // the relation the new support claims and the evidence it replaces;
+        // nothing that other evidence holds up is touched.
+        if let Some(previous) = payload.supersedes.clone() {
+            changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
+                claim.relation.clone(),
+                claim.from.clone(),
+                claim.to.clone(),
+                payload.tenant_hrn.clone(),
+                superseded_support(&previous),
+                event.occurred_at(),
+            ));
+        }
+
         Ok(changes)
     }
+}
+
+/// The support a revision withdraws, named the way the acceptance named it.
+///
+/// The acceptance names the support of a relation with the content digest of
+/// the evidence that said it, and it names the evidence a revision replaces
+/// with the derived identity of the previous record -- whose last segment IS
+/// that digest. The digest form is the one that matches a recorded support,
+/// and it is used only when it parses as one; any other name is withdrawn
+/// under its own name, and nothing is invented.
+fn superseded_support(supersedes: &EvidenceId) -> EvidenceId {
+    match supersedes.as_str().rsplit_once('-') {
+        Some((_, suffix)) if is_sha256_digest(suffix) => EvidenceId::new(suffix),
+        _ => supersedes.clone(),
+    }
+}
+
+/// Whether the text is the way a sha256 content digest is written.
+fn is_sha256_digest(text: &str) -> bool {
+    let Some(value) = text.strip_prefix("sha256:") else {
+        return false;
+    };
+    value.len() == 64
+        && value
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
 }

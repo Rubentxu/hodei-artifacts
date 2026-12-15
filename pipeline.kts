@@ -604,6 +604,8 @@ pipeline {
                         "--test hsp323h_asset_delete_dgraph_it",
                         // HSP-323 tramo i (HSP-37): execution receipt exported from a REAL pinned PipelineK run, linked to the artifact by exact identity after re-hashing its bytes (idempotent, independent per run, no secrets, Cedar IngestExecutionReceipt, per account), by the real router, Cedar, GC and Dgraph.
                         "--test hsp323i_pipelinek_receipt_dgraph_it",
+                        // The authenticated provenance contract: signed fixture statements admitted through the chain against the pinned producer trust, projected onto produced/used_source/triggered, idempotent redelivery, refusals that write nothing, and the declared receipt untouched. Gated like every Dgraph IT.
+                        "--test provenance_contract_dgraph_it",
                         // HSP-322 tramo g (HSP-167): rollback/freeze protection of the signed apt proxy index (persisted mark, fail-closed ledger, Cedar-gated reset), by the real router, OpenPGP and Dgraph.
                         "--test hsp322g_mirror_metadata_dgraph_it",
                         // HSP-324 (HST-9): mirror key rotation window with a cutoff (server clock), retired-key refusal with its own code, default max_metadata_age_secs, strict apt settings, by the real router, OpenPGP and Dgraph.

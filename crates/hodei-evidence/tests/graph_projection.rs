@@ -284,3 +284,178 @@ fn p6_a_superseded_event_without_a_claim_projects_nothing() {
         "without a superseded evidence there is no withdrawal: {changes:?}"
     );
 }
+
+/// The payload shape the acceptance writes for a REVISION: the support is
+/// named with the content digest of the new statement, and the evidence the
+/// revision replaces is named with the derived identity of the previous
+/// record, whose last segment is that statement's digest.
+fn revision_event() -> EventEnvelope {
+    let claim = RelationClaim {
+        relation: RelationType::Produced,
+        from: build(),
+        to: artifact(),
+        from_kind: NodeKind::Build,
+        to_kind: NodeKind::Artifact,
+    };
+    let payload = EvidencePayload {
+        evidence_id: EvidenceId::new(
+            "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        tenant_hrn: account(),
+        content_digest: "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        supersedes: Some(EvidenceId::new(
+            "evd-provenance-pipelinek-acme/run-01/sha256:old-sha256:aa99999999999999999999999999999999999999999999999999999999999999",
+        )),
+        relation_claim: Some(claim),
+    };
+
+    EventEnvelope::builder(
+        EventId::new("evt-5"),
+        account(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 2)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(payload)
+    .expect("the payload serializes")
+    .build()
+}
+
+/// P7 An accepted revision withdraws the support the previous evidence had
+/// on the relation it claims, named the way the acceptance named it: the
+/// digest the derived identity of the superseded record ends with.
+#[test]
+fn p7_an_accepted_revision_withdraws_the_support_it_replaces() {
+    let projector = EvidenceGraphProjector::new();
+    let changes = projector
+        .project(&revision_event())
+        .expect("the event projects");
+
+    assert_eq!(
+        changes.relations.len(),
+        1,
+        "the revision asserts its own support: {:?}",
+        changes.relations
+    );
+    assert_eq!(
+        changes.withdrawals.len(),
+        1,
+        "the revision withdraws the replaced support: {:?}",
+        changes.withdrawals
+    );
+    let withdrawal = &changes.withdrawals[0];
+    assert_eq!(
+        withdrawal.evidence_id,
+        EvidenceId::new("sha256:aa99999999999999999999999999999999999999999999999999999999999999"),
+        "the withdrawn support is the digest the superseded identity ends with"
+    );
+    assert_eq!(withdrawal.relation, RelationType::Produced);
+    assert_eq!(withdrawal.from, build());
+    assert_eq!(withdrawal.to, artifact());
+    assert_eq!(withdrawal.tenant_hrn, account());
+}
+
+/// P7 A revision withdraws ONLY the support of the relation it claims: the
+/// relation another claim of the same evidence holds up keeps its support.
+#[test]
+fn p7_a_revision_leaves_every_other_support_where_it_was() {
+    let projector = EvidenceGraphProjector::new();
+
+    // The produced claim of the statement, already projected.
+    let produced = accepted_event();
+    let produced_changes = projector.project(&produced).expect("the event projects");
+    assert_eq!(produced_changes.withdrawals.len(), 0);
+
+    // The used-source claim of the SAME statement: another relation, the
+    // same support, and no withdrawal of its own.
+    let used_source_claim = RelationClaim {
+        relation: RelationType::UsedSource,
+        from: build(),
+        to: Hrn::from_string(
+            "hrn:hodei:artifacts:eu-west-1:acme:SourceRevision/0123456789abcdef0123456789abcdef01234567",
+        )
+        .expect("an HRN"),
+        from_kind: NodeKind::Build,
+        to_kind: NodeKind::SourceRevision,
+    };
+    let used_source = EventEnvelope::builder(
+        EventId::new("evt-6"),
+        account(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 3)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(EvidencePayload {
+        evidence_id: EvidenceId::new("sha256:aa"),
+        tenant_hrn: account(),
+        content_digest: "sha256:aa".to_string(),
+        supersedes: None,
+        relation_claim: Some(used_source_claim),
+    })
+    .expect("the payload serializes")
+    .build();
+    let used_changes = projector.project(&used_source).expect("the event projects");
+    assert_eq!(
+        used_changes.relations.len(),
+        1,
+        "the second claim is its own relation"
+    );
+    assert_eq!(
+        used_changes.relations[0].evidence_id,
+        EvidenceId::new("sha256:aa"),
+        "both claims carry the same statement as their support"
+    );
+
+    // The revision of the produced claim withdraws the produced support and
+    // nothing else: the used-source relation is not named by it.
+    let revision = projector
+        .project(&revision_event())
+        .expect("the event projects");
+    assert_eq!(revision.withdrawals.len(), 1);
+    let withdrawal = &revision.withdrawals[0];
+    assert_eq!(withdrawal.relation, RelationType::Produced);
+    assert_eq!(withdrawal.from, build());
+    assert_eq!(withdrawal.to, artifact());
+}
+
+/// P7 A revision whose superseded identity carries no digest is withdrawn
+/// under its own name: nothing is invented when the name does not parse.
+#[test]
+fn p7_a_superseded_identity_without_a_digest_is_withdrawn_verbatim() {
+    let projector = EvidenceGraphProjector::new();
+    let claim = RelationClaim {
+        relation: RelationType::Produced,
+        from: build(),
+        to: artifact(),
+        from_kind: NodeKind::Build,
+        to_kind: NodeKind::Artifact,
+    };
+    let event = EventEnvelope::builder(
+        EventId::new("evt-7"),
+        account(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 4)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(EvidencePayload {
+        evidence_id: EvidenceId::new("sha256:cc"),
+        tenant_hrn: account(),
+        content_digest: "sha256:cc".to_string(),
+        supersedes: Some(EvidenceId::new("evd-1")),
+        relation_claim: Some(claim),
+    })
+    .expect("the payload serializes")
+    .build();
+
+    let changes = projector.project(&event).expect("the event projects");
+    assert_eq!(changes.withdrawals.len(), 1);
+    assert_eq!(
+        changes.withdrawals[0].evidence_id,
+        EvidenceId::new("evd-1"),
+        "a name that carries no digest is withdrawn as it is"
+    );
+}
