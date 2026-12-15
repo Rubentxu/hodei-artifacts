@@ -53,7 +53,13 @@ const authenticatedUser: User = {
   createdAt: '2026-01-01T00:00:00Z',
 };
 
-const renderConsole = () => {
+// A bookmark opens the console already at the repository address: the
+// router moves to it before any route renders, so the first thing the
+// person sees of the address is the page that answers for it.
+const openBookmark = async () => {
+  await act(async () => {
+    await router.navigate('/repositories/repo-1', { replace: true });
+  });
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -64,27 +70,26 @@ const renderConsole = () => {
   );
 };
 
-const navigateToDetail = async () => {
-  const view = renderConsole();
-  await act(async () => {
-    await router.navigate('/repositories/repo-1');
-  });
-  return view;
-};
-
 describe('Repository detail unavailable notice', () => {
+  let requests = 0;
+
   beforeEach(() => {
     act(() =>
       useAuthStore.getState().login(authenticatedUser, 'token-detail')
     );
+    requests = 0;
+    server.events.on('request:start', () => {
+      requests += 1;
+    });
   });
 
   afterEach(() => {
+    server.events.removeAllListeners('request:start');
     act(() => useAuthStore.getState().logout());
   });
 
   it('tells the truth to an authenticated bookmark instead of rendering a fabricated repository', async () => {
-    const view = await navigateToDetail();
+    const view = await openBookmark();
     try {
       expect(
         await screen.findByRole('heading', {
@@ -97,6 +102,8 @@ describe('Repository detail unavailable notice', () => {
       // No detail is fabricated for the address: the client boundary stays
       // untouched, so no request leaves the detail route.
       expect(vi.mocked(openAPIClient.getRepository)).not.toHaveBeenCalled();
+      // The notice route renders without a single network request.
+      expect(requests).toBe(0);
       // The address stays while the notice is shown.
       expect(window.location.pathname).toBe(
         '/portal/tools/repositories/repo-1'
@@ -122,9 +129,12 @@ describe('Repository detail unavailable notice', () => {
             },
           ],
         })
+      ),
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({ capabilities: [] })
       )
     );
-    const view = await navigateToDetail();
+    const view = await openBookmark();
     try {
       const catalogLink = await screen.findByRole('link', {
         name: 'Abrir el catálogo de repositorios',
@@ -144,6 +154,7 @@ describe('Repository detail unavailable notice', () => {
         await screen.findByRole('heading', { name: 'Repositories' })
       ).toBeInTheDocument();
       expect(await screen.findByText('catalogo-real')).toBeInTheDocument();
+      expect(requests).toBeGreaterThan(0);
       expect(window.location.pathname).toBe(
         '/portal/tools/console/repositories'
       );
@@ -153,7 +164,7 @@ describe('Repository detail unavailable notice', () => {
   });
 
   it('preserves the session and the logout from the notice route', async () => {
-    const view = await navigateToDetail();
+    const view = await openBookmark();
     try {
       expect(
         await screen.findByRole('heading', {
@@ -171,6 +182,8 @@ describe('Repository detail unavailable notice', () => {
       ).toBeInTheDocument();
       expect(window.location.pathname).toBe('/portal/tools/login');
       expect(useAuthStore.getState().isAuthenticated).toBe(false);
+      // Leaving the notice route signs out without calling anything.
+      expect(requests).toBe(0);
     } finally {
       view.unmount();
     }
