@@ -11,12 +11,13 @@
 //!   version.
 //! - SPIKE-008 leaves its conclusion written.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use hodei_evidence::domain::graph::RelationType;
-use hodei_evidence::domain::read_set::ReadSet;
+use hodei_evidence::domain::read_set::{ReadKind, ReadSet, ReadStamp};
 use hodei_simulation::diff::TheDecision;
 use hodei_simulation::hypothetical::{Hypothetical, HypotheticalClaim, RelationFact};
 use hodei_simulation::ports::{DecisionEvaluator, SimulationGraph};
@@ -584,5 +585,135 @@ async fn a_subject_of_another_account_is_not_admitted() {
         matches!(error, hodei_simulation::SimulationError::NotAllowed(ref reason)
             if reason.contains("contoso")),
         "dice que el sujeto sale de la cuenta de la simulacion: {error}"
+    );
+}
+
+// ───────────────── una ejecucion, dos vistas ─────────────────
+
+/// The graph that counts how many times the walk asked the world for
+/// its version: the walk of ONE execution asks twice, before and
+/// after, never four times.
+struct TheCountingGraph {
+    relations: Mutex<Vec<RelationFact>>,
+    generation_reads: AtomicUsize,
+}
+
+impl TheCountingGraph {
+    fn new(relations: Vec<RelationFact>) -> Arc<Self> {
+        Arc::new(Self {
+            relations: Mutex::new(relations),
+            generation_reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn the_generation_reads(&self) -> usize {
+        self.generation_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl SimulationGraph for TheCountingGraph {
+    async fn relations_of(&self, subject: &Hrn) -> Result<Vec<RelationFact>, String> {
+        let relations = self.relations.lock().expect("el grafo no esta envenenado");
+        Ok(relations
+            .iter()
+            .filter(|relation| &relation.from == subject || &relation.to == subject)
+            .cloned()
+            .collect())
+    }
+
+    async fn relation_count(&self) -> Result<usize, String> {
+        let relations = self.relations.lock().expect("el grafo no esta envenenado");
+        Ok(relations.len())
+    }
+
+    async fn all_relations(&self) -> Result<Vec<RelationFact>, String> {
+        let relations = self.relations.lock().expect("el grafo no esta envenenado");
+        Ok(relations.clone())
+    }
+
+    async fn generation(&self) -> Result<u64, String> {
+        self.generation_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(1)
+    }
+
+    fn account(&self) -> String {
+        "acme".to_string()
+    }
+}
+
+/// The evaluator that stamps what it read: its manifest is the one the
+/// result's observed evidence must name.
+struct TheStampedEvaluator;
+
+#[async_trait]
+impl DecisionEvaluator for TheStampedEvaluator {
+    async fn decide(
+        &self,
+        _subject: &Hrn,
+        policy: &TrustPolicy,
+        _facts: &[Hypothetical],
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<TheDecision, String> {
+        let mut read_set = ReadSet::empty();
+        read_set.read(ReadStamp::evidence("ev-1".to_string(), "digest-1".to_string()));
+        Ok(TheDecision {
+            outcome: Outcome::Allow,
+            policy: policy.clone(),
+            read_set,
+        })
+    }
+
+    async fn the_reads_of(&self, _subject: &Hrn) -> Result<ReadSet, String> {
+        let mut read_set = ReadSet::empty();
+        read_set.read(ReadStamp::evidence("ev-1".to_string(), "digest-1".to_string()));
+        Ok(read_set)
+    }
+}
+
+/// The result and the manifest are two views of ONE execution: the walk
+/// ran once, and the manifest names exactly the evidence the result's
+/// observed half says was consumed. A second simulation to reconstruct
+/// a manifest would ask the world twice as many times, and that is
+/// what this count refuses.
+#[tokio::test]
+async fn one_execution_produces_the_result_and_its_manifest() {
+    let graph = TheCountingGraph::new(vec![RelationFact::new(
+        RelationType::DependsOn,
+        subject(),
+        component_v1(),
+    )]);
+    let service = SimulationService::new(
+        graph.clone(),
+        std::sync::Arc::new(TheStampedEvaluator),
+    );
+
+    let fork = the_fork(the_policy("1.0.0")).with_subjects(vec![subject()]);
+    let (result, reads) = service
+        .simulate_result_with_reads(&fork, Utc::now())
+        .await
+        .expect("la simulacion");
+
+    assert_eq!(
+        graph.the_generation_reads(),
+        2,
+        "una ejecucion pregunta el mundo dos veces: antes y despues"
+    );
+    let evidence_of_the_result: std::collections::BTreeSet<String> = result
+        .observed
+        .evidence
+        .iter()
+        .map(|stamp| stamp.id.clone())
+        .collect();
+    let evidence_of_the_manifest: std::collections::BTreeSet<String> = reads
+        .stamps
+        .iter()
+        .filter(|stamp| stamp.kind == hodei_evidence::domain::read_set::ReadKind::Evidence)
+        .map(|stamp| stamp.resource.clone())
+        .collect();
+    assert_eq!(
+        evidence_of_the_result, evidence_of_the_manifest,
+        "el manifiesto es el de la misma ejecucion que el resultado"
     );
 }
