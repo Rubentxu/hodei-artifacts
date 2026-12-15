@@ -297,6 +297,40 @@
         ],
         "type": "object"
       },
+      "AdmissionChange": {
+        "description": "The admission a change declares, as the runtime validators read it back.",
+        "properties": {
+          "policy_version": {
+            "description": "The version of the repository's admission policy; the runtime default\nwhen omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AdmissionProviderChange",
+                "description": "The external provider of evidence, if any; its address is checked\nagainst the egress allow-list at declaration time."
+              }
+            ]
+          },
+          "required": {
+            "description": "The evidence the repository requires (`integrity`, `scan`); it can\nnever be empty: a declaration that requires nothing would admit\neverything.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "required"
+        ],
+        "type": "object"
+      },
       "AdmissionHistogramReading": {
         "oneOf": [
           {
@@ -370,6 +404,29 @@
         "required": [
           "validation",
           "maintenance"
+        ],
+        "type": "object"
+      },
+      "AdmissionProviderChange": {
+        "description": "The external provider an admission change names.",
+        "properties": {
+          "id": {
+            "description": "Who the provider is.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Where the report is requested.",
+            "type": "string"
+          },
+          "version": {
+            "description": "Which version of it, stamped on the decision.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "id",
+          "version"
         ],
         "type": "object"
       },
@@ -1210,6 +1267,36 @@
         ],
         "type": "object"
       },
+      "ConfigurationView": {
+        "description": "The configuration of a repository, as the console reads it back.\n\nThe settings are the **redacted** view of the effective configuration: the\nkeys that name a credential are there — so the reader sees that a secret\nis configured — and their values never are. The version is the token the\neditor carries back on its conditional write.",
+        "properties": {
+          "repository": {
+            "description": "The repository, inside the verified account.",
+            "type": "string"
+          },
+          "settings": {
+            "description": "The effective settings, with the value of every key that names a\ncredential replaced by the redaction mark."
+          },
+          "updated_at": {
+            "description": "When the configuration was last written.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "version": {
+            "description": "The version of the configuration: it moves with every accepted edit,\nand it is the value the `ETag` header carries.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "version",
+          "updated_at",
+          "settings"
+        ],
+        "type": "object"
+      },
       "Consistency": {
         "enum": [
           "approximate_non_transactional"
@@ -1261,6 +1348,15 @@
         "additionalProperties": false,
         "description": "The body of `POST /api/v1/freezes`.",
         "properties": {
+          "expected_version": {
+            "description": "The configuration version of the origin repository the caller read.\nWhen it is declared, the freeze is only placed while the stored\nrepository still carries that version: a stale expectation is refused\nwith `E_VERSION_STALE` before anything is pinned, and nothing is\nwritten. Omitted (the shape every existing caller sends), no\nexpectation is demanded.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "prefix": {
             "description": "Only the paths that start with this prefix. Empty is everything.",
             "type": "string"
@@ -1682,6 +1778,10 @@
             "$ref": "#/components/schemas/DeploymentFeatureCapability",
             "description": "Whether the mirror of the upstream MCP registry is wired: the\ndeployment declares an upstream to mirror, and it has the catalog\nand the content store to keep what it mirrors."
           },
+          "mcp_mirror_review": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the review queue of the mirror is readable\n(`catalog_reader` + `content_store`): the pending descriptors and\ntheir full detail, which a decision of the review is bound to."
+          },
           "mcp_registry": {
             "$ref": "#/components/schemas/DeploymentFeatureCapability",
             "description": "Whether the MCP descriptor registry is wired (`catalog_writer` +\n`catalog_reader` + `content_store`)."
@@ -1693,6 +1793,10 @@
           "proxy": {
             "$ref": "#/components/schemas/DeploymentFeatureCapability",
             "description": "Whether proxy repositories can fetch from upstreams (`proxy_plane` wired)."
+          },
+          "repository_configuration": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether the declared configuration of a catalog repository can be\nread and edited (`catalog_reader` + `catalog_writer`): the redacted\nview and the partial, conditional edit."
           },
           "repository_creation": {
             "$ref": "#/components/schemas/DeploymentFeatureCapability",
@@ -1727,7 +1831,9 @@
           "trusted_publishers",
           "investigations",
           "mcp_registry",
-          "mcp_mirror"
+          "mcp_mirror",
+          "repository_configuration",
+          "mcp_mirror_review"
         ],
         "type": "object"
       },
@@ -2928,6 +3034,31 @@
           "name",
           "modes",
           "operations"
+        ],
+        "type": "object"
+      },
+      "FreezeChange": {
+        "description": "The freeze a change declares, as the runtime validators read it back.",
+        "properties": {
+          "reason": {
+            "description": "Why, for the operator's log; 1 to 200 characters.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "What the freeze blocks: `all` (every write) or `existing` (changes to\nwhat is published; new names are admitted).",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the freeze ends by itself, as an RFC 3339 instant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "scope",
+          "reason"
         ],
         "type": "object"
       },
@@ -4200,6 +4331,54 @@
           "index",
           "blobs"
         ],
+        "type": "object"
+      },
+      "PatchConfigurationBody": {
+        "additionalProperties": false,
+        "description": "The body of an edit of the configuration.\n\nThe fields are the ones an edit may name, and no other: a field the body\ndoes not name is left exactly as it is, and a body that names anything\nelse is refused. `null` removes what the field declares; a value declares\nit.",
+        "properties": {
+          "admission": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AdmissionChange",
+                "description": "The declaration of evidence admission. Absent: untouched. `null`:\nremoved. A declaration: declared, and reached through the egress\nallow-list at declaration time."
+              }
+            ]
+          },
+          "expected_version": {
+            "description": "The configuration version the caller read, as `GET` served it. The\nedit only lands while the stored configuration still carries it: a\nstale expectation is a `412` and nothing is written.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "freeze": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FreezeChange",
+                "description": "The declaration of the publication freeze. Absent: untouched. `null`:\nreleased. A declaration: declared."
+              }
+            ]
+          },
+          "tags": {
+            "description": "The ABAC tags of the repository, as the tag-based policies read them.\nAbsent: untouched. `null`: cleared. A list: replaces them.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "PlaceHoldRequest": {
@@ -7050,6 +7229,15 @@
         "additionalProperties": false,
         "description": "The body of `POST /api/v1/freezes/unpin`.",
         "properties": {
+          "expected_version": {
+            "description": "The configuration version of the origin repository the caller read.\nWhen it is declared and the repository still exists, the release only\nproceeds while the stored repository carries that version: a stale\nexpectation is refused with `E_VERSION_STALE` and no hold is released.\nOmitted, no expectation is demanded.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "id": {
             "description": "The freeze to release.",
             "type": "string"
@@ -7346,7 +7534,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 66 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 69 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -7866,9 +8054,256 @@
         ]
       }
     },
+    "/api/v1/catalog/repositories/{name}/configuration": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar ReadRepository sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). La vista es la configuración efectiva con los valores de las claves que nombran una credencial sustituidos por la marca de redacción: se ve que una credencial está declarada, nunca su valor. El encabezado ETag lleva la versión de la configuración, que es la que una edición condicional devuelve en If-Match o en expected_version. El repositorio de otra cuenta se esconde tras el mismo 404 que uno que no existe. Error bodies contain JSON text served as plain text, not application/json.",
+        "operationId": "get_catalog_repository_configuration",
+        "parameters": [
+          {
+            "description": "El nombre del repositorio dentro de la cuenta verificada.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationView"
+                }
+              }
+            },
+            "description": "La configuración efectiva redactada: repositorio, versión (la que lleva el encabezado ETag), última escritura y ajustes con los secretos redactados.",
+            "headers": {
+              "ETag": {
+                "description": "La versión de la configuración, entre comillas",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denegó ReadRepository o no pudo decidir; la decisión queda auditada; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta verificada; texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Los ajustes guardados no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El lector del catálogo no está disponible, o el proveedor de autenticación no responde; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Leer la configuración efectiva y redactada de un repositorio",
+        "tags": [
+          "catalog-repositories"
+        ]
+      },
+      "patch": {
+        "description": "Requiere Bearer verificado y permiso Cedar ManageRepositoryConfiguration sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403); cada campo que el cuerpo nombra pide además su acción de gestión: ManageRepositoryTags para tags, ManageRepositoryAdmission para admission (con el proveedor comprobado contra la lista de egreso al declararlo) y ManageRepositoryFreeze para freeze. El cuerpo admite exactamente cuatro campos: tags, admission, freeze y expected_version; un campo omitido se conserva tal cual está, incluidos los ajustes que este corte no nombra, y un cuerpo que nombre cualquier otro campo es un 400. Un campo presente dice tres cosas: valor lo declara, null lo retira y la omisión no lo toca. Las declaraciones se validan con las mismas reglas que las sirven: una declaración ilegible no escribe nada y responde 400. La escritura es condicional: con expected_version en el cuerpo o If-Match en el encabezado, solo aterriza mientras la configuración guardada lleva la versión que el editor leyó; desfasada responde 412, no escribe nada y nombra la versión guardada. El nombre de los repositorios del registro efímero de /api/v1/repositories no se acepta aquí: este corte no crea aliases.",
+        "operationId": "patch_catalog_repository_configuration",
+        "parameters": [
+          {
+            "description": "El nombre del repositorio dentro de la cuenta verificada.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchConfigurationBody"
+              }
+            }
+          },
+          "description": "Los campos que el cambio nombra; lo que no nombra se conserva. Las declaraciones de admission y freeze llevan la misma forma que las sirven.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationView"
+                }
+              }
+            },
+            "description": "La configuración quedó escrita: la vista redactada del nuevo estado, con el ETag de la versión nueva.",
+            "headers": {
+              "ETag": {
+                "description": "La versión de la configuración escrita, entre comillas",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es legible, nombra un campo desconocido, una declaración no se puede leer, el proveedor de admission no está en la lista de egreso o el encabezado If-Match no es una versión legible; texto plano."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Missing or invalid credential.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denegó ManageRepositoryConfiguration o la acción de gestión de una sección nombrada, o no pudo decidir; la decisión queda auditada; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta verificada; texto plano."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano."
+          },
+          "412": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La versión esperada (expected_version o If-Match) no es la guardada: la configuración se movió bajo el editor, nada se escribió y el cuerpo nombra ambas versiones; texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Los ajustes guardados no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El lector o el escritor del catálogo no están disponibles, o el proveedor de autenticación no responde; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Editar parcialmente la configuración declarada de un repositorio",
+        "tags": [
+          "catalog-repositories"
+        ]
+      }
+    },
     "/api/v1/catalog/repositories/{name}/freeze": {
       "delete": {
-        "description": "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente).",
+        "description": "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente). Con el encabezado If-Match la escritura solo aterriza mientras la configuración guardada lleva la versión que el llamante leyó; una versión desfasada responde 412 y no escribe nada.",
         "operationId": "delete_repository_freeze",
         "parameters": [
           {
@@ -7900,7 +8335,7 @@
                 }
               }
             },
-            "description": "El freeze no se admite en ese formato o modalidad de repositorio; texto plano."
+            "description": "El encabezado If-Match no es una versión legible, o el freeze no se admite en ese formato o modalidad de repositorio; texto plano."
           },
           "401": {
             "content": {
@@ -7950,6 +8385,16 @@
             },
             "description": "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano."
           },
+          "412": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El encabezado If-Match nombró una versión distinta de la guardada: la configuración se movió bajo el escritor y no se escribió nada; texto plano."
+          },
           "500": {
             "content": {
               "text/plain; charset=utf-8": {
@@ -7982,7 +8427,7 @@
         ]
       },
       "put": {
-        "description": "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. El cuerpo es la declaración (scope, reason y until opcional), se lee después de la autenticación con un límite de 64 KiB y se valida con las mismas reglas que la sirven: una declaración ilegible no escribe nada y responde 400. La declaración sustituye a la anterior; el repositorio queda congelado y la escritura queda auditada.",
+        "description": "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. El cuerpo es la declaración (scope, reason y until opcional), se lee después de la autenticación con un límite de 64 KiB y se valida con las mismas reglas que la sirven: una declaración ilegible no escribe nada y responde 400. Con el encabezado If-Match la escritura solo aterriza mientras la configuración guardada lleva la versión que el llamante leyó; una versión desfasada responde 412 y no escribe nada. La declaración sustituye a la anterior; el repositorio queda congelado y la escritura queda auditada.",
         "operationId": "put_repository_freeze",
         "parameters": [
           {
@@ -8023,7 +8468,7 @@
                 }
               }
             },
-            "description": "El cuerpo no es legible (límite de 64 KiB) o no es una declaración de freeze válida, o el freeze no se admite en ese formato o modalidad; texto plano."
+            "description": "El cuerpo no es legible (límite de 64 KiB), no es una declaración de freeze válida, el encabezado If-Match no es una versión legible, o el freeze no se admite en ese formato o modalidad; texto plano."
           },
           "401": {
             "content": {
@@ -8072,6 +8517,16 @@
               }
             },
             "description": "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano."
+          },
+          "412": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El encabezado If-Match nombró una versión distinta de la guardada: la configuración se movió bajo el escritor y no se escribió nada; texto plano."
           },
           "500": {
             "content": {
@@ -8271,7 +8726,7 @@
     },
     "/api/v1/freezes": {
       "post": {
-        "description": "Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze.",
+        "description": "Requiere Bearer verificado y permiso Cedar `ManageDependencyFreeze` sobre el repositorio origen; la cuenta y el actor proceden del principal verificado. Congela el contenido actual de un repositorio hosted (raw o npm), opcionalmente bajo un prefijo, como un manifiesto `(path, package, version) -> digest` nombrado por el digest de sus propios bytes, y fija un hold de recolección por digest (y uno por el manifiesto). Un digest que el canal de confianza ya no admite no se congela. Sin caducidad el freeze dura hasta que se libera; el TTL declarado limita la vida. La creación no copia bytes: fija los que ya están y verifica que siguen ahí antes de registrar el freeze. Con `expected_version` en el cuerpo, el freeze solo se coloca mientras el repositorio guardado lleva la versión de configuración que el llamante leyó; desfasada responde 412 con error E_VERSION_STALE y no coloca nada.",
         "operationId": "create",
         "requestBody": {
           "content": {
@@ -8343,6 +8798,16 @@
               }
             },
             "description": "La cuenta ya tiene el máximo de freezes activos; objeto JSON con error E_FREEZE_LIMIT."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "El cuerpo nombró una expected_version distinta de la configuración guardada del repositorio origen: el repositorio se movió bajo el llamante y no se colocó ninguna retención; objeto JSON con error E_VERSION_STALE."
           },
           "413": {
             "content": {
@@ -8543,7 +9008,7 @@
     },
     "/api/v1/freezes/unpin": {
       "post": {
-        "description": "Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.",
+        "description": "Requiere Bearer verificado. Si el repositorio origen sigue existiendo y el manifiesto es legible, Cedar decide `ManageDependencyFreeze` sobre él; si el repositorio desapareció o el manifiesto no se puede leer, solo el principal que creó el freeze puede liberarlo aquí, y cualquier otro necesita la liberación administrativa de retenciones. Con `expected_version` en el cuerpo, la liberación solo procede mientras el repositorio guardado lleva la versión de configuración que el llamante leyó; desfasada responde 412 con error E_VERSION_STALE y no retira ninguna retención. La liberación retira únicamente los holds del freeze y devuelve cuántos se retiraron; si un blob puede reclamarse después lo decide el censo general.",
         "operationId": "unpin",
         "requestBody": {
           "content": {
@@ -8605,6 +9070,16 @@
               }
             },
             "description": "No existe tal freeze para la cuenta del solicitante o su identificador no está bien formado; texto plano de la superficie compartida."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FreezeErrorBody"
+                }
+              }
+            },
+            "description": "El cuerpo nombró una expected_version distinta de la configuración guardada del repositorio origen, o el repositorio ya no existe y no puede honrar una versión esperada: no se retiró ninguna retención; objeto JSON con error E_VERSION_STALE o E_FREEZE."
           },
           "501": {
             "content": {
@@ -9646,6 +10121,73 @@
         "summary": "`POST /api/v1/investigations/freshness`",
         "tags": [
           "investigations"
+        ]
+      }
+    },
+    "/api/v1/mcp/mirror/descriptors": {
+      "get": {
+        "description": "Operación administrativa: requiere Bearer verificado y el permiso Cedar de la superficie administrativa sobre la ruta. Responde los descriptores del espejo de la cuenta cuyo estado de revisión es pending, con su detalle completo para la inspección previa a la decisión: nombre y versión (la identidad), procedencia (upstream, estado declarado por el fabricante, momentos, digest del documento), revisión, estado de los paquetes, validez y el documento del fabricante, verbatim. La cola muestra también lo que el upstream retiró y lo que su validez venció: el revisor decide con lo que hay, no con lo que sirve el listado privado. Paginada por identidad (name:version) con limit y cursor, y acotada por un presupuesto de filas examinadas. Una fila cuya identidad no cuadra con su registro no se sirve a medias: el espejo declara que no concuerda. El cuerpo de los fallos es un problema JSON (application/problem+json) construido en el handler.",
+        "operationId": "list_mirror_descriptors",
+        "parameters": [
+          {
+            "description": "Cuántos descriptores trae la página.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "La identidad que la página empieza detrás de, como la nombró el metadata de la página anterior (name:version).",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "La cola de los pendientes, en el orden de su identidad. Cada entrada lleva name, version, provenance (upstream_id, upstream_base, status, status_message, published_at, is_latest, updated_at, retrieved_at, document_digest), approval, packages, valid_until, fresh y document (el documento del fabricante, verbatim). metadata lleva count y nextCursor cuando la cola continúa."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El limit no es un número dentro de su rango o el cursor no es un cursor de este espejo; problema JSON."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El catálogo, el almacén de contenido o la autorización no están disponibles, o el espejo no concuerda con sus registros; problema JSON."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "La cola de descriptores pendientes de revisión del espejo MCP",
+        "tags": [
+          "mcp-mirror-review"
         ]
       }
     },
@@ -13417,8 +13959,12 @@
       "name": "repositories"
     },
     {
-      "description": "Account-scoped catalog repository discovery",
+      "description": "Account-scoped catalog repository discovery and the declared configuration of one of them",
       "name": "catalog-repositories"
+    },
+    {
+      "description": "La cola administrativa de revisión del espejo MCP: los descriptores pendientes y su detalle completo para la inspección previa a la decisión",
+      "name": "mcp-mirror-review"
     },
     {
       "description": "Authenticated deployment discovery, not resource authorization",

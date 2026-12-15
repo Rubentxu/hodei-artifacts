@@ -53,13 +53,13 @@ const ADMIN_PREFIX: &str = "/api/v1";
 const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("build_router", "", 4),
     ("documentation_routes", "", 1),
-    ("admin_v1_routes", ADMIN_PREFIX, 25),
+    ("admin_v1_routes", ADMIN_PREFIX, 26),
     ("policy_studio_routes", ADMIN_PREFIX, 7),
     ("oci_routes", "", 3),
     ("packslip_routes", "", 2),
     ("raw_routes", "", 14),
     ("mcp_routes", "", 6),
-    ("repository_v1_routes", ADMIN_PREFIX, 30),
+    ("repository_v1_routes", ADMIN_PREFIX, 31),
     ("investigation_route", ADMIN_PREFIX, 3),
 ];
 

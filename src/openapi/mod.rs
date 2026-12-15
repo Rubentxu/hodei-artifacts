@@ -40,7 +40,8 @@ use utoipa::OpenApi;
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
-        (name = "catalog-repositories", description = "Account-scoped catalog repository discovery"),
+        (name = "catalog-repositories", description = "Account-scoped catalog repository discovery and the declared configuration of one of them"),
+        (name = "mcp-mirror-review", description = "La cola administrativa de revisión del espejo MCP: los descriptores pendientes y su detalle completo para la inspección previa a la decisión"),
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
         (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
@@ -62,6 +63,8 @@ use utoipa::OpenApi;
 
         crate::handlers::catalog_repositories::list_repositories,
         crate::handlers::catalog_repositories::create_repository,
+        crate::handlers::catalog_repositories::get_configuration,
+        crate::handlers::catalog_repositories::patch_configuration,
         crate::handlers::catalog_repositories::put_freeze,
         crate::handlers::catalog_repositories::delete_freeze,
         crate::handlers::capabilities::get_capabilities,
@@ -135,6 +138,9 @@ use utoipa::OpenApi;
 
         // The catalog search
         crate::handlers::search::get_search,
+
+        // The review queue of the mirror of the upstream MCP registry
+        crate::handlers::mcp_mirror::list_descriptors,
 
         // Schema management endpoints
         crate::handlers::schemas::build_schema,
@@ -242,6 +248,11 @@ use utoipa::OpenApi;
             crate::handlers::catalog_repositories::RepositorySummary,
             crate::handlers::catalog_repositories::CreateRepositoryBody,
             crate::handlers::catalog_repositories::FreezeView,
+            crate::handlers::catalog_repositories::ConfigurationView,
+            crate::handlers::catalog_repositories::PatchConfigurationBody,
+            crate::handlers::catalog_repositories::AdmissionChange,
+            crate::handlers::catalog_repositories::AdmissionProviderChange,
+            crate::handlers::catalog_repositories::FreezeChange,
 
             crate::handlers::promotions::PromoteRequestBody,
             crate::handlers::promotions::PromoteResponse,

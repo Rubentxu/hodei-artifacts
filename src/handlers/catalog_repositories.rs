@@ -72,6 +72,9 @@ pub enum CatalogRepositoryError {
     Internal,
     /// A required deployment feature/dependency is not configured.
     NotImplemented(String),
+    /// The repository moved under the editor: the configuration version it
+    /// expected is not the version that is stored, and nothing was written.
+    Precondition(String),
     /// The catalog could not answer.
     Unavailable,
 }
@@ -98,6 +101,10 @@ impl IntoResponse for CatalogRepositoryError {
             Self::NotImplemented(reason) => (
                 StatusCode::NOT_IMPLEMENTED,
                 error_body("unavailable", &reason),
+            ),
+            Self::Precondition(reason) => (
+                StatusCode::PRECONDITION_FAILED,
+                error_body("precondition", &reason),
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -465,6 +472,12 @@ async fn the_freeze_target(
 }
 
 /// Write the new settings of a repository and audit what happened.
+///
+/// The write carries the configuration version the caller read, when it read
+/// one: the store only moves the configuration while it still carries that
+/// version, so an editor that read a stale state is refused instead of
+/// overwriting what it did not see. Without an expectation the write behaves
+/// as before.
 async fn the_freeze_write(
     state: &AppState,
     context: &VerifiedContext,
@@ -472,6 +485,7 @@ async fn the_freeze_write(
     settings: Value,
     outcome: &str,
     correlation: &str,
+    expected_version: Option<u64>,
 ) -> Result<(), CatalogRepositoryError> {
     let writer = state
         .catalog_writer
@@ -481,7 +495,12 @@ async fn the_freeze_write(
     config.config_settings = settings;
     let action = crate::actions::manage_repository_freeze().to_string();
     let result = writer
-        .update_config(context.account().as_str(), &repository.repo_key, config)
+        .update_config_expected(
+            context.account().as_str(),
+            &repository.repo_key,
+            expected_version,
+            config,
+        )
         .await;
     let resource = format!("{} {outcome}", repository.hrn);
     match result {
@@ -524,16 +543,17 @@ async fn the_freeze_write(
     operation_id = "put_repository_freeze",
     tag = "catalog-repositories",
     summary = "Declarar la congelación de publicación de un repositorio",
-    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. El cuerpo es la declaración (scope, reason y until opcional), se lee después de la autenticación con un límite de 64 KiB y se valida con las mismas reglas que la sirven: una declaración ilegible no escribe nada y responde 400. La declaración sustituye a la anterior; el repositorio queda congelado y la escritura queda auditada.",
+    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. El cuerpo es la declaración (scope, reason y until opcional), se lee después de la autenticación con un límite de 64 KiB y se valida con las mismas reglas que la sirven: una declaración ilegible no escribe nada y responde 400. Con el encabezado If-Match la escritura solo aterriza mientras la configuración guardada lleva la versión que el llamante leyó; una versión desfasada responde 412 y no escribe nada. La declaración sustituye a la anterior; el repositorio queda congelado y la escritura queda auditada.",
     security(("bearer_auth" = [])),
     params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
     request_body(content = Value, content_type = "application/json", description = "La declaración del freeze en JSON abierto, validada en tiempo de ejecución con las reglas del freeze: alcance, motivo y vencimiento opcional."),
     responses(
         (status = 200, description = "El freeze quedó declarado: repository, frozen a true y changed a true.", body = FreezeView, content_type = "application/json"),
-        (status = 400, description = "El cuerpo no es legible (límite de 64 KiB) o no es una declaración de freeze válida, o el freeze no se admite en ese formato o modalidad; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 400, description = "El cuerpo no es legible (límite de 64 KiB), no es una declaración de freeze válida, el encabezado If-Match no es una versión legible, o el freeze no se admite en ese formato o modalidad; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
         (status = 403, description = "Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 412, description = "El encabezado If-Match nombró una versión distinta de la guardada: la configuración se movió bajo el escritor y no se escribió nada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El lector o el escritor del catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
@@ -569,6 +589,7 @@ pub async fn put_freeze(
     );
     crate::publish_freeze::FreezeConfig::from_settings(&settings)
         .map_err(CatalogRepositoryError::BadRequest)?;
+    let expected = the_expected_version(&headers)?;
     the_freeze_write(
         &state,
         &context,
@@ -576,6 +597,7 @@ pub async fn put_freeze(
         settings,
         "freeze=set",
         &correlation,
+        expected,
     )
     .await?;
     Ok(Json(FreezeView {
@@ -595,15 +617,16 @@ pub async fn put_freeze(
     operation_id = "delete_repository_freeze",
     tag = "catalog-repositories",
     summary = "Liberar la congelación de publicación de un repositorio",
-    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente).",
+    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente). Con el encabezado If-Match la escritura solo aterriza mientras la configuración guardada lleva la versión que el llamante leyó; una versión desfasada responde 412 y no escribe nada.",
     security(("bearer_auth" = [])),
     params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
     responses(
         (status = 200, description = "El freeze quedó liberado (changed a true) o no había ninguno que liberar (changed a false, sin escritura): repository, frozen a false y changed.", body = FreezeView, content_type = "application/json"),
-        (status = 400, description = "El freeze no se admite en ese formato o modalidad de repositorio; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 400, description = "El encabezado If-Match no es una versión legible, o el freeze no se admite en ese formato o modalidad de repositorio; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
         (status = 403, description = "Cedar denegó ManageRepositoryFreeze o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio no existe en la cuenta verificada: el de otra cuenta se esconde tras el mismo 404; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 412, description = "El encabezado If-Match nombró una versión distinta de la guardada: la configuración se movió bajo el escritor y no se escribió nada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 500, description = "Los ajustes guardados del repositorio no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El lector o el escritor del catálogo no están disponibles; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
@@ -629,6 +652,7 @@ pub async fn delete_freeze(
         .remove(crate::publish_freeze::FREEZE_SETTING)
         .is_some();
     if removed {
+        let expected = the_expected_version(&headers)?;
         the_freeze_write(
             &state,
             &context,
@@ -636,6 +660,7 @@ pub async fn delete_freeze(
             settings,
             "freeze=released",
             &correlation,
+            expected,
         )
         .await?;
     }
@@ -644,6 +669,584 @@ pub async fn delete_freeze(
         frozen: false,
         changed: removed,
     }))
+}
+
+/// The configuration of a repository, as the console reads it back.
+///
+/// The settings are the **redacted** view of the effective configuration: the
+/// keys that name a credential are there — so the reader sees that a secret
+/// is configured — and their values never are. The version is the token the
+/// editor carries back on its conditional write.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ConfigurationView {
+    /// The repository, inside the verified account.
+    pub repository: String,
+    /// The version of the configuration: it moves with every accepted edit,
+    /// and it is the value the `ETag` header carries.
+    pub version: u64,
+    /// When the configuration was last written.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// The effective settings, with the value of every key that names a
+    /// credential replaced by the redaction mark.
+    pub settings: Value,
+}
+
+/// The value the view shows instead of the value of a key that names a
+/// credential: the key is there, its value never is.
+const REDACTED: &str = "[REDACTED]";
+
+/// The words a key may carry for its value to be a secret the view never
+/// shows. It is the vocabulary the deployment logs redact with.
+const SENSITIVE_KEYS: [&str; 8] = [
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "private_key",
+    "api_key",
+    "apikey",
+    "credential",
+];
+
+/// Whether a settings key names a credential, by the redaction vocabulary.
+fn the_sensitive(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SENSITIVE_KEYS.iter().any(|word| key.contains(word)) || key.ends_with("_key")
+}
+
+/// The redacted view of the settings: every key that names a credential keeps
+/// its place and loses its value, wherever it sits in the document. A value
+/// that is not under such a key is what the repository declares and what the
+/// editor needs to see to edit it.
+fn the_redacted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    if the_sensitive(key) {
+                        (key.clone(), Value::String(REDACTED.to_string()))
+                    } else {
+                        (key.clone(), the_redacted(value))
+                    }
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(the_redacted).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The version a conditional write demands, as the `If-Match` header says it.
+///
+/// The value is the configuration version the `ETag` of the read carried,
+/// quoted or bare; `*` carries no expectation. A header that says something
+/// else is a request that does not say what it says.
+fn the_expected_version(headers: &HeaderMap) -> Result<Option<u64>, CatalogRepositoryError> {
+    let Some(value) = headers.get(header::IF_MATCH) else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| CatalogRepositoryError::BadRequest("the If-Match header is not text".into()))?
+        .trim();
+    if text == "*" {
+        return Ok(None);
+    }
+    let unquoted = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(text);
+    unquoted
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| {
+            CatalogRepositoryError::BadRequest(
+                "the If-Match header is not a configuration version".to_string(),
+            )
+        })
+}
+
+/// Resolve the repository of the verified account a configuration read or
+/// edit targets, and decide the Cedar read permission over it.
+///
+/// Another account's repository is the same 404 as one that never existed.
+/// A denial or an undecidable outcome of `ReadRepository` is a 403, audited.
+async fn the_configuration_target(
+    state: &AppState,
+    context: &VerifiedContext,
+    name: &str,
+    correlation: &str,
+) -> Result<RepositoryDescriptor, CatalogRepositoryError> {
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(CatalogRepositoryError::Unavailable)?;
+    let repository = match reader.repository(context.account().as_str(), name).await {
+        Ok(repository) => repository,
+        Err(CatalogError::Missing { .. } | CatalogError::Denied { .. }) => {
+            return Err(CatalogRepositoryError::NotFound);
+        }
+        Err(error) => return Err(the_catalog_error(error)),
+    };
+    let action = crate::actions::read_repository();
+    let outcome = state
+        .authorize_resource
+        .execute_repository(context.clone(), action.clone(), &repository)
+        .map_err(|_| CatalogRepositoryError::Internal)?;
+    if !outcome.allows_access() {
+        record_audit(
+            state,
+            context.principal().subject().as_str(),
+            context.account().as_str(),
+            &action.to_string(),
+            &repository.hrn.to_string(),
+            match outcome {
+                AuthorizationOutcome::Indeterminate(_) => AuditResult::Failed,
+                _ => AuditResult::Denied,
+            },
+            correlation,
+        );
+        return Err(CatalogRepositoryError::Forbidden);
+    }
+    Ok(repository)
+}
+
+/// The body of an edit of the configuration.
+///
+/// The fields are the ones an edit may name, and no other: a field the body
+/// does not name is left exactly as it is, and a body that names anything
+/// else is refused. `null` removes what the field declares; a value declares
+/// it.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchConfigurationBody {
+    /// The ABAC tags of the repository, as the tag-based policies read them.
+    /// Absent: untouched. `null`: cleared. A list: replaces them.
+    #[serde(default, deserialize_with = "the_optional_field")]
+    #[schema(value_type = Vec<String>, nullable = true)]
+    pub tags: Option<Option<Vec<String>>>,
+    /// The declaration of evidence admission. Absent: untouched. `null`:
+    /// removed. A declaration: declared, and reached through the egress
+    /// allow-list at declaration time.
+    #[serde(default, deserialize_with = "the_optional_field")]
+    #[schema(value_type = AdmissionChange, nullable = true)]
+    pub admission: Option<Option<AdmissionChange>>,
+    /// The declaration of the publication freeze. Absent: untouched. `null`:
+    /// released. A declaration: declared.
+    #[serde(default, deserialize_with = "the_optional_field")]
+    #[schema(value_type = FreezeChange, nullable = true)]
+    pub freeze: Option<Option<FreezeChange>>,
+    /// The configuration version the caller read, as `GET` served it. The
+    /// edit only lands while the stored configuration still carries it: a
+    /// stale expectation is a `412` and nothing is written.
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
+/// Reads a field that says three things — absent, `null`, or a value. The
+/// default reader of `serde` collapses `null` and absent into one `None`;
+/// this one keeps the removal apart from the omission.
+fn the_optional_field<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+/// The admission a change declares, as the runtime validators read it back.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct AdmissionChange {
+    /// The evidence the repository requires (`integrity`, `scan`); it can
+    /// never be empty: a declaration that requires nothing would admit
+    /// everything.
+    pub required: Vec<String>,
+    /// The version of the repository's admission policy; the runtime default
+    /// when omitted.
+    #[serde(default)]
+    pub policy_version: Option<String>,
+    /// The external provider of evidence, if any; its address is checked
+    /// against the egress allow-list at declaration time.
+    #[serde(default)]
+    pub provider: Option<AdmissionProviderChange>,
+}
+
+/// The external provider an admission change names.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct AdmissionProviderChange {
+    /// Where the report is requested.
+    pub url: String,
+    /// Who the provider is.
+    pub id: String,
+    /// Which version of it, stamped on the decision.
+    pub version: String,
+}
+
+/// The freeze a change declares, as the runtime validators read it back.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct FreezeChange {
+    /// What the freeze blocks: `all` (every write) or `existing` (changes to
+    /// what is published; new names are admitted).
+    pub scope: String,
+    /// Why, for the operator's log; 1 to 200 characters.
+    pub reason: String,
+    /// When the freeze ends by itself, as an RFC 3339 instant.
+    #[serde(default)]
+    pub until: Option<String>,
+}
+
+impl FreezeChange {
+    /// The declaration as the settings carry it.
+    fn declaration(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("scope".to_string(), Value::String(self.scope.clone()));
+        object.insert("reason".to_string(), Value::String(self.reason.clone()));
+        if let Some(until) = &self.until {
+            object.insert("until".to_string(), Value::String(until.clone()));
+        }
+        Value::Object(object)
+    }
+}
+
+impl AdmissionChange {
+    /// The declaration as the settings carry it.
+    fn declaration(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "required".to_string(),
+            Value::Array(
+                self.required
+                    .iter()
+                    .map(|requirement| Value::String(requirement.clone()))
+                    .collect(),
+            ),
+        );
+        if let Some(policy_version) = &self.policy_version {
+            object.insert(
+                "policy_version".to_string(),
+                Value::String(policy_version.clone()),
+            );
+        }
+        if let Some(provider) = &self.provider {
+            object.insert(
+                "provider".to_string(),
+                serde_json::json!({
+                    "url": provider.url,
+                    "id": provider.id,
+                    "version": provider.version,
+                }),
+            );
+        }
+        Value::Object(object)
+    }
+}
+
+/// `GET /api/v1/catalog/repositories/{name}/configuration`
+///
+/// The effective configuration of a repository, redacted: the keys that name
+/// a credential are there, their values never are. The `ETag` carries the
+/// configuration version, and the conditional edit carries it back.
+#[utoipa::path(
+    get,
+    path = "/api/v1/catalog/repositories/{name}/configuration",
+    operation_id = "get_catalog_repository_configuration",
+    tag = "catalog-repositories",
+    summary = "Leer la configuración efectiva y redactada de un repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar ReadRepository sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). La vista es la configuración efectiva con los valores de las claves que nombran una credencial sustituidos por la marca de redacción: se ve que una credencial está declarada, nunca su valor. El encabezado ETag lleva la versión de la configuración, que es la que una edición condicional devuelve en If-Match o en expected_version. El repositorio de otra cuenta se esconde tras el mismo 404 que uno que no existe. Error bodies contain JSON text served as plain text, not application/json.",
+    security(("bearer_auth" = [])),
+    params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
+    responses(
+        (status = 200, description = "La configuración efectiva redactada: repositorio, versión (la que lleva el encabezado ETag), última escritura y ajustes con los secretos redactados.", body = ConfigurationView, content_type = "application/json", headers(("ETag" = String, description = "La versión de la configuración, entre comillas"))),
+        (status = 401, description = "Missing or invalid credential.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar denegó ReadRepository o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los ajustes guardados no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El lector del catálogo no está disponible, o el proveedor de autenticación no responde; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
+pub async fn get_configuration(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, CatalogRepositoryError> {
+    let context = the_context(&state, &headers)
+        .await
+        .map_err(|failure| match failure {
+            Authentication::Unauthorized => CatalogRepositoryError::Unauthorized,
+            Authentication::Unavailable => CatalogRepositoryError::Unavailable,
+        })?;
+    let correlation = correlation_id(&headers, &state.identity);
+    let repository = the_configuration_target(&state, &context, &name, &correlation).await?;
+    let view = ConfigurationView {
+        repository: repository.repo_key.clone(),
+        version: repository.config.version,
+        updated_at: repository.updated_at,
+        settings: the_redacted(&repository.config.config_settings),
+    };
+    let mut response = Json(view).into_response();
+    if let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", repository.config.version))
+    {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    Ok(response)
+}
+
+/// `PATCH /api/v1/catalog/repositories/{name}/configuration`
+///
+/// An edit of the declared configuration. The body names the fields it
+/// changes and nothing else happens: an edit that omits a field preserves it,
+/// including the settings it does not know about. Every field it names asks
+/// for the management action of that section, and the edit itself asks for
+/// `ManageRepositoryConfiguration`. The write is conditional: it only lands
+/// while the stored configuration still carries the version the editor read.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/catalog/repositories/{name}/configuration",
+    operation_id = "patch_catalog_repository_configuration",
+    tag = "catalog-repositories",
+    summary = "Editar parcialmente la configuración declarada de un repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar ManageRepositoryConfiguration sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403); cada campo que el cuerpo nombra pide además su acción de gestión: ManageRepositoryTags para tags, ManageRepositoryAdmission para admission (con el proveedor comprobado contra la lista de egreso al declararlo) y ManageRepositoryFreeze para freeze. El cuerpo admite exactamente cuatro campos: tags, admission, freeze y expected_version; un campo omitido se conserva tal cual está, incluidos los ajustes que este corte no nombra, y un cuerpo que nombre cualquier otro campo es un 400. Un campo presente dice tres cosas: valor lo declara, null lo retira y la omisión no lo toca. Las declaraciones se validan con las mismas reglas que las sirven: una declaración ilegible no escribe nada y responde 400. La escritura es condicional: con expected_version en el cuerpo o If-Match en el encabezado, solo aterriza mientras la configuración guardada lleva la versión que el editor leyó; desfasada responde 412, no escribe nada y nombra la versión guardada. El nombre de los repositorios del registro efímero de /api/v1/repositories no se acepta aquí: este corte no crea aliases.",
+    security(("bearer_auth" = [])),
+    params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
+    request_body(content = PatchConfigurationBody, content_type = "application/json", description = "Los campos que el cambio nombra; lo que no nombra se conserva. Las declaraciones de admission y freeze llevan la misma forma que las sirven."),
+    responses(
+        (status = 200, description = "La configuración quedó escrita: la vista redactada del nuevo estado, con el ETag de la versión nueva.", body = ConfigurationView, content_type = "application/json", headers(("ETag" = String, description = "La versión de la configuración escrita, entre comillas"))),
+        (status = 400, description = "El cuerpo no es legible, nombra un campo desconocido, una declaración no se puede leer, el proveedor de admission no está en la lista de egreso o el encabezado If-Match no es una versión legible; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Missing or invalid credential.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar denegó ManageRepositoryConfiguration o la acción de gestión de una sección nombrada, o no pudo decidir; la decisión queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 412, description = "La versión esperada (expected_version o If-Match) no es la guardada: la configuración se movió bajo el editor, nada se escribió y el cuerpo nombra ambas versiones; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El escritor del catálogo reportó un conflicto al guardar la configuración; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los ajustes guardados no se pueden leer, el catálogo guarda datos corruptos o el autorizador Cedar falló; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El lector o el escritor del catálogo no están disponibles, o el proveedor de autenticación no responde; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
+pub async fn patch_configuration(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: HeaderMap,
+    request: axum::extract::Request<Body>,
+) -> Result<Response, CatalogRepositoryError> {
+    let context = the_context(&state, &headers)
+        .await
+        .map_err(|failure| match failure {
+            Authentication::Unauthorized => CatalogRepositoryError::Unauthorized,
+            Authentication::Unavailable => CatalogRepositoryError::Unavailable,
+        })?;
+    let correlation = correlation_id(&headers, &state.identity);
+    let account = context.account().as_str().to_string();
+    let actor = context.principal().subject().as_str().to_string();
+
+    // The body is parsed only after the authentication: a missing or
+    // invalid credential is always a 401, even when the body is not
+    // readable.
+    let body = to_bytes(request.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| CatalogRepositoryError::BadRequest("the body is not readable".to_string()))?;
+    let patch: PatchConfigurationBody = serde_json::from_slice(&body).map_err(|error| {
+        CatalogRepositoryError::BadRequest(format!("the body is not an edit: {error}"))
+    })?;
+
+    let repository = the_configuration_target(&state, &context, &name, &correlation).await?;
+    let action = crate::actions::manage_repository_configuration();
+    let outcome = state
+        .authorize_resource
+        .execute_repository(context.clone(), action.clone(), &repository)
+        .map_err(|_| CatalogRepositoryError::Internal)?;
+    if !outcome.allows_access() {
+        record_audit(
+            &state,
+            &actor,
+            &account,
+            &action.to_string(),
+            &repository.hrn.to_string(),
+            match outcome {
+                AuthorizationOutcome::Indeterminate(_) => AuditResult::Failed,
+                _ => AuditResult::Denied,
+            },
+            &correlation,
+        );
+        return Err(CatalogRepositoryError::Forbidden);
+    }
+
+    // The version the edit demands: the body names it, or the `If-Match`
+    // header does. Both naming different versions is a request that does
+    // not say what it says.
+    let header_version = the_expected_version(&headers)?;
+    let expected_version = match (patch.expected_version, header_version) {
+        (Some(body_version), Some(header)) if body_version != header => {
+            return Err(CatalogRepositoryError::BadRequest(
+                "the expected_version of the body and the If-Match header name different versions"
+                    .to_string(),
+            ));
+        }
+        (Some(body_version), _) => Some(body_version),
+        (None, header) => header,
+    };
+
+    // The proposed settings: what is there, with only the named fields
+    // replaced. An edit that omits a field preserves it — including the
+    // settings this cut does not name.
+    let mut settings = repository.config.config_settings.clone();
+    let object = settings
+        .as_object_mut()
+        .ok_or(CatalogRepositoryError::Corrupt)?;
+    if let Some(tags) = &patch.tags {
+        match tags {
+            Some(tags) => {
+                object.insert(
+                    crate::authorization::REPOSITORY_TAGS_SETTING.to_string(),
+                    Value::Array(
+                        tags.iter()
+                            .map(|tag| Value::String(tag.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            None => {
+                object.remove(crate::authorization::REPOSITORY_TAGS_SETTING);
+            }
+        }
+    }
+    if let Some(admission) = &patch.admission {
+        match admission {
+            Some(admission) => {
+                object.insert("admission".to_string(), admission.declaration());
+            }
+            None => {
+                object.remove("admission");
+            }
+        }
+    }
+    if let Some(freeze) = &patch.freeze {
+        match freeze {
+            Some(freeze) => {
+                object.insert(crate::publish_freeze::FREEZE_SETTING.to_string(), freeze.declaration());
+            }
+            None => {
+                object.remove(crate::publish_freeze::FREEZE_SETTING);
+            }
+        }
+    }
+    let proposed = RepositoryConfig {
+        version: repository.config.version,
+        digest_scope: repository.config.digest_scope,
+        config_settings: settings,
+    };
+
+    // Every section the edit names asks for the management action of that
+    // section, decided over the proposed settings: a policy can limit which
+    // tags a principal may assign, and a declaration that the runtime
+    // validators cannot read is refused before anything is written.
+    let hrn = &repository.hrn;
+    if patch.tags.is_some() {
+        require_scoped_action(
+            &state,
+            &context,
+            hrn,
+            &proposed,
+            &correlation,
+            crate::actions::manage_repository_tags(),
+        )?;
+    }
+    if let Some(admission) = &patch.admission {
+        require_scoped_action(
+            &state,
+            &context,
+            hrn,
+            &proposed,
+            &correlation,
+            crate::actions::manage_repository_admission(),
+        )?;
+        if admission.is_some() {
+            let declared = crate::admission::AdmissionConfig::from_settings(&proposed.config_settings)
+                .map_err(CatalogRepositoryError::BadRequest)?;
+            if let Some(provider) = declared.and_then(|declared| declared.provider) {
+                let allowed = state
+                    .proxy_plane
+                    .as_ref()
+                    .is_some_and(|plane| plane.fetcher.check_destination(&provider.url).is_ok());
+                if !allowed {
+                    return Err(CatalogRepositoryError::BadRequest(
+                        "the admission provider is not in the egress allow-list of this service"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(freeze) = &patch.freeze {
+        require_scoped_action(
+            &state,
+            &context,
+            hrn,
+            &proposed,
+            &correlation,
+            crate::actions::manage_repository_freeze(),
+        )?;
+        if freeze.is_some() {
+            crate::publish_freeze::FreezeConfig::from_settings(&proposed.config_settings)
+                .map_err(CatalogRepositoryError::BadRequest)?;
+        }
+    }
+
+    // The conditional write: the store only moves the configuration while
+    // it still carries the version the editor read. A stale expectation is
+    // refused by the store itself, and nothing is written.
+    let writer = state
+        .catalog_writer
+        .as_ref()
+        .ok_or(CatalogRepositoryError::Unavailable)?;
+    let written = match writer
+        .update_config_expected(&account, &repository.repo_key, expected_version, proposed)
+        .await
+    {
+        Ok(descriptor) => descriptor,
+        Err(CatalogError::PreconditionFailed { detail, .. }) => {
+            record_audit(
+                &state,
+                &actor,
+                &account,
+                &action.to_string(),
+                &repository.hrn.to_string(),
+                AuditResult::Denied,
+                &correlation,
+            );
+            return Err(CatalogRepositoryError::Precondition(detail));
+        }
+        Err(error) => {
+            record_audit(
+                &state,
+                &actor,
+                &account,
+                &action.to_string(),
+                &repository.hrn.to_string(),
+                AuditResult::Failed,
+                &correlation,
+            );
+            return Err(the_catalog_error(error));
+        }
+    };
+    record_audit(
+        &state,
+        &actor,
+        &account,
+        &action.to_string(),
+        &repository.hrn.to_string(),
+        AuditResult::Allowed,
+        &correlation,
+    );
+    let view = ConfigurationView {
+        repository: written.repo_key.clone(),
+        version: written.config.version,
+        updated_at: written.updated_at,
+        settings: the_redacted(&written.config.config_settings),
+    };
+    let mut response = Json(view).into_response();
+    if let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", written.config.version)) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    Ok(response)
 }
 
 /// Gate every write of repository tags behind `ManageRepositoryTags`.
@@ -924,6 +1527,9 @@ fn the_catalog_error(error: CatalogError) -> CatalogRepositoryError {
     match error {
         CatalogError::InvalidRequest { detail } => CatalogRepositoryError::BadRequest(detail),
         CatalogError::Conflict { .. } => CatalogRepositoryError::Conflict,
+        CatalogError::PreconditionFailed { detail, .. } => {
+            CatalogRepositoryError::Precondition(detail)
+        }
         CatalogError::Corrupt { .. } => CatalogRepositoryError::Corrupt,
         CatalogError::Unavailable { .. } => CatalogRepositoryError::Unavailable,
         _ => CatalogRepositoryError::Internal,
