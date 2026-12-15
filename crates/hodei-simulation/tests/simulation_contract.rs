@@ -608,7 +608,7 @@ impl TheCountingGraph {
 
     fn the_generation_reads(&self) -> usize {
         self.generation_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
+            .load(Ordering::SeqCst)
     }
 }
 
@@ -635,7 +635,7 @@ impl SimulationGraph for TheCountingGraph {
 
     async fn generation(&self) -> Result<u64, String> {
         self.generation_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .fetch_add(1, Ordering::SeqCst);
         Ok(1)
     }
 
@@ -713,7 +713,7 @@ async fn one_execution_produces_the_result_and_its_manifest() {
     let evidence_of_the_manifest: std::collections::BTreeSet<String> = reads
         .stamps
         .iter()
-        .filter(|stamp| stamp.kind == hodei_evidence::domain::read_set::ReadKind::Evidence)
+        .filter(|stamp| stamp.kind == ReadKind::Evidence)
         .map(|stamp| stamp.resource.clone())
         .collect();
     assert_eq!(
