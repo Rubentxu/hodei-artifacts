@@ -3598,6 +3598,141 @@ impl CatalogReader for DgraphCatalogStore {
     }
 }
 
+/// Changes the repository configuration, optionally demanding the version the
+/// caller read.
+///
+/// The expectation is decided against the **durable** row: the first attempt
+/// reads the stored `config_version` and refuses the write with
+/// [`CatalogError::PreconditionFailed`] when it is not exactly the version the
+/// caller expected — a stale editor never overwrites what it did not see.
+/// Every later attempt of the guarded transaction (one whose conditioned block
+/// was skipped because another writer moved the row in between) re-reads and
+/// re-checks the expectation before writing again, so the refusal follows the
+/// row wherever it moves. Without an expectation the write behaves like the
+/// plain `update_config`: the store decides the next version and the guarded
+/// transaction keeps its own compare-and-set against concurrent writers.
+async fn the_update_config(
+    store: &DgraphCatalogStore,
+    principal_account: &str,
+    repo_key: &str,
+    expected_version: Option<u64>,
+    mut config: RepositoryConfig,
+) -> Result<RepositoryDescriptor, CatalogError> {
+    store
+        .decide(&AccessRequest::repository(
+            principal_account,
+            CatalogAction::Configure,
+            repo_key,
+        ))
+        .await?;
+    if !config.has_readable_settings() {
+        return Err(CatalogError::invalid(
+            "repository config_settings must be an object",
+        ));
+    }
+    let guard = repository_guard_scope(principal_account, repo_key)?;
+    let key = repository_key(principal_account, repo_key);
+
+    for _attempt in 0..WRITE_ATTEMPTS {
+        let row = store
+            .the_repository_row(principal_account, repo_key)
+            .await?
+            .ok_or_else(|| {
+                CatalogError::missing("repository", format!("{principal_account}/{repo_key}"))
+            })?;
+        if let Some(expected) = expected_version
+            && row.config_version != expected
+        {
+            return Err(CatalogError::PreconditionFailed {
+                kind: "repository",
+                key: format!("{principal_account}/{repo_key}"),
+                detail: format!(
+                    "the configuration is at version {}, not the expected version {expected}",
+                    row.config_version
+                ),
+            });
+        }
+        let descriptor = row.clone().into_descriptor(principal_account, repo_key)?;
+        if !descriptor.format.supports(&descriptor.mode) {
+            return Err(CatalogError::invalid(
+                "the repository format does not serve its declared mode",
+            ));
+        }
+        if config.digest_scope != descriptor.config.digest_scope {
+            return Err(CatalogError::invalid(
+                "a repository digest scope cannot change after creation",
+            ));
+        }
+        the_npm_of(descriptor.format, &config)?;
+        the_upstream_of(descriptor.mode, &config)?;
+        if descriptor.mode == RepositoryMode::Group {
+            hodei_catalog::group::GroupConfig::of(&config)
+                .map_err(|error| CatalogError::invalid(error.to_string()))?;
+        } else if config.config_settings.get("group").is_some() {
+            return Err(CatalogError::invalid(
+                "only a group repository can declare config_settings.group",
+            ));
+        }
+        let previous_version = row.config_version;
+        config.version = previous_version
+            .checked_add(1)
+            .ok_or_else(|| CatalogError::invalid("repository config version is exhausted"))?;
+        let operation =
+            repository_config_operation_id(principal_account, repo_key, previous_version, &config);
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let effect = GuardedEffect {
+            query_lines: vec![format!(
+                "r as var(func: eq(hodei.catalog.repository.key, {})) @filter(eq(hodei.catalog.repository.config_version, \"{}\"))",
+                dql_string(&key),
+                previous_version
+            )],
+            set_nquads: String::new(),
+            recorded_result: "configured".to_owned(),
+        };
+        store
+            .guards
+            .execute_guarded_composite(
+                &guard,
+                &operation,
+                RevisionDemand::Advance,
+                effect,
+                &|current| {
+                    vec![GraphMutationBlock::set_if(
+                        format!("{} AND eq(len(r), 1)", parent_gate(current)),
+                        format!(
+                            "uid(r) <hodei.catalog.repository.config_version> \"{}\" .\n\
+                             uid(r) <hodei.catalog.repository.config_scope> \"{}\" .\n\
+                             uid(r) <hodei.catalog.repository.config_settings> {} .\n\
+                             uid(r) <hodei.catalog.repository.updated_at> \"{}\" .\n",
+                            config.version,
+                            scope_name(config.digest_scope),
+                            dql_string(&config.config_settings.to_string()),
+                            now,
+                        ),
+                    )]
+                },
+            )
+            .await
+            .map_err(the_guard_error)?;
+        let updated = store
+            .the_repository_row(principal_account, repo_key)
+            .await?
+            .ok_or_else(|| {
+                CatalogError::unavailable("the repository disappeared after configuration")
+            })?;
+        let updated_descriptor = updated.into_descriptor(principal_account, repo_key)?;
+        if updated_descriptor.config.version == config.version
+            && updated_descriptor.config.digest_scope == config.digest_scope
+            && updated_descriptor.config.config_settings == config.config_settings
+        {
+            return Ok(updated_descriptor);
+        }
+    }
+    Err(CatalogError::unavailable(
+        "the repository configuration could not be updated after the attempts",
+    ))
+}
+
 #[async_trait]
 impl CatalogWriter for DgraphCatalogStore {
     async fn create_repository(
@@ -3686,111 +3821,19 @@ impl CatalogWriter for DgraphCatalogStore {
         &self,
         principal_account: &str,
         repo_key: &str,
-        mut config: RepositoryConfig,
+        config: RepositoryConfig,
     ) -> Result<RepositoryDescriptor, CatalogError> {
-        self.decide(&AccessRequest::repository(
-            principal_account,
-            CatalogAction::Configure,
-            repo_key,
-        ))
-        .await?;
-        if !config.has_readable_settings() {
-            return Err(CatalogError::invalid(
-                "repository config_settings must be an object",
-            ));
-        }
-        let guard = repository_guard_scope(principal_account, repo_key)?;
-        let key = repository_key(principal_account, repo_key);
+        the_update_config(self, principal_account, repo_key, None, config).await
+    }
 
-        for _attempt in 0..WRITE_ATTEMPTS {
-            let row = self
-                .the_repository_row(principal_account, repo_key)
-                .await?
-                .ok_or_else(|| {
-                    CatalogError::missing("repository", format!("{principal_account}/{repo_key}"))
-                })?;
-            let descriptor = row.clone().into_descriptor(principal_account, repo_key)?;
-            if !descriptor.format.supports(&descriptor.mode) {
-                return Err(CatalogError::invalid(
-                    "the repository format does not serve its declared mode",
-                ));
-            }
-            if config.digest_scope != descriptor.config.digest_scope {
-                return Err(CatalogError::invalid(
-                    "a repository digest scope cannot change after creation",
-                ));
-            }
-            the_npm_of(descriptor.format, &config)?;
-            the_upstream_of(descriptor.mode, &config)?;
-            if descriptor.mode == RepositoryMode::Group {
-                hodei_catalog::group::GroupConfig::of(&config)
-                    .map_err(|error| CatalogError::invalid(error.to_string()))?;
-            } else if config.config_settings.get("group").is_some() {
-                return Err(CatalogError::invalid(
-                    "only a group repository can declare config_settings.group",
-                ));
-            }
-            let previous_version = row.config_version;
-            config.version = previous_version
-                .checked_add(1)
-                .ok_or_else(|| CatalogError::invalid("repository config version is exhausted"))?;
-            let operation = repository_config_operation_id(
-                principal_account,
-                repo_key,
-                previous_version,
-                &config,
-            );
-            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let effect = GuardedEffect {
-                query_lines: vec![format!(
-                    "r as var(func: eq(hodei.catalog.repository.key, {})) @filter(eq(hodei.catalog.repository.config_version, \"{}\"))",
-                    dql_string(&key),
-                    previous_version
-                )],
-                set_nquads: String::new(),
-                recorded_result: "configured".to_owned(),
-            };
-            self.guards
-                .execute_guarded_composite(
-                    &guard,
-                    &operation,
-                    RevisionDemand::Advance,
-                    effect,
-                    &|current| {
-                        vec![GraphMutationBlock::set_if(
-                            format!("{} AND eq(len(r), 1)", parent_gate(current)),
-                            format!(
-                                "uid(r) <hodei.catalog.repository.config_version> \"{}\" .\n\
-                                 uid(r) <hodei.catalog.repository.config_scope> \"{}\" .\n\
-                                 uid(r) <hodei.catalog.repository.config_settings> {} .\n\
-                                 uid(r) <hodei.catalog.repository.updated_at> \"{}\" .\n",
-                                config.version,
-                                scope_name(config.digest_scope),
-                                dql_string(&config.config_settings.to_string()),
-                                now,
-                            ),
-                        )]
-                    },
-                )
-                .await
-                .map_err(the_guard_error)?;
-            let updated = self
-                .the_repository_row(principal_account, repo_key)
-                .await?
-                .ok_or_else(|| {
-                    CatalogError::unavailable("the repository disappeared after configuration")
-                })?;
-            let updated_descriptor = updated.into_descriptor(principal_account, repo_key)?;
-            if updated_descriptor.config.version == config.version
-                && updated_descriptor.config.digest_scope == config.digest_scope
-                && updated_descriptor.config.config_settings == config.config_settings
-            {
-                return Ok(updated_descriptor);
-            }
-        }
-        Err(CatalogError::unavailable(
-            "the repository configuration could not be updated after the attempts",
-        ))
+    async fn update_config_expected(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+        expected_version: Option<u64>,
+        config: RepositoryConfig,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        the_update_config(self, principal_account, repo_key, expected_version, config).await
     }
 
     async fn publish(
