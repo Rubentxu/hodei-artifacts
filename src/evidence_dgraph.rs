@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use hodei_evidence::domain::evidence::EvidenceRecord;
 use hodei_evidence::ports::EvidenceStore;
-use hodei_evidence_storage::DgraphEvidenceStore;
+use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore};
 use kernel::Hrn;
 use std::sync::Arc;
 
@@ -64,7 +64,29 @@ pub async fn wire_graph_evidence_reader(
         store.clone(),
         graph.client.clone(),
     ));
+    // The knowledge surface reads the same evidence and the same graph,
+    // over the content store of the deployment. Its producer profiles
+    // are wired empty: the deployment names its producers on purpose,
+    // and a registry that was never written refuses every admission
+    // closed.
+    let blob = match crate::resolution::the_content_store(&state) {
+        Ok(store) => store.clone(),
+        Err(_) => {
+            return Err(
+                "the knowledge surface needs the content store of the deployment wired".into(),
+            )
+        }
+    };
+    let knowledge = Arc::new(crate::handlers::knowledge::KnowledgeStores {
+        evidence: store.clone(),
+        graph: Arc::new(DgraphGraphStore::new(graph.client.clone())),
+        client: graph.client.clone(),
+        blob,
+        profiles:
+            hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default(),
+    });
     Ok(state
         .with_evidence_store(reader_over(store))
-        .with_receipt_ingestor(ingestor))
+        .with_receipt_ingestor(ingestor)
+        .with_knowledge(knowledge))
 }

@@ -157,6 +157,13 @@ pub struct AppState {
     /// context is wired.
     pub(crate) receipt_limits: crate::execution_receipt::ReceiptLimits,
     pub(crate) receipt_ingestor: Option<Arc<crate::execution_receipt::ReceiptIngestor>>,
+    /// The stores of the knowledge surface: the evidence, the projected
+    /// graph and the producer profiles of the admissions.
+    ///
+    /// Optional, and fail-closed: a deployment without the evidence
+    /// context answers that the surface is not served, and not that
+    /// there is nothing to know.
+    pub(crate) knowledge: Option<Arc<crate::handlers::knowledge::KnowledgeStores>>,
     /// The facts of risk the promotion decision measures against.
     ///
     /// It is a port and not a store: a deployment without the impact
@@ -484,6 +491,7 @@ impl AppState {
             repository_writer,
             evidence_reader: Arc::new(EmptyEvidenceReader),
             receipt_ingestor: None,
+            knowledge: None,
             receipt_limits: crate::execution_receipt::ReceiptLimits::default(),
             risk_facts: Arc::new(crate::risk_facts::UnmeasuredRiskFacts),
             audit_sink,
@@ -590,6 +598,7 @@ impl AppState {
             repository_writer,
             evidence_reader: Arc::new(EmptyEvidenceReader),
             receipt_ingestor: None,
+            knowledge: None,
             receipt_limits: crate::execution_receipt::ReceiptLimits::default(),
             risk_facts: Arc::new(crate::risk_facts::UnmeasuredRiskFacts),
             audit_sink,
@@ -698,6 +707,15 @@ impl AppState {
         self
     }
 
+    /// Wire the stores of the knowledge surface.
+    pub fn with_knowledge(
+        mut self,
+        stores: Arc<crate::handlers::knowledge::KnowledgeStores>,
+    ) -> Self {
+        self.knowledge = Some(stores);
+        self
+    }
+
     /// Wire the investigation of a subject.
     pub fn with_investigation(
         mut self,
@@ -754,6 +772,12 @@ impl AppState {
     /// The reader of the accepted evidence the capsule is assembled from.
     pub fn evidence_reader(&self) -> Arc<dyn EvidenceReader> {
         self.evidence_reader.clone()
+    }
+
+    /// The stores of the knowledge surface, when the deployment wired
+    /// them.
+    pub fn knowledge(&self) -> Option<Arc<crate::handlers::knowledge::KnowledgeStores>> {
+        self.knowledge.clone()
     }
 
     /// The reader of the risk facts the promotion decides with.

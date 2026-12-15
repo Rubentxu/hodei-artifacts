@@ -26,6 +26,7 @@ pub mod helm;
 pub mod hf;
 pub mod iam;
 pub mod investigation;
+pub mod knowledge;
 pub(crate) mod maven;
 pub mod mcp;
 pub mod mcp_mirror;
