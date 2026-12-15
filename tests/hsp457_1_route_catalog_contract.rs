@@ -61,6 +61,7 @@ const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("mcp_routes", "", 6),
     ("repository_v1_routes", ADMIN_PREFIX, 31),
     ("investigation_route", ADMIN_PREFIX, 3),
+    ("knowledge_route", ADMIN_PREFIX, 3),
 ];
 
 /// The mounts each builder performs, as the extractor reads the argument of
@@ -83,13 +84,14 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
     ),
     ("documentation_routes", &["SwaggerUi::new("]),
     ("admin_v1_routes", &["policy_studio_routes("]),
-    ("repository_v1_routes", &["investigation_route("]),
+    ("repository_v1_routes", &["investigation_route(", "knowledge_route("]),
     ("policy_studio_routes", &[]),
     ("oci_routes", &[]),
     ("packslip_routes", &[]),
     ("raw_routes", &[]),
     ("mcp_routes", &[]),
     ("investigation_route", &[]),
+    ("knowledge_route", &[]),
 ];
 
 const DATA_PLANE_GRAMMAR: &str = "the data plane of a format dialect: the grammar of the ecosystem travels on catch-all paths and is not an administrative operation of this catalog";

@@ -53,7 +53,9 @@ use utoipa::OpenApi;
         (name = "policy-studio", description = "Edición, validación, simulación y activación de la política de confianza sobre su ciclo de vida durable"),
         (name = "migrations", description = "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen"),
         (name = "storage", description = "Migración verificada, reubicación de lecturas y consejo de niveles del almacén de contenido: el destino lo configura el deployment y el origen nunca se borra"),
-        (name = "search", description = "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer")
+        (name = "search", description = "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer"),
+        (name = "evidence", description = "La evidencia original con su trazabilidad y la admisión de contenido ya almacenado mediante el perfil de productor del principal verificado"),
+        (name = "knowledge", description = "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe")
     ),
     paths(
         // Health endpoints
@@ -75,6 +77,14 @@ use utoipa::OpenApi;
         crate::handlers::investigation::resolve_citation,
         crate::handlers::investigation::investigate,
         crate::handlers::investigation::freshness,
+
+        // The knowledge surface: the original evidence with its
+        // traceability, the bounded query over the projected graph and
+        // the admission of already-stored content through a producer
+        // profile
+        crate::handlers::knowledge::evidence_detail,
+        crate::handlers::knowledge::knowledge_query,
+        crate::handlers::knowledge::admit_content,
         crate::handlers::capsules::get_capsule,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
@@ -220,6 +230,29 @@ use utoipa::OpenApi;
             hodei_evidence::domain::read_set::ReadKind,
             hodei_investigator::freshness::ChangedReference,
             hodei_investigator::freshness::ChangeKind,
+
+            // The knowledge surface: the detail of the original
+            // evidence, the bounded query and its five separated
+            // dimensions, and the admission through a producer profile
+            crate::handlers::knowledge::EvidenceDetailView,
+            crate::handlers::knowledge::ProducerView,
+            crate::handlers::knowledge::NormalizationView,
+            crate::handlers::knowledge::KnowledgeQueryRequest,
+            crate::handlers::knowledge::KnowledgeQueryResponse,
+            crate::handlers::knowledge::NodeView,
+            crate::handlers::knowledge::AdmissionRequest,
+            crate::handlers::knowledge::AdmissionResponse,
+            hodei_evidence::application::knowledge::CoverageDimension,
+            hodei_evidence::application::knowledge::AuthenticityDimension,
+            hodei_evidence::application::knowledge::ContradictionDimension,
+            hodei_evidence::application::knowledge::EvidenceContradiction,
+            hodei_evidence::application::knowledge::FreshnessDimension,
+            hodei_evidence::application::knowledge::ReadSetDimension,
+            hodei_evidence::application::knowledge::DimensionState,
+            hodei_evidence::application::knowledge::KnowledgeCoverage,
+            hodei_evidence::application::knowledge::KnowledgeSource,
+            hodei_evidence::application::knowledge::KnowledgeEdge,
+            hodei_evidence::domain::graph::RelationType,
 
             // The trust capsule of a release, over the domain types of the
             // evidence crate; the resource name inside the profile is said

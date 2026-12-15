@@ -150,6 +150,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/evidence/admissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/evidence/admissions`
+         * @description The admission of content that is already stored, through the
+         *     producer profile of the verified principal. The profile decides
+         *     whether this principal admits the kind it offers and with what
+         *     verification; the server fixes the tenant, the verification, the
+         *     normalization and the accredited relation. A principal without a
+         *     profile admits nothing, and the same delivery twice is the
+         *     acceptance that already exists.
+         */
+        post: operations["admit_content"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/evidence/{id}`
+         * @description The original evidence with its traceability. The account comes from
+         *     the verified principal, Cedar decides on the subject the evidence
+         *     speaks about, and the accredited relations are read from the
+         *     projected graph: the edges this evidence sustains, each of which a
+         *     query answer may have carried as a citation.
+         */
+        get: operations["evidence_detail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/execution-receipts": {
         parameters: {
             query?: never;
@@ -494,6 +544,32 @@ export interface paths {
          *     nothing.
          */
         post: operations["freshness"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/knowledge/query`
+         * @description The bounded query over the projected graph. The answer carries the
+         *     five separated dimensions of what the query knows — coverage,
+         *     authenticity, contradiction, freshness and the manifest of its own
+         *     reads — and every edge it returns passed its own authorization after
+         *     the question's. The absence of an edge in a partial answer proves
+         *     nothing: a walk that stopped at a limit says partial, and the
+         *     dimensions it feeds say so with it.
+         */
+        post: operations["knowledge_query"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1652,6 +1728,40 @@ export interface components {
             /** @description Which version of it, stamped on the decision. */
             version: string;
         };
+        /** @description The request of an admission through a producer profile. */
+        AdmissionRequest: {
+            /**
+             * @description The kind of evidence the principal offers. The profile decides
+             *     whether this principal admits the kind; the client cannot
+             *     declare anything else about the admission.
+             */
+            evidence_type: components["schemas"]["EvidenceType"];
+            /** @description The path of the content within the repository. */
+            path: string;
+            /** @description The hosted repository that holds the already-stored content. */
+            repository: string;
+        };
+        /** @description The answer of an admission. */
+        AdmissionResponse: {
+            /**
+             * @description The relation the server accredited, when the profile grants
+             *     one.
+             */
+            accredited_relation?: string | null;
+            /** @description The digest of the already-stored content that was admitted. */
+            digest: string;
+            /** @description The identity of the evidence record. */
+            evidence_id: string;
+            /** @description `created` or `already_accepted`. */
+            result: string;
+            /** @description The exact identity of the subject the evidence speaks about. */
+            subject: string;
+            /**
+             * @description How far the verification of the admission goes, as the server
+             *     fixed it.
+             */
+            verification: components["schemas"]["EvidenceVerification"];
+        };
         /**
          * @description What the cycle says about one advisory it just admitted.
          *
@@ -1738,6 +1848,34 @@ export interface components {
             value: {
                 [key: string]: string;
             };
+        };
+        /**
+         * @description The authenticity dimension: of every edge the answer returns, does
+         *     the evidence that supports it hold.
+         */
+        AuthenticityDimension: {
+            /**
+             * @description How many of the returned edges carry a support that was read
+             *     and verifies.
+             */
+            accredited_edges: number;
+            /** @description What the measurement covered. */
+            coverage: components["schemas"]["KnowledgeCoverage"];
+            /** @description Where the answer came from. */
+            sources: components["schemas"]["KnowledgeSource"][];
+            /** @description The state of the measurement. */
+            state: components["schemas"]["DimensionState"];
+            /**
+             * @description How many of the returned edges carry a support that was read
+             *     and does not verify, or no support at all. These edges travel
+             *     as the claims they are.
+             */
+            unaccredited_edges: number;
+            /**
+             * @description The returned edges whose support could not be read: the
+             *     question is open for them, and they are not counted either way.
+             */
+            unread_edges: number;
         };
         /**
          * @description Whether the bytes of a digest are in the content store today.
@@ -2013,6 +2151,25 @@ export interface components {
         };
         /** @enum {string} */
         Consistency: "approximate_non_transactional";
+        /**
+         * @description The contradiction dimension: what the verified supports the answer
+         *     read say about the same fact.
+         *
+         *     Only VERIFIED records contradict: an unverified claim disagrees with
+         *     nothing, and a verification that failed on its own does not
+         *     establish a contradiction between contents. A check over part of the
+         *     supports is a partial answer, never a clean one.
+         */
+        ContradictionDimension: {
+            /** @description The contradictions that were found, when the check ran. */
+            contradictions: components["schemas"]["EvidenceContradiction"][];
+            /** @description What the measurement covered. */
+            coverage: components["schemas"]["KnowledgeCoverage"];
+            /** @description Where the answer came from. */
+            sources: components["schemas"]["KnowledgeSource"][];
+            /** @description The state of the measurement. */
+            state: components["schemas"]["DimensionState"];
+        };
         /** @enum {string} */
         CounterLifetime: "retained_source_instance";
         /**
@@ -2030,6 +2187,29 @@ export interface components {
                 /** @description How many authorized facts were left out by the budget. */
                 omitted: number;
             };
+        };
+        /** @description The coverage dimension: what the walk covered. */
+        CoverageDimension: {
+            /** @description What the measurement covered. */
+            coverage: components["schemas"]["KnowledgeCoverage"];
+            /**
+             * @description How many edges the walk returned for the question, before the
+             *     authorization held any back.
+             */
+            edges_seen: number;
+            /** @description How many nodes the walk reached, the root not included. */
+            nodes_reached: number;
+            /** @description Where the answer came from. */
+            sources: components["schemas"]["KnowledgeSource"][];
+            /** @description The state of the measurement. */
+            state: components["schemas"]["DimensionState"];
+            /**
+             * @description Whether the walk saw the subject the question names at all. A
+             *     subject the projected graph does not hold is measured over an
+             *     empty frontier: nothing is claimed about the world beyond the
+             *     projection.
+             */
+            subject_projected: boolean;
         };
         /** @description The body of `POST /api/v1/freezes`. */
         CreateBody: {
@@ -2475,6 +2655,75 @@ export interface components {
             warnings: string[];
         };
         /**
+         * @description One contradiction the supports declared: the same producer identity,
+         *     under the same external identity, holding two different contents.
+         */
+        EvidenceContradiction: {
+            /** @description The content digests the records hold, one per record. */
+            digests: string[];
+            /** @description The external identity the producer gave both deliveries. */
+            external_id: string;
+            /** @description The producer that said both things. */
+            producer: string;
+            /** @description The identities of the records that disagree. */
+            records: string[];
+        };
+        /**
+         * @description The detail of one piece of evidence: the ORIGINAL record, with the
+         *     traceability of who admitted it, when, with what verification, and
+         *     the accredited relations that sustain it.
+         */
+        EvidenceDetailView: {
+            /**
+             * @description The digest of the content the record references. The record
+             *     carries the digest, never the bytes.
+             */
+            content_digest: string;
+            /** @description The correlation of the request that brought it. */
+            correlation_id?: string | null;
+            /** @description The identity of the evidence record. */
+            evidence_id: string;
+            /** @description The kind of evidence. */
+            evidence_type: components["schemas"]["EvidenceType"];
+            /** @description How the evidence was normalized. */
+            normalization: components["schemas"]["NormalizationView"];
+            /** @description When Hodei learned about it. */
+            observed_at: string;
+            /** @description Who produced the evidence. */
+            producer: components["schemas"]["ProducerView"];
+            /** @description When it was admitted. */
+            recorded_at: string;
+            /**
+             * @description The accredited relations the graph holds that this evidence
+             *     sustains: the type of the relation, its two ends, and the
+             *     moment it was observed.
+             */
+            relations_accredited?: components["schemas"]["KnowledgeEdge"][];
+            /** @description The schema the evidence follows, when it follows one. */
+            schema_uri?: string | null;
+            /** @description The version of that schema. */
+            schema_version?: string | null;
+            /**
+             * @description Where the evidence came from. The locator travels through the
+             *     redactor of the house: the key is there, and a secret that rode
+             *     in a value never is.
+             */
+            source: components["schemas"]["SourceRef"];
+            /**
+             * @description The subject the evidence speaks about, with the tenant the
+             *     server fixed at admission.
+             */
+            subject: string;
+            /** @description The other subjects the evidence names, when it names more. */
+            subjects?: string[];
+            /** @description When the source says it became true. */
+            valid_from?: string | null;
+            /** @description When the source says it stopped being true. */
+            valid_to?: string | null;
+            /** @description How far the verification of the evidence goes. */
+            verification: components["schemas"]["EvidenceVerification"];
+        };
+        /**
          * @description The identity of an accepted piece of evidence.
          *
          *     The identifier is derived, not generated: the same evidence accepted
@@ -2750,6 +2999,40 @@ export interface components {
             frozen: boolean;
             /** @description The repository. */
             repository: string;
+        };
+        /**
+         * @description The freshness dimension: when the supports the answer read were
+         *     observed, and whose validity has ended.
+         */
+        FreshnessDimension: {
+            /** @description What the measurement covered. */
+            coverage: components["schemas"]["KnowledgeCoverage"];
+            /**
+             * @description How many of the supports read stopped being true before the
+             *     moment the answer was computed.
+             */
+            expired_supports: number;
+            /**
+             * Format: date-time
+             * @description The latest observation among the supports read, when any was
+             *     read.
+             */
+            newest_observed_at?: string | null;
+            /**
+             * Format: date-time
+             * @description The earliest observation among the supports read, when any was
+             *     read.
+             */
+            oldest_observed_at?: string | null;
+            /** @description Where the answer came from. */
+            sources: components["schemas"]["KnowledgeSource"][];
+            /** @description The state of the measurement. */
+            state: components["schemas"]["DimensionState"];
+            /**
+             * @description How many of the returned edges' supports were not read, and so
+             *     say nothing about freshness either way.
+             */
+            unread_supports: number;
         };
         /**
          * @description What the client asks when it wants to know whether a report it holds
@@ -3045,6 +3328,122 @@ export interface components {
          * @enum {string}
          */
         InvestigationVerificationStatus: "verified" | "unverified" | "contradicted" | "unverifiable";
+        /** @description How much of a dimension the answer covers. */
+        KnowledgeCoverage: "complete" | {
+            /**
+             * @description The measurement covered some of it; every thing it did not
+             *     cover is named.
+             */
+            partial: {
+                /** @description What was left out. */
+                missing: string[];
+            };
+        } | "unmeasured";
+        /**
+         * @description One accredited edge of the answer, with the support the answer read
+         *     for it.
+         */
+        KnowledgeEdge: {
+            /**
+             * @description The evidence that supports the relation: the identity a
+             *     citation resolves to. The guarantee is exact: the citation
+             *     resolves to a REAL record of the same subject holding the
+             *     same content the support names, as the query answers NOW.
+             *     It does not promise more: when several records hold the same
+             *     content, the answer does not distinguish which delivery
+             *     asserted the edge, and a later admission of the same content
+             *     can name another record — an answer continued across pages
+             *     refuses to mix the two worlds and asks to be read again.
+             */
+            evidence_id: string;
+            /** @description The node the relation starts at. */
+            from: string;
+            /**
+             * Format: date-time
+             * @description When the relation was observed.
+             */
+            observed_at: string;
+            /** @description The type of the relation. */
+            relation: string;
+            /** @description The node the relation ends at. */
+            to: string;
+        };
+        /** @description The request of a bounded knowledge query. */
+        KnowledgeQueryRequest: {
+            /**
+             * @description The continuation a previous page handed back. Without it the
+             *     answer starts at the first page.
+             */
+            cursor?: string | null;
+            /** @description How many edges the answer may carry. It can only narrow. */
+            max_edges?: number | null;
+            /**
+             * @description How many nodes the answer may carry. It can only narrow the
+             *     deployment's limit.
+             */
+            max_nodes?: number | null;
+            /**
+             * @description How many edges one page of the answer carries. It can only
+             *     narrow.
+             */
+            page_size?: number | null;
+            /**
+             * @description The subject the query starts from: a canonical HRN of an
+             *     artifact of the caller's account.
+             */
+            subject: string;
+        };
+        /** @description One page of a bounded knowledge answer. */
+        KnowledgeQueryResponse: {
+            /** @description Whether the returned edges' supports hold. */
+            authenticity: components["schemas"]["AuthenticityDimension"];
+            /** @description What the verified supports contradict. */
+            contradiction: components["schemas"]["ContradictionDimension"];
+            /** @description What the walk covered. */
+            coverage: components["schemas"]["CoverageDimension"];
+            /**
+             * @description The edges of THIS page. Every one of them passed its own
+             *     authorization.
+             */
+            edges: components["schemas"]["KnowledgeEdge"][];
+            /** @description When the supports were observed and whose validity ended. */
+            freshness: components["schemas"]["FreshnessDimension"];
+            /** @description The continuation of the answer, when edges are left. */
+            next_cursor?: string | null;
+            /** @description The nodes the walk reached, the subject not included. */
+            nodes: components["schemas"]["NodeView"][];
+            /** @description The manifest of what the query read. */
+            read_set: components["schemas"]["ReadSetDimension"];
+            /** @description The subject the query was about. */
+            subject: string;
+            /** @description The edges of the whole answer, before the page cut them. */
+            total_edges: number;
+            /**
+             * @description How many edges the walk returned that the authorization held
+             *     back. The count is declared; the edges are not.
+             */
+            withheld_edges: number;
+        };
+        /** @description Where one dimension's answer came from. */
+        KnowledgeSource: {
+            /**
+             * @description What the source answered about, in the words the walk's
+             *     receipt uses: the limits and the reasons it declared.
+             */
+            detail?: string | null;
+            /**
+             * @description How the answer was derived: `bounded-traversal`,
+             *     `support-read`.
+             */
+            method: string;
+            /** @description The name of the source: `knowledge-graph`, `evidence-store`. */
+            name: string;
+            /**
+             * Format: date-time
+             * @description The moment the source was observed.
+             */
+            observed_at: string;
+        };
         /** @description Query parameters for listing policies */
         ListPoliciesQueryParams: {
             limit?: number;
@@ -3246,6 +3645,27 @@ export interface components {
             /** @enum {string} */
             outcome: "destination_failed";
         };
+        /** @description One node of a knowledge answer. */
+        NodeView: {
+            /** @description The identity of the node. */
+            id: string;
+            /** @description The kind of the node. */
+            kind: string;
+            /** @description When the graph learned about it. */
+            observed_at: string;
+        };
+        /** @description The view of how an admitted evidence was normalized. */
+        NormalizationView: {
+            /** @description The normalizer that did it. */
+            normalizer: string;
+            /**
+             * @description The digest of the canonical result, when the reading produced
+             *     one.
+             */
+            result_digest?: string | null;
+            /** @description The version of the normalizer. */
+            version: string;
+        };
         /**
          * @description What is asked of a digest.
          * @enum {string}
@@ -3379,6 +3799,18 @@ export interface components {
              * @description When the policy was updated, as it was persisted
              */
             updated_at?: string | null;
+        };
+        /** @description The view of the producer of an admitted evidence. */
+        ProducerView: {
+            /**
+             * @description The identity of the producer: the principal the profile is
+             *     bound to.
+             */
+            id: string;
+            /** @description The kind of the producer: `principal` on this surface. */
+            kind: string;
+            /** @description The version of the producer, when it has one. */
+            version?: string | null;
         };
         /**
          * @description One **profile** of the deployment.
@@ -3536,6 +3968,27 @@ export interface components {
             stamps: components["schemas"]["ReadStamp"][];
         };
         /**
+         * @description The read-set dimension: the manifest of what the query itself read.
+         *
+         *     The manifest is the query's own statement about itself, and it is
+         *     always whole about that: every read it made is stamped, and what it
+         *     did NOT read (the withheld edges, the unread supports) is declared by
+         *     the other dimensions, never silently absent here.
+         */
+        ReadSetDimension: {
+            /** @description What the measurement covered. */
+            coverage: components["schemas"]["KnowledgeCoverage"];
+            /**
+             * @description The manifest of the reads: the evidence the answer read, by
+             *     digest, and the relations it walked, by their support.
+             */
+            read_set: components["schemas"]["ReadSet"];
+            /** @description Where the answer came from. */
+            sources: components["schemas"]["KnowledgeSource"][];
+            /** @description The state of the measurement. */
+            state: components["schemas"]["DimensionState"];
+        };
+        /**
          * @description The read of ONE resource, with the metadata that is enough to
          *     check its origin. It never carries the content: it carries the digest.
          */
@@ -3656,6 +4109,15 @@ export interface components {
             /** @description Whether the schema was validated */
             validated: boolean;
         };
+        /**
+         * @description The type of a relation of the graph.
+         *
+         *     The types are named after what they say. They are not anonymous links,
+         *     because the question the graph answers --"what produced this artefact?"--
+         *     depends on the type of the relation and not only on its ends.
+         * @enum {string}
+         */
+        RelationType: "has_revision" | "triggered" | "used_source" | "produced" | "deployed_as" | "described_by" | "contains" | "depends_on" | "affected_by";
         /** @description The body that releases a hold. */
         ReleaseHoldRequest: {
             /** @description The hold to release. */
@@ -5441,6 +5903,183 @@ export interface operations {
             };
         };
     };
+    admit_content: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdmissionRequest"];
+            };
+        };
+        responses: {
+            /** @description El contenido ya estaba admitido con esta identidad (`already_accepted`): se devuelve la aceptación que ya existe. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdmissionResponse"];
+                };
+            };
+            /** @description El contenido queda admitido como evidencia sobre el sujeto: el servidor fijó el tenant, la verificación, la normalización y la relación acreditada del perfil; la aceptación es idempotente. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdmissionResponse"];
+                };
+            };
+            /** @description El cuerpo no es un pedido de admisión válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega la admisión sobre el repositorio, o el principal verificado no tiene un perfil que admita esa clase de evidencia: falla cerrado; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio o el contenido con esa ruta no está en la cuenta; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los bytes almacenados no sostienen el digest con el que se nombran: la verificación del contenido ya almacenado falló y no hay admisión; objeto JSON de la superficie compartida con error `corruption`. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este deployment no sirve la admisión (falta el contexto de evidencia); texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo, el almacén o el pipeline de evidencia no respondieron; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    evidence_detail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El identificador del registro de evidencia admitida. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La evidencia original con su trazabilidad: quién la admitió, cuándo, con qué verificación, y las relaciones acreditadas que la sostienen en el grafo; el contenido viaja por su digest, nunca en bytes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceDetailView"];
+                };
+            };
+            /** @description El identificador excede el límite del deployment; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega leer la evidencia sobre su sujeto; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description No hay evidencia con ese identificador, o pertenece a otra cuenta: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este deployment no sirve la superficie de conocimiento (falta el contexto de evidencia); texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El almacén de evidencia o el grafo no respondieron; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
     ingest: {
         parameters: {
             query?: never;
@@ -6762,6 +7401,95 @@ export interface operations {
                 };
             };
             /** @description La comprobación de frescura no está disponible: la superficie está deshabilitada, el autenticador no respondió o el tenant del grafo no está configurado; los fallos de almacén no están aquí, entran en el veredicto unknown; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    knowledge_query: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KnowledgeQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description La respuesta acotada: los nodos alcanzados, las aristas autorizadas de esta página con su evidencia de apoyo, las cinco dimensiones separadas de lo que la consulta sabe (cobertura, autenticidad, contradicción, frescura y read_set), y la continuación coherente cuando quedan aristas. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnowledgeQueryResponse"];
+                };
+            };
+            /** @description El sujeto no es un HRN canónico de artefacto, el límite pedido no es coherente o la continuación no está bien formada; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega la consulta sobre el sujeto o la lectura de una arista; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El resultado que el cursor continúa ya no es el resultado de esta respuesta: se pidió de nuevo desde la primera página; texto plano de la superficie compartida. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este deployment no sirve la superficie de conocimiento (falta el contexto de evidencia); texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El grafo o el almacén de evidencia no respondieron; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;

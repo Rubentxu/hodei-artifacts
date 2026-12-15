@@ -441,7 +441,12 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
 
 /// The identity of a piece of evidence, derived from what makes it
 /// different from another one.
-fn evidence_identity(envelope: &IngestionEnvelope) -> String {
+///
+/// It is the identity the record carries and the identity the graph
+/// names the evidence node with, so an admission that knows the
+/// envelope it is about to deliver also knows the node its accredited
+/// relation will end at.
+pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
     format!(
         "evd-{}-{}-{}-{}",
         envelope.evidence_type,

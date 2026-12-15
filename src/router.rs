@@ -2325,6 +2325,38 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             app_state.clone(),
             investigation_enabled,
         ))
+        .merge(knowledge_route(app_state.clone(), investigation_enabled))
+}
+
+/// The knowledge surface: the original evidence with its traceability,
+/// the bounded query over the projected graph, and the admission of
+/// already-stored content through a producer profile.
+///
+/// It is mounted under the same flag as the investigations because it
+/// asks for the same Cedar action on every read: a bundle that does not
+/// declare it cannot grant it, and a surface that is mounted without
+/// that declaration would answer `500` to every request, which is a
+/// worse answer than a `404`. The admission asks for the action the
+/// receipts ask for, over the repository it admits evidence for.
+fn knowledge_route(app_state: AppState, enabled: bool) -> axum::Router {
+    if enabled {
+        axum::Router::new()
+            .route(
+                "/evidence/{id}",
+                get(crate::handlers::knowledge::evidence_detail),
+            )
+            .route(
+                "/knowledge/query",
+                post(crate::handlers::knowledge::knowledge_query),
+            )
+            .route(
+                "/evidence/admissions",
+                post(crate::handlers::knowledge::admit_content),
+            )
+            .with_state(app_state)
+    } else {
+        axum::Router::new()
+    }
 }
 
 /// The investigation of a subject: a read that explains what the service

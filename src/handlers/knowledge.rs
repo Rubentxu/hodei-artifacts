@@ -1,0 +1,1164 @@
+//! The knowledge surface: the original evidence with its traceability,
+//! the bounded query over the projected graph, and the admission of
+//! already-stored content through a producer profile.
+//!
+//! The three routes of this surface are one vertical: a producer
+//! profile admits evidence about an artifact that is already stored,
+//! the projection carries its accredited relation into the graph, the
+//! bounded query walks that graph and answers with the five separated
+//! dimensions of what it knows, and every edge it returns names the
+//! evidence a detail read resolves to the record that was admitted.
+//!
+//! # The order of the gates
+//!
+//! 1. The **principal** is verified. A request without a credential
+//!    does not get to look at what it asks for.
+//! 2. The **tenant** is the account of the verified principal, fixed by
+//!    the server on every read and every admission. A subject of
+//!    another account is hidden behind the same `404` as a subject that
+//!    does not exist.
+//! 3. **Cedar** decides on the subject before anything is read, and it
+//!    decides again on every edge before that edge is returned:
+//!    authorizing the question was never authorizing the answer.
+//! 4. Only then does anything get **read**, under the limits the
+//!    deployment fixes and the request can only narrow.
+//!
+//! # What the client never declares
+//!
+//! On the admission the client names the repository, the path of the
+//! already-stored content and the kind of evidence it offers. The
+//! server fixes everything else: the tenant (the verified account), how
+//! far the verification goes (the producer profile's grant), the
+//! normalization (the server's own reading) and the relation the graph
+//! accredits (the profile's grant). A principal without a profile
+//! admits nothing: the refusal is the deployment's word about its
+//! producers, and it fails closed.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use hodei_authz::VerifiedContext;
+use hodei_evidence::application::admission_profile::ProfileDecision;
+use hodei_evidence::application::ingestion::{
+    EvidenceIngestion, IngestionRequest, evidence_identity,
+};
+use hodei_evidence::application::knowledge::{
+    self, CursorError, EdgeAuthorization, KnowledgeEdge, QueryPage, SupportReads,
+};
+use hodei_evidence::application::projector::evidence_hrn;
+use hodei_evidence::domain::content::ContentDigest;
+use hodei_evidence::domain::evidence::{
+    EvidenceId, EvidenceRecord, EvidenceType, EvidenceVerification, Normalization, Producer,
+    SourceRef,
+};
+use hodei_evidence::domain::graph::{NodeKind, RelationClaim};
+use hodei_evidence::domain::ingestion::IngestionEnvelope;
+use hodei_evidence::ports::graph::{BoundedGraphQuery, GraphQuery, GraphReadLimits};
+use hodei_evidence::ports::{ContentStore, EvidenceStore, StoreError};
+use hodei_evidence_storage::{
+    DgraphEventLedger, DgraphEvidenceStore, DgraphGraphStore, HmacEnvelopeAuthenticator,
+    ProducerCredentials,
+};
+use hodei_graph_client::GraphClient;
+use hodei_hub::blob::{BlobError, BlobStore};
+use kernel::Hrn;
+use serde::{Deserialize, Serialize};
+
+use crate::app_state::AppState;
+use crate::audit::AuditResult;
+use crate::handlers::{Authentication, error_body, the_context};
+use crate::trust::hrn::artifact_hrn;
+
+/// The deployment defaults of a bounded knowledge read. A request can
+/// only narrow them: a client that asks for less gets less, and a
+/// client that asks for more gets the deployment's.
+const DEFAULT_LIMITS: GraphReadLimits = GraphReadLimits {
+    max_depth: 6,
+    max_nodes: 500,
+    max_edges: 2_000,
+    max_round_trips: 64,
+};
+
+/// The deployment page of a knowledge answer, in edges.
+const DEFAULT_PAGE_SIZE: usize = 100;
+
+/// The largest page a request may ask for.
+const MAX_PAGE_SIZE: usize = 500;
+
+/// The wall-clock budget of the in-process part of a query: the reads
+/// of the supporting evidence. The walk itself runs at the store under
+/// its own budget; when this budget is spent, the supports that were
+/// not read are declared unread and every dimension they feed answers
+/// partial, never whole.
+const SUPPORT_BUDGET: Duration = Duration::from_secs(5);
+
+/// The largest evidence identifier a detail read accepts.
+const MAX_EVIDENCE_ID_BYTES: usize = 512;
+
+/// The normalizer of an admission through a producer profile: the
+/// server's own reading of already-stored content, whose canonical
+/// form is the content itself.
+const ADMISSION_NORMALIZER: &str = "hodei-admission";
+const ADMISSION_NORMALIZER_VERSION: &str = "1.0.0";
+
+/// The kind of the producer of an admitted evidence: the profile says
+/// which principal may admit, and the principal is who the record
+/// names.
+const ADMISSION_PRODUCER_KIND: &str = "principal";
+
+/// What the knowledge routes read and admit through.
+pub struct KnowledgeStores {
+    /// The store of the accepted evidence.
+    pub evidence: Arc<DgraphEvidenceStore>,
+    /// The projected graph: its bounded walks and its relations.
+    pub graph: Arc<DgraphGraphStore>,
+    /// The client the admission's ledger opens over.
+    pub client: Arc<GraphClient>,
+    /// The store of content the admission reads already-stored bytes
+    /// from.
+    pub blob: Arc<dyn BlobStore>,
+    /// The producer profiles of the deployment. Fail-closed: a
+    /// principal the registry does not know admits nothing.
+    pub profiles: hodei_evidence::application::admission_profile::AdmissionProfileRegistry,
+}
+
+/// What can fail in the knowledge surface.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KnowledgeApiError {
+    /// The request could not be authenticated.
+    Unauthorized,
+    /// The request was not coherent.
+    BadRequest(String),
+    /// The request was authenticated and not allowed.
+    Forbidden,
+    /// There is no such evidence, subject or content, or it is not the
+    /// caller's.
+    NotFound,
+    /// The deployment does not wire this surface.
+    NotEnabled,
+    /// The stores could not answer.
+    Unavailable,
+    /// The stored content does not hold the digest it is named by:
+    /// a verification failure of what is there, never treated as an
+    /// availability problem.
+    Corrupted,
+    /// The result the cursor pins is not the result of this answer.
+    Moved,
+}
+
+impl IntoResponse for KnowledgeApiError {
+    fn into_response(self) -> Response {
+        let (status, body) = match self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                error_body("unauthenticated", "unauthorized"),
+            ),
+            Self::BadRequest(reason) => (StatusCode::BAD_REQUEST, error_body("invalid", &reason)),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                error_body("permission", "the principal may not use this knowledge"),
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                error_body("absence", "there is no such evidence or subject"),
+            ),
+            Self::NotEnabled => (
+                StatusCode::NOT_IMPLEMENTED,
+                error_body(
+                    "not_served",
+                    "the knowledge surface needs the evidence context wired",
+                ),
+            ),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                error_body("unavailable", "the knowledge surface is not available"),
+            ),
+            Self::Corrupted => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_body(
+                    "corruption",
+                    "the stored content does not match the digest it is named by",
+                ),
+            ),
+            Self::Moved => (
+                StatusCode::CONFLICT,
+                error_body(
+                    "conflict",
+                    "the paged result moved since the page the cursor continues; query again",
+                ),
+            ),
+        };
+        let mut response = (status, body).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}
+
+impl From<CursorError> for KnowledgeApiError {
+    fn from(error: CursorError) -> Self {
+        match error {
+            CursorError::Moved => Self::Moved,
+            CursorError::Malformed => {
+                Self::BadRequest("the continuation is not well formed".to_string())
+            }
+        }
+    }
+}
+
+impl From<crate::resolution::ResolutionError> for KnowledgeApiError {
+    fn from(error: crate::resolution::ResolutionError) -> Self {
+        match error {
+            crate::resolution::ResolutionError::Forbidden => Self::Forbidden,
+            crate::resolution::ResolutionError::NotFound => Self::NotFound,
+            crate::resolution::ResolutionError::BadRequest(reason) => {
+                Self::BadRequest(reason.to_string())
+            }
+            crate::resolution::ResolutionError::NotImplemented(_) => Self::NotEnabled,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// The view of the producer of an admitted evidence.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ProducerView {
+    /// The kind of the producer: `principal` on this surface.
+    pub kind: String,
+    /// The identity of the producer: the principal the profile is
+    /// bound to.
+    pub id: String,
+    /// The version of the producer, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// The view of how an admitted evidence was normalized.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct NormalizationView {
+    /// The normalizer that did it.
+    pub normalizer: String,
+    /// The version of the normalizer.
+    pub version: String,
+    /// The digest of the canonical result, when the reading produced
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_digest: Option<String>,
+}
+
+/// The detail of one piece of evidence: the ORIGINAL record, with the
+/// traceability of who admitted it, when, with what verification, and
+/// the accredited relations that sustain it.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct EvidenceDetailView {
+    /// The identity of the evidence record.
+    pub evidence_id: String,
+    /// The subject the evidence speaks about, with the tenant the
+    /// server fixed at admission.
+    pub subject: String,
+    /// The other subjects the evidence names, when it names more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<String>,
+    /// The kind of evidence.
+    pub evidence_type: EvidenceType,
+    /// The schema the evidence follows, when it follows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_uri: Option<String>,
+    /// The version of that schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    /// Who produced the evidence.
+    pub producer: ProducerView,
+    /// Where the evidence came from. The locator travels through the
+    /// redactor of the house: the key is there, and a secret that rode
+    /// in a value never is.
+    pub source: SourceRef,
+    /// The digest of the content the record references. The record
+    /// carries the digest, never the bytes.
+    pub content_digest: String,
+    /// When Hodei learned about it.
+    pub observed_at: String,
+    /// When the source says it became true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    /// When the source says it stopped being true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    /// When it was admitted.
+    pub recorded_at: String,
+    /// How far the verification of the evidence goes.
+    pub verification: EvidenceVerification,
+    /// How the evidence was normalized.
+    pub normalization: NormalizationView,
+    /// The correlation of the request that brought it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// The accredited relations the graph holds that this evidence
+    /// sustains: the type of the relation, its two ends, and the
+    /// moment it was observed.
+    #[serde(default)]
+    pub relations_accredited: Vec<KnowledgeEdge>,
+}
+
+/// `GET /api/v1/evidence/{id}`
+///
+/// The original evidence with its traceability. The account comes from
+/// the verified principal, Cedar decides on the subject the evidence
+/// speaks about, and the accredited relations are read from the
+/// projected graph: the edges this evidence sustains, each of which a
+/// query answer may have carried as a citation.
+#[utoipa::path(
+    get,
+    path = "/api/v1/evidence/{id}",
+    tag = "evidence",
+    params(("id" = String, Path, description = "El identificador del registro de evidencia admitida.")),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "La evidencia original con su trazabilidad: quién la admitió, cuándo, con qué verificación, y las relaciones acreditadas que la sostienen en el grafo; el contenido viaja por su digest, nunca en bytes.", body = EvidenceDetailView, content_type = "application/json"),
+        (status = 400, description = "El identificador excede el límite del deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega leer la evidencia sobre su sujeto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "No hay evidencia con ese identificador, o pertenece a otra cuenta: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Este deployment no sirve la superficie de conocimiento (falta el contexto de evidencia); texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El almacén de evidencia o el grafo no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
+pub async fn evidence_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(evidence_id): Path<String>,
+) -> Result<Json<EvidenceDetailView>, KnowledgeApiError> {
+    let context = the_context(&state, &headers)
+        .await
+        .map_err(|failure| match failure {
+            Authentication::Unauthorized => KnowledgeApiError::Unauthorized,
+            Authentication::Unavailable => KnowledgeApiError::Unavailable,
+        })?;
+    if evidence_id.is_empty() || evidence_id.len() > MAX_EVIDENCE_ID_BYTES {
+        return Err(KnowledgeApiError::BadRequest(
+            "the evidence identifier is not within the bounds of the deployment".to_string(),
+        ));
+    }
+    let stores = state.knowledge.as_ref().ok_or(KnowledgeApiError::NotEnabled)?;
+    let correlation = crate::handlers::correlation_id(&headers, &state.identity);
+    let view = evidence_view(
+        stores,
+        context.account().as_str(),
+        &state,
+        &context,
+        &evidence_id,
+        &correlation,
+    )
+    .await?;
+    Ok(Json(view))
+}
+
+/// The detail of one piece of evidence, over the stores, after the
+/// gates. The subject the evidence speaks about is the resource Cedar
+/// decides on: a record of another account is the same absence as a
+/// record that is not there.
+pub(crate) async fn evidence_view(
+    stores: &KnowledgeStores,
+    account: &str,
+    state: &AppState,
+    context: &VerifiedContext,
+    evidence_id: &str,
+    correlation: &str,
+) -> Result<EvidenceDetailView, KnowledgeApiError> {
+    let record = stores
+        .evidence
+        .get(&EvidenceId::new(evidence_id.to_string()))
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?
+        .ok_or(KnowledgeApiError::NotFound)?;
+    if record.tenant_hrn().account_id() != account {
+        return Err(KnowledgeApiError::NotFound);
+    }
+    // The subject the evidence speaks about is what Cedar decides on:
+    // reading the evidence of a subject asks the same question as
+    // investigating it.
+    if let Err(error) = authorize_subject(state, context, record.tenant_hrn()) {
+        audit_read(state, context, record.tenant_hrn(), &error, correlation);
+        return Err(error);
+    }
+
+    // The accredited relations: the edges of the projected graph that
+    // name this record as their support.
+    let mut relations = Vec::new();
+    for subject in record.subject_refs() {
+        let from = stores
+            .graph
+            .relations_from(record.tenant_hrn(), subject)
+            .await
+            .map_err(|_| KnowledgeApiError::Unavailable)?;
+        let to = stores
+            .graph
+            .relations_to(record.tenant_hrn(), subject)
+            .await
+            .map_err(|_| KnowledgeApiError::Unavailable)?;
+        // The graph names the support of a relation under the content
+        // digest of the evidence that said it; the record answers to
+        // both names, its identity and its digest.
+        let digest_name = record.content().digest.to_string();
+        for relation in from.into_iter().chain(to) {
+            let named = relation.evidence_id.as_str() == evidence_id
+                || relation.evidence_id.as_str() == digest_name;
+            let edge = KnowledgeEdge::of(&relation);
+            if named
+                && !relations
+                    .iter()
+                    .any(|held: &KnowledgeEdge| held.key() == edge.key())
+            {
+                relations.push(edge);
+            }
+        }
+    }
+    relations.sort_by(|left, right| left.key().cmp(&right.key()));
+
+    Ok(EvidenceDetailView {
+        evidence_id: record.id().to_string(),
+        subject: record.tenant_hrn().to_string(),
+        subjects: record
+            .subject_refs()
+            .iter()
+            .map(|subject| subject.to_string())
+            .collect(),
+        evidence_type: record.evidence_type().clone(),
+        schema_uri: record.schema_uri().map(|uri| uri.to_string()),
+        schema_version: record.schema_version().map(|version| version.to_string()),
+        producer: ProducerView {
+            kind: record.producer().kind.clone(),
+            id: record.producer().id.clone(),
+            version: record.producer().version.clone(),
+        },
+        source: SourceRef {
+            external_id: record
+                .source()
+                .external_id
+                .as_ref()
+                .map(|external| crate::config::redact_secrets(external)),
+            uri: record
+                .source()
+                .uri
+                .as_ref()
+                .map(|uri| crate::config::redact_secrets(uri)),
+        },
+        content_digest: record.content().digest.to_string(),
+        observed_at: record.observed_at().to_rfc3339(),
+        valid_from: record.valid_from().map(|moment| moment.to_rfc3339()),
+        valid_to: record.valid_to().map(|moment| moment.to_rfc3339()),
+        recorded_at: record.recorded_at().to_rfc3339(),
+        verification: record.verification().clone(),
+        normalization: NormalizationView {
+            normalizer: record.normalization().normalizer.clone(),
+            version: record.normalization().version.clone(),
+            result_digest: record
+                .normalization()
+                .result_digest
+                .as_ref()
+                .map(|digest| digest.to_string()),
+        },
+        correlation_id: record.correlation_id().map(|id| id.to_string()),
+        relations_accredited: relations,
+    })
+}
+
+/// The request of a bounded knowledge query.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeQueryRequest {
+    /// The subject the query starts from: a canonical HRN of an
+    /// artifact of the caller's account.
+    pub subject: String,
+    /// How many nodes the answer may carry. It can only narrow the
+    /// deployment's limit.
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
+    /// How many edges the answer may carry. It can only narrow.
+    #[serde(default)]
+    pub max_edges: Option<usize>,
+    /// How many edges one page of the answer carries. It can only
+    /// narrow.
+    #[serde(default)]
+    pub page_size: Option<usize>,
+    /// The continuation a previous page handed back. Without it the
+    /// answer starts at the first page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// One node of a knowledge answer.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct NodeView {
+    /// The identity of the node.
+    pub id: String,
+    /// The kind of the node.
+    pub kind: String,
+    /// When the graph learned about it.
+    pub observed_at: String,
+}
+
+/// One page of a bounded knowledge answer.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct KnowledgeQueryResponse {
+    /// The subject the query was about.
+    pub subject: String,
+    /// What the walk covered.
+    pub coverage: hodei_evidence::application::knowledge::CoverageDimension,
+    /// Whether the returned edges' supports hold.
+    pub authenticity: hodei_evidence::application::knowledge::AuthenticityDimension,
+    /// What the verified supports contradict.
+    pub contradiction: hodei_evidence::application::knowledge::ContradictionDimension,
+    /// When the supports were observed and whose validity ended.
+    pub freshness: hodei_evidence::application::knowledge::FreshnessDimension,
+    /// The manifest of what the query read.
+    pub read_set: hodei_evidence::application::knowledge::ReadSetDimension,
+    /// The nodes the walk reached, the subject not included.
+    pub nodes: Vec<NodeView>,
+    /// The edges of THIS page. Every one of them passed its own
+    /// authorization.
+    pub edges: Vec<KnowledgeEdge>,
+    /// How many edges the walk returned that the authorization held
+    /// back. The count is declared; the edges are not.
+    pub withheld_edges: usize,
+    /// The edges of the whole answer, before the page cut them.
+    pub total_edges: usize,
+    /// The continuation of the answer, when edges are left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `POST /api/v1/knowledge/query`
+///
+/// The bounded query over the projected graph. The answer carries the
+/// five separated dimensions of what the query knows — coverage,
+/// authenticity, contradiction, freshness and the manifest of its own
+/// reads — and every edge it returns passed its own authorization after
+/// the question's. The absence of an edge in a partial answer proves
+/// nothing: a walk that stopped at a limit says partial, and the
+/// dimensions it feeds say so with it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/knowledge/query",
+    tag = "knowledge",
+    request_body = KnowledgeQueryRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "La respuesta acotada: los nodos alcanzados, las aristas autorizadas de esta página con su evidencia de apoyo, las cinco dimensiones separadas de lo que la consulta sabe (cobertura, autenticidad, contradicción, frescura y read_set), y la continuación coherente cuando quedan aristas.", body = KnowledgeQueryResponse, content_type = "application/json"),
+        (status = 400, description = "El sujeto no es un HRN canónico de artefacto, el límite pedido no es coherente o la continuación no está bien formada; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega la consulta sobre el sujeto o la lectura de una arista; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El resultado que el cursor continúa ya no es el resultado de esta respuesta: se pidió de nuevo desde la primera página; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Este deployment no sirve la superficie de conocimiento (falta el contexto de evidencia); texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El grafo o el almacén de evidencia no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
+pub async fn knowledge_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<KnowledgeQueryRequest>,
+) -> Result<Json<KnowledgeQueryResponse>, KnowledgeApiError> {
+    let context = the_context(&state, &headers)
+        .await
+        .map_err(|failure| match failure {
+            Authentication::Unauthorized => KnowledgeApiError::Unauthorized,
+            Authentication::Unavailable => KnowledgeApiError::Unavailable,
+        })?;
+    let stores = state.knowledge.as_ref().ok_or(KnowledgeApiError::NotEnabled)?;
+    let correlation = crate::handlers::correlation_id(&headers, &state.identity);
+    let response = run_query(
+        stores,
+        &state,
+        &context,
+        context.account().as_str(),
+        &request,
+        &correlation,
+    )
+    .await?;
+    Ok(Json(response))
+}
+
+/// The bounded query, over the stores, after the gates.
+pub(crate) async fn run_query(
+    stores: &KnowledgeStores,
+    state: &AppState,
+    context: &VerifiedContext,
+    account: &str,
+    request: &KnowledgeQueryRequest,
+    correlation: &str,
+) -> Result<KnowledgeQueryResponse, KnowledgeApiError> {
+    // The subject is a canonical artifact of the caller's account. A
+    // foreign subject is the same absence as a missing one.
+    let subject = Hrn::from_string(request.subject.trim()).ok_or_else(|| {
+        KnowledgeApiError::BadRequest("the subject is not a canonical HRN".into())
+    })?;
+    if subject.partition() != "hodei"
+        || subject.service() != "artifacts"
+        || subject.resource_type() != "artifact"
+    {
+        return Err(KnowledgeApiError::NotFound);
+    }
+    if subject.account_id() != account {
+        return Err(KnowledgeApiError::NotFound);
+    }
+    if let Err(error) = authorize_subject(state, context, &subject) {
+        audit_read(state, context, &subject, &error, correlation);
+        return Err(error);
+    }
+
+    // The limits: the deployment's, narrowed by the request.
+    let limits = GraphReadLimits {
+        max_depth: DEFAULT_LIMITS.max_depth,
+        max_nodes: request
+            .max_nodes
+            .unwrap_or(DEFAULT_LIMITS.max_nodes)
+            .min(DEFAULT_LIMITS.max_nodes),
+        max_edges: request
+            .max_edges
+            .unwrap_or(DEFAULT_LIMITS.max_edges)
+            .min(DEFAULT_LIMITS.max_edges),
+        max_round_trips: DEFAULT_LIMITS.max_round_trips,
+    };
+    if limits.max_nodes == 0 || limits.max_edges == 0 {
+        return Err(KnowledgeApiError::BadRequest(
+            "the limits of a query must be above zero".to_string(),
+        ));
+    }
+
+    // The walk runs at the store, under its own budget. Its receipt
+    // says how it resolved, and the coverage dimension repeats it.
+    let walk = stores
+        .graph
+        .bounded_dependencies(&subject, &subject, &limits)
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?;
+    let trace_detail = if walk.trace.incomplete {
+        Some(walk.trace.reasons.join(", "))
+    } else {
+        None
+    };
+    let subject_projected = walk.root.is_some();
+
+    // The authorization: every edge is decided BEFORE anything is
+    // returned, on the node the edge reaches — the walk itself knows
+    // no gate, so its visit is not a permission. Every node the
+    // answer carries is decided as well, on its own identity, and it
+    // travels only when the walk reached it through an edge that was
+    // allowed: a node whose every edge was held back does not
+    // travel, whatever the walk saw.
+    let candidates: Vec<KnowledgeEdge> = walk.edges.iter().map(KnowledgeEdge::of).collect();
+    let EdgeAuthorization { admitted, withheld } =
+        knowledge::authorize_edges(candidates, |edge| match Hrn::from_string(&edge.to) {
+            Some(reached) => authorize_subject(state, context, &reached).is_ok(),
+            None => false,
+        });
+    let reached_by_allowed: std::collections::BTreeSet<String> = admitted
+        .iter()
+        .map(|edge| edge.to.clone())
+        .collect();
+    let mut nodes = Vec::new();
+    for node in &walk.nodes {
+        let identity = node.id.to_string();
+        if !reached_by_allowed.contains(&identity) {
+            continue;
+        }
+        let Some(reached) = Hrn::from_string(&identity) else {
+            continue;
+        };
+        if authorize_subject(state, context, &reached).is_err() {
+            continue;
+        }
+        nodes.push(NodeView {
+            id: identity,
+            kind: node.kind.as_str().to_string(),
+            observed_at: node.observed_at.to_rfc3339(),
+        });
+    }
+
+    // The evidence of the subject, read once: it is the map that
+    // resolves the support a relation names — the graph keeps the
+    // support under the content digest of the evidence that said it —
+    // to the record the citation resolves to. A support that no
+    // record of the subject holds stays the claim it is: the edge
+    // still travels, and the authenticity dimension says so.
+    let mut by_digest: std::collections::BTreeMap<String, EvidenceRecord> =
+        std::collections::BTreeMap::new();
+    let mut by_identity: std::collections::BTreeMap<String, EvidenceRecord> =
+        std::collections::BTreeMap::new();
+    let subject_evidence_readable = match stores
+        .evidence
+        .evidence_of_subject(account, &subject)
+        .await
+    {
+        Ok(records) => {
+            for record in records {
+                by_digest
+                    .entry(record.content().digest.to_string())
+                    .and_modify(|held| {
+                        if (record.recorded_at(), record.id().as_str())
+                            > (held.recorded_at(), held.id().as_str())
+                        {
+                            *held = record.clone();
+                        }
+                    })
+                    .or_insert(record.clone());
+                by_identity.insert(record.id().to_string(), record);
+            }
+            true
+        }
+        Err(_) => false,
+    };
+
+    // The supports of the admitted edges, resolved through the map,
+    // under the wall-clock budget. What the budget leaves behind is
+    // declared unread, and the dimensions it feeds answer partial
+    // because of it. A subject read that failed answers unknown for
+    // every dimension it feeds, never a clean bill.
+    let deadline = Instant::now() + SUPPORT_BUDGET;
+    let mut supports = SupportReads::default();
+    let mut edges = Vec::with_capacity(admitted.len());
+    for edge in admitted {
+        let mut edge = edge;
+        if !subject_evidence_readable || Instant::now() >= deadline {
+            supports.unread.push(edge.evidence_id.clone());
+            edges.push(edge);
+            continue;
+        }
+        let resolution = by_identity
+            .get(&edge.evidence_id)
+            .or_else(|| by_digest.get(&edge.evidence_id));
+        match resolution {
+            Some(record) => {
+                supports
+                    .records
+                    .push((record.id().to_string(), record.clone()));
+                edge.evidence_id = record.id().to_string();
+            }
+            None => supports.absent.push(edge.evidence_id.clone()),
+        }
+        edges.push(edge);
+    }
+
+    let read_set = knowledge::read_set_of(&edges, &supports);
+    let report = knowledge::knowledge_report(
+        trace_detail,
+        walk.edges.len(),
+        walk.nodes.len(),
+        subject_projected,
+        walk.trace.incomplete,
+        false,
+        &edges,
+        &supports,
+        read_set,
+        chrono::Utc::now(),
+    );
+
+    // The page: the same ordered answer, continued coherently. A page
+    // of a moved result refuses instead of skipping or repeating.
+    let page_size = request
+        .page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE);
+    let QueryPage { edges: page, next_cursor } =
+        knowledge::page_of(&edges, request.cursor.as_deref(), page_size)?;
+
+    Ok(KnowledgeQueryResponse {
+        subject: subject.to_string(),
+        coverage: report.coverage,
+        authenticity: report.authenticity,
+        contradiction: report.contradiction,
+        freshness: report.freshness,
+        read_set: report.read_set,
+        nodes,
+        edges: page,
+        withheld_edges: withheld,
+        total_edges: edges.len(),
+        next_cursor,
+    })
+}
+
+/// The request of an admission through a producer profile.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRequest {
+    /// The hosted repository that holds the already-stored content.
+    pub repository: String,
+    /// The path of the content within the repository.
+    pub path: String,
+    /// The kind of evidence the principal offers. The profile decides
+    /// whether this principal admits the kind; the client cannot
+    /// declare anything else about the admission.
+    pub evidence_type: EvidenceType,
+}
+
+/// The answer of an admission.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AdmissionResponse {
+    /// `created` or `already_accepted`.
+    #[schema(value_type = String)]
+    pub result: &'static str,
+    /// The identity of the evidence record.
+    pub evidence_id: String,
+    /// The exact identity of the subject the evidence speaks about.
+    pub subject: String,
+    /// The digest of the already-stored content that was admitted.
+    pub digest: String,
+    /// How far the verification of the admission goes, as the server
+    /// fixed it.
+    pub verification: EvidenceVerification,
+    /// The relation the server accredited, when the profile grants
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accredited_relation: Option<String>,
+}
+
+/// `POST /api/v1/evidence/admissions`
+///
+/// The admission of content that is already stored, through the
+/// producer profile of the verified principal. The profile decides
+/// whether this principal admits the kind it offers and with what
+/// verification; the server fixes the tenant, the verification, the
+/// normalization and the accredited relation. A principal without a
+/// profile admits nothing, and the same delivery twice is the
+/// acceptance that already exists.
+#[utoipa::path(
+    post,
+    path = "/api/v1/evidence/admissions",
+    tag = "evidence",
+    request_body = AdmissionRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El contenido ya estaba admitido con esta identidad (`already_accepted`): se devuelve la aceptación que ya existe.", body = AdmissionResponse, content_type = "application/json"),
+        (status = 201, description = "El contenido queda admitido como evidencia sobre el sujeto: el servidor fijó el tenant, la verificación, la normalización y la relación acreditada del perfil; la aceptación es idempotente.", body = AdmissionResponse, content_type = "application/json"),
+        (status = 400, description = "El cuerpo no es un pedido de admisión válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega la admisión sobre el repositorio, o el principal verificado no tiene un perfil que admita esa clase de evidencia: falla cerrado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio o el contenido con esa ruta no está en la cuenta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Este deployment no sirve la admisión (falta el contexto de evidencia); texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los bytes almacenados no sostienen el digest con el que se nombran: la verificación del contenido ya almacenado falló y no hay admisión; objeto JSON de la superficie compartida con error `corruption`.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo, el almacén o el pipeline de evidencia no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
+pub async fn admit_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdmissionRequest>,
+) -> Result<(StatusCode, Json<AdmissionResponse>), KnowledgeApiError> {
+    let context = the_context(&state, &headers)
+        .await
+        .map_err(|failure| match failure {
+            Authentication::Unauthorized => KnowledgeApiError::Unauthorized,
+            Authentication::Unavailable => KnowledgeApiError::Unavailable,
+        })?;
+    let stores = state.knowledge.as_ref().ok_or(KnowledgeApiError::NotEnabled)?;
+    let correlation = crate::handlers::correlation_id(&headers, &state.identity);
+    let response = run_admission(
+        &state,
+        stores,
+        &context,
+        context.account().as_str(),
+        &request,
+        &correlation,
+    )
+    .await?;
+    let status = if response.result == "created" {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(response)))
+}
+
+/// The admission, over the stores, after the gates. The pipeline is
+/// the one the receipts use: the service vouches for the delivery with
+/// a secret that exists only for this one admission.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_admission(
+    state: &AppState,
+    stores: &KnowledgeStores,
+    context: &VerifiedContext,
+    account: &str,
+    request: &AdmissionRequest,
+    correlation: &str,
+) -> Result<AdmissionResponse, KnowledgeApiError> {
+    let action = crate::actions::ingest_execution_receipt();
+    // The profile decides BEFORE anything is read: a principal the
+    // deployment did not name as a producer admits nothing, and a
+    // principal whose profile does not admit this kind offers nothing
+    // the server will take. Both refusals are history.
+    let principal = context.principal().subject().as_str().to_string();
+    if let ProfileDecision::Unconfigured | ProfileDecision::NotAllowed =
+        stores.profiles.decide(&principal, &request.evidence_type)
+    {
+        audit_admission(state, context, &action, "unprofiled admission", AuditResult::Denied, correlation);
+        return Err(KnowledgeApiError::Forbidden);
+    }
+
+    // The content is already stored: the current asset of the path,
+    // in a hosted repository the caller may admit evidence for.
+    let origin = crate::resolution::the_repository_in(
+        state,
+        context,
+        &request.repository,
+        &[hodei_catalog::RepositoryFormat::Raw],
+    )
+    .await?;
+    if origin.mode != hodei_catalog::RepositoryMode::Hosted {
+        return Err(KnowledgeApiError::NotFound);
+    }
+    if let Err(error) =
+        crate::resolution::authorize_repository(&state.authorize_resource, context, action.clone(), &origin)
+    {
+        let outcome = if matches!(error, crate::resolution::ResolutionError::Forbidden) {
+            AuditResult::Denied
+        } else {
+            AuditResult::Failed
+        };
+        audit_admission(state, context, &action, &origin.repo_key, outcome, correlation);
+        return Err(error.into());
+    }
+    let asset = crate::resolution::the_current_asset(state, context, &request.repository, &request.path)
+        .await?
+        .ok_or(KnowledgeApiError::NotFound)?;
+    let digest = asset.digest.clone();
+    let bytes = stores
+        .blob
+        .get(&digest)
+        .await
+        .map_err(|error| match error {
+            BlobError::NotFound => KnowledgeApiError::NotFound,
+            _ => KnowledgeApiError::Unavailable,
+        })?;
+    if ContentDigest::of_bytes(&bytes) != digest {
+        return Err(KnowledgeApiError::Corrupted);
+    }
+
+    // The server fixes the envelope: the tenant is the subject of the
+    // already-stored content, the verification is the profile's grant,
+    // the normalization is the server's own reading, and the
+    // accredited relation is the profile's. The client named none of
+    // them.
+    let ProfileDecision::Allowed(allowance) =
+        stores.profiles.decide(&principal, &request.evidence_type)
+    else {
+        return Err(KnowledgeApiError::Forbidden);
+    };
+    let subject = artifact_hrn(origin.hrn.region(), account, &origin.repo_key, &digest);
+    let producer = Producer::new(ADMISSION_PRODUCER_KIND, principal.clone());
+    let mut envelope = IngestionEnvelope {
+        producer: producer.clone(),
+        tenant_hrn: subject.clone(),
+        subject_refs: vec![subject.clone()],
+        evidence_type: request.evidence_type.clone(),
+        schema_uri: None,
+        schema_version: None,
+        source: SourceRef::by_external_id(format!(
+            "{account}/{}/{digest}/{}",
+            request.path, request.evidence_type
+        )),
+        content_digest: digest.clone(),
+        observed_at: chrono::Utc::now(),
+        valid_from: None,
+        verification: allowance.verification.clone(),
+        normalization: Normalization::new(ADMISSION_NORMALIZER, ADMISSION_NORMALIZER_VERSION),
+        correlation_id: None,
+        relation_claim: None,
+        signature: String::new(),
+    };
+    // The accredited relation: the subject is described by the
+    // evidence this very delivery carries. The identity of the record
+    // is derived, so the edge's end is known before the pipeline
+    // writes either of them.
+    if let Some(relation) = &allowance.accredited_relation {
+        let evidence_node =
+            evidence_hrn(&subject, &EvidenceId::new(evidence_identity(&envelope)));
+        envelope.relation_claim = Some(RelationClaim {
+            relation: relation.clone(),
+            from: subject.clone(),
+            to: evidence_node,
+            from_kind: NodeKind::Artifact,
+            to_kind: NodeKind::Evidence,
+        });
+    }
+
+    // The delivery is vouched for with a secret that exists only for
+    // this one admission and only for this account.
+    let authenticator = Arc::new(HmacEnvelopeAuthenticator::new());
+    let secret: [u8; 32] = rand::random();
+    authenticator.register(
+        producer.id.clone(),
+        ProducerCredentials {
+            secret: secret.to_vec(),
+            accounts: vec![account.to_string()],
+        },
+    );
+    let ledger = DgraphEventLedger::open(stores.client.clone(), account)
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?;
+    let ingestion = EvidenceIngestion::new(
+        Arc::new(BlobContent::new(stores.blob.clone())),
+        stores.evidence.clone(),
+        Arc::new(ledger),
+        authenticator.clone(),
+    );
+    envelope.signature = authenticator
+        .sign(&envelope)
+        .ok_or(KnowledgeApiError::Unavailable)?;
+    let outcome = ingestion
+        .ingest(IngestionRequest {
+            envelope: envelope.clone(),
+            content: bytes,
+        })
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?;
+    use hodei_evidence::IngestionOutcome;
+    let (result, evidence_id) = match outcome {
+        IngestionOutcome::Accepted { evidence_id, .. } => ("created", evidence_id.to_string()),
+        IngestionOutcome::AlreadyAccepted { evidence_id } => {
+            ("already_accepted", evidence_id.to_string())
+        }
+        IngestionOutcome::Revised { evidence_id, .. } => ("created", evidence_id.to_string()),
+        IngestionOutcome::Rejected { .. } => {
+            audit_admission(
+                state,
+                context,
+                &action,
+                &subject.to_string(),
+                AuditResult::Failed,
+                correlation,
+            );
+            return Err(KnowledgeApiError::Unavailable);
+        }
+    };
+    audit_admission(state, context, &action, &subject.to_string(), AuditResult::Allowed, correlation);
+    Ok(AdmissionResponse {
+        result,
+        evidence_id,
+        subject: subject.to_string(),
+        digest: digest.to_string(),
+        verification: allowance.verification.clone(),
+        accredited_relation: allowance
+            .accredited_relation
+            .as_ref()
+            .map(|relation| relation.as_str().to_string()),
+    })
+}
+
+/// The content store of an admission, over the store of the
+/// deployment: the bytes are already there, and the pipeline verifies
+/// the digest against them.
+struct BlobContent(Arc<dyn BlobStore>);
+
+impl BlobContent {
+    fn new(store: Arc<dyn BlobStore>) -> Self {
+        Self(store)
+    }
+}
+
+#[async_trait::async_trait]
+impl ContentStore for BlobContent {
+    async fn put(&self, content: Vec<u8>) -> Result<ContentDigest, StoreError> {
+        self.0
+            .put(&content)
+            .await
+            .map_err(|error| StoreError::Unavailable(error.to_string()))
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Option<Vec<u8>>, StoreError> {
+        match self.0.get(digest).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(BlobError::NotFound) => Ok(None),
+            Err(error) => Err(StoreError::Unavailable(error.to_string())),
+        }
+    }
+
+    async fn size(&self, digest: &ContentDigest) -> Result<Option<u64>, StoreError> {
+        match self.0.length(digest).await {
+            Ok(length) => Ok(Some(length)),
+            Err(BlobError::NotFound) => Ok(None),
+            Err(error) => Err(StoreError::Unavailable(error.to_string())),
+        }
+    }
+}
+
+/// Cedar decides on a subject. A decision that could not be taken is
+/// not a permission, and neither is a denial.
+pub(crate) fn authorize_subject(
+    state: &AppState,
+    context: &VerifiedContext,
+    subject: &Hrn,
+) -> Result<(), KnowledgeApiError> {
+    let outcome = state
+        .authorize_resource
+        .execute_canonical(context.clone(), crate::actions::investigate(), subject)
+        .map_err(|_| KnowledgeApiError::BadRequest("the subject is not a valid resource".into()))?;
+    if outcome.allows_access() {
+        Ok(())
+    } else {
+        Err(KnowledgeApiError::Forbidden)
+    }
+}
+
+/// Records the audit of a read that ended in an error.
+fn audit_read(
+    state: &AppState,
+    context: &VerifiedContext,
+    subject: &Hrn,
+    error: &KnowledgeApiError,
+    correlation: &str,
+) {
+    let outcome = match error {
+        KnowledgeApiError::Forbidden => AuditResult::Denied,
+        _ => AuditResult::Failed,
+    };
+    crate::handlers::freezes::audit(
+        state,
+        context,
+        &crate::actions::investigate().to_string(),
+        &subject.to_string(),
+        outcome,
+        correlation,
+    );
+}
+
+/// Records the audit of an admission that ended.
+fn audit_admission(
+    state: &AppState,
+    context: &VerifiedContext,
+    action: &hodei_authz::model::ActionId,
+    resource: &str,
+    outcome: AuditResult,
+    correlation: &str,
+) {
+    crate::handlers::freezes::audit(state, context, &action.to_string(), resource, outcome, correlation);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A continuation that is not a cursor of this contract is a bad
+    /// request, and a cursor of a moved result is a conflict: the two
+    /// answers are different on purpose.
+    #[test]
+    fn cursor_refusals_map_to_their_own_answers() {
+        assert_eq!(
+            KnowledgeApiError::from(CursorError::Malformed),
+            KnowledgeApiError::BadRequest("the continuation is not well formed".to_string())
+        );
+        assert_eq!(
+            KnowledgeApiError::from(CursorError::Moved),
+            KnowledgeApiError::Moved
+        );
+    }
+}
