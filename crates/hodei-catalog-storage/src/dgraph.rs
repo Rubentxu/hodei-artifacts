@@ -6275,11 +6275,16 @@ impl AuditOutbox for DgraphAuditOutbox {
         let at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         // The queue is counted, never listed: two counts, the head of each
         // waiting class in the order of its occurred_at (the lag is the older
-        // of the two heads) and the attempt count of each head. No entry and
-        // no payload travels.
+        // of the two heads), and the WORST attempt count of each class. The
+        // retries number cannot come from the age heads: the oldest waiting
+        // event and the most retried one are different events, and a queue
+        // whose head never failed while a younger one failed seven times
+        // would report zero retries. No entry and no payload travels.
         let query = format!(
             "{{ pend(func: eq(hodei.catalog.outbox.state, \"pending\"), orderasc: hodei.catalog.outbox.occurred_at, first: 1) {{ hodei.catalog.outbox.occurred_at hodei.catalog.outbox.attempts }}\n \
              expired(func: eq(hodei.catalog.outbox.state, \"claimed\"), orderasc: hodei.catalog.outbox.occurred_at, first: 1) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ hodei.catalog.outbox.occurred_at hodei.catalog.outbox.attempts }}\n \
+             retried(func: eq(hodei.catalog.outbox.state, \"pending\"), orderdesc: hodei.catalog.outbox.attempts, first: 1) {{ hodei.catalog.outbox.attempts }}\n \
+             retriedExpired(func: eq(hodei.catalog.outbox.state, \"claimed\"), orderdesc: hodei.catalog.outbox.attempts, first: 1) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ hodei.catalog.outbox.attempts }}\n \
              pendingCount(func: eq(hodei.catalog.outbox.state, \"pending\")) {{ count(uid) }}\n \
              expiredCount(func: eq(hodei.catalog.outbox.state, \"claimed\")) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ count(uid) }} }}"
         );
@@ -6295,13 +6300,13 @@ impl AuditOutbox for DgraphAuditOutbox {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        let the_node_of = |root: &str| -> Option<(DateTime<Utc>, u32)> {
+        let the_node_of = |root: &str| -> Option<(Option<DateTime<Utc>>, u32)> {
             let node = response.json.get(root)?.as_array()?.first()?.clone();
-            let stamp = DateTime::parse_from_rfc3339(
-                node.get("hodei.catalog.outbox.occurred_at")?.as_str()?,
-            )
-            .ok()?
-            .with_timezone(&Utc);
+            let stamp = node
+                .get("hodei.catalog.outbox.occurred_at")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+                .map(|stamp| stamp.with_timezone(&Utc));
             let attempts = node
                 .get("hodei.catalog.outbox.attempts")
                 .and_then(serde_json::Value::as_u64)
@@ -6311,16 +6316,19 @@ impl AuditOutbox for DgraphAuditOutbox {
         };
         let pending_head = the_node_of("pend");
         let expired_head = the_node_of("expired");
-        let max_attempts = pending_head
-            .iter()
-            .chain(expired_head.iter())
-            .map(|(_, attempts)| *attempts)
+        // The retries extreme is said by its OWN root: the oldest waiting
+        // event and the most retried one are different events, and the age
+        // head's attempt count is not the queue's.
+        let max_attempts = the_node_of("retried")
+            .into_iter()
+            .chain(the_node_of("retriedExpired"))
+            .map(|(_, attempts)| attempts)
             .max()
             .unwrap_or(0);
         let oldest = pending_head
             .iter()
             .chain(expired_head.iter())
-            .map(|(stamp, _)| *stamp)
+            .filter_map(|(stamp, _)| *stamp)
             .min();
         Ok(OutboxQueue {
             waiting: count_of("pendingCount") + count_of("expiredCount"),
