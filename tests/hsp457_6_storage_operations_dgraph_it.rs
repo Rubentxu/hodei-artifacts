@@ -42,13 +42,13 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::Utc;
+use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::config::InvestigationConfig;
 use hodei_artifacts_api::gc::GcService;
 use hodei_artifacts_api::operations::{OperationsAuthority, TERMINAL_RETENTION_SECS};
 use hodei_artifacts_api::operations_dgraph::DgraphOperationLedger;
 use hodei_artifacts_api::recovery::{Migrator, Relocator};
 use hodei_artifacts_api::tiering::{TierConfig, TieringAdvisor, TieringConfig};
-use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::{AppConfig, BootstrapConfig, bootstrap, router::build_router};
 use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
@@ -283,7 +283,12 @@ async fn seed(world: &World) -> String {
         BLOB.to_vec(),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     ContentDigest::of_bytes(BLOB).to_string()
 }
 
@@ -309,12 +314,18 @@ async fn send(
 
 async fn post_json(app: &Router, uri: &str, token: &str, body: &Value) -> (StatusCode, Value) {
     let (status, bytes) = send(app, uri, token, Method::POST, body.to_string().into_bytes()).await;
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn get_json(app: &Router, uri: &str, token: &str) -> (StatusCode, Value) {
     let (status, bytes) = send(app, uri, token, Method::GET, Vec::new()).await;
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn plan_body(digest: &str) -> Value {
@@ -356,9 +367,15 @@ async fn the_identity_survives_the_restart() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{read}");
-    assert_eq!(read["id"], id, "the row the fresh boot reads is the SAME operation");
+    assert_eq!(
+        read["id"], id,
+        "the row the fresh boot reads is the SAME operation"
+    );
     assert_eq!(read["state"], "completed");
-    assert_eq!(read["retention_secs"].as_u64(), Some(TERMINAL_RETENTION_SECS));
+    assert_eq!(
+        read["retention_secs"].as_u64(),
+        Some(TERMINAL_RETENTION_SECS)
+    );
 
     // The fresh boot answers the same body with the same operation.
     let (status, again) = post_json(
@@ -369,7 +386,10 @@ async fn the_identity_survives_the_restart() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again["id"], id, "the same body is the same operation across boots");
+    assert_eq!(
+        again["id"], id,
+        "the same body is the same operation across boots"
+    );
     assert_eq!(again["result"]["version"], version);
 }
 
@@ -408,7 +428,10 @@ async fn a_row_said_and_never_run_is_retaken_before_the_first_answer() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{read}");
-    assert_eq!(read["state"], "completed", "the retaken plan finished in its own row");
+    assert_eq!(
+        read["state"], "completed",
+        "the retaken plan finished in its own row"
+    );
     assert!(read["result"].is_object(), "the judgment is in the row");
 
     // The next boot finds it terminal: nothing is run twice.
@@ -447,7 +470,13 @@ async fn the_placement_moves_the_bytes_and_keeps_the_origin() {
         "plan": plan["id"],
         "plan_version": plan["result"]["version"],
     });
-    let (status, placement) = post_json(&world.app_first, "/api/v1/placements", "alice@acme", &confirmation).await;
+    let (status, placement) = post_json(
+        &world.app_first,
+        "/api/v1/placements",
+        "alice@acme",
+        &confirmation,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{placement}");
     let entry = &placement["result"]["entries"][0];
     assert_eq!(entry["outcome"], "placed", "{entry}");

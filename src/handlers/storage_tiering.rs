@@ -358,7 +358,6 @@ pub async fn advice(
     })
 }
 
-
 // ---------------------------------------------------------------------------
 // The plans the operator fixes and the placements that confirm them:
 // the operator decides which digest goes to which tier; the placement
@@ -370,12 +369,12 @@ pub async fn advice(
 // ---------------------------------------------------------------------------
 
 use crate::operations::{
-    OperationKind, OperationState, OperationView, PlanEntryView, PlanResultView,
-    PlacementEntryView, PlacementResultView,
+    OperationKind, OperationState, OperationView, PlacementEntryView, PlacementResultView,
+    PlanEntryView, PlanResultView,
 };
 use crate::recovery::{Moved, Relocated};
-use std::sync::Arc;
 use crate::tiering::{PlacementDecision, PlacementError, TieringExecutor};
+use std::sync::Arc;
 
 /// The body of `POST /api/v1/storage/tiering/plans`.
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
@@ -479,9 +478,7 @@ pub async fn plan(
     let body: PlanBody = serde_json::from_slice(&bytes)
         .map_err(|_| ResolutionError::BadRequest("the body is not a valid plan request"))?;
     if body.decisions.is_empty() || body.decisions.len() > MAX_DECISIONS {
-        return Err(
-            ResolutionError::BadRequest("a plan names between 1 and 64 decisions").into(),
-        );
+        return Err(ResolutionError::BadRequest("a plan names between 1 and 64 decisions").into());
     }
     if body.decided_by.trim().is_empty() {
         return Err(ResolutionError::BadRequest("a plan names who decided it").into());
@@ -504,8 +501,7 @@ pub async fn plan(
     resume_operations(&state).await;
     let account = context.account().as_str().to_string();
     let principal = context.principal().subject().as_str().to_string();
-    let payload = serde_json::to_value(&body)
-        .map_err(|error| internal(error.to_string()))?;
+    let payload = serde_json::to_value(&body).map_err(|error| internal(error.to_string()))?;
 
     // The judgment runs in the operation's own work, so a repeat of the
     // same body reads the row that already stands instead of judging
@@ -532,7 +528,8 @@ pub async fn plan(
         let gc = the_gc(&state).map_err(|failure| {
             ResolutionError::runtime(StatusCode::SERVICE_UNAVAILABLE, failure.reason)
         })?;
-        let digests: Vec<ContentDigest> = decisions.iter().map(|(digest, _)| digest.clone()).collect();
+        let digests: Vec<ContentDigest> =
+            decisions.iter().map(|(digest, _)| digest.clone()).collect();
         let referenced = tokio::time::timeout(
             PLAN_REFERENCES_TIMEOUT,
             gc.references_all(&account, &repository, &digests),
@@ -553,7 +550,13 @@ pub async fn plan(
     }
 
     let (record, fresh) = authority
-        .start(OperationKind::TieringPlan, &account, &principal, payload, chrono::Utc::now())
+        .start(
+            OperationKind::TieringPlan,
+            &account,
+            &principal,
+            payload,
+            chrono::Utc::now(),
+        )
         .await
         .map_err(the_ledger_failure)?;
     if !fresh {
@@ -563,7 +566,14 @@ pub async fn plan(
     let closed = authority
         .run(&record.identity, move |taken| {
             Box::pin(async move {
-                judge_plan(&work_state, &taken.account, &repository, &decisions, &decided_by).await
+                judge_plan(
+                    &work_state,
+                    &taken.account,
+                    &repository,
+                    &decisions,
+                    &decided_by,
+                )
+                .await
             })
         })
         .await
@@ -723,7 +733,12 @@ fn tier_requires_unknown(
     let Some(advisor) = state.tiering.as_ref() else {
         return false;
     };
-    let Some(found) = advisor.config().tiers.iter().find(|named| named.name == tier) else {
+    let Some(found) = advisor
+        .config()
+        .tiers
+        .iter()
+        .find(|named| named.name == tier)
+    else {
         return false;
     };
     (age_unknown && found.min_age_secs > 0)
@@ -748,10 +763,8 @@ async fn reference_counts(
     repository: &str,
     digests: &[ContentDigest],
 ) -> std::collections::HashMap<String, u32> {
-    let wanted: std::collections::HashSet<String> = digests
-        .iter()
-        .map(|digest| digest.to_string())
-        .collect();
+    let wanted: std::collections::HashSet<String> =
+        digests.iter().map(|digest| digest.to_string()).collect();
     let mut counts = std::collections::HashMap::new();
     let mut after: Option<ContentDigest> = None;
     loop {
@@ -856,7 +869,13 @@ pub async fn placements(
 
     let payload = serde_json::to_value(&body).map_err(|error| internal(error.to_string()))?;
     let (record, fresh) = authority
-        .start(OperationKind::Placement, &account, &principal, payload, chrono::Utc::now())
+        .start(
+            OperationKind::Placement,
+            &account,
+            &principal,
+            payload,
+            chrono::Utc::now(),
+        )
         .await
         .map_err(the_ledger_failure)?;
     if !fresh {
@@ -904,12 +923,13 @@ pub(crate) async fn run_placement(
     // The holds in force: a digest a hold reaches is not switched, and
     // the entry says which hold reached it (its identifier only when the
     // caller's account owns it). The check runs before any byte moves.
-    let holds = gc.holds().await.map_err(|error| {
-        crate::operations::OperationFailure {
+    let holds = gc
+        .holds()
+        .await
+        .map_err(|error| crate::operations::OperationFailure {
             reason: format!("the holds could not be read: {error}"),
             retryable: Some(true),
-        }
-    })?;
+        })?;
     let now = chrono::Utc::now();
     let counts = reference_counts(
         &gc,
@@ -940,9 +960,10 @@ pub(crate) async fn run_placement(
                 retryable: Some(false),
             });
         };
-        if let Some(hold) = holds.iter().find(|hold| {
-            hold.is_active(now) && hold_reaches(hold, &digest, account, repository)
-        }) {
+        if let Some(hold) = holds
+            .iter()
+            .find(|hold| hold.is_active(now) && hold_reaches(hold, &digest, account, repository))
+        {
             entries.push(PlacementEntryView {
                 digest: digest.to_string(),
                 tier: entry.tier.clone(),
@@ -1086,7 +1107,10 @@ pub(crate) async fn judge_and_run_placement(
 
 /// The phases of one digest, said apart, from the verdicts the
 /// machinery itself gave.
-fn phases_of(moved: &Moved, switched: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+fn phases_of(
+    moved: &Moved,
+    switched: bool,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     let (outcome, copy, verify) = match moved {
         Moved::Migrated { .. } => ("placed", "copied", "verified"),
         Moved::AlreadyPresent => ("placed", "already_in_destination", "verified"),
@@ -1147,7 +1171,9 @@ fn hold_reaches(
             account: held_account,
             repository: held_repository,
         } => held_account == account && held_repository == repository,
-        hodei_catalog::HoldScope::Account { account: held_account } => held_account == account,
+        hodei_catalog::HoldScope::Account {
+            account: held_account,
+        } => held_account == account,
     }
 }
 
@@ -1178,7 +1204,12 @@ fn tier_needs_unread_facts(
     let Some(advisor) = state.tiering.as_ref() else {
         return false;
     };
-    let Some(found) = advisor.config().tiers.iter().find(|named| named.name == tier) else {
+    let Some(found) = advisor
+        .config()
+        .tiers
+        .iter()
+        .find(|named| named.name == tier)
+    else {
         return false;
     };
     (age_unknown && found.min_age_secs > 0)
@@ -1189,18 +1220,27 @@ fn tier_needs_unread_facts(
 /// opt-in is explicit and a placement machinery that cannot verify its
 /// bytes is not offered.
 fn the_executor(state: &AppState) -> Result<TieringExecutor, crate::operations::OperationFailure> {
-    let advisor = state.tiering.clone().ok_or(crate::operations::OperationFailure {
-        reason: "the tiering ladder is not configured in this deployment".into(),
-        retryable: None,
-    })?;
-    let migrator = state.migrator.clone().ok_or(crate::operations::OperationFailure {
-        reason: "the migration machinery is not configured in this deployment".into(),
-        retryable: None,
-    })?;
-    let relocator = state.relocator.clone().ok_or(crate::operations::OperationFailure {
-        reason: "the relocation machinery is not configured in this deployment".into(),
-        retryable: None,
-    })?;
+    let advisor = state
+        .tiering
+        .clone()
+        .ok_or(crate::operations::OperationFailure {
+            reason: "the tiering ladder is not configured in this deployment".into(),
+            retryable: None,
+        })?;
+    let migrator = state
+        .migrator
+        .clone()
+        .ok_or(crate::operations::OperationFailure {
+            reason: "the migration machinery is not configured in this deployment".into(),
+            retryable: None,
+        })?;
+    let relocator = state
+        .relocator
+        .clone()
+        .ok_or(crate::operations::OperationFailure {
+            reason: "the relocation machinery is not configured in this deployment".into(),
+            retryable: None,
+        })?;
     TieringExecutor::new(advisor, migrator, relocator).map_err(|error| {
         crate::operations::OperationFailure {
             reason: error.to_string(),
@@ -1209,7 +1249,9 @@ fn the_executor(state: &AppState) -> Result<TieringExecutor, crate::operations::
     })
 }
 
-fn the_gc(state: &AppState) -> Result<Arc<crate::gc::GcService>, crate::operations::OperationFailure> {
+fn the_gc(
+    state: &AppState,
+) -> Result<Arc<crate::gc::GcService>, crate::operations::OperationFailure> {
     state.gc.clone().ok_or(crate::operations::OperationFailure {
         reason: "the durable catalog is not configured in this deployment".into(),
         retryable: None,
@@ -1219,18 +1261,24 @@ fn the_gc(state: &AppState) -> Result<Arc<crate::gc::GcService>, crate::operatio
 fn the_store(
     state: &AppState,
 ) -> Result<Arc<dyn hodei_hub::blob::BlobStore>, crate::operations::OperationFailure> {
-    state.content_store.clone().ok_or(crate::operations::OperationFailure {
-        reason: "the content store is not configured in this deployment".into(),
-        retryable: None,
-    })
+    state
+        .content_store
+        .clone()
+        .ok_or(crate::operations::OperationFailure {
+            reason: "the content store is not configured in this deployment".into(),
+            retryable: None,
+        })
 }
 
 fn the_operations(
     state: &AppState,
 ) -> Result<Arc<crate::operations::OperationsAuthority>, ResolutionError> {
-    state.operations.clone().ok_or(ResolutionError::NotImplemented(
-        "the operations registry is not wired in this deployment",
-    ))
+    state
+        .operations
+        .clone()
+        .ok_or(ResolutionError::NotImplemented(
+            "the operations registry is not wired in this deployment",
+        ))
 }
 
 fn internal(message: String) -> ResolutionError {

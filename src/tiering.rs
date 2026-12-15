@@ -63,7 +63,7 @@
 use hodei_evidence::ContentDigest;
 use serde::{Deserialize, Serialize};
 
-use crate::recovery::{Migrator, Moved, Relocated, RelocateOperation, Relocator};
+use crate::recovery::{Migrator, Moved, RelocateOperation, Relocated, Relocator};
 
 /// Facts unavailable across the deployment. Process-local measurements are
 /// cited separately and do not imply complete per-digest coverage.

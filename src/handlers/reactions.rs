@@ -334,7 +334,10 @@ mod tests {
 // explains its selection: which subjects and why, and why nobody else.
 // ---------------------------------------------------------------------------
 
-use crate::operations::{OperationKind, OperationView, ReevaluationEffectView, ReevaluationResultView, AffectedSubjectView};
+use crate::operations::{
+    AffectedSubjectView, OperationKind, OperationView, ReevaluationEffectView,
+    ReevaluationResultView,
+};
 
 /// The body of `POST /api/v1/reevaluations`.
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
@@ -406,11 +409,18 @@ pub async fn reevaluations(
     })?;
     let account = context.account().as_str().to_string();
     let principal = context.principal().subject().as_str().to_string();
-    let payload = serde_json::to_value(&body)
-        .map_err(|error| ResolutionError::runtime(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let payload = serde_json::to_value(&body).map_err(|error| {
+        ResolutionError::runtime(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    })?;
 
     let (record, fresh) = authority
-        .start(OperationKind::Reevaluation, &account, &principal, payload, chrono::Utc::now())
+        .start(
+            OperationKind::Reevaluation,
+            &account,
+            &principal,
+            payload,
+            chrono::Utc::now(),
+        )
         .await
         .map_err(crate::handlers::storage_tiering::the_ledger_failure)?;
     if !fresh {
@@ -427,9 +437,9 @@ pub async fn reevaluations(
     let work_state = state.clone();
     let closed = authority
         .run(&record.identity, move |taken| {
-            Box::pin(async move {
-                run_reevaluation(&work_state, &taken.account, &repository).await
-            })
+            Box::pin(
+                async move { run_reevaluation(&work_state, &taken.account, &repository).await },
+            )
         })
         .await
         .map_err(crate::handlers::storage_tiering::the_ledger_failure)?;
@@ -557,13 +567,12 @@ async fn run_reevaluation(
     // The effect: the cycle's own selective pass. It says the same
     // intents the cycle always says for the affected subjects, through
     // the same durable outbox -- a restart retakes what it left behind.
-    let counters = reactor
-        .sweep_stale_grants(now)
-        .await
-        .map_err(|error| crate::operations::OperationFailure {
+    let counters = reactor.sweep_stale_grants(now).await.map_err(|error| {
+        crate::operations::OperationFailure {
             reason: format!("the selective pass could not run: {error}"),
             retryable: Some(true),
-        })?;
+        }
+    })?;
     Ok(serde_json::to_value(ReevaluationResultView {
         repository: repository.to_string(),
         criterion: "the concessions whose declared version is no longer the active one, and the ones whose validity lapsed; the rest is reused".into(),
@@ -714,9 +723,7 @@ pub(crate) fn resume_work_of(
                 .iter()
                 .filter_map(|decision| {
                     Some((
-                        crate::handlers::storage_tiering::parse_digest(
-                            &decision.digest,
-                        )?,
+                        crate::handlers::storage_tiering::parse_digest(&decision.digest)?,
                         decision.tier.clone(),
                     ))
                 })
@@ -736,8 +743,6 @@ pub(crate) fn resume_work_of(
         }
     }
 }
-
-
 
 #[cfg(test)]
 mod selection_tests {
@@ -781,16 +786,30 @@ mod selection_tests {
     #[test]
     fn a_version_that_moved_under_a_subject_affects_only_it() {
         let grants = [
-            grant("hrn:hodei:artifacts:eu:acme:artifact/old", Some("v1"), Some(NOW + chrono::Duration::days(30))),
-            grant("hrn:hodei:artifacts:eu:acme:artifact/current", Some("v2"), Some(NOW + chrono::Duration::days(30))),
+            grant(
+                "hrn:hodei:artifacts:eu:acme:artifact/old",
+                Some("v1"),
+                Some(NOW + chrono::Duration::days(30)),
+            ),
+            grant(
+                "hrn:hodei:artifacts:eu:acme:artifact/current",
+                Some("v2"),
+                Some(NOW + chrono::Duration::days(30)),
+            ),
         ];
         let (affected, reused) = the_selection(&grants, ACTIVE, NOW);
         assert_eq!(affected.len(), 1, "only the subject that declared v1");
-        assert_eq!(affected[0].subject, "hrn:hodei:artifacts:eu:acme:artifact/old");
+        assert_eq!(
+            affected[0].subject,
+            "hrn:hodei:artifacts:eu:acme:artifact/old"
+        );
         assert_eq!(affected[0].what, "policy_version");
         assert_eq!(affected[0].declared.as_deref(), Some("v1"));
         assert_eq!(affected[0].active.as_deref(), Some("v2"));
-        assert_eq!(reused, 1, "the subject that declares the active version is reused");
+        assert_eq!(
+            reused, 1,
+            "the subject that declares the active version is reused"
+        );
     }
 
     /// A lapsed validity affects its subject, with the instant it ended;
@@ -798,12 +817,23 @@ mod selection_tests {
     #[test]
     fn a_lapsed_validity_affects_only_its_subject() {
         let grants = [
-            grant("hrn:hodei:artifacts:eu:acme:artifact/lapsed", Some("v2"), Some(NOW - chrono::Duration::days(1))),
-            grant("hrn:hodei:artifacts:eu:acme:artifact/valid", Some("v2"), Some(NOW + chrono::Duration::days(1))),
+            grant(
+                "hrn:hodei:artifacts:eu:acme:artifact/lapsed",
+                Some("v2"),
+                Some(NOW - chrono::Duration::days(1)),
+            ),
+            grant(
+                "hrn:hodei:artifacts:eu:acme:artifact/valid",
+                Some("v2"),
+                Some(NOW + chrono::Duration::days(1)),
+            ),
         ];
         let (affected, reused) = the_selection(&grants, ACTIVE, NOW);
         assert_eq!(affected.len(), 1);
-        assert_eq!(affected[0].subject, "hrn:hodei:artifacts:eu:acme:artifact/lapsed");
+        assert_eq!(
+            affected[0].subject,
+            "hrn:hodei:artifacts:eu:acme:artifact/lapsed"
+        );
         assert_eq!(affected[0].what, "validity");
         assert!(affected[0].lapsed_at.is_some());
         assert_eq!(reused, 1);
@@ -815,14 +845,29 @@ mod selection_tests {
     /// not invent.
     #[test]
     fn a_subject_is_named_once_and_the_undeclared_are_skipped() {
-        let mut drifted = grant("hrn:hodei:artifacts:eu:acme:artifact/both", Some("v1"), Some(NOW - chrono::Duration::days(1)));
+        let mut drifted = grant(
+            "hrn:hodei:artifacts:eu:acme:artifact/both",
+            Some("v1"),
+            Some(NOW - chrono::Duration::days(1)),
+        );
         let mut lapsed = drifted.clone();
         drifted.repository = "repo".to_string();
         lapsed.policy_version = Some("v2".to_string());
-        let grants = [drifted, lapsed, grant("not-an-hrn", Some("v1"), Some(NOW - chrono::Duration::days(1)))];
+        let grants = [
+            drifted,
+            lapsed,
+            grant(
+                "not-an-hrn",
+                Some("v1"),
+                Some(NOW - chrono::Duration::days(1)),
+            ),
+        ];
         let (affected, _reused) = the_selection(&grants, ACTIVE, NOW);
         assert_eq!(affected.len(), 1, "the same subject is named once");
-        assert_eq!(affected[0].what, "policy_version", "the drift is named before the lapse");
+        assert_eq!(
+            affected[0].what, "policy_version",
+            "the drift is named before the lapse"
+        );
     }
 
     /// An empty active version (the deployment could not answer) is NOT
@@ -830,9 +875,16 @@ mod selection_tests {
     /// a declaration.
     #[test]
     fn an_unreadable_active_version_is_not_a_drift() {
-        let grants = [grant("hrn:hodei:artifacts:eu:acme:artifact/a", Some("v1"), Some(NOW + chrono::Duration::days(30)))];
+        let grants = [grant(
+            "hrn:hodei:artifacts:eu:acme:artifact/a",
+            Some("v1"),
+            Some(NOW + chrono::Duration::days(30)),
+        )];
         let (affected, reused) = the_selection(&grants, "", NOW);
-        assert!(affected.is_empty(), "nobody drifted: the active version could not be read");
+        assert!(
+            affected.is_empty(),
+            "nobody drifted: the active version could not be read"
+        );
         assert_eq!(reused, 1);
     }
 }

@@ -43,9 +43,8 @@ use serde_json::Value;
 /// The work one operation runs: it receives the row as it was taken and
 /// answers with the result the row closes with, or with the failure the
 /// row declares.
-pub type OperationWork = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Value, OperationFailure>> + Send>,
->;
+pub type OperationWork =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, OperationFailure>> + Send>>;
 
 /// How long a terminal operation (completed or failed) stays readable
 /// after its last change. The declaration is part of the contract: an
@@ -178,7 +177,10 @@ pub struct OperationRecord {
 impl OperationRecord {
     /// Whether the row is a terminal one (the prune reads only these).
     pub fn is_terminal(&self) -> bool {
-        matches!(self.state, OperationState::Completed | OperationState::Failed)
+        matches!(
+            self.state,
+            OperationState::Completed | OperationState::Failed
+        )
     }
 }
 
@@ -294,12 +296,18 @@ impl OperationView {
             id: record.identity.clone(),
             kind: record.kind.as_str().to_string(),
             state: record.state.as_str().to_string(),
-            retryable: record.failure.as_ref().and_then(|failure| failure.retryable),
+            retryable: record
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.retryable),
             result: record
                 .result
                 .as_ref()
                 .and_then(|result| serde_json::from_value(result.clone()).ok()),
-            failure: record.failure.as_ref().map(|failure| failure.reason.clone()),
+            failure: record
+                .failure
+                .as_ref()
+                .map(|failure| failure.reason.clone()),
             retention_secs: TERMINAL_RETENTION_SECS,
             created_at: rfc3339_of(record.created_at),
             updated_at: rfc3339_of(record.updated_at),
@@ -443,7 +451,9 @@ pub struct AffectedSubjectView {
 }
 
 /// What the reactive pass did with the intents it planned.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, Default)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, Default,
+)]
 pub struct ReevaluationEffectView {
     /// Lapsed concessions the pass reevaluated.
     pub expired_reevaluated: usize,
@@ -546,11 +556,7 @@ impl OperationsAuthority {
         let owner = format!("worker-{}", std::process::id());
         let lease_until = now_plus(self.lease);
         let now = Utc::now();
-        let Some(taken) = self
-            .ledger
-            .take(identity, &owner, lease_until, now)
-            .await?
-        else {
+        let Some(taken) = self.ledger.take(identity, &owner, lease_until, now).await? else {
             // Somebody else holds it (or it is terminal): the row as it
             // stands is the answer.
             return self.read_or_inconsistent(identity).await;
@@ -560,14 +566,28 @@ impl OperationsAuthority {
             Ok(result) => {
                 let closed = self
                     .ledger
-                    .finish(identity, &owner, OperationState::Completed, Some(result), None, Utc::now())
+                    .finish(
+                        identity,
+                        &owner,
+                        OperationState::Completed,
+                        Some(result),
+                        None,
+                        Utc::now(),
+                    )
                     .await?;
                 Ok(closed.unwrap_or(taken))
             }
             Err(failure) => {
                 let closed = self
                     .ledger
-                    .finish(identity, &owner, OperationState::Failed, None, Some(failure), Utc::now())
+                    .finish(
+                        identity,
+                        &owner,
+                        OperationState::Failed,
+                        None,
+                        Some(failure),
+                        Utc::now(),
+                    )
                     .await?;
                 Ok(closed.unwrap_or(taken))
             }
@@ -811,11 +831,21 @@ mod tests {
         json!({"repository": "repo", "digests": ["sha256:aa"]})
     }
 
-    async fn said() -> (OperationsAuthority, Arc<InMemoryOperationLedger>, OperationRecord) {
+    async fn said() -> (
+        OperationsAuthority,
+        Arc<InMemoryOperationLedger>,
+        OperationRecord,
+    ) {
         let ledger = Arc::new(InMemoryOperationLedger::empty());
         let authority = OperationsAuthority::over(ledger.clone());
         let (record, fresh) = authority
-            .start(OperationKind::Placement, "acme", "alice", body(), Utc::now())
+            .start(
+                OperationKind::Placement,
+                "acme",
+                "alice",
+                body(),
+                Utc::now(),
+            )
             .await
             .expect("the operation is said");
         assert!(fresh);
@@ -828,7 +858,13 @@ mod tests {
     async fn the_same_body_is_the_same_operation() {
         let (authority, _ledger, record) = said().await;
         let (again, fresh) = authority
-            .start(OperationKind::Placement, "acme", "alice", body(), Utc::now())
+            .start(
+                OperationKind::Placement,
+                "acme",
+                "alice",
+                body(),
+                Utc::now(),
+            )
             .await
             .expect("the repeat is answered");
         assert!(!fresh, "the same body must not say a second operation");
@@ -843,7 +879,13 @@ mod tests {
         let (authority, _ledger, _record) = said().await;
         let other_body = json!({"repository": "repo", "digests": ["sha256:bb"]});
         let (_, fresh) = authority
-            .start(OperationKind::Placement, "acme", "alice", other_body, Utc::now())
+            .start(
+                OperationKind::Placement,
+                "acme",
+                "alice",
+                other_body,
+                Utc::now(),
+            )
             .await
             .expect("the other body says its own operation");
         assert!(fresh);
@@ -928,16 +970,18 @@ mod tests {
         // that died mid-run.
         let taken = authority
             .ledger
-            .take(&record.identity, "dead-worker", Utc::now() - chrono::Duration::seconds(1), Utc::now())
+            .take(
+                &record.identity,
+                "dead-worker",
+                Utc::now() - chrono::Duration::seconds(1),
+                Utc::now(),
+            )
             .await
             .expect("the row is taken")
             .expect("the row was claimable");
         assert_eq!(taken.state, OperationState::Running);
         let retaken = authority
-            .resume(|_| {
-                Some(Box::pin(async { Ok(json!({"resumed": true})) })
-                    as OperationWork)
-            })
+            .resume(|_| Some(Box::pin(async { Ok(json!({"resumed": true})) }) as OperationWork))
             .await
             .expect("the pass retakes the row");
         assert_eq!(retaken, 1);
@@ -961,7 +1005,12 @@ mod tests {
         let (authority, _ledger, record) = said().await;
         let taken = authority
             .ledger
-            .take(&record.identity, "live-worker", Utc::now() + chrono::Duration::seconds(300), Utc::now())
+            .take(
+                &record.identity,
+                "live-worker",
+                Utc::now() + chrono::Duration::seconds(300),
+                Utc::now(),
+            )
             .await
             .expect("the row is taken")
             .expect("the row was claimable");
@@ -1002,10 +1051,7 @@ mod tests {
             created_at: old,
             updated_at: old,
         };
-        ledger
-            .put(&expired)
-            .await
-            .expect("the expired row is put");
+        ledger.put(&expired).await.expect("the expired row is put");
         let fresh = OperationRecord {
             identity: "op:placement:a:2".into(),
             created_at: now,

@@ -27,8 +27,6 @@
 //! (fail closed), and the explained selection runs against the real
 //! graph lane in the integration suite.
 
-
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -120,10 +118,7 @@ impl MemoryLedger {
     }
 
     fn place(&self, hold: ContentHold) {
-        self.holds
-            .lock()
-            .expect("the holds")
-            .push(hold);
+        self.holds.lock().expect("the holds").push(hold);
     }
 }
 
@@ -235,9 +230,7 @@ impl LocationJournal for MemoryJournal {
             lease_until: None,
             owner: None,
         });
-        if row
-            .lease_until
-            .is_some_and(|until| until > now)
+        if row.lease_until.is_some_and(|until| until > now)
             && row.owner.as_deref().is_some_and(|held| held != owner)
         {
             return Err(CatalogError::unavailable("another writer holds the lease"));
@@ -327,7 +320,9 @@ impl BlobStore for AgelessStore {
         self.inner.exists(digest).await
     }
 
-    async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, hodei_hub::blob::BlobError> {
+    async fn begin(
+        &self,
+    ) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, hodei_hub::blob::BlobError> {
         self.inner.begin().await
     }
 
@@ -359,7 +354,9 @@ impl BlobStore for AgelessStore {
 
 #[async_trait]
 impl BlobReclaim for AgelessStore {
-    async fn list_blobs(&self) -> Result<Vec<hodei_hub::reclaim::StoredBlob>, hodei_hub::blob::BlobError> {
+    async fn list_blobs(
+        &self,
+    ) -> Result<Vec<hodei_hub::reclaim::StoredBlob>, hodei_hub::blob::BlobError> {
         self.inner.list_blobs().await
     }
 
@@ -456,9 +453,11 @@ impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyA
         hodei_iam::features::create_policy::dto::CreatedPolicy,
         hodei_iam::features::create_policy::error::CreatePolicyError,
     > {
-        Err(hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
-            "stub".into(),
-        ))
+        Err(
+            hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                "stub".into(),
+            ),
+        )
     }
 }
 
@@ -471,9 +470,7 @@ impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter 
         hodei_iam::features::get_policy::dto::PolicyView,
         hodei_iam::features::get_policy::error::GetPolicyError,
     > {
-        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
-            "stub".into(),
-        ))
+        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound("stub".into()))
     }
 }
 
@@ -486,12 +483,14 @@ impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapt
         hodei_iam::features::list_policies::dto::ListPoliciesResponse,
         hodei_iam::features::list_policies::error::ListPoliciesError,
     > {
-        Ok(hodei_iam::features::list_policies::dto::ListPoliciesResponse {
-            policies: vec![],
-            total_count: 0,
-            has_next_page: false,
-            has_previous_page: false,
-        })
+        Ok(
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                policies: vec![],
+                total_count: 0,
+                has_next_page: false,
+                has_previous_page: false,
+            },
+        )
     }
 }
 
@@ -504,9 +503,11 @@ impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyA
         hodei_iam::features::update_policy::dto::PolicyView,
         hodei_iam::features::update_policy::error::UpdatePolicyError,
     > {
-        Err(hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
-            "stub".into(),
-        ))
+        Err(
+            hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
     }
 }
 
@@ -580,9 +581,8 @@ struct Laboratory {
 async fn the_laboratory() -> Laboratory {
     let origin_dir = tempfile::tempdir().expect("the origin dir");
     let destination_dir = tempfile::tempdir().expect("the destination dir");
-    let origin = Arc::new(
-        FileBlobStore::new(origin_dir.path().join("cas")).expect("the origin store"),
-    );
+    let origin =
+        Arc::new(FileBlobStore::new(origin_dir.path().join("cas")).expect("the origin store"));
     let destination = Arc::new(
         FileBlobStore::new(destination_dir.path().join("cas")).expect("the destination store"),
     );
@@ -629,10 +629,8 @@ async fn the_laboratory() -> Laboratory {
         InMemoryOperationLedger::empty(),
     )));
 
-    let root = CompositionRoot::production(
-        Arc::new(StubSchemaStorage),
-        Arc::new(StubPolicyAdapter),
-    );
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
     let state = AppState::from_composition_root("test".to_string(), root)
         .with_authorization(the_policy())
         .with_authenticator(Arc::new(TheAuthenticator))
@@ -740,18 +738,33 @@ async fn the_same_plan_body_is_the_same_operation_and_places_nothing() {
     let digest = the_digest(&lab.origin).await;
     let before = lab.destination.put(&the_content()).await.expect("the seed");
 
-    let (status, body) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&digest)).await;
+    let (status, body) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "completed");
     assert_eq!(body["kind"], "tiering_plan");
     let id = body["id"].as_str().expect("the identity").to_string();
     let result = &body["result"];
     assert_eq!(result["repository"], REPOSITORY);
-    assert!(result["version"].as_u64().is_some(), "the plan carries a version");
+    assert!(
+        result["version"].as_u64().is_some(),
+        "the plan carries a version"
+    );
     assert_eq!(result["entries"][0]["decision"], "eligible");
     assert_eq!(result["entries"][0]["tier"], "hot");
 
-    let (status, again) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&digest)).await;
+    let (status, again) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["id"], id, "the same body is the same operation");
     assert_eq!(again["state"], "completed");
@@ -762,7 +775,11 @@ async fn the_same_plan_body_is_the_same_operation_and_places_nothing() {
     let after = lab.destination.put(&the_content()).await.expect("the seed");
     assert_eq!(before, after, "the destination holds what it held");
     let origin_copy = lab.origin.get(&before).await.expect("the origin copy");
-    assert_eq!(origin_copy.len(), the_content().len(), "the origin is intact");
+    assert_eq!(
+        origin_copy.len(),
+        the_content().len(),
+        "the origin is intact"
+    );
 }
 
 /// The consultation answers by the durable identity, with the declared
@@ -773,7 +790,13 @@ async fn the_same_plan_body_is_the_same_operation_and_places_nothing() {
 async fn the_consultation_is_account_scoped_and_declares_its_retention() {
     let lab = the_laboratory().await;
     let digest = the_digest(&lab.origin).await;
-    let (_, body) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&digest)).await;
+    let (_, body) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
     let id = body["id"].as_str().expect("the identity").to_string();
 
     let response = lab
@@ -826,7 +849,13 @@ async fn the_consultation_is_account_scoped_and_declares_its_retention() {
 async fn a_stranger_digest_refuses_the_whole_plan() {
     let lab = the_laboratory().await;
     let stranger = ContentDigest::of_bytes(b"a digest nobody references").to_string();
-    let (status, body) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&stranger)).await;
+    let (status, body) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&stranger),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
@@ -837,7 +866,13 @@ async fn a_stranger_digest_refuses_the_whole_plan() {
 async fn the_placement_confirms_the_plan_and_names_its_phases() {
     let lab = the_laboratory().await;
     let digest = the_digest(&lab.origin).await;
-    let (_, plan) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&digest)).await;
+    let (_, plan) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
     let plan_id = plan["id"].as_str().expect("the plan identity").to_string();
     let version = plan["result"]["version"].as_u64().expect("the version");
 
@@ -860,9 +895,17 @@ async fn the_placement_confirms_the_plan_and_names_its_phases() {
 
     // The destination now holds verified bytes, and the origin copy is
     // byte for byte where it was: a placement never retires.
-    let copy = lab.destination.get(&the_digest_of(&digest)).await.expect("the copy");
+    let copy = lab
+        .destination
+        .get(&the_digest_of(&digest))
+        .await
+        .expect("the copy");
     assert_eq!(copy, the_content(), "the destination verifies the bytes");
-    let original = lab.origin.get(&the_digest_of(&digest)).await.expect("the origin");
+    let original = lab
+        .origin
+        .get(&the_digest_of(&digest))
+        .await
+        .expect("the origin");
     assert_eq!(original, the_content(), "the origin copy is intact");
 
     // Repeating the confirmation is the SAME operation, and it converges
@@ -870,7 +913,10 @@ async fn the_placement_confirms_the_plan_and_names_its_phases() {
     // and the switch reads unchanged.
     let (status, repeat) = post(&lab.app, "/api/v1/placements", "alice", &confirmation).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(repeat["id"], placement["id"], "the same body is the same operation");
+    assert_eq!(
+        repeat["id"], placement["id"],
+        "the same body is the same operation"
+    );
     assert_eq!(repeat["state"], "completed");
 }
 
@@ -895,7 +941,13 @@ async fn a_hold_stops_the_placement_and_is_declared() {
         created_at: Utc::now() - chrono::Duration::hours(1),
         expires_at: None,
     });
-    let (_, plan) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&digest)).await;
+    let (_, plan) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
     let confirmation = json!({
         "repository": REPOSITORY,
         "plan": plan["id"],
@@ -909,7 +961,10 @@ async fn a_hold_stops_the_placement_and_is_declared() {
     assert_eq!(entry["hold"], "hold-the-repository");
     // Nothing moved: the destination holds nothing new.
     let fetched = lab.destination.get(&the_digest_of(&digest)).await;
-    assert!(fetched.is_err(), "the destination holds no copy of a held digest");
+    assert!(
+        fetched.is_err(),
+        "the destination holds no copy of a held digest"
+    );
 }
 
 /// A placement that confirms a version the plan does not carry anymore is
@@ -918,7 +973,13 @@ async fn a_hold_stops_the_placement_and_is_declared() {
 async fn a_stale_plan_version_is_refused() {
     let lab = the_laboratory().await;
     let digest = the_digest(&lab.origin).await;
-    let (_, plan) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &plan_body(&digest)).await;
+    let (_, plan) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
     let confirmation = json!({
         "repository": REPOSITORY,
         "plan": plan["id"],
@@ -948,7 +1009,10 @@ async fn an_unread_fact_is_unknown_and_never_a_false() {
     let entry = &plan["result"]["entries"][0];
     assert_eq!(entry["decision"], "unknown", "{entry}");
     assert_eq!(entry["unknown_facts"][0], "age_secs");
-    assert!(entry["blocked_by"].is_null(), "an unknown fact is not a refusal");
+    assert!(
+        entry["blocked_by"].is_null(),
+        "an unknown fact is not a refusal"
+    );
 }
 
 /// A caller without the actions is `403`, and the plan of another
@@ -957,7 +1021,13 @@ async fn an_unread_fact_is_unknown_and_never_a_false() {
 async fn the_actions_hold_and_a_foreign_plan_is_absent() {
     let lab = the_laboratory().await;
     let digest = the_digest(&lab.origin).await;
-    let (status, _) = post(&lab.app, "/api/v1/storage/tiering/plans", "bob", &plan_body(&digest)).await;
+    let (status, _) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "bob",
+        &plan_body(&digest),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // carol belongs to another account: her plan names HER repository,

@@ -211,7 +211,10 @@ impl OperationLedger for DgraphOperationLedger {
         );
         write_retrying(&self.client, &|| GraphUpsertTransaction {
             query: query.clone(),
-            blocks: vec![GraphMutationBlock::set_if("eq(len(claimable), 1)", write.clone())],
+            blocks: vec![GraphMutationBlock::set_if(
+                "eq(len(claimable), 1)",
+                write.clone(),
+            )],
             commit_now: true,
         })
         .await?;
@@ -302,9 +305,7 @@ impl OperationLedger for DgraphOperationLedger {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        rows.iter()
-            .map(|node| row_of(node, ""))
-            .collect()
+        rows.iter().map(|node| row_of(node, "")).collect()
     }
 
     async fn prune(
@@ -383,7 +384,7 @@ fn row_of(node: &Value, identity: &str) -> Result<OperationRecord, LedgerFailure
         other => {
             return Err(LedgerFailure::Inconsistent(format!(
                 "the operation {identity} names the unknown state '{other}'"
-            )))
+            )));
         }
     };
     let payload = text_of(node, "hodei.operation.payload")
@@ -391,8 +392,8 @@ fn row_of(node: &Value, identity: &str) -> Result<OperationRecord, LedgerFailure
         .ok_or_else(|| {
             LedgerFailure::Inconsistent(format!("the operation {identity} has no payload"))
         })?;
-    let result = text_of(node, "hodei.operation.result")
-        .and_then(|text| serde_json::from_str(&text).ok());
+    let result =
+        text_of(node, "hodei.operation.result").and_then(|text| serde_json::from_str(&text).ok());
     let failure = text_of(node, "hodei.operation.failure").map(|reason| OperationFailure {
         reason,
         retryable: match text_of(node, "hodei.operation.retryable").as_deref() {
@@ -402,8 +403,7 @@ fn row_of(node: &Value, identity: &str) -> Result<OperationRecord, LedgerFailure
         },
     });
     Ok(OperationRecord {
-        identity: text_of(node, "hodei.operation.key")
-            .unwrap_or_else(|| identity.to_string()),
+        identity: text_of(node, "hodei.operation.key").unwrap_or_else(|| identity.to_string()),
         account: text_of(node, "hodei.operation.account").unwrap_or_default(),
         principal: String::new(),
         kind,
@@ -420,7 +420,9 @@ fn row_of(node: &Value, identity: &str) -> Result<OperationRecord, LedgerFailure
 }
 
 fn text_of(node: &Value, predicate: &str) -> Option<String> {
-    node.get(predicate).and_then(Value::as_str).map(String::from)
+    node.get(predicate)
+        .and_then(Value::as_str)
+        .map(String::from)
 }
 
 fn datetime_of(node: &Value, predicate: &str) -> Option<DateTime<Utc>> {
@@ -449,7 +451,10 @@ async fn query_dql(client: &GraphClient, query: &str) -> Result<Value, LedgerFai
 fn require_no_errors(answer: &Value) -> Result<(), LedgerFailure> {
     let text = answer.get("errors").and_then(Value::as_array);
     if text.is_some_and(|errors| !errors.is_empty()) {
-        return Err(LedgerFailure::Unavailable(format!("{:?}", answer["errors"])));
+        return Err(LedgerFailure::Unavailable(format!(
+            "{:?}",
+            answer["errors"]
+        )));
     }
     Ok(())
 }
