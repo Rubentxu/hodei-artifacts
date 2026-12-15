@@ -1778,10 +1778,13 @@ export interface components {
              */
             cedar_action?: string | null;
             /**
-             * @description What the Cedar decision is made on, when a decision is asked: the
-             *     administrative surface is decided on a resource the gate derives
-             *     from the method and the route, and everything else is decided on
-             *     the HRN the handler resolves from the request.
+             * @description What the Cedar decision is made on, when a decision is asked. The
+             *     administrative surface is decided on the HRN the gate derives from
+             *     the method and the route -- in full,
+             *     `hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,
+             *     of which this field carries the resource fragment. Everything else
+             *     is decided on the HRN the handler resolves from the request (the
+             *     repository, the artifact, the subjects), named by its shape here.
              */
             cedar_resource?: string | null;
             /** @description The configuration gate that closes the surface when it is disabled. */

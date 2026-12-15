@@ -322,10 +322,13 @@ pub struct ActionConditions {
     /// form the authorizer evaluates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cedar_action: Option<String>,
-    /// What the Cedar decision is made on, when a decision is asked: the
-    /// administrative surface is decided on a resource the gate derives
-    /// from the method and the route, and everything else is decided on
-    /// the HRN the handler resolves from the request.
+    /// What the Cedar decision is made on, when a decision is asked. The
+    /// administrative surface is decided on the HRN the gate derives from
+    /// the method and the route -- in full,
+    /// `hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,
+    /// of which this field carries the resource fragment. Everything else
+    /// is decided on the HRN the handler resolves from the request (the
+    /// repository, the artifact, the subjects), named by its shape here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cedar_resource: Option<String>,
     /// The configuration gate that closes the surface when it is disabled.
@@ -934,28 +937,8 @@ static GATES: &[OperationGate] = &[
     gate("accept", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
     gate("list_intents", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, Some(500)),
     gate("report", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
-    gate(
-        "migrations_inventory",
-        Surface::Admin,
-        None,
-        None,
-        Some("admin_api_enabled"),
-        &[],
-        None,
-        Some(64 * 1024 * 1024),
-        None,
-    ),
-    gate(
-        "migrations_import",
-        Surface::Admin,
-        None,
-        None,
-        Some("admin_api_enabled"),
-        &[],
-        None,
-        Some(1024 * 1024 * 1024),
-        None,
-    ),
+    gate("migrations_inventory", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("migrations_import", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
     gate("playground_evaluate", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
     gate("load_policy_studio_revision", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
     gate("get_policy_studio_head", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
@@ -1064,7 +1047,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(64 * 1024),
         None,
     ),
     gate(
@@ -1075,7 +1058,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(64 * 1024),
         None,
     ),
     gate(
@@ -1110,7 +1093,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(1024 * 1024),
         None,
     ),
     gate(
@@ -1257,7 +1240,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(4 * 1024),
         None,
     ),
     gate(
@@ -1268,7 +1251,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(32 * 1024),
         None,
     ),
     gate(
@@ -1279,7 +1262,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(32 * 1024),
         None,
     ),
     gate(
@@ -1312,7 +1295,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(32 * 1024),
         None,
     ),
     gate(
@@ -1323,7 +1306,7 @@ static GATES: &[OperationGate] = &[
         None,
         &[],
         None,
-        None,
+        Some(8 * 1024),
         None,
     ),
     gate(
@@ -1344,7 +1327,9 @@ static GATES: &[OperationGate] = &[
         Some("the repository named in the query"),
         None,
         &[],
-        None,
+        Some(
+            "the body ceiling is the one the configured passport verifier allows (its max_document_bytes, in base64 headroom); without a verifier the operation refuses before the body is read",
+        ),
         None,
         None,
     ),
@@ -1378,7 +1363,7 @@ static GATES: &[OperationGate] = &[
         None,
         &["promotions"],
         None,
-        None,
+        Some(64 * 1024),
         None,
     ),
     gate(
@@ -1389,7 +1374,7 @@ static GATES: &[OperationGate] = &[
         None,
         &["promotions"],
         None,
-        None,
+        Some(64 * 1024),
         None,
     ),
     gate(
@@ -1598,7 +1583,7 @@ fn the_admin_resource(method: &str, path: &str) -> String {
 /// `origin` is the origin the request came through, or the public base the
 /// deployment declares; when neither can be resolved the href is the plain
 /// path, and the caller resolves it against the prefix it used.
-fn operation_actions(origin: Option<&str>) -> Vec<OperationAction> {
+fn operation_actions(origin: Option<&str>, passport_body_ceiling: Option<u64>) -> Vec<OperationAction> {
     served_operations()
         .iter()
         .map(|operation| {
@@ -1631,7 +1616,13 @@ fn operation_actions(origin: Option<&str>) -> Vec<OperationAction> {
                 Surface::Public => "none",
                 _ => "bearer",
             };
-            let body_max_bytes = if operation.has_body {
+            let body_max_bytes = if operation.operation_id == "verify" {
+                // The ceiling is the configured verifier's, never a constant
+                // of the code: a deployment that pins a smaller document
+                // applies a smaller ceiling, and the declaration follows it.
+                // Without a verifier the operation reads no body at all.
+                passport_body_ceiling
+            } else if operation.has_body {
                 Some(gate.body_limit_override.unwrap_or(FRAMEWORK_BODY_LIMIT))
             } else {
                 None
@@ -1680,6 +1671,7 @@ pub(crate) fn capabilities_for_wiring(
     public_base_url: Option<String>,
     evidence: Option<&ConformanceEvidence>,
     origin: Option<&str>,
+    passport_body_ceiling: Option<u64>,
 ) -> Capabilities {
     let evidence = evidence.filter(|evidence| !evidence.is_silent());
     let formats = RepositoryFormat::served()
@@ -1730,7 +1722,7 @@ pub(crate) fn capabilities_for_wiring(
         declared_formats,
         profiles: deployment_profiles(wiring),
         deployment: deployment_capabilities(wiring),
-        actions: operation_actions(origin),
+        actions: operation_actions(origin, passport_body_ceiling),
         public_base_url,
     }
 }
@@ -1752,6 +1744,10 @@ pub(crate) fn capabilities_for(state: &AppState, headers: &HeaderMap) -> Capabil
         state.public_url.public_base_url(),
         Some(&state.conformance_evidence),
         origin.as_deref(),
+        state
+            .passport_verifier
+            .as_deref()
+            .map(crate::handlers::passports::the_body_ceiling),
     )
 }
 
@@ -1823,7 +1819,7 @@ mod tests {
     /// what it is missing.
     #[test]
     fn the_requires_of_a_profile_are_the_capabilities_that_decide_that_it_is_served() {
-        let caps = capabilities_for_wiring(full_wiring(), None, None, None);
+        let caps = capabilities_for_wiring(full_wiring(), None, None, None, None);
         let profile = caps
             .profiles
             .iter()
@@ -1855,7 +1851,7 @@ mod tests {
                 content_store: missing != "content_store",
                 mcp_mirror: true,
             };
-            let caps = capabilities_for_wiring(wiring, None, None, None);
+            let caps = capabilities_for_wiring(wiring, None, None, None, None);
             let profile = caps
                 .profiles
                 .iter()
@@ -1884,7 +1880,7 @@ mod tests {
     /// says so instead of mirroring nothing and saying it did.
     #[test]
     fn the_mirror_of_the_upstream_registry_is_a_declared_capability() {
-        let caps = capabilities_for_wiring(full_wiring(), None, None, None);
+        let caps = capabilities_for_wiring(full_wiring(), None, None, None, None);
         assert!(
             caps.deployment.mcp_mirror.available,
             "a deployment that declares the upstream and has the catalog mirrors"
@@ -1895,7 +1891,7 @@ mod tests {
             mcp_mirror: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(without_upstream, None, None, None);
+        let caps = capabilities_for_wiring(without_upstream, None, None, None, None);
         assert!(!caps.deployment.mcp_mirror.available);
         assert_eq!(
             caps.deployment.mcp_mirror.reason,
@@ -1910,7 +1906,7 @@ mod tests {
                 content_store: missing != "content_store",
                 ..full_wiring()
             };
-            let caps = capabilities_for_wiring(wiring, None, None, None);
+            let caps = capabilities_for_wiring(wiring, None, None, None, None);
             assert!(
                 !caps.deployment.mcp_mirror.available,
                 "without {missing} the deployment does not mirror"
@@ -1923,6 +1919,7 @@ mod tests {
         let caps = capabilities_for_wiring(
             full_wiring(),
             Some("https://artifacts.example.com".to_string()),
+            None,
             None,
             None,
         );
@@ -2123,7 +2120,7 @@ mod tests {
             signed_urls: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(degraded, None, None, None);
+        let caps = capabilities_for_wiring(degraded, None, None, None, None);
 
         assert!(!caps.deployment.proxy.available);
         assert!(!caps.deployment.apt_snapshots.available);
@@ -2171,7 +2168,7 @@ mod tests {
             rpm_snapshot_store: false,
             ..full_wiring()
         };
-        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None, None, None);
+        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None, None, None, None);
         assert!(rpm_degraded_caps.deployment.proxy.available);
         assert!(!rpm_degraded_caps.deployment.rpm_snapshots.available);
         let rpm = rpm_degraded_caps
@@ -2219,7 +2216,7 @@ mod tests {
             catalog_writer: false,
             ..full_wiring()
         };
-        let empty_caps = capabilities_for_wiring(no_writer, None, None, None);
+        let empty_caps = capabilities_for_wiring(no_writer, None, None, None, None);
         assert!(empty_caps.formats.is_empty());
         assert!(!empty_caps.deployment.repository_creation.available);
         assert_eq!(
@@ -2234,7 +2231,7 @@ mod tests {
             signed_urls: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(no_signing, None, None, None);
+        let caps = capabilities_for_wiring(no_signing, None, None, None, None);
 
         assert!(!caps.deployment.signed_urls.available);
         let expected_reason = caps
@@ -2332,7 +2329,7 @@ mod tests {
     #[test]
     fn a_silent_deployment_changes_nothing_on_the_wire() {
         let silent = ConformanceEvidence::default();
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&silent), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&silent), None, None);
         for format in &caps.declared_formats {
             for op in &format.operations {
                 assert!(
@@ -2344,7 +2341,7 @@ mod tests {
             }
         }
         // And a `None` evidence behaves the same.
-        let none = capabilities_for_wiring(full_wiring(), None, None, None);
+        let none = capabilities_for_wiring(full_wiring(), None, None, None, None);
         for format in &none.declared_formats {
             for op in &format.operations {
                 assert!(op.conformance.is_none());
@@ -2364,7 +2361,7 @@ mod tests {
             report: None,
             report_unreadable: false,
         };
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None, None);
         let npm_proxy = the_mode_of(&caps, "npm", "proxy");
         let block = npm_proxy.conformance.as_ref().expect("the block exists");
         assert!(!block.verified);
@@ -2395,7 +2392,7 @@ mod tests {
             "b1",
             &[the_entry(case.suite, case.case, "pass", "another-build")],
         );
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None, None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -2437,7 +2434,7 @@ mod tests {
 
         // The mixed report: the envelope says b1, the observation says b2.
         let evidence = the_report("b1", &[the_entry(case.suite, case.case, "pass", "b2")]);
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None, None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -2467,7 +2464,7 @@ mod tests {
         // And the coherent report of the same shape verifies as before:
         // the cross-check refuses the contradiction, not the report.
         let coherent = the_report("b1", &[the_entry(case.suite, case.case, "pass", "b1")]);
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&coherent), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&coherent), None, None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -2488,7 +2485,7 @@ mod tests {
             report: None,
             report_unreadable: true,
         };
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None, None);
         let npm_proxy = the_mode_of(&caps, "npm", "proxy");
         let block = npm_proxy.conformance.as_ref().expect("the block exists");
         assert!(!block.verified);
@@ -2510,7 +2507,7 @@ mod tests {
         let npm = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
         let case = npm.cases.first().expect("npm group declares a case");
         let evidence = the_report("b1", &[the_entry(case.suite, case.case, "not_run", "b1")]);
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None, None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -2539,7 +2536,7 @@ mod tests {
             "b1",
             &[the_entry(group_case.suite, group_case.case, "pass", "b1")],
         );
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None, None);
 
         let group_block = the_mode_of(&caps, "npm", "group")
             .conformance
@@ -2569,7 +2566,7 @@ mod tests {
 
     #[test]
     fn apm_carries_experimental_flag_and_note_while_stable_formats_omit_it() {
-        let caps = capabilities_for_wiring(full_wiring(), None, None, None);
+        let caps = capabilities_for_wiring(full_wiring(), None, None, None, None);
         let serialized = serde_json::to_value(&caps).expect("capabilities serialize");
 
         let apm_served = serialized["formats"]

@@ -35,9 +35,17 @@ use hodei_authz::{
     AccountId, AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
     PrincipalId,
 };
+use hodei_catalog::search::{SearchHit, SearchPage, SearchQuery};
+use hodei_catalog::{
+    CatalogError, CatalogReader, CatalogSearch, CatalogWriter, DigestScope, RepositoryConfig,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+};
+use hodei_evidence::domain::content::ContentDigest;
+use hodei_hub::blob::FileBlobStore;
 use hodei_policies::build_schema::error::BuildSchemaError;
 use hodei_policies::build_schema::ports::SchemaStoragePort;
 use serde_json::{Value, json};
+use std::sync::Mutex;
 use tower::ServiceExt;
 
 const ACCOUNT: &str = "acme";
@@ -281,6 +289,278 @@ fn the_contract_operations() -> Vec<(String, String, String)> {
     }
     operations.sort();
     operations
+}
+
+/// The catalog double of the probes: one repository, `releases` of the
+/// account, and nothing else. The lookups the gates run before a body is
+/// read answer from it; every other read refuses.
+struct OneRepositoryCatalog(Mutex<Option<RepositoryDescriptor>>);
+
+impl OneRepositoryCatalog {
+    fn the_releases() -> Arc<Self> {
+        let now = chrono::Utc::now();
+        Arc::new(Self(Mutex::new(Some(RepositoryDescriptor {
+            hrn: hodei_catalog::repository_hrn("hodei", "artifacts", "eu", ACCOUNT, "releases"),
+            account: ACCOUNT.to_string(),
+            repo_key: "releases".to_string(),
+            format: RepositoryFormat::Raw,
+            mode: RepositoryMode::Hosted,
+            config: RepositoryConfig::new(DigestScope::Global),
+            created_at: now,
+            updated_at: now,
+        }))))
+    }
+}
+
+#[async_trait]
+impl CatalogReader for OneRepositoryCatalog {
+    async fn repository(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        match self.0.lock().expect("the catalog").as_ref() {
+            Some(descriptor)
+                if descriptor.account == principal_account && descriptor.repo_key == repo_key =>
+            {
+                Ok(descriptor.clone())
+            }
+            _ => Err(CatalogError::missing("repository", repo_key)),
+        }
+    }
+
+    async fn assets_under(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _prefix: &str,
+    ) -> Result<Vec<hodei_catalog::AssetRecord>, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn asset(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+    ) -> Result<hodei_catalog::AssetRecord, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn version(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _coordinates: &hodei_catalog::PackageCoordinates,
+    ) -> Result<hodei_catalog::PackageVersion, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn tag(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _tag_name: &str,
+    ) -> Result<hodei_catalog::MutableTag, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn reference(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+    ) -> Result<hodei_catalog::BlobReference, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn tags(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+    ) -> Result<Vec<hodei_catalog::MutableTag>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    async fn referrers(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+        _subject: &ContentDigest,
+    ) -> Result<Vec<hodei_catalog::ReferrerRecord>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+}
+
+impl OneRepositoryCatalog {
+    /// The repositories of the account the probes know of.
+    fn searchable(&self, principal_account: &str) -> Vec<RepositoryDescriptor> {
+        match self.0.lock().expect("the catalog").as_ref() {
+            Some(descriptor) if descriptor.account == principal_account => {
+                vec![descriptor.clone()]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+}
+
+#[async_trait]
+impl CatalogSearch for OneRepositoryCatalog {
+    async fn repositories(
+        &self,
+        principal_account: &str,
+    ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
+        Ok(self.searchable(principal_account))
+    }
+
+    async fn search(
+        &self,
+        _principal_account: &str,
+        repositories: &[RepositoryDescriptor],
+        query: &SearchQuery,
+    ) -> Result<SearchPage, CatalogError> {
+        Ok(self.the_hit_of_for_query(repositories, query))
+    }
+}
+
+/// The page limit the query asked for, for the pages the double builds.
+fn query_limit_of(query: &SearchQuery) -> usize {
+    query.limit
+}
+
+impl OneRepositoryCatalog {
+    fn the_hit_of_for_query(
+        &self,
+        repositories: &[RepositoryDescriptor],
+        query: &SearchQuery,
+    ) -> SearchPage {
+        let included = repositories
+            .iter()
+            .any(|descriptor| descriptor.repo_key == "releases");
+        if !included {
+            return SearchPage::empty(query);
+        }
+        let now = chrono::Utc::now();
+        SearchPage {
+            total: Some(1),
+            more: false,
+            limit: query.limit,
+            offset: query.offset,
+            results: vec![SearchHit {
+                repository: "releases".to_string(),
+                format: RepositoryFormat::Raw,
+                asset_path: "probe-1.0.0.tgz".to_string(),
+                package_name: "probe".to_string(),
+                package_version: "1.0.0".to_string(),
+                digest: ContentDigest::sha256("aa".repeat(32)),
+                size_bytes: 10,
+                trust_state: hodei_catalog::TrustState::Quarantined,
+                updated_at: now,
+            }],
+        }
+    }
+}
+
+/// The writer of the probes never writes: the Cedar probes only need the
+/// decision to be taken before the write, and the write to fail loudly
+/// after it.
+struct TheProbeWriter;
+
+#[async_trait]
+impl CatalogWriter for TheProbeWriter {
+    async fn create_repository(
+        &self,
+        _principal_account: &str,
+        _descriptor: RepositoryDescriptor,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        Err(CatalogError::Unavailable {
+            detail: "the probe writes no repository".to_string(),
+        })
+    }
+
+    async fn update_config(
+        &self,
+        _principal_account: &str,
+        repo_key: &str,
+        _config: RepositoryConfig,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        Err(CatalogError::missing("repository", repo_key))
+    }
+
+    async fn publish(
+        &self,
+        _principal_account: &str,
+        _publication: hodei_catalog::Publication,
+    ) -> Result<hodei_catalog::PublishOutcome, CatalogError> {
+        Err(CatalogError::Unavailable {
+            detail: "the probe writes no content".to_string(),
+        })
+    }
+
+    async fn move_tag(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _tag_name: &str,
+        _coordinates: hodei_catalog::PackageCoordinates,
+    ) -> Result<hodei_catalog::MutableTag, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn move_asset(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+        _coordinates: hodei_catalog::PackageCoordinates,
+    ) -> Result<hodei_catalog::AssetRecord, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn delete_asset(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+        _actor: &str,
+        _correlation_id: &str,
+    ) -> Result<hodei_catalog::AssetDeletion, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+}
+
+/// The router of the probes: the administrative switch open, the
+/// investigation surface mounted, one repository in the catalog, and the
+/// authorizer it is told to run.
+fn the_probing_router(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("the directory of the probe");
+    let store =
+        Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the probe"));
+    let catalog = OneRepositoryCatalog::the_releases();
+    let root = CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state = AppState::from_composition_root("test".to_string(), root)
+        .with_authorization(authorizer)
+        .with_authenticator(Arc::new(TestAuthenticator))
+        .with_catalog(catalog.clone(), Arc::new(TheProbeWriter))
+        .with_catalog_search(catalog)
+        .with_content_store(store)
+        .with_public_url(
+            PublicUrl::of(Some(PUBLIC_BASE_URL), &[]).expect("the public address of the probe"),
+        );
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.investigation_api_enabled = true;
+    (build_router(state, &config), dir)
+}
+
+/// An authorizer that permits exactly one action on exactly one resource,
+/// and refuses everything else.
+fn cedar_exact(cedar_action: &str, resource_type: &str, resource_hrn: &str) -> Arc<dyn AuthorizerPort> {
+    cedar_of(&format!(
+        r#"permit(principal, action == {cedar_action}, resource == {resource_type}::"{resource_hrn}");"#
+    ))
 }
 
 /// Every operation of the contract is announced exactly once, with the
@@ -675,109 +955,400 @@ async fn the_tenant_conditions_cite_the_actions_the_handlers_ask() {
     assert_eq!(absent.status(), StatusCode::NOT_FOUND);
 }
 
-/// The bounds the actions declare are the bounds the server applies: a body
-/// one kilobyte over the declared bound is refused by the size check, and a
-/// body one kilobyte under it gets past the size and fails on something
-/// else. A bound declared that the wire does not apply turns this red.
+/// Whether the wire refused a body by its size: the layer refuses with a
+/// 413, and the handlers that read the body themselves refuse with a 400
+/// that names the size.
+fn a_size_refusal(status: StatusCode, text: &str) -> bool {
+    status == StatusCode::PAYLOAD_TOO_LARGE
+        || (status == StatusCode::BAD_REQUEST
+            && (text.contains("too large") || text.contains("not readable")))
+}
+
+/// The bounds the actions declare are the bounds the server applies, for
+/// **every** operation that declares one, on the real router: a body one
+/// kilobyte over the declared bound is refused by the size check, a body
+/// of exactly the declared bound gets past the size and fails on something
+/// else, and a body one kilobyte under it is not stopped by the size. A
+/// bound declared that the server does not apply turns this red, in both
+/// directions.
+///
+/// The promotions pair refuses an oversized body and an unparsable one
+/// with the same answer on the wire, so its boundary is probed from below
+/// with a body that parses: a declared bound bigger than the applied one
+/// gets size-refused there, which is the lie this probe hunts.
 #[tokio::test]
 async fn the_declared_body_bounds_are_the_ones_the_wire_enforces() {
-    let app = the_router(true, deny_all());
+    let (app, _dir) = the_probing_router(permit_all());
     let response = app
         .clone()
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
         .await
         .expect("the capabilities answer");
     let capabilities = the_body(response).await;
-    let actions = capabilities["actions"].as_array().expect("the actions list");
-    let the_limit_of = |operation_id: &str| {
-        actions
-            .iter()
-            .find(|action| action["operation_id"] == operation_id)
-            .expect("the action of the operation")["limits"]["body_max_bytes"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("the declared body bound of {operation_id}"))
-    };
+    let actions = capabilities["actions"]
+        .as_array()
+        .expect("the actions list")
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
 
-    // The handlers of the tenant surface read the body after the credential
-    // and refuse an oversized one before anything else is decided. The
-    // refusal names the size, so it is told apart from any other refusal.
-    let handler_enforced: [(&str, &str, &str); 6] = [
-        ("unpin", "POST", "/api/v1/freezes/unpin"),
-        ("reset", "POST", "/api/v1/mirror-metadata/reset"),
-        ("trust_reevaluation", "POST", "/api/v1/reevaluations"),
-        ("ingest", "POST", "/api/v1/execution-receipts"),
-        ("create", "POST", "/api/v1/freezes"),
-        ("create_catalog_repository", "POST", "/api/v1/catalog/repositories"),
-    ];
-    for (operation_id, method, path) in handler_enforced {
-        let declared = the_limit_of(operation_id);
-        assert!(declared >= 4 * 1024, "{operation_id} declares a usable bound");
+    let the_digest = format!("sha256:{}", "a".repeat(64));
+    let mut probed = 0usize;
+    for action in &actions {
+        let Some(declared) = action["limits"].get("body_max_bytes").and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        probed += 1;
+        let operation_id = action["operation_id"].as_str().expect("the operation_id");
+        let method = action["method"].as_str().expect("the method");
+        // The probes ask for one concrete resource: the one repository the
+        // double knows, under the names the placeholders stand for.
+        let path = action["path"]
+            .as_str()
+            .expect("the path")
+            .replace("{name}", "releases")
+            .replace("{repository}", "releases")
+            .replace("{id}", "probe-operation")
+            .replace("{distribution}", "stable");
+        // The wire of the pair cannot tell its size refusal from its parse
+        // refusal; the probe below uses a body that parses.
+        let promotions_pair = operation_id == "promote" || operation_id == "revoke";
 
+        // One kilobyte over the declared bound: the size refuses.
         let above = vec![b'a'; (declared + 1024) as usize];
         let refused = app
             .clone()
-            .oneshot(request(method, path, Some("alice"), Some(above)))
+            .oneshot(request(method, &path, Some("alice"), Some(above)))
             .await
-            .expect("the refused oversized body");
+            .expect("the answer over the bound");
         let status = refused.status();
         let text = the_text(refused).await;
-        assert!(
-            status == StatusCode::PAYLOAD_TOO_LARGE
-                || (status == StatusCode::BAD_REQUEST
-                    && (text.contains("too large") || text.contains("not readable"))),
-            "{operation_id} declared {declared} bytes and the wire did not refuse a body of {} bytes at it (got {status}: {text})",
-            declared + 1024
-        );
+        if promotions_pair {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{operation_id} declared {declared} bytes: over it the wire refuses (got {status}: {text})"
+            );
+        } else {
+            assert!(
+                a_size_refusal(status, &text),
+                "{operation_id} declared {declared} bytes and a body of {} bytes was not refused by size (got {status}: {text})",
+                declared + 1024
+            );
+        }
 
-        // One kilobyte under the bound: the size is not what stops it.
-        let under = vec![b'a'; (declared - 1024) as usize];
+        // At the declared bound: the size lets it through, and whatever
+        // fails next is not the size.
+        if !promotions_pair {
+            let at = vec![b'a'; declared as usize];
+            let answered = app
+                .clone()
+                .oneshot(request(method, &path, Some("alice"), Some(at)))
+                .await
+                .expect("the answer at the bound");
+            let status = answered.status();
+            let text = the_text(answered).await;
+            assert!(
+                !a_size_refusal(status, &text),
+                "{operation_id} declared {declared} bytes and a body of exactly {declared} bytes was refused by size anyway (got {status}: {text})"
+            );
+        }
+
+        // One kilobyte under the declared bound: not stopped by the size.
+        let under = if promotions_pair {
+            let mut body = if operation_id == "promote" {
+                json!({
+                    "repository": "releases",
+                    "path": "probe-1.0.0.tgz",
+                    "digest": the_digest,
+                })
+            } else {
+                json!({
+                    "repository": "releases",
+                    "reason": "the probe of the declared bound",
+                    "digest": the_digest,
+                })
+            };
+            let mut bytes = body.to_string().into_bytes();
+            bytes.resize((declared - 1024) as usize, b' ');
+            bytes
+        } else {
+            vec![b'a'; (declared - 1024) as usize]
+        };
         let answered = app
             .clone()
-            .oneshot(request(method, path, Some("alice"), Some(under)))
+            .oneshot(request(method, &path, Some("alice"), Some(under)))
             .await
-            .expect("the answered under-sized body");
+            .expect("the answer under the bound");
         let status = answered.status();
         let text = the_text(answered).await;
-        let size_refused = status == StatusCode::PAYLOAD_TOO_LARGE
-            || (status == StatusCode::BAD_REQUEST
-                && (text.contains("too large") || text.contains("not readable")));
-        assert!(
-            !size_refused,
-            "{operation_id} declared {declared} bytes and refused a body of {} bytes by size anyway (got {status}: {text})",
-            declared - 1024
-        );
+        if promotions_pair {
+            assert_ne!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{operation_id} declared {declared} bytes and a parsing body of {} bytes was refused (got {status}: {text}); the declared bound is bigger than the applied one",
+                declared - 1024
+            );
+        } else {
+            assert!(
+                !a_size_refusal(status, &text),
+                "{operation_id} declared {declared} bytes and a body of {} bytes was refused by size anyway (got {status}: {text})",
+                declared - 1024
+            );
+        }
+    }
+    // Every operation of the contract that declares a bound is probed:
+    // the one exception is the passport verification, whose ceiling is the
+    // configured verifier's and which, with no verifier wired, reads no
+    // body and declares none.
+    assert_eq!(
+        probed,
+        46,
+        "the probe swept every declared bound of the contract"
+    );
+}
+
+/// What the citation names is what the handler asks. An authorizer that
+/// permits exactly the cited action on exactly the cited resource lets the
+/// operation past Cedar; the same router with every permit refused stops
+/// at the Cedar refusal. A citation naming an action the handler does not
+/// ask is red in both directions: the exact permit never matches the real
+/// ask, and the real ask stays denied.
+#[tokio::test]
+async fn the_cedar_citations_are_the_actions_the_handlers_ask() {
+    let the_digest = format!("sha256:{}", "a".repeat(64));
+    let releases = "hrn:hodei:artifacts:eu:acme:repository/releases";
+    let artifact = "hrn:hodei:artifacts:eu:acme:artifact/thing-1.0.0";
+
+    struct Probe {
+        operation_id: &'static str,
+        cedar_action: &'static str,
+        resource_type: &'static str,
+        resource_hrn: &'static str,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        /// What the answer carries when Cedar let it through.
+        allowed_contains: Option<&'static str>,
+        /// The status when Cedar let it through, for the probes whose pass
+        /// is a status and not a content.
+        allowed_status: Option<StatusCode>,
+        /// The status when Cedar refused it.
+        denied_status: StatusCode,
     }
 
-    // The policy studio enforces its bound at the route layer, before the
-    // handler: an oversized revision is refused with 413 by the layer the
-    // action's bound names.
-    let studio = the_limit_of("save_policy_studio_revision");
-    let permitted = the_router(true, permit_all());
-    let above = vec![b'a'; (studio + 1024) as usize];
-    let refused = permitted
-        .oneshot(request(
-            "POST",
-            "/api/v1/policy-studio/revisions",
-            Some("alice"),
-            Some(above),
-        ))
-        .await
-        .expect("the refused oversized revision");
-    assert_eq!(
-        refused.status(),
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "the studio bound the action declares is the one the route layer applies"
-    );
+    let probes = vec![
+        // The creation the probe names is the one whose Cedar decision the
+        // handler asks before any write happens: with the exact permit the
+        // decision passes and the probe's writer fails loudly after it.
+        Probe {
+            operation_id: "create_catalog_repository",
+            cedar_action: "CreateRepository",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "POST",
+            path: "/api/v1/catalog/repositories".to_string(),
+            body: Some(json!({"name": "releases", "format": "raw", "mode": "hosted"})),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        // The listing narrows by the cited decision: with it, the one
+        // repository of the probe is on the page; without it, the page is
+        // empty.
+        Probe {
+            operation_id: "list_repositories",
+            cedar_action: "ReadRepository",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "GET",
+            path: "/api/v1/catalog/repositories".to_string(),
+            body: None,
+            allowed_contains: Some("releases"),
+            allowed_status: None,
+            denied_status: StatusCode::OK,
+        },
+        Probe {
+            operation_id: "get_repository",
+            cedar_action: "ReadRepository",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "GET",
+            path: format!("/api/v1/repositories?hrn={releases}"),
+            body: None,
+            allowed_contains: None,
+            // Past Cedar the read reaches the registry, which the probe's
+            // deployment does not wire: the absence is what the pass looks
+            // like here, and it is still not the Cedar refusal.
+            allowed_status: Some(StatusCode::NOT_FOUND),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "get_capsule",
+            cedar_action: "ReadCapsule",
+            resource_type: "Artifacts::Artifact",
+            resource_hrn: artifact,
+            method: "GET",
+            path: format!("/api/v1/capsules?hrn={artifact}"),
+            body: None,
+            allowed_contains: None,
+            // Past Cedar the capsule of an artifact nobody wrote evidence
+            // for is an honest empty: the pass is a 200, the denial a 403.
+            allowed_status: Some(StatusCode::OK),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "search_catalog",
+            cedar_action: "DownloadAsset",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "GET",
+            path: "/api/v1/search?text=probe".to_string(),
+            body: None,
+            allowed_contains: Some("releases"),
+            allowed_status: None,
+            denied_status: StatusCode::OK,
+        },
+        Probe {
+            operation_id: "storage_migrate",
+            cedar_action: "ManageStorageMigration",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "POST",
+            path: "/api/v1/storage/migrate".to_string(),
+            body: Some(json!({"repository": "releases", "digests": [the_digest]})),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::NOT_IMPLEMENTED),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "storage_relocate",
+            cedar_action: "ManageStorageRelocation",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "POST",
+            path: "/api/v1/storage/relocate".to_string(),
+            body: Some(json!({"repository": "releases", "operation": "switch", "digests": [the_digest]})),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::NOT_IMPLEMENTED),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "storage_tiering_plan",
+            cedar_action: "ManageStorageTieringPlans",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "POST",
+            path: "/api/v1/storage/tiering/plans".to_string(),
+            body: Some(json!({
+                "repository": "releases",
+                "decisions": [{"digest": the_digest, "tier": "warm"}],
+                "decided_by": "the probe",
+            })),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::NOT_IMPLEMENTED),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "storage_placement",
+            cedar_action: "PlaceStorageTiering",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "POST",
+            path: "/api/v1/placements".to_string(),
+            body: Some(json!({"repository": "releases", "plan": "probe-plan", "plan_version": 1})),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::NOT_IMPLEMENTED),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "trust_reevaluation",
+            cedar_action: "ManageTrustReevaluation",
+            resource_type: "Artifacts::Repository",
+            resource_hrn: releases,
+            method: "POST",
+            path: "/api/v1/reevaluations".to_string(),
+            body: Some(json!({"repository": "releases"})),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::NOT_IMPLEMENTED),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        Probe {
+            operation_id: "investigate",
+            cedar_action: "Investigate",
+            resource_type: "Artifacts::Artifact",
+            resource_hrn: artifact,
+            method: "POST",
+            path: "/api/v1/investigations".to_string(),
+            body: Some(json!({"subject": artifact})),
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+        // The administrative surface, on the full resource the gate
+        // derives: the exact permit of the exact fragment opens the route,
+        // which is what the field's documentation says the fragment is of.
+        Probe {
+            operation_id: "get_metrics",
+            cedar_action: "AccessAdminApi",
+            resource_type: "Admin::AdminApi",
+            resource_hrn: "hrn:hodei:admin:global:acme:AdminApi/get-metrics",
+            method: "GET",
+            path: "/api/v1/metrics".to_string(),
+            body: None,
+            allowed_contains: None,
+            allowed_status: Some(StatusCode::OK),
+            denied_status: StatusCode::FORBIDDEN,
+        },
+    ];
 
-    // The GET operations of the contract declare no body bound: nothing is
-    // read where nothing is expected.
-    for action in actions.iter() {
-        if action["method"] == "GET" {
-            assert!(
-                action["limits"].get("body_max_bytes").is_none(),
-                "{} reads no body and declares no bound",
-                action["operation_id"]
-            );
+    for probe in &probes {
+        let namespace = probe.resource_type.split("::").next().expect("the namespace");
+        let permit = cedar_exact(
+            &format!(r#"{}::Action::"{}""#, namespace, probe.cedar_action),
+            probe.resource_type,
+            probe.resource_hrn,
+        );
+        let (allowed, _dir_a) = the_probing_router(permit);
+        let (denied, _dir_b) = the_probing_router(deny_all());
+        let body = probe
+            .body
+            .as_ref()
+            .map(|body| body.to_string().into_bytes());
+        let permitted = allowed
+            .oneshot(request(probe.method, &probe.path, Some("alice"), body.clone()))
+            .await
+            .expect("the permitted answer");
+        let refused = denied
+            .oneshot(request(probe.method, &probe.path, Some("alice"), body))
+            .await
+            .expect("the refused answer");
+        let permitted_status = permitted.status();
+        let refused_status = refused.status();
+        assert_eq!(
+            refused_status, probe.denied_status,
+            "{}: without the cited permit the wire refuses ({})",
+            probe.operation_id, refused_status
+        );
+        match (probe.allowed_contains, probe.allowed_status) {
+            (Some(fragment), _) => {
+                let text = the_text(permitted).await;
+                assert!(
+                    text.contains(fragment),
+                    "{}: with exactly the cited permit the answer carries it ({}): {text}",
+                    probe.operation_id,
+                    permitted_status
+                );
+            }
+            (_, Some(status)) => {
+                assert_eq!(
+                    permitted_status, status,
+                    "{}: with exactly the cited permit the operation gets past Cedar (got {})",
+                    probe.operation_id, permitted_status
+                );
+            }
+            (None, None) => unreachable!("every probe states what its permit buys"),
         }
     }
 }

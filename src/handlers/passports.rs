@@ -143,8 +143,7 @@ pub async fn verify(
         };
         // The body is read BEFORE a verification slot is taken and under a
         // deadline: a caller that trickles bytes occupies a task, never a slot.
-        // Base64 inflates by a third; the margin covers the envelope.
-        let ceiling = verifier.max_document_bytes() / 3 * 4 + 64 * 1024;
+        let ceiling = the_body_ceiling(&verifier) as usize;
         let bytes = match read_body(request.into_body(), ceiling, verifier.body_deadline()).await {
             Ok(bytes) => bytes,
             Err(BodyFailure::TooLarge) => {
@@ -275,6 +274,15 @@ enum BodyFailure {
     TooLarge,
     Timeout,
     Read,
+}
+
+/// The ceiling of a request body, from the verifier the deployment pinned:
+/// the document travels base64-encoded, so three bytes of document take
+/// four of body, and the margin covers the envelope around it. The one
+/// source of that number: the handler enforces it and the capabilities
+/// discovery declares it, and neither computes it on its own.
+pub(crate) fn the_body_ceiling(verifier: &crate::passport_verify::PassportVerifier) -> u64 {
+    (verifier.max_document_bytes() / 3 * 4 + 64 * 1024) as u64
 }
 
 /// Reads the body up to `ceiling` bytes within `deadline`, telling apart a

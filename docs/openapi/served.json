@@ -233,7 +233,7 @@
             ]
           },
           "cedar_resource": {
-            "description": "What the Cedar decision is made on, when a decision is asked: the\nadministrative surface is decided on a resource the gate derives\nfrom the method and the route, and everything else is decided on\nthe HRN the handler resolves from the request.",
+            "description": "What the Cedar decision is made on, when a decision is asked. The\nadministrative surface is decided on the HRN the gate derives from\nthe method and the route -- in full,\n`hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,\nof which this field carries the resource fragment. Everything else\nis decided on the HRN the handler resolves from the request (the\nrepository, the artifact, the subjects), named by its shape here.",
             "type": [
               "string",
               "null"
