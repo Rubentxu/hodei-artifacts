@@ -12,7 +12,7 @@ deterministas. El build incrusta esos bytes y los entrega en
 `x-openapi-sha256`; Swagger consume ese mismo recurso. El gate contrasta
 exportación, snapshot y documento HTTP, byte a byte.
 
-El alcance actual es **79 operaciones anunciadas**: el catálogo derivado está
+El alcance actual es **80 operaciones anunciadas**: el catálogo derivado está
 **completo para el plano JSON administrativo**, versión de contrato
 `0.1.0-preview.1` sobre OpenAPI 3.1.0, separado de la versión del binario.
 Cada ruta que el router sirve queda anunciada o excluida con justificación
@@ -23,7 +23,9 @@ no son operaciones JSON de este catálogo. El comparador de catálogo de rutas
 ambas direcciones: ninguna ruta servida sin anunciar ni sin exclusión
 escrita, y ninguna operación anunciada que el router no sirva.
 
-De las 79, dos son de la vertical de simulación y contrafactual: la pregunta
+De las 80, una es el endpoint JSON-RPC 2.0 de las herramientas MCP (`POST /api/v1/mcp/tools`): un solo método HTTP que sirve `tools/list` y `tools/call`. `tools/list` deriva su catálogo del propio snapshot embebido —cada tool se llama exactamente como el `operationId` de la operación que ejecuta, con el esquema de entrada que el contrato declara y la anotación `readOnlyHint`— y `tools/call` no abre ningún camino nuevo: delega en el handler que la ruta plana ya corre, con la credencial de quien llama, de modo que la decisión de Cedar, los refusos y los errores son los de la casa. El catálogo de este corte es solo de lectura, investigación y simulación (la simulación responde `applied` siempre false); las anotaciones orientan, nunca autorizan. El oráculo (`tests/hsp457_8_mcp_tools.rs`) mantiene el emparejamiento en ambas direcciones sobre el router real.
+
+De las 80, dos son de la vertical de simulación y contrafactual: la pregunta
 de hipótesis tipadas (`POST /api/v1/simulations`, el servidor construye el
 fork, la política base, el reloj, el checkpoint y el alcance; la respuesta
 lleva el read_set de la UNA ejecución y `applied` siempre false) y la misma
@@ -33,7 +35,7 @@ sello compartido). La simulación nunca muta el mundo real, y la baseline de
 riesgo que ambas respuestas llevan sale de las mismas fuentes que la
 promoción, con desconocido honesto cuando algo no se midió.
 
-De las 79, tres son del corte de configuración y revisión: la lectura y la
+De las 80, tres son del corte de configuración y revisión: la lectura y la
 edición parcial y condicional de la configuración declarada de un
 repositorio de catálogo (`GET`/`PATCH
 /api/v1/catalog/repositories/{name}/configuration`, con la vista redactada:
@@ -44,7 +46,7 @@ completo para la inspección previa a la decisión). El `PUT` de revisión del
 espejo sigue excluido con el dialecto del registro: su decisión se liga al
 digest inspeccionado en el propio cuerpo.
 
-De las 79, cinco son de la vertical de planes de almacenamiento y
+De las 80, cinco son de la vertical de planes de almacenamiento y
 operaciones reanudables. El operador fija el plan de niveles (`POST
 /api/v1/storage/tiering/plans`: qué digest va a qué nivel, juzgado por el
 executor con los hechos citados, sin colocar nada; el destino nunca lo nombra
@@ -83,7 +85,7 @@ durable.
 ## Las acciones del descubrimiento
 
 La respuesta de `GET /api/v1/capabilities` lleva `actions[]`: una entrada por
-cada una de las 79 operaciones de este contrato, con el `operationId` exacto
+cada una de las 80 operaciones de este contrato, con el `operationId` exacto
 del documento (la lista se deriva del snapshot embebido, no de una tabla a
 mano), el `href` resuelto con el prefijo del runtime —el origen de la
 petición, la base pública declarada, o la ruta a secas cuando no hay nada
@@ -105,7 +107,7 @@ límite declarado que el servidor no aplica es rojo.
 
 ## Honestidad del transporte
 
-Tres garantías del cable acompañan a las 79 operaciones y no añaden
+Tres garantías del cable acompañan a las 80 operaciones y no añaden
 ninguna:
 
 - **`HEAD` no lleva cuerpo, tampoco en error.** Toda superficie de
@@ -197,8 +199,10 @@ comparador):
   sirvió o dejó de servir; la documentación murió con el YAML y su cita está
   en el mensaje de commit del retiro.
 
-La superficie MCP (el dialecto de lectura y su publicación) no está anunciada
-en el contrato servido todavía. Su contrato de fallos declarados vive
+La superficie MCP del dialecto del registro (el protocolo v0.1 de lectura y su
+publicación) no está anunciada en el contrato servido todavía; el endpoint de
+las herramientas MCP sí lo está, porque es una operación JSON del plano
+administrativo. Su contrato de fallos declarados vive
 congelado, tal y como lo declaraban los fragmentos retirados, junto al
 catálogo de modos de fallo del manejador en `tests/hsp372_mcp_registry.rs`,
 que sigue atando lo declarado con lo servido en ambas direcciones.

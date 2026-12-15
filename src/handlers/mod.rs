@@ -30,6 +30,7 @@ pub mod knowledge;
 pub(crate) mod maven;
 pub mod mcp;
 pub mod mcp_mirror;
+pub mod mcp_tools;
 pub mod metrics;
 pub mod migration;
 pub mod mirror_metadata;

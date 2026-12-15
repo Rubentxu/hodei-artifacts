@@ -9986,7 +9986,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 79 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 80 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -13101,6 +13101,99 @@
         "summary": "La cola de descriptores pendientes de revisión del espejo MCP",
         "tags": [
           "mcp-mirror-review"
+        ]
+      }
+    },
+    "/api/v1/mcp/tools": {
+      "post": {
+        "description": "The credential comes first: the envelope of an anonymous caller is\nnever read. The media type is the JSON one, like every other JSON\noperation of the plane. What follows is the protocol: a body that does\nnot parse is a parse error, a body that parses but does not address\nthis surface is an invalid request, and the two methods this surface\nserves answer with a result or with the real failure of the house.",
+        "operationId": "mcp_tools",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El sobre JSON-RPC 2.0 de la respuesta: tools/list entrega el catálogo derivado del contrato servido (cada tool nombrada por el operationId de la operación que ejecuta, con su esquema de entrada y su anotación readOnlyHint); tools/call ejecuta la operación delegada con la credencial de quien llama y contesta con el resultado real o con el fallo real de la casa marcado isError, con el estado y la correlación en _meta. Los errores del protocolo (sobre ilegible, método desconocido, herramienta desconocida, parámetros que el contrato no declara) viajan como objeto error de JSON-RPC con su código."
+          },
+          "202": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La petición era una notificación JSON-RPC (sin id): no hay respuesta que dar a quien no pidió una."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; la verificación corre antes de leer el sobre JSON-RPC, igual que en el resto de la superficie; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler."
+          },
+          "415": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el content-type JSON o no está soportado; el endpoint habla JSON-RPC sobre application/json."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El verificador de credenciales no respondió; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Las herramientas MCP del contrato servido: tools/list y tools/call por JSON-RPC 2.0",
+        "tags": [
+          "mcp-tools"
         ]
       }
     },
@@ -17543,6 +17636,10 @@
     {
       "description": "La cola administrativa de revisión del espejo MCP: los descriptores pendientes y su detalle completo para la inspección previa a la decisión",
       "name": "mcp-mirror-review"
+    },
+    {
+      "description": "El endpoint JSON-RPC 2.0 de las herramientas MCP: tools/list deriva el catálogo de lectura, investigación y simulación del contrato servido, y tools/call ejecuta la operación delegada con la credencial de quien llama; las anotaciones orientan y la autorización la decide el gate del handler al que se delega",
+      "name": "mcp-tools"
     },
     {
       "description": "Authenticated deployment discovery, not resource authorization",
