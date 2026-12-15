@@ -24,6 +24,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/advisories/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/advisories/accept` */
+        post: operations["accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/capabilities": {
         parameters: {
             query?: never;
@@ -104,6 +121,23 @@ export interface paths {
          * @description Requiere Bearer verificado y permiso Cedar ManageRepositoryFreeze sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). El freeze solo existe en repositorios hosted raw y npm; otro formato o modalidad es un 400. Libera la declaración si la hay y guarda la configuración sin ella, con la escritura auditada; liberar un repositorio que no declara ninguna responde 200 con changed a false y no escribe nada (idempotente).
          */
         delete: operations["delete_repository_freeze"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/execution-receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/execution-receipts` */
+        post: operations["ingest"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -519,6 +553,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mirror-metadata": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/mirror-metadata` */
+        get: operations["show"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mirror-metadata/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/mirror-metadata/reset` */
+        post: operations["reset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/passports/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/passports/verify?repository=<key>` */
+        post: operations["verify"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playground/evaluate": {
         parameters: {
             query?: never;
@@ -894,6 +979,82 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/provenance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/provenance?repository=&path=`
+         * @description The provenance receipts of a proxy path, the most recent
+         *     first. It is authorized by the same action as reading the content
+         *     (`DownloadAsset`): whoever can download it can know where it came from.
+         *
+         *     The response carries no credentials or queries: the receipt already
+         *     excludes them when written.
+         */
+        get: operations["provenance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/publishers/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/publishers/exchange` */
+        post: operations["exchange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reactions/intents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/reactions/intents` */
+        get: operations["list_intents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/repair` */
+        post: operations["repair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repositories": {
         parameters: {
             query?: never;
@@ -1116,6 +1277,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trusted-publishers/{repository}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/trusted-publishers/{repository}` */
+        get: operations["list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trusted-publishers/{repository}/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** `PUT /api/v1/trusted-publishers/{repository}/{id}` */
+        put: operations["put_publisher"];
+        post?: never;
+        /** `DELETE /api/v1/trusted-publishers/{repository}/{id}` */
+        delete: operations["delete_publisher"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -1217,6 +1413,25 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description The admission body. */
+        AcceptAdvisoryRequest: {
+            /** @description The OSV advisory, as the standard publishes it. */
+            advisory: Record<string, never>;
+            /**
+             * @description The digest of the affected artifact, as `sha256:<hex>`: it is the
+             *     subject the projection names, same as in the promotion.
+             */
+            digest: string;
+            /**
+             * @description The CycloneDX inventory of the affected artifact, when the issuer
+             *     has it: it is what writes the components and the `affected_by` in
+             *     the graph. Without it, the advisory is admitted as a loose fact and the
+             *     re-evaluation only touches whatever the already-projected inventory names.
+             */
+            inventory?: Record<string, never>;
+            /** @description The repository whose channel the cycle protects. */
+            repository: string;
+        };
         /** @description The selected in-flight observation and the provider-presence flag. */
         AccountInFlightUsage: {
             /** @description The provider's name, or in-process when no provider is configured. */
@@ -1368,6 +1583,56 @@ export interface components {
         AdmissionHistograms: {
             maintenance: components["schemas"]["AdmissionHistogramReading"];
             validation: components["schemas"]["AdmissionHistogramReading"];
+        };
+        /**
+         * @description What the cycle says about one advisory it just admitted.
+         *
+         *     `admitted_at_wall` and `elapsed_millis` are the admission stamp the SLO
+         *     needs: the moment the event entered and what the admission itself cost.
+         *     The time from admission to the first blocked pull is measured by the
+         *     reader of this answer, against the real serving path.
+         */
+        AdvisoryAdmission: {
+            /**
+             * Format: date-time
+             * @description Wall clock of the admission, for the reader's measurement.
+             */
+            admitted_at_wall: string;
+            /** @description The advisory as the graph names it (its canonical HRN). */
+            advisory: string;
+            /** @description The behaviours the event ran. */
+            behaviors_ran: number;
+            /** @description The chain was cut by the budget, and this is why. */
+            cut?: string | null;
+            /** @description Whether this exact event had already run. */
+            duplicate: boolean;
+            /**
+             * Format: int64
+             * @description Millis the admission itself spent inside the cycle.
+             */
+            elapsed_millis: number;
+            /**
+             * @description The event that carries it: deterministic, so a redelivery is the
+             *     same event and the cycle says so instead of pretending twice.
+             */
+            event_id: string;
+            /** @description The receipts the cycle closed, applied or suppressed. */
+            receipts: number;
+        };
+        /**
+         * @description Documentation-only schema of the JSON the admission failures answer with.
+         *
+         *     This is not a runtime response type: `AdvisoryApiError` builds the body
+         *     with `serde_json::json!` as `{ "error": <text>, "status": <code> }`.
+         */
+        AdvisoryErrorBody: {
+            /** @description The text that explains the failure. */
+            error: string;
+            /**
+             * Format: int32
+             * @description The HTTP status the failure carries.
+             */
+            status: number;
         };
         /** @description Attribute value DTO for context */
         AttributeValueDto: {
@@ -1972,12 +2237,42 @@ export interface components {
          * @enum {string}
          */
         DimensionState: "VERIFIED" | "UNVERIFIED" | "INVALID" | "CONTRADICTORY" | "STALE" | "FRESH" | "MISSING" | "UNKNOWN" | "COMPLETE" | "PARTIAL" | "NOT_APPLICABLE";
+        /** @description One blob of the layout. */
+        DocumentBlob: {
+            /** @description The bytes, standard base64. */
+            data_base64: string;
+            /** @description `sha256:<64 lowercase hex>`. */
+            digest: string;
+        };
         /** @description The answer of a sweep that did not delete. */
         DryRunResponse: {
             /** @description Always `true`: nothing was deleted. */
             dry_run: boolean;
             /** @description What a sweep would do now. Shared with the plan endpoint's cache. */
             plan: components["schemas"]["Plan"];
+        };
+        /** @description One effect of the reactive cycle. */
+        EffectView: {
+            /**
+             * Format: int64
+             * @description How many times a worker took it.
+             */
+            attempts: number;
+            /** @description The reaction that planned it. */
+            behavior: string;
+            /** @description The chain of events that led to it, oldest first. */
+            causation: string[];
+            /** @description The event that set it off. */
+            cause_event: string;
+            /** @description The stable identity of the effect. */
+            effect_id: string;
+            failure?: null | components["schemas"]["FailureView"];
+            /** @description What kind of effect it is. */
+            kind: string;
+            /** @description `pending`, `claimed`, `applied`, `failed` or `unknown`. */
+            state: string;
+            /** @description The tenant: the verified account of the caller. */
+            tenant: string;
         };
         /** @description The verdict of a blob. */
         Entry: components["schemas"]["Verdict"] & {
@@ -2117,12 +2412,73 @@ export interface components {
             /** @description Who verified it, when somebody did. */
             verified_by?: string | null;
         };
+        /** @description The body of an exchange request. */
+        ExchangeRequest: {
+            account: string;
+            repository: string;
+        };
+        /**
+         * @description The credential an accepted exchange hands back: it uploads into one
+         *     repository of one account until it expires.
+         */
+        ExchangeResponse: {
+            /** @description The publisher credential, short-lived. */
+            credential: string;
+            /**
+             * Format: int64
+             * @description Seconds the credential lives.
+             */
+            expires_in: number;
+            /** @description What the credential is bound to. */
+            scope: components["schemas"]["ExchangeScope"];
+            /** @description Always `Bearer`. */
+            token_type: string;
+        };
+        /** @description What an exchange credential may do. */
+        ExchangeScope: {
+            /** @description The verified account of the exchange. */
+            account: string;
+            /** @description The actions the credential carries: only `upload` in this release. */
+            actions: string[];
+            /** @description The repository the credential uploads into. */
+            repository: string;
+        };
         /** @description The answer of a sweep that did delete. */
         ExecutedResponse: {
             /** @description Always `false`: this was a real pass. */
             dry_run: boolean;
             /** @description What the pass did. */
             report: components["schemas"]["SweepReport"];
+        };
+        /**
+         * @description The execution receipt, version 1.
+         *
+         *     The field order is the serialization order: the canonical bytes of a
+         *     receipt are `serde_json::to_vec` of this struct, so the same receipt always
+         *     has the same bytes and the same digest.
+         */
+        ExecutionReceiptV1: {
+            /** @description When the run finished (RFC 3339), as the producer recorded it. */
+            finished_at: string;
+            /** @description How the run ended. Only `success` can be linked. */
+            outcome: string;
+            /** @description Who ran the pipeline. */
+            producer: components["schemas"]["ReceiptProducer"];
+            /** @description The run id the producer gave to the execution. */
+            run_id: string;
+            /** @description Always [`RECEIPT_SCHEMA`]. */
+            schema: string;
+            /** @description The source revision the run built from, as declared by the exporter. */
+            source_revision: string;
+            /** @description The digest of the artifact the run produced, `sha256:<64 hex>`. */
+            subject_digest: string;
+        };
+        /** @description Why a failed effect failed. */
+        FailureView: {
+            /** @description The reason, redacted and bounded. */
+            reason: string;
+            /** @description Whether trying again can work (`null` when it is not known). */
+            retryable?: boolean | null;
         };
         /** @description A scrub finding. */
         Finding: {
@@ -2430,6 +2786,30 @@ export interface components {
              * @description The numeric HTTP status of the response carrying this body.
              */
             status: number;
+        };
+        /** @description The body of `POST /api/v1/execution-receipts`. */
+        IngestBody: {
+            /** @description The path of the artifact within the repository. */
+            path: string;
+            /** @description The receipt. */
+            receipt: components["schemas"]["ExecutionReceiptV1"];
+            /** @description The hosted raw repository that holds the artifact. */
+            repository: string;
+        };
+        /** @description The answer of an admission. */
+        IngestResponse: {
+            /** @description The digest of the artifact, verified against its bytes. */
+            digest: string;
+            /** @description The id of the evidence record. */
+            evidence_id: string;
+            /** @description `created`, `already_accepted` or `revised`. */
+            result: string;
+            /** @description The run id of the receipt. */
+            run_id: string;
+            /** @description The source revision the receipt declares. */
+            source_revision: string;
+            /** @description The exact identity of the artifact the receipt is linked to. */
+            subject: string;
         };
         /** @description A producer-declared composition, scoped by references in its document. */
         InventoryComposition: {
@@ -2747,6 +3127,15 @@ export interface components {
             has_previous_page: boolean;
             total_count: number;
         };
+        /** @description The passport as it travels: the files of an OCI image layout. */
+        PassportDocument: {
+            /** @description The blobs, each under its own digest. */
+            blobs: components["schemas"]["DocumentBlob"][];
+            /** @description The text of `index.json`. */
+            index: string;
+            /** @description The text of the `oci-layout` file. */
+            oci_layout: string;
+        };
         /** @description The body that places a hold. */
         PlaceHoldRequest: {
             /**
@@ -2945,6 +3334,31 @@ export interface components {
             /** @enum {string} */
             status: "configured";
         };
+        /** @description What an administrator sends to register a publisher. */
+        PublisherSpec: {
+            audience: string;
+            claims?: {
+                [key: string]: string;
+            };
+            issuer: string;
+            jwks_url: string;
+            subject: string;
+        };
+        /**
+         * @description Documentation-only schema of the JSON the view failures answer with.
+         *
+         *     This is not a runtime response type: `ReactionsApiError` builds the body
+         *     with `serde_json::json!` as `{ "error": <text>, "status": <code> }`.
+         */
+        ReactionsErrorBody: {
+            /** @description The text that explains the failure. */
+            error: string;
+            /**
+             * Format: int32
+             * @description The HTTP status the failure carries.
+             */
+            status: number;
+        };
         /**
          * @description What kind of resource was read.
          * @enum {string}
@@ -3043,6 +3457,30 @@ export interface components {
             kind: "hold";
             /** @description Why it was placed. */
             reason: string;
+        };
+        /**
+         * @description Documentation-only schema of the JSON the admission refusals answer with.
+         *
+         *     This is not a runtime response type: `ReceiptFailure::Plain` builds the
+         *     body with `serde_json::json!` as `{ "error": <code>, "message": <text> }`.
+         */
+        ReceiptErrorBody: {
+            /**
+             * @description The stable code of the refusal, e.g. `E_RECEIPT_INVALID`,
+             *     `E_RECEIPT_NOT_SUCCESS`, `E_RECEIPT_DIGEST_MISMATCH`,
+             *     `E_RECEIPT_REFUSED`, `E_RECEIPT_CONFLICT`, `E_RECEIPT_BUSY`,
+             *     `E_ARTIFACT_TOO_LARGE` or `E_ARTIFACT_BYTES_MISSING`.
+             */
+            error: string;
+            /** @description The text that explains the refusal; it never echoes input. */
+            message: string;
+        };
+        /** @description The producer of the receipt. */
+        ReceiptProducer: {
+            /** @description The producer name (always `pipelinek` in this release). */
+            name: string;
+            /** @description The exact product version that ran the pipeline. */
+            version: string;
         };
         /** @description Request to register IAM schema */
         RegisterIamSchemaRequest: {
@@ -3216,6 +3654,33 @@ export interface components {
          * @enum {string}
          */
         RepairAction: "restore_from_backup" | "republish_or_retire" | "reclaim_with_gc";
+        /** @description The body of `POST /api/v1/repair`. */
+        RepairBody: {
+            /** @description The content, `sha256:<hex>`. */
+            digest: string;
+            /** @description The repository whose blob is repaired. */
+            repository: string;
+        };
+        /**
+         * @description Documentation-only schema of the JSON the repair failures answer with.
+         *
+         *     This is not a runtime response type: the handler builds the body with
+         *     `serde_json::json!` as `{ "error": <code>, "message": <text>,
+         *     "digest": <sha256> }`.
+         */
+        RepairErrorBody: {
+            /** @description The digest of the blob the repair named, `sha256:<hex>`. */
+            digest: string;
+            /**
+             * @description The stable code of the failure, e.g. `E_REPAIR_UNAVAILABLE`,
+             *     `E_REPAIR_SOURCE_MISMATCH`, `E_REPAIR_TOO_LARGE`, `E_REPAIR_RACED`,
+             *     `E_REPAIR_UNSUPPORTED`, `E_REPAIR_TIMEOUT`, `E_REPAIR_DEFERRED` or
+             *     `E_REPAIR_FAILED`.
+             */
+            error: string;
+            /** @description The text that explains the failure. */
+            message: string;
+        };
         /** @description The repositories of the account. */
         RepositoryList: {
             /** @description The repositories the principal may read. */
@@ -3254,6 +3719,13 @@ export interface components {
             description?: string | null;
             hrn: string;
             name: string;
+        };
+        /** @description The body of `POST /api/v1/mirror-metadata/reset`. */
+        ResetBody: {
+            /** @description The distribution. */
+            distribution: string;
+            /** @description The apt proxy repository. */
+            repository: string;
         };
         /** @description A revision as the studio reads it. */
         RevisionResponse: {
@@ -3723,6 +4195,16 @@ export interface components {
             /** @description Where the evidence can be found, when it lives somewhere known. */
             uri?: string | null;
         };
+        /** @description The answer. */
+        StatusView: {
+            /** @description The effects of the caller's tenant, ordered by identity. */
+            items: components["schemas"]["EffectView"][];
+            /**
+             * @description Whether the outbox held more than the bounded read covered, or more
+             *     than `limit` matched.
+             */
+            truncated: boolean;
+        };
         /**
          * @description Documentation-only schema of the JSON a studio failure answers with.
          *
@@ -3844,6 +4326,30 @@ export interface components {
             dimensions: components["schemas"]["Dimension"][];
             /** @description The subject the profile is about. */
             subject: components["schemas"]["HrnSchema"];
+        };
+        /**
+         * @description A trusted publisher: the administrator's binding of an OIDC identity to
+         *     the publication into one repository.
+         */
+        TrustedPublisher: {
+            account: string;
+            /** @description The exact `aud` the token must carry. */
+            audience: string;
+            /** @description Further claims the token must carry with exactly these string values. */
+            claims?: {
+                [key: string]: string;
+            };
+            created_at: string;
+            /** @description Who registered it. */
+            created_by: string;
+            id: string;
+            /** @description The exact `iss` the token must carry. */
+            issuer: string;
+            /** @description Where the issuer's keys are fetched from (through the egress). */
+            jwks_url: string;
+            repository: string;
+            /** @description The exact `sub` the token must carry. */
+            subject: string;
         };
         Unmeasured: {
             /** @enum {string} */
@@ -4001,6 +4507,93 @@ export interface operations {
                 };
                 content: {
                     "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    accept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AcceptAdvisoryRequest"];
+            };
+        };
+        responses: {
+            /** @description La admisión ejecutó el ciclo completo: el advisory proyectado como evento determinista, los comportamientos que corrió, los recibos que cerró y si el presupuesto cortó la cadena. Cuando el advisory toca un artefacto con concesión, la reevaluación retira la concesión antes de responder. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdvisoryAdmission"];
+                };
+            };
+            /** @description El digest no es `sha256:` más 64 dígitos hexadecimales en minúsculas, o el reactor rechaza el documento del advisory; objeto JSON con error y estado. Un cuerpo con sintaxis JSON inválida llega como texto plano del extractor. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdvisoryErrorBody"];
+                };
+            };
+            /** @description El repositorio no existe en la cuenta del principal verificado o es ajeno a ella: la ausencia responde igual en todos los casos; objeto JSON con error y estado. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdvisoryErrorBody"];
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como AcceptAdvisoryRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El ciclo reactivo no está cableado en este deployment o el catálogo no está disponible; objeto JSON con error y estado. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdvisoryErrorBody"];
+                };
+            };
+            /** @description El ciclo reactivo o el catálogo no pudieron atender la admisión; nada se retira y el advisory no queda admitido; objeto JSON con error y estado. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdvisoryErrorBody"];
                 };
             };
         };
@@ -4443,6 +5036,140 @@ export interface operations {
                 };
             };
             /** @description El lector o el escritor del catálogo no están disponibles; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    ingest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngestBody"];
+            };
+        };
+        responses: {
+            /** @description El recibo ya estaba admitido para este run y artefacto (`already_accepted`): se enlaza sin duplicar evidencia. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestResponse"];
+                };
+            };
+            /** @description El recibo queda admitido (`created`): el servicio re-hacheó los bytes del artefacto, comprobó que el digest declarado es el de esos bytes y lo admitió por el pipeline de evidencia como evidencia no verificada sobre la identidad exacta del artefacto. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestResponse"];
+                };
+            };
+            /** @description El cuerpo supera 16 KiB o no es un pedido de recibo válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `IngestExecutionReceipt` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta o el artefacto con esa ruta no tiene contenido actual; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Ya existe otro recibo distinto para ese run y ese artefacto y no se reemplaza; objeto JSON con error `E_RECEIPT_CONFLICT`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceiptErrorBody"];
+                };
+            };
+            /** @description Los bytes del artefacto superan el techo que el servicio re-hachea para un recibo; nada queda escrito; objeto JSON con error `E_ARTIFACT_TOO_LARGE`. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceiptErrorBody"];
+                };
+            };
+            /** @description El recibo no satisface su contrato (solo un run que terminó en `success` se puede enlazar), el digest declarado no es el digest de los bytes del artefacto, o el pipeline de evidencia lo rechazó; nada queda registrado; objeto JSON con error `E_RECEIPT_INVALID`, `E_RECEIPT_NOT_SUCCESS`, `E_RECEIPT_DIGEST_MISMATCH` o `E_RECEIPT_REFUSED`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceiptErrorBody"];
+                };
+            };
+            /** @description Hay demasiadas admisiones de recibos en curso; reintentar enseguida; objeto JSON con error `E_RECEIPT_BUSY`. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceiptErrorBody"];
+                };
+            };
+            /** @description El catálogo nombra el artefacto pero sus bytes no están en el almacén; objeto JSON con error `E_ARTIFACT_BYTES_MISSING`. Un autorizador que no pudo decidir responde texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceiptErrorBody"];
+                };
+            };
+            /** @description Este deployment no ofrece la admisión de recibos (falta el contexto de evidencia o el servicio de recolección), o el repositorio no es hosted: un recibo que no se puede conservar no se acepta; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo, el almacén o el pipeline de evidencia no respondieron; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5886,6 +6613,313 @@ export interface operations {
             };
         };
     };
+    show: {
+        parameters: {
+            query: {
+                /** @description El repositorio proxy apt. */
+                repository: string;
+                /** @description La distribución cuyo estado de índice firmado se consulta. */
+                distribution: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El estado de protección del índice firmado de esa distribución: la secuencia del guardián, la línea base vigente (momento y digest) cuando existe y el momento del último registro aceptado. Una distribución que nunca tuvo línea base responde sin ella. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Falta el parámetro repository o distribution, la distribución no es un nombre válido o no la sirve ese repositorio; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageMirrorMetadata` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, no es apt o no es proxy: la ausencia responde igual en todos los casos, así otra cuenta no puede sondear las líneas base de esta; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La protección de metadatos necesita el ledger durable del perfil de grafo y este deployment no lo tiene; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El ledger de metadatos no pudo responder: nunca un estado vacío o por defecto; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    reset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResetBody"];
+            };
+        };
+        responses: {
+            /** @description El re-baseline quedó registrado y auditado: responde la distribución reiniciada y su nueva secuencia sin línea base, para que el próximo `Release` que pase la firma fijada se convierta en la nueva base. Nunca acepta bytes él mismo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description El cuerpo supera 4 KiB, no es un pedido de reset válido, la distribución no es un nombre válido o no la sirve ese repositorio; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageMirrorMetadata` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, no es apt o no es proxy: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La protección de metadatos necesita el ledger durable del perfil de grafo y este deployment no lo tiene; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El re-baseline no quedó registrado: el ledger no pudo responder y el fallo es auditable; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    verify: {
+        parameters: {
+            query: {
+                /** @description El repositorio al que se dirige la verificación: Cedar decide sobre él antes de leer el documento. */
+                repository: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PassportDocument"];
+            };
+        };
+        responses: {
+            /** @description El pasaporte es válido bajo las raíces fijadas por el deployment y el ledger de revocación no lo retira: el veredicto nombra el repositorio, los digests de la imagen y del pasaporte, los momentos de verificación y caducidad, el resultado SLSA, la raíz con su revisión, la huella del firmante y las decisiones de revocación citadas. Es un veredicto, nunca una credencial: no concede grants y ningún camino de autorización lo acepta. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Falta el parámetro repository, el cuerpo no es un documento de pasaporte o no se pudo leer; texto plano de la superficie compartida, o el objeto JSON con veredicto none en este último caso. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `VerifyTrustPassport` sobre el repositorio; el documento no se lee; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, es ajeno a ella o no es servible: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo no llegó dentro del plazo; no hay veredicto; objeto JSON con veredicto none. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description El documento supera el tamaño máximo que la verificación acepta; veredicto invalid con su código estable; objeto JSON. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description El pasaporte no es válido: el veredicto invalid lleva un código estable y una explicación fija que nunca repite el documento, las raíces ni otra cuenta; nada sobre su validez se computa ni se dice cuando no va dirigido a esa cuenta y repositorio; objeto JSON. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Hay demasiadas verificaciones en curso; la cabecera `Retry-After` dice los segundos de espera; no hay veredicto; objeto JSON con veredicto none. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este deployment no tiene raíces de confianza fijadas: sin ellas nada se verifica y nunca se responde verified; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La verificación no alcanzó un veredicto: el ledger de revocación no está disponible o no se pudo leer, o la verificación no terminó; sin veredicto nunca hay pase; objeto JSON con veredicto none. Un almacén de credenciales que no respondió llega antes como texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+        };
+    };
     playground_evaluate: {
         parameters: {
             query?: never;
@@ -6641,6 +7675,371 @@ export interface operations {
                 };
                 content: {
                     "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    provenance: {
+        parameters: {
+            query: {
+                /** @description La clave del repositorio proxy. */
+                repository: string;
+                /** @description La ruta del contenido dentro del repositorio. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Los recibos de procedencia que el canal de confianza admite para esa ruta, del más reciente al más antiguo: upstream de origen, url fuente, versión de configuración, digest, tamaño, checksum, resultado, actor y momento de la obtención. Los digests que el canal ya no admite no se nombran, como si no existieran. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Falta el parámetro repository o path, o la ruta no pasa las reglas de validación del contenido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `DownloadAsset` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, no es servible en esta entrega o la ruta no tiene recibos que el canal admita; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El autorizador no pudo decidir o un registro de procedencia está corrupto; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este servicio no guarda registro de procedencia; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo, el registro de procedencia o el canal de confianza no respondieron; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    exchange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description El intercambio aceptó el ID token OIDC: responde una credencial de publicación corta, ligada a una cuenta y un repositorio concretos y con la única acción `upload`. El motivo de una negativa nunca viaja en la respuesta ni lleva el token. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExchangeResponse"];
+                };
+            };
+            /** @description El pedido de intercambio es malformado, o el cuerpo tiene una sintaxis JSON inválida; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El ID token OIDC no ganó una credencial, o falta la credencial Bearer; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como ExchangeRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El presupuesto de intercambios del servicio está gastado; la cabecera `Retry-After` dice los segundos de espera; texto plano de la superficie compartida. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El registro de publicadores o las claves del emisor no se pudieron obtener: se falla cerrado; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    list_intents: {
+        parameters: {
+            query?: {
+                /** @description Solo los efectos en este estado: `pending`, `claimed`, `applied`, `failed` o `unknown`. */
+                state?: string;
+                /** @description Cuántos efectos como máximo; solo puede estrechar el tope de 500. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Los efectos de la cuenta del principal verificado, ordenados por identidad, con su causa, su cadena de causación, cuántas veces un worker los tomó, su estado y el motivo de fallo redactado y acotado cuando lo hay; `truncated` dice si la lectura acotada o el límite dejaron efectos fuera. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusView"];
+                };
+            };
+            /** @description La consulta no es interpretable, por ejemplo un `limit` que no es un número; texto plano del extractor. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El ciclo reactivo no está cableado en este deployment o el outbox de este deployment no se puede leer; objeto JSON con error y estado. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionsErrorBody"];
+                };
+            };
+            /** @description El estado de las reacciones no se pudo leer; el detalle va al registro, no al cliente; objeto JSON con error y estado. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionsErrorBody"];
+                };
+            };
+        };
+    };
+    repair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepairBody"];
+            };
+        };
+        responses: {
+            /** @description El veredicto del autorreparo sobre ese blob, con el digest pedido: `already_sound` cuando el blob ya verificaba y no se leyó ni escribió nada, o `repaired` con qué estaba mal, cuántos bytes se escribieron, si los bytes dañados quedaron en cuarentena y cuánto tardó. Un blob que verifica nunca se toca y repetir el pedido es inocuo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description El cuerpo supera 4 KiB, no es un pedido de reparación válido o el digest no es `sha256:` más 64 hexadecimales; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageStorageRepair` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta o ningún blob de ese repositorio referencia ese digest: la ruta no puede sondear otras cuentas; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La fuente de reparo no guarda copia del contenido o el blob dañado cambió durante el reparo y otro escritor lo posee: nada se tocó; objeto JSON con error `E_REPAIR_UNAVAILABLE` o `E_REPAIR_RACED`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairErrorBody"];
+                };
+            };
+            /** @description El contenido supera el techo de un reparo; objeto JSON con error `E_REPAIR_TOO_LARGE`. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairErrorBody"];
+                };
+            };
+            /** @description La fuente devolvió bytes que no hashéan al digest: nada se escribió; objeto JSON con error `E_REPAIR_SOURCE_MISMATCH`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairErrorBody"];
+                };
+            };
+            /** @description El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El deployment no ofrece el autorreparo (falta fuente de reparo o catálogo durable), o el almacén no puede reemplazar un blob dañado de forma segura; texto plano de la superficie compartida, o el objeto JSON con error `E_REPAIR_UNSUPPORTED` en este último caso. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Las referencias no se pudieron leer, el presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`, o texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La fuente de reparo o el almacén no contestaron a tiempo; nada se reclama; objeto JSON con error `E_REPAIR_TIMEOUT`. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairErrorBody"];
                 };
             };
         };
@@ -7417,6 +8816,267 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TieringRefusal"];
+                };
+            };
+        };
+    };
+    list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El repositorio raw o Maven2 cuyos publicadores de confianza se listan. */
+                repository: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Los publicadores de confianza registrados en el repositorio, de la cuenta del principal verificado: cada uno ata una identidad OIDC (emisor, audiencia, sujeto y afirmaciones fijadas) a la publicación en ese repositorio, con quién la registró y cuándo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustedPublisher"][];
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2: la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo o el registro de publicadores no respondieron; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    put_publisher: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El repositorio raw o Maven2 al que se ata la identidad OIDC. */
+                repository: string;
+                /** @description El identificador del publicador; reemplazar el registro de un id existente nunca cuenta contra el máximo. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublisherSpec"];
+            };
+        };
+        responses: {
+            /** @description El publicador registrado, tal y como queda guardado: identidad OIDC exacta (emisor, audiencia, sujeto y afirmaciones), url de claves dentro de la lista de egreso, quién lo registró y cuándo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustedPublisher"];
+                };
+            };
+            /** @description El id no es un identificador válido, el emisor o la url de claves no son urls utilizables, la url de claves está fuera de la lista de egreso del servicio, o el cuerpo tiene una sintaxis JSON inválida; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio ya tiene el máximo de publicadores de confianza y el id es nuevo; texto plano de la superficie compartida. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como PublisherSpec; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo o el registro de publicadores no respondieron; nada queda registrado; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    delete_publisher: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description El repositorio raw o Maven2 del publicador. */
+                repository: string;
+                /** @description El identificador del publicador que se retira. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El publicador existía y queda retirado: la identidad OIDC ya no publica en el repositorio. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta, es ajeno a ella, no es raw ni Maven2, o el publicador con ese id no está; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo o el registro de publicadores no respondieron; nada queda retirado; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
                 };
             };
         };

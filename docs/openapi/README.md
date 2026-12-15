@@ -1,4 +1,4 @@
-# Contrato OpenAPI del perfil preview parcial
+# Contrato OpenAPI del plano JSON administrativo
 
 ## Una sola autoridad
 
@@ -12,19 +12,24 @@ deterministas. El build incrusta esos bytes y los entrega en
 `x-openapi-sha256`; Swagger consume ese mismo recurso. El gate contrasta
 exportación, snapshot y documento HTTP, byte a byte.
 
-El alcance actual es **51 operaciones anunciadas**. Es un catálogo **parcial
-e inestable**, versión de contrato `0.1.0-preview.1` sobre OpenAPI 3.1.0,
-separado de la versión del binario. Las operaciones todavía sin anotación no
-quedan acreditadas por este perfil: no se afirma cobertura exhaustiva de la
-API ni estabilidad. El hueco no se esconde: el comparador de catálogo de
-rutas (`tests/hsp457_1_route_catalog_contract.rs`) mantiene visible cada
-operación servida que aún no está anunciada, con su justificación escrita.
+El alcance actual es **66 operaciones anunciadas**: el catálogo derivado está
+**completo para el plano JSON administrativo**, versión de contrato
+`0.1.0-preview.1` sobre OpenAPI 3.1.0, separado de la versión del binario.
+Cada ruta que el router sirve queda anunciada o excluida con justificación
+permanente; lo que queda fuera se excluye por su propia naturaleza, no por
+trabajo pendiente: los bytes de contenido crudos y los dialectos de protocolo
+no son operaciones JSON de este catálogo. El comparador de catálogo de rutas
+(`tests/hsp457_1_route_catalog_contract.rs`) mantiene esa verdad a la vista en
+ambas direcciones: ninguna ruta servida sin anunciar ni sin exclusión
+escrita, y ninguna operación anunciada que el router no sirva.
 
-Las formas y parámetros se describen desde los tipos y el parser reales. En
-repositorios, las respuestas 200 son JSON; los errores actuales son `String`
-con `text/plain; charset=utf-8` que contiene texto JSON. No se convierte ese
-texto en un DTO JSON público ni se cambia el runtime para ajustar la
-documentación. El registro en memoria no acredita persistencia durable.
+Las formas y parámetros se describen desde los tipos y el parser reales. Los
+errores de la superficie compartida son `String` con
+`text/plain; charset=utf-8` que contiene texto JSON; los que un handler
+construye con `serde_json::json!` se describen con su forma real. No se
+convierte ese texto en un DTO JSON público ni se cambia el runtime para
+ajustar la documentación. El registro en memoria no acredita persistencia
+durable.
 
 ## Validación y regeneración
 
@@ -103,10 +108,6 @@ que sigue atando lo declarado con lo servido en ambas direcciones.
 
 ## Qué queda pendiente
 
-- La anotación de las operaciones pendientes de derivación que el comparador
-  mantiene visibles, incluidas `investigations`, `capsules` y el plano de
-  confianza: sus tipos viven en crates core y documentarlas exige una
-  decisión dedicada sobre cómo esas formas de dominio obtienen esquemas.
 - La anotación de la superficie MCP en el contrato servido; cuando exista,
   la tabla congelada de fallos del test se re-deriva de las anotaciones y la
   comparación vuelve contra la autoridad servida.
