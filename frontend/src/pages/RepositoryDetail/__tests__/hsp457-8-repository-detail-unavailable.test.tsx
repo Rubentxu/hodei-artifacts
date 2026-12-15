@@ -26,7 +26,7 @@ import { server } from '@/shared/test/mocks/server';
 import type { User } from '@/shared/types';
 
 // The detail route must not reach any client: the spy observes the
-// fabrication boundary that used to invent a detail for every address,
+// fabrication boundary that invents a detail for any address it serves,
 // leaving every other consumer of the module exactly as it is.
 vi.mock('@/shared/api/openapi-client', async importOriginal => {
   const actual =

@@ -4,12 +4,11 @@ import { Card } from '@/components/ui/Card';
 /**
  * The route of a repository address.
  *
- * This deployment serves no repository-detail operation, so this page has
- * nothing to show and fetches nothing: it used to render a detail that a
- * mock client fabricated for any address, which said a repository existed
- * when nobody had said so. The page now states what it does not have and
- * hands the person the catalog console, which is the surface where the
- * repositories of the account really live.
+ * This deployment serves no repository-detail operation: no detail of a
+ * repository can be told here without inventing it, so the page fetches
+ * nothing, states what it does not have and hands the person the catalog
+ * console, which is the surface where the repositories of the account
+ * really live.
  */
 const RepositoryDetail = () => {
   const { id } = useParams<{ id: string }>();
