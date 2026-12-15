@@ -99,7 +99,9 @@ impl std::fmt::Display for NodeKind {
 /// The types are named after what they say. They are not anonymous links,
 /// because the question the graph answers --"what produced this artefact?"--
 /// depends on the type of the relation and not only on its ends.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationType {
     /// A repository has a revision.
