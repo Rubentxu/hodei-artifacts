@@ -392,6 +392,10 @@ pipeline {
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
+                                    // HSP-476: el informe contextual separado y su contrato
+                                    // tipado; tablas puras sin estado compartido.
+                                    "--test contextual_risk_facts",
+                                    "--test risk_context_contract",
                                     // HSP-321 tramo j (HSP-152): exchange OIDC de trusted publishers contra un emisor falso en proceso.
                                     "--test hsp321j_publishers_exchange",
                                     // HSP-385: el fixture de la consola es la segunda verdad de la
