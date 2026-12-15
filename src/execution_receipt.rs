@@ -659,6 +659,37 @@ pub enum Linked {
     Existing(String),
 }
 
+/// What a delivery is allowed to do when the same identity already holds
+/// different content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevisionPolicy {
+    /// The identity is not replaced: a different content is a conflict, and
+    /// a revision that slipped in between the read and the write is one
+    /// too. This is the receipt contract.
+    Refuse,
+    /// A different content under the same identity is a new revision: the
+    /// previous record stays, the history is not overwritten, and the
+    /// projection withdraws the support it held. This is the provenance
+    /// contract: the producer may re-sign its statement.
+    Revise,
+}
+
+/// How one admission ended, before the caller maps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Admission {
+    /// The record was written for the first time.
+    Created(String),
+    /// The record is a new revision of the one the identity held.
+    Revised {
+        /// The identity of the new record.
+        evidence_id: String,
+        /// The record it revises.
+        supersedes: String,
+    },
+    /// The same content had been accepted: nothing was written.
+    Existing(String),
+}
+
 impl Linked {
     /// The id of the evidence record.
     pub fn evidence_id(&self) -> &str {
@@ -826,7 +857,16 @@ impl ReceiptIngestor {
             relation_claim: None,
             signature: String::new(),
         };
-        self.admit(account, envelope, bytes, content).await
+        match self
+            .admit(account, envelope, bytes, content, RevisionPolicy::Refuse)
+            .await?
+        {
+            Admission::Created(id) => Ok(Linked::Created(id)),
+            Admission::Existing(id) => Ok(Linked::Existing(id)),
+            // The receipt contract refuses revisions: this arm is the
+            // conflict the policy already decided above.
+            Admission::Revised { .. } => Err(IngestError::Conflict),
+        }
     }
 
     /// Admits an **authenticated** build provenance about the artifact of
@@ -919,6 +959,7 @@ impl ReceiptIngestor {
                 ),
                 bytes.clone(),
                 content.clone(),
+                RevisionPolicy::Revise,
             )
             .await
             .map_err(ProvenanceIngestError::from)?;
@@ -937,31 +978,34 @@ impl ReceiptIngestor {
                 ),
                 bytes,
                 content,
+                RevisionPolicy::Revise,
             )
             .await
             .map_err(ProvenanceIngestError::from)?;
 
         Ok(ProvenanceLinked {
-            produced,
-            used_source,
+            produced: claim_linked_of(produced),
+            used_source: claim_linked_of(used_source),
         })
     }
 
     /// Admits a prepared envelope and its content through the evidence
     /// pipeline.
     ///
-    /// The same identity with different content is a conflict, not a silent
-    /// replacement: look before writing. (A race between this read and the
-    /// write is documented in docs/security/execution-receipts.md.) The
-    /// delivery is idempotent: the same identity with the same content is the
-    /// acceptance that already exists, and nothing is written again.
+    /// The delivery is idempotent: the same identity with the same content is
+    /// the acceptance that already exists, and nothing is written again. What
+    /// a different content under the same identity is decides the policy: a
+    /// conflict for the receipt, a revision for the provenance. (A race
+    /// between the look and the write is documented in
+    /// docs/security/execution-receipts.md.)
     async fn admit(
         &self,
         account: &str,
         mut envelope: IngestionEnvelope,
         bytes: Vec<u8>,
         content: Arc<dyn BlobStore>,
-    ) -> Result<Linked, IngestError> {
+        policy: RevisionPolicy,
+    ) -> Result<Admission, IngestError> {
         let previous = self
             .evidence
             .find_by_external_id(
@@ -970,7 +1014,8 @@ impl ReceiptIngestor {
             )
             .await
             .map_err(|_| IngestError::Unavailable)?;
-        if let Some(previous) = previous
+        if policy == RevisionPolicy::Refuse
+            && let Some(previous) = previous
             && previous.content().digest != envelope.content_digest
         {
             return Err(IngestError::Conflict);
@@ -1006,16 +1051,52 @@ impl ReceiptIngestor {
             .map_err(|_| IngestError::Unavailable)?;
         match outcome {
             IngestionOutcome::Accepted { evidence_id, .. } => {
-                Ok(Linked::Created(evidence_id.to_string()))
+                Ok(Admission::Created(evidence_id.to_string()))
             }
             IngestionOutcome::AlreadyAccepted { evidence_id } => {
-                Ok(Linked::Existing(evidence_id.to_string()))
+                Ok(Admission::Existing(evidence_id.to_string()))
             }
-            // Only reachable when another delivery slipped in between the
-            // check above and the write: the revision exists, and it is
-            // reported as the conflict it is.
-            IngestionOutcome::Revised { .. } => Err(IngestError::Conflict),
+            // Only reachable under the refusing policy when another delivery
+            // slipped in between the check above and the write: the revision
+            // exists, and it is reported as the conflict it is.
+            IngestionOutcome::Revised {
+                evidence_id,
+                supersedes,
+                ..
+            } => match policy {
+                RevisionPolicy::Revise => Ok(Admission::Revised {
+                    evidence_id: evidence_id.to_string(),
+                    supersedes: supersedes.to_string(),
+                }),
+                RevisionPolicy::Refuse => Err(IngestError::Conflict),
+            },
             IngestionOutcome::Rejected { .. } => Err(IngestError::Refused),
+        }
+    }
+}
+
+/// How one claim of an admitted provenance ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimLinked {
+    /// The claim was linked for the first time.
+    Created(String),
+    /// The statement is a new revision of the claim: the projection
+    /// withdraws the support the previous statement held.
+    Revised {
+        /// The identity of the record of the new statement.
+        evidence_id: String,
+        /// The record of the statement it revises.
+        supersedes: String,
+    },
+    /// The same statement had been linked: nothing was written.
+    Existing(String),
+}
+
+impl ClaimLinked {
+    /// The id of the evidence record the claim ended with.
+    pub fn evidence_id(&self) -> &str {
+        match self {
+            Self::Created(id) | Self::Existing(id) | Self::Revised { evidence_id: id, .. } => id,
         }
     }
 }
@@ -1024,9 +1105,24 @@ impl ReceiptIngestor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvenanceLinked {
     /// The link of the produced claim: the build that produced the artifact.
-    pub produced: Linked,
+    pub produced: ClaimLinked,
     /// The link of the used-source claim: the build that used the revision.
-    pub used_source: Linked,
+    pub used_source: ClaimLinked,
+}
+
+/// Maps an admission to the claim it left behind.
+fn claim_linked_of(admission: Admission) -> ClaimLinked {
+    match admission {
+        Admission::Created(id) => ClaimLinked::Created(id),
+        Admission::Revised {
+            evidence_id,
+            supersedes,
+        } => ClaimLinked::Revised {
+            evidence_id,
+            supersedes,
+        },
+        Admission::Existing(id) => ClaimLinked::Existing(id),
+    }
 }
 
 /// Why the admission of an authenticated provenance failed.
