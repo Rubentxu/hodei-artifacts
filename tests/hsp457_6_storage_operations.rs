@@ -47,7 +47,7 @@ use hodei_artifacts_api::tiering::{TierConfig, TieringAdvisor, TieringConfig};
 use hodei_artifacts_api::{AppConfig, router::build_router};
 use hodei_catalog::{
     CatalogError, ContentHold, ContentLedger, ContentRoot, GcDeletion, GcRun, HoldScope,
-    LocationEntry, LocationJournal, LocationLease, Phase, RepositoryFormat, RootKind,
+    LocationEntry, LocationJournal, LocationLease, Phase, RepositoryFormat, RootKind, TrustLedger,
 };
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobStore, FileBlobStore};
@@ -546,6 +546,16 @@ fn the_advisor() -> Arc<TieringAdvisor> {
                 min_size_bytes: 0,
                 max_references: None,
             },
+            // The tier that restricts the reference count: with a count
+            // nobody could read, its judgment is UNKNOWN, never an
+            // eligibility derived from the substituted fact.
+            TierConfig {
+                name: "archive".to_string(),
+                monthly_cost_micro_per_gib: 8_000_000,
+                min_age_secs: 0,
+                min_size_bytes: 0,
+                max_references: Some(0),
+            },
             TierConfig {
                 name: "cold".to_string(),
                 monthly_cost_micro_per_gib: 4_000_000,
@@ -577,6 +587,19 @@ struct Laboratory {
 }
 
 async fn the_laboratory() -> Laboratory {
+    the_laboratory_with(None).await
+}
+
+/// The laboratory with the reactive cycle wired: the same stores as the
+/// plain laboratory, plus the real cycle over the fixture the test
+/// fills. The fixture comes back so the test seeds the grants the
+/// selection reads and the rows the sweep walks.
+async fn the_reactive_laboratory() -> (Laboratory, Arc<reactive_lab::CycleFixture>) {
+    let fixture = Arc::new(reactive_lab::CycleFixture::default());
+    (the_laboratory_with(Some(fixture.clone())).await, fixture)
+}
+
+async fn the_laboratory_with(cycle: Option<Arc<reactive_lab::CycleFixture>>) -> Laboratory {
     let origin_dir = tempfile::tempdir().expect("the origin dir");
     let destination_dir = tempfile::tempdir().expect("the destination dir");
     let origin =
@@ -629,7 +652,7 @@ async fn the_laboratory() -> Laboratory {
 
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
-    let state = AppState::from_composition_root("test".to_string(), root)
+    let mut state = AppState::from_composition_root("test".to_string(), root)
         .with_authorization(the_policy())
         .with_authenticator(Arc::new(TheAuthenticator))
         .with_catalog(catalog.clone(), catalog)
@@ -641,6 +664,14 @@ async fn the_laboratory() -> Laboratory {
         .with_relocator(relocator)
         .with_tiering(the_advisor())
         .with_operations(operations);
+    if let Some(fixture) = cycle {
+        let plane = reactive_lab::the_plane(&fixture);
+        let reactor = reactive_lab::the_reactor(&fixture, plane.clone());
+        state = state
+            .with_trust_ledger(fixture.clone() as Arc<dyn TrustLedger>)
+            .with_trust_plane(plane)
+            .with_reactor(Arc::new(reactor));
+    }
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
     config.security.raw_api_enabled = true;
@@ -1152,4 +1183,599 @@ async fn the_reevaluation_without_the_cycle_answers_not_implemented() {
     let body = json!({"repository": REPOSITORY});
     let (status, answer) = post(&lab.app, "/api/v1/reevaluations", "alice", &body).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{answer}");
+}
+
+// ---------------------------------------------------------------------------
+// The reactive cycle: the real cycle over in-memory port doubles, so the
+// wire test runs the sweep the reevaluation rides. The doubles are the
+// shapes the cycle's own tests use: immutable decisions, idempotent
+// grants, quiet ports the sweep never reaches.
+// ---------------------------------------------------------------------------
+
+/// The reactive laboratory's doubles, composed the way the production
+/// cycle composes them.
+mod reactive_lab {
+    use std::sync::{Arc, Mutex};
+
+    use chrono::{DateTime, Utc};
+    use hodei_artifacts_api::config::InvestigationConfig;
+    use hodei_artifacts_api::trust::promotion::TrustPlane;
+    use hodei_artifacts_api::trust::reaction::{ReactorPorts, VulnerabilityReactor};
+    use hodei_catalog::{CatalogError, GrantSweepRow, GrantSweepSource, TrustGrant};
+    use hodei_evidence::RelationDeltaScan;
+    use hodei_evidence::domain::graph::GraphChangeSet;
+    use hodei_evidence::ports::graph::GraphError;
+    use hodei_evidence::ports::graph::GraphWriter;
+    use hodei_reactive::reactions::{ImpactedSubject, SecurityCaseSink};
+    use hodei_reactive::runtime::InMemoryExecutionStore;
+    use hodei_risk_storage::BlastRadiusReader;
+    use hodei_risk_storage::impact_view::ImpactMaterializer;
+    use hodei_risk_storage::subject_risk::{
+        FactsCoverage, RiskFactsError, RiskFactsReader, SubjectFacts,
+    };
+    use hodei_trust_policy::ports::{DecisionStore, DecisionStoreError};
+    use hodei_trust_policy::promotion::{DecisionId, PromotionDecision};
+    use hodei_trust_policy::registry::PolicyRegistry;
+    use hodei_trust_policy::{Requirement, RequirementKind, TrustPolicy};
+    use kernel::Hrn;
+
+    /// The subject of a grant of the laboratory: the artifact shape the
+    /// cycle names, one digest per subject.
+    pub fn subject(account: &str, tail: &str) -> String {
+        format!("hrn:hodei:artifacts:eu:{account}:artifact/releases/{tail}")
+    }
+
+    /// A digest body of the laboratory, distinct per subject.
+    pub fn hex_of(seed: u8) -> String {
+        let hex = format!("{seed:02x}");
+        hex.repeat(32)
+    }
+
+    /// The grants the selection reads, the rows the sweep walks, and the
+    /// decisions the cycle writes: the three stores the production
+    /// cycle shares, doubled in memory.
+    #[derive(Default)]
+    pub struct CycleFixture {
+        decisions: Mutex<Vec<PromotionDecision>>,
+        grants: Mutex<Vec<TrustGrant>>,
+        rows: Mutex<Vec<GrantSweepRow>>,
+        evidence: Mutex<Vec<EvidenceRecord>>,
+    }
+
+    impl CycleFixture {
+        /// One grant of the repository for the selection to read.
+        pub fn seed_grant(
+            &self,
+            account: &str,
+            repository: &str,
+            subject: &str,
+            policy_version: &str,
+            valid_until: Option<DateTime<Utc>>,
+        ) {
+            let digest = hodei_evidence::ContentDigest::of_bytes(subject.as_bytes());
+            self.grants.lock().expect("the grants").push(TrustGrant {
+                account: account.to_string(),
+                repository: repository.to_string(),
+                digest,
+                decision_id: format!("D-{subject}"),
+                actor: "reactor".to_string(),
+                granted_at: Utc::now(),
+                revoked_at: None,
+                revoked_by: None,
+                revoke_reason: None,
+                subject: Some(subject.to_string()),
+                policy_version: Some(policy_version.to_string()),
+                capsule_hash: None,
+                risk_version: None,
+                valid_until,
+            });
+        }
+
+        /// One row for the sweep to walk: the same grant the book says,
+        /// in the shape the sweep reads.
+        pub fn seed_row(
+            &self,
+            account: &str,
+            repository: &str,
+            subject: &str,
+            policy_version: &str,
+            valid_until: Option<DateTime<Utc>>,
+        ) {
+            let digest = hodei_evidence::ContentDigest::of_bytes(subject.as_bytes());
+            let value = digest.value.clone();
+            self.rows.lock().expect("the rows").push(GrantSweepRow {
+                decision_id: format!("D-{subject}"),
+                account: account.to_string(),
+                repository: repository.to_string(),
+                digest_algorithm: "sha256".to_string(),
+                digest: value,
+                subject: Some(subject.to_string()),
+                policy_version: Some(policy_version.to_string()),
+                valid_until,
+            });
+        }
+
+        /// The grants the book holds now: what the cycle renewed.
+        pub fn grants(&self) -> Vec<TrustGrant> {
+            self.grants.lock().expect("the grants").clone()
+        }
+    }
+
+    type EvidenceRecord = hodei_evidence::domain::evidence::EvidenceRecord;
+
+    #[async_trait::async_trait]
+    impl DecisionStore for CycleFixture {
+        async fn put(&self, decision: &PromotionDecision) -> Result<(), DecisionStoreError> {
+            let mut rows = self.decisions.lock().expect("the decisions");
+            if let Some(old) = rows.iter().find(|row| row.id == decision.id) {
+                return if old == decision {
+                    Ok(())
+                } else {
+                    Err(DecisionStoreError::Unavailable(
+                        "immutable decision mismatch".into(),
+                    ))
+                };
+            }
+            rows.push(decision.clone());
+            Ok(())
+        }
+        async fn get(
+            &self,
+            id: &DecisionId,
+        ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            Ok(self
+                .decisions
+                .lock()
+                .expect("the decisions")
+                .iter()
+                .find(|row| &row.id == id)
+                .cloned())
+        }
+        async fn list_for_subject(
+            &self,
+            account: &str,
+            subject: &str,
+        ) -> Result<Vec<PromotionDecision>, DecisionStoreError> {
+            let mut rows: Vec<_> = self
+                .decisions
+                .lock()
+                .expect("the decisions")
+                .iter()
+                .filter(|row| row.request.account == account && row.request.subject == subject)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| std::cmp::Reverse(row.decided_at));
+            Ok(rows)
+        }
+        async fn find_by_correlation(
+            &self,
+            correlation: &str,
+        ) -> Result<Option<PromotionDecision>, DecisionStoreError> {
+            Ok(self
+                .decisions
+                .lock()
+                .expect("the decisions")
+                .iter()
+                .find(|row| row.correlation_id() == correlation)
+                .cloned())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::TrustLedger for CycleFixture {
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            let mut rows = self.grants.lock().expect("the grants");
+            for grant in grants {
+                if !rows.iter().any(|row| {
+                    row.account == grant.account
+                        && row.repository == grant.repository
+                        && row.digest == grant.digest
+                        && row.decision_id == grant.decision_id
+                }) {
+                    rows.push(grant.clone());
+                }
+            }
+            Ok(())
+        }
+        async fn revoke_decision(
+            &self,
+            account: &str,
+            repository: &str,
+            decision: &str,
+            _actor: &str,
+            _reason: &str,
+            at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            let mut rows = self.grants.lock().expect("the grants");
+            let mut count = 0;
+            for row in rows.iter_mut().filter(|row| {
+                row.account == account
+                    && row.repository == repository
+                    && row.decision_id == decision
+                    && row.revoked_at.is_none()
+            }) {
+                row.revoked_at = Some(at);
+                count += 1;
+            }
+            Ok(count)
+        }
+        async fn revoke_decision_for_account(
+            &self,
+            account: &str,
+            decision: &str,
+            _actor: &str,
+            _reason: &str,
+            at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            let mut rows = self.grants.lock().expect("the grants");
+            let mut count = 0;
+            for row in rows.iter_mut().filter(|row| {
+                row.account == account && row.decision_id == decision && row.revoked_at.is_none()
+            }) {
+                row.revoked_at = Some(at);
+                count += 1;
+            }
+            Ok(count)
+        }
+        async fn revoke_digest(
+            &self,
+            _account: &str,
+            _repository: &str,
+            _digest: &hodei_evidence::ContentDigest,
+            _actor: &str,
+            _reason: &str,
+            _at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+        async fn active_grant(
+            &self,
+            account: &str,
+            repository: &str,
+            digest: &hodei_evidence::ContentDigest,
+            at: DateTime<Utc>,
+        ) -> Result<Option<TrustGrant>, CatalogError> {
+            Ok(self
+                .grants
+                .lock()
+                .expect("the grants")
+                .iter()
+                .find(|row| {
+                    row.account == account
+                        && row.repository == repository
+                        && &row.digest == digest
+                        && row.is_active_at(at)
+                })
+                .cloned())
+        }
+        async fn grants_of(
+            &self,
+            account: &str,
+            repository: &str,
+        ) -> Result<Vec<TrustGrant>, CatalogError> {
+            Ok(self
+                .grants
+                .lock()
+                .expect("the grants")
+                .iter()
+                .filter(|row| row.account == account && row.repository == repository)
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GrantSweepSource for CycleFixture {
+        async fn unrevoked_grants(&self, limit: usize) -> Result<Vec<GrantSweepRow>, CatalogError> {
+            Ok(self
+                .rows
+                .lock()
+                .expect("the rows")
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_artifacts_api::evidence::EvidenceReader for CycleFixture {
+        async fn evidence_of_subject(
+            &self,
+            account: &str,
+            subject: &Hrn,
+        ) -> Result<Vec<EvidenceRecord>, hodei_artifacts_api::evidence::EvidenceStoreError>
+        {
+            Ok(self
+                .evidence
+                .lock()
+                .expect("the evidence")
+                .iter()
+                .filter(|record| {
+                    record.tenant_hrn().account_id() == account
+                        && record.subject_refs().contains(subject)
+                })
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RiskFactsReader for CycleFixture {
+        async fn risk_facts(
+            &self,
+            _tenant: &Hrn,
+            _subject: &Hrn,
+        ) -> Result<SubjectFacts, RiskFactsError> {
+            Ok(SubjectFacts {
+                critical_known: 0,
+                critical_reachable: 0,
+                advisories_reaching: 0,
+                advisories_named: Vec::new(),
+                criticals_named: Vec::new(),
+                version: 7,
+                established: true,
+                coverage: FactsCoverage::Complete,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GraphWriter for CycleFixture {
+        async fn apply(&self, _changes: GraphChangeSet) -> Result<(), GraphError> {
+            Err(GraphError::Unavailable("unused graph port".into()))
+        }
+        async fn clear(&self) -> Result<(), GraphError> {
+            Err(GraphError::Unavailable("unused graph port".into()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlastRadiusReader for CycleFixture {
+        async fn blast_radius_of(
+            &self,
+            _tenant: &Hrn,
+            _vulnerability: &Hrn,
+        ) -> Result<hodei_risk::case::BlastRadius, hodei_risk_storage::RiskError> {
+            Ok(hodei_risk::case::BlastRadius {
+                affected_subjects: Vec::new(),
+                affected_deployments: Vec::new(),
+                affected_components: Vec::new(),
+                depths: Vec::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ImpactMaterializer for CycleFixture {
+        async fn rebuild_advisory(
+            &self,
+            _tenant: &Hrn,
+            _advisory: &Hrn,
+        ) -> Result<hodei_risk_storage::impact_view::ImpactSnapshot, String> {
+            Err("unused impact port".into())
+        }
+        async fn invalidated_by(
+            &self,
+            _delta: &hodei_evidence::RelationDelta,
+        ) -> Result<Vec<Hrn>, String> {
+            Ok(Vec::new())
+        }
+        async fn apply_delta(
+            &self,
+            _delta: &hodei_evidence::RelationDelta,
+        ) -> Result<Vec<Hrn>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RelationDeltaScan for CycleFixture {
+        async fn scan(&self, _quota: usize) -> Result<Vec<hodei_evidence::RelationDelta>, String> {
+            Ok(Vec::new())
+        }
+        async fn reconciliation_position(&self) -> Result<(u64, String), String> {
+            Ok((0, String::new()))
+        }
+        async fn reconciliation_page(
+            &self,
+            _position: &str,
+            _quota: usize,
+        ) -> Result<(Vec<hodei_evidence::RelationDelta>, String), String> {
+            Ok((Vec::new(), String::new()))
+        }
+        async fn advance_reconciliation(
+            &self,
+            _revision: u64,
+            _position: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SecurityCaseSink for CycleFixture {
+        async fn open_or_update(
+            &self,
+            _advisory: &str,
+            _impacted: &[ImpactedSubject],
+            _now: DateTime<Utc>,
+        ) -> Result<String, String> {
+            Err("unused case port".into())
+        }
+    }
+
+    /// The trust plane of the laboratory: one policy, activated, whose
+    /// renewal grants when no critical vulnerability reaches the subject
+    /// and the risk is established -- the facts the fixture answers.
+    pub fn the_plane(fixture: &Arc<CycleFixture>) -> Arc<TrustPlane> {
+        let registry = PolicyRegistry::empty();
+        registry.activate(
+            TrustPolicy::new(
+                "renewal",
+                "1.0.0",
+                vec![
+                    Requirement::denying(RequirementKind::NoReachableCriticalVulnerability),
+                    Requirement::denying(RequirementKind::RiskEstablished),
+                ],
+            ),
+            "fixture",
+            "known risk",
+            Utc::now(),
+        );
+        Arc::new(TrustPlane::new(
+            fixture.clone(),
+            registry,
+            "renewal",
+            chrono::Duration::minutes(10),
+        ))
+    }
+
+    /// The cycle over the doubles: the same composition the production
+    /// root builds, over the in-memory stores.
+    pub fn the_reactor(
+        fixture: &Arc<CycleFixture>,
+        plane: Arc<TrustPlane>,
+    ) -> VulnerabilityReactor {
+        VulnerabilityReactor::from_ports(ReactorPorts {
+            graph: fixture.clone(),
+            blast_radius: fixture.clone(),
+            view: fixture.clone(),
+            deltas: fixture.clone(),
+            grants: fixture.clone(),
+            execution: Arc::new(InMemoryExecutionStore::empty()),
+            outbox: Arc::new(hodei_reactive::intent::InMemoryIntentOutbox::empty()),
+            cases: fixture.clone(),
+            decisions: fixture.clone(),
+            plane,
+            ledger: fixture.clone(),
+            evidence: fixture.clone(),
+            risk_facts: fixture.clone(),
+            limits: InvestigationConfig::default(),
+        })
+    }
+}
+
+/// A plan restricted by a fact nobody could read is UNKNOWN, not an
+/// eligibility derived from the substituted fact: the archive tier
+/// restricts the reference count, the count was never readable, and the
+/// entry says unknown with the fact named -- the same truth the
+/// placement answers for the same digest.
+#[tokio::test]
+async fn a_plan_restricted_by_an_unread_fact_is_unknown_too() {
+    let lab = the_laboratory().await;
+    let digest = the_digest(&lab.origin).await;
+    let body = json!({
+        "repository": REPOSITORY,
+        "decisions": [{"digest": digest, "tier": "archive"}],
+        "decided_by": "operator/alice"
+    });
+    let (status, plan) = post(&lab.app, "/api/v1/storage/tiering/plans", "alice", &body).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let entry = &plan["result"]["entries"][0];
+    assert_eq!(entry["decision"], "unknown", "{entry}");
+    assert!(
+        entry["unknown_facts"]
+            .as_array()
+            .expect("the facts")
+            .iter()
+            .any(|fact| fact == "references"),
+        "the fact the tier restricts is named: {entry}"
+    );
+    assert!(
+        entry["recommended_tier"].is_null(),
+        "a recommendation that rests on an unread fact is not cited: {entry}"
+    );
+    assert!(entry["matches_recommendation"].is_null());
+    assert!(
+        entry["blocked_by"].is_null(),
+        "an unknown fact is not a refusal"
+    );
+}
+
+/// The wire happy path of the reevaluation: the same body is the SAME
+/// operation; the selection of the repository is explained subject by
+/// subject (the lapsed with its moment, the drifted with the versions);
+/// and the counters of the pass travel apart, counting the deployment
+/// the sweep walked -- including the lapsed grant of another account,
+/// which the selection never names.
+#[tokio::test]
+async fn the_reevaluation_says_one_operation_with_the_selection_explained() {
+    use reactive_lab::{hex_of, subject};
+
+    let (lab, fixture) = the_reactive_laboratory().await;
+    let lapsed = subject(ACCOUNT, &format!("sha256-{}", hex_of(1)));
+    let drifted = subject(ACCOUNT, &format!("sha256-{}", hex_of(2)));
+    let current = subject(ACCOUNT, &format!("sha256-{}", hex_of(3)));
+    let foreign = subject("other", &format!("sha256-{}", hex_of(4)));
+    let now = chrono::Utc::now();
+    let past = now - chrono::Duration::hours(2);
+    let future = now + chrono::Duration::hours(2);
+    // The selection reads the repository's grants: one lapsed, one
+    // drifted, one current.
+    fixture.seed_grant(ACCOUNT, REPOSITORY, &lapsed, "1.0.0", Some(past));
+    fixture.seed_grant(ACCOUNT, REPOSITORY, &drifted, "0.9.0", Some(future));
+    fixture.seed_grant(ACCOUNT, REPOSITORY, &current, "1.0.0", Some(future));
+    // The sweep walks the deployment: the same three rows, plus a
+    // lapsed grant of another account the selection never names.
+    fixture.seed_row(ACCOUNT, REPOSITORY, &lapsed, "1.0.0", Some(past));
+    fixture.seed_row(ACCOUNT, REPOSITORY, &drifted, "0.9.0", Some(future));
+    fixture.seed_row(ACCOUNT, REPOSITORY, &current, "1.0.0", Some(future));
+    fixture.seed_row("other", "elsewhere", &foreign, "1.0.0", Some(past));
+
+    let body = json!({"repository": REPOSITORY});
+    let (status, first) = post(&lab.app, "/api/v1/reevaluations", "alice", &body).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["state"], "completed", "{first}");
+    assert_eq!(first["kind"], "reevaluation");
+    let id = first["id"].as_str().expect("the identity").to_string();
+
+    let result = &first["result"];
+    assert_eq!(result["repository"], REPOSITORY);
+    assert!(
+        result["criterion"]
+            .as_str()
+            .is_some_and(|text| text.contains("repository")),
+        "the criterion says what it applied to: {}",
+        result["criterion"]
+    );
+    let affected = result["affected"]
+        .as_array()
+        .expect("the affected are named");
+    assert_eq!(affected.len(), 2, "the lapsed and the drifted, nobody else");
+    assert_eq!(affected[0]["subject"], lapsed);
+    assert_eq!(affected[0]["what"], "validity");
+    assert_eq!(affected[0]["lapsed_at"], past.to_rfc3339());
+    assert_eq!(affected[1]["subject"], drifted);
+    assert_eq!(affected[1]["what"], "policy_version");
+    assert_eq!(affected[1]["declared"], "0.9.0");
+    assert_eq!(affected[1]["active"], "1.0.0");
+    assert_eq!(
+        result["reused"], 1,
+        "the current one is reused, not re-judged"
+    );
+
+    // The pass the cycle ran: its counters are the deployment's, not
+    // the repository's -- the foreign lapsed grant is in them and is
+    // in nothing else.
+    let effect = &result["effect"];
+    assert_eq!(
+        effect["expired_reevaluated"], 2,
+        "the two lapsed of the deployment: this repository's and the other account's"
+    );
+    assert_eq!(effect["superseded_reevaluated"], 1, "the drifted one");
+    assert_eq!(effect["already_said"], 0, "nothing was said before");
+
+    // The same body is the SAME operation: the second call reads the
+    // row, and no second pass runs.
+    let (status, again) = post(&lab.app, "/api/v1/reevaluations", "alice", &body).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], id, "the same body is the same operation");
+    assert_eq!(again["result"]["affected"], result["affected"].clone());
+    assert_eq!(again["result"]["effect"], result["effect"].clone());
+    assert_eq!(
+        again["result"]["reused"], 1,
+        "the selection is the one the row carries"
+    );
+    let _ = fixture.grants();
 }

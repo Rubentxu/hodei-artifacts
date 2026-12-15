@@ -364,11 +364,11 @@ pub struct ReevaluationRefusal {
     operation_id = "trust_reevaluation",
     tag = "reactions",
     summary = "Reevaluar de forma selectiva la confianza de un repositorio",
-    description = "Requiere Bearer verificado y permiso Cedar ManageTrustReevaluation sobre el repositorio. La reevaluación toca SOLO a los afectados: las concesiones del repositorio cuya versión declarada ya no es la activa (el cambio de las versiones de evaluación que 478 declaró dependencia) y las cuya validez expiró; el resto se REUTILIZA y el resultado lo cuenta. La selección se EXPLICA: cada sujeto afectado lleva el motivo con lo que declaró y lo que el deployment ejecuta ahora. El efecto pasa por el ciclo reactivo: los mismos planificadores, los mismos intents, el mismo outbox durable -- un reinicio los retoma o los deja declarados, nunca los pierde. La identidad de la operación es persistida: repetir el mismo cuerpo devuelve la MISMA operación.",
+    description = "Requiere Bearer verificado y permiso Cedar ManageTrustReevaluation sobre el repositorio. La SELECCIÓN es del repositorio llamado: las concesiones del repositorio cuya versión declarada ya no es la activa (el cambio de las versiones de evaluación que 478 declaró dependencia) y las cuya validez expiró; el resto del repositorio se REUTILIZA y el resultado lo cuenta. La selección se EXPLICA: cada sujeto afectado lleva el motivo con lo que declaró y lo que el deployment ejecuta ahora. El EFECTO cabalga el ciclo reactivo del deployment: el pase selectivo del reactor barre las concesiones no revocadas del deployment en un lote acotado, de modo que puede reevaluar concesiones fuera del repositorio llamado; sus contadores son la contabilidad del pase, van aparte de los de la selección y no se suman entre sí. El pase dice los mismos intents que el ciclo siempre dice, por el mismo outbox durable -- un reinicio los retoma o los deja declarados, nunca los pierde. La identidad de la operación es persistida: repetir el mismo cuerpo devuelve la MISMA operación.",
     security(("bearer_auth" = [])),
     request_body(content = ReevaluationBody, content_type = "application/json", description = "El repositorio de la cuenta verificada cuya confianza se reevalúa."),
     responses(
-        (status = 200, description = "La reevaluación quedó dicha y ejecutada: el cuerpo es la operación con la selección explicada (afectados con su motivo, reutilizados con su recuento) y lo que el ciclo dijo. Repetir el mismo cuerpo devuelve la misma operación.", body = crate::operations::OperationView, content_type = "application/json"),
+        (status = 200, description = "La reevaluación quedó dicha y ejecutada: el cuerpo es la operación con la selección explicada del repositorio (afectados con su motivo, reutilizados con su recuento) y los contadores del pase del ciclo, que son del deployment y no de este repositorio. Repetir el mismo cuerpo devuelve la misma operación.", body = crate::operations::OperationView, content_type = "application/json"),
         (status = 400, description = "El cuerpo no es un pedido interpretable (rechazo del extractor) o supera el tamaño; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
         (status = 403, description = "Cedar denegó ManageTrustReevaluation sobre el repositorio; la denegación queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
@@ -454,7 +454,7 @@ pub async fn reevaluations(
 }
 
 /// The selective criterion, said ONCE and pure: which subjects of the
-/// grants are affected and why, and how many are REUSED.
+/// repository's grants are affected and why, and how many are REUSED.
 ///
 /// A subject is affected when the version it declared is no longer the
 /// active one (the versioned trust evaluation moved under it), or when
@@ -462,7 +462,9 @@ pub async fn reevaluations(
 /// HRN belongs to a subject this cycle cannot name and is skipped, the
 /// same way the cycle's own sweep skips it. Each affected subject carries
 /// the reason that named it: what it declared, what the deployment runs
-/// now, or when its validity ended. Nobody else is touched.
+/// now, or when its validity ended. The selection names only these; what
+/// the pass that rides the cycle touches beyond them is the pass's own
+/// deployment-wide accounting, said apart.
 pub(crate) fn the_selection(
     grants: &[hodei_catalog::TrustGrant],
     active: &str,
@@ -518,8 +520,9 @@ pub(crate) fn the_selection(
 
 /// The work of a reevaluation: the explained selection, then the
 /// reactor's own selective pass. The selection says which subjects of
-/// the repository are affected and why; the pass reevaluates exactly the
-/// affected ones and reuses the rest.
+/// THIS repository are affected and why; the pass is the cycle's own
+/// deployment-wide sweep, bounded, and its counters travel apart from
+/// the selection's.
 async fn run_reevaluation(
     state: &AppState,
     account: &str,
@@ -575,7 +578,7 @@ async fn run_reevaluation(
     })?;
     Ok(serde_json::to_value(ReevaluationResultView {
         repository: repository.to_string(),
-        criterion: "the concessions whose declared version is no longer the active one, and the ones whose validity lapsed; the rest is reused".into(),
+        criterion: "of this repository: the concessions whose declared version is no longer the active one, and the ones whose validity lapsed; the rest of the repository is reused. The effect is the deployment's own bounded sweep, which may name concessions beyond this repository".into(),
         affected,
         reused,
         effect: ReevaluationEffectView {
@@ -603,6 +606,7 @@ async fn run_reevaluation(
     params(("id" = String, Path, description = "La identidad durable de la operación.")),
     responses(
         (status = 200, description = "La operación, con su estado, su resultado y su retención declarada.", body = crate::operations::OperationView, content_type = "application/json"),
+        (status = 401, description = "Credencial ausente o inválida: la puerta administrativa de la ruta la produce antes de que el handler decida nada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "La operación no existe, ya expiró su retención, o pertenece a otra cuenta: la ausencia es indistinguible; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 501, description = "El registro de operaciones no está cableado en este deployment; objeto JSON con error y estado.", body = ReactionsErrorBody, content_type = "application/json"),
         (status = 503, description = "El registro de operaciones no se pudo leer; el detalle va al registro, no al cliente; objeto JSON con error y estado.", body = ReactionsErrorBody, content_type = "application/json")

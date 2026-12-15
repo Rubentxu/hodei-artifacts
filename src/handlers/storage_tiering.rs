@@ -483,6 +483,10 @@ pub async fn plans(
     let action = crate::actions::explore_storage_tiering();
     gate(&state, &context, &origin, action.clone(), &correlation)?;
 
+    // The recovery pass runs before the answer, like in every handler of
+    // the resource: a row a restart left behind is retaken or stays
+    // declared before anybody reads it here.
+    resume_operations(&state).await;
     let authority = the_operations(&state)?;
     let account = context.account().as_str().to_string();
     let batch = authority
@@ -756,6 +760,12 @@ pub(crate) async fn judge_plan(
                 0
             }
         };
+        // A verdict that rests on a fact the tier restricts and nobody
+        // could read is an UNKNOWN, never an answer derived from a fact
+        // that was substituted. The placement answers the same fact
+        // `unknown`; the plan says the same truth.
+        let unknown = !unknown_facts.is_empty()
+            && tier_requires_unknown(state, tier, age_value.is_none(), count.is_none());
         let entry = match executor.plan(
             &decision,
             Facts {
@@ -769,26 +779,22 @@ pub(crate) async fn judge_plan(
                 PlanEntryView {
                     digest: digest.to_string(),
                     tier: tier.clone(),
-                    decision: "eligible".into(),
-                    recommended_tier: Some(recommended_tier),
-                    matches_recommendation: Some(matches),
+                    decision: if unknown { "unknown" } else { "eligible" }.into(),
+                    recommended_tier: (!unknown).then_some(recommended_tier),
+                    matches_recommendation: (!unknown).then_some(matches),
                     blocked_by: None,
                     unknown_facts,
                 }
             }
-            Err(PlacementError::NotEligible { blocked, .. }) => {
-                let unknown = !unknown_facts.is_empty()
-                    && tier_requires_unknown(state, tier, age_value.is_none(), count.is_none());
-                PlanEntryView {
-                    digest: digest.to_string(),
-                    tier: tier.clone(),
-                    decision: if unknown { "unknown" } else { "not_eligible" }.into(),
-                    recommended_tier: None,
-                    matches_recommendation: None,
-                    blocked_by: (!unknown).then_some(blocked),
-                    unknown_facts,
-                }
-            }
+            Err(PlacementError::NotEligible { blocked, .. }) => PlanEntryView {
+                digest: digest.to_string(),
+                tier: tier.clone(),
+                decision: if unknown { "unknown" } else { "not_eligible" }.into(),
+                recommended_tier: None,
+                matches_recommendation: None,
+                blocked_by: (!unknown).then_some(blocked),
+                unknown_facts,
+            },
             Err(error) => {
                 return Err(crate::operations::OperationFailure {
                     reason: error.to_string(),

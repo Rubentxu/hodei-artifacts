@@ -59,10 +59,13 @@ por el diario, respetando las retenciones y jamás implicando retire;
 `origin_retained` es siempre true, y el resultado distingue las fases de
 copiar, verificar y conmutar, con el desconocido declarado en vez de
 convertirlo en un false). La reevaluación selectiva de la confianza de un
-repositorio (`POST /api/v1/reevaluations`: sólo los afectados --versiones
-declaradas que ya no son las activas y valideces vencidas--, el resto
-reutilizado, con la selección explicada sujeto a sujeto, por el ciclo
-reactivo y su outbox durable). Y la consulta de cualquiera de esas
+repositorio (`POST /api/v1/reevaluations`: la selección es del
+repositorio llamado --versiones declaradas que ya no son las activas y
+valideces vencidas--, el resto del repositorio reutilizado, con la
+selección explicada sujeto a sujeto; el efecto cabalga el ciclo reactivo
+del deployment, cuyo pase selectivo barre las concesiones del deployment
+en un lote acotado y cuenta aparte lo que dijo, por el mismo outbox
+durable). Y la consulta de cualquiera de esas
 operaciones por su identidad durable (`GET /api/v1/operations/{id}`: el
 estado con camino real y la retención declarada). La identidad de todas es
 persistida: repetir el mismo cuerpo devuelve la MISMA operación, no una

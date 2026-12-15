@@ -287,6 +287,55 @@ impl OperationLedger for DgraphOperationLedger {
         }
     }
 
+    async fn declare_interrupted(
+        &self,
+        identity: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OperationRecord>, LedgerFailure> {
+        // A terminal row is what it is, a row under a live lease
+        // belongs to its owner, and a row already interrupted stays as
+        // it is: only a row a restart left behind is declared.
+        let query = format!(
+            "{{\n  declarable as var(func: eq(hodei.operation.key, {key})) \
+             @filter(NOT eq(hodei.operation.state, \"completed\") AND \
+                     NOT eq(hodei.operation.state, \"failed\") AND \
+                     NOT eq(hodei.operation.state, \"interrupted\") AND \
+                     (NOT has(hodei.operation.lease_until) OR le(hodei.operation.lease_until, {now})))\n}}",
+            key = dql_string(identity),
+            now = dql_string(&rfc3339(now)),
+        );
+        let write = format!(
+            "uid(declarable) <hodei.operation.state> \"interrupted\" .\n\
+             uid(declarable) <hodei.operation.failure> {reason} .\n\
+             uid(declarable) <hodei.operation.retryable> \"unknown\" .\n\
+             uid(declarable) <hodei.operation.updated_at> {at} .\n",
+            reason = dql_string(reason),
+            at = dql_string(&rfc3339(now)),
+        );
+        // The dead lease goes with the declaration: an empty string
+        // value is a deletion in the graph, so the predicates are
+        // deleted by name.
+        let release = "uid(declarable) <hodei.operation.lease_owner> * .\n\
+                       uid(declarable) <hodei.operation.lease_until> * .\n"
+            .to_string();
+        write_retrying(&self.client, &|| GraphUpsertTransaction {
+            query: query.clone(),
+            blocks: vec![GraphMutationBlock {
+                cond: Some("eq(len(declarable), 1)".to_string()),
+                set_nquads: write.clone(),
+                delete_nquads: release.clone(),
+            }],
+            commit_now: true,
+        })
+        .await?;
+        if self.changed_to(identity, "", "interrupted").await? {
+            self.read_row(identity).await
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn resume_set(&self, now: DateTime<Utc>) -> Result<Vec<OperationRecord>, LedgerFailure> {
         let query = format!(
             "{{ q(func: type({kind})) @filter({condition}) {{ {fields} }} }}",

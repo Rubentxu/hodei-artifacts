@@ -1232,7 +1232,7 @@ export interface paths {
         put?: never;
         /**
          * Reevaluar de forma selectiva la confianza de un repositorio
-         * @description Requiere Bearer verificado y permiso Cedar ManageTrustReevaluation sobre el repositorio. La reevaluación toca SOLO a los afectados: las concesiones del repositorio cuya versión declarada ya no es la activa (el cambio de las versiones de evaluación que 478 declaró dependencia) y las cuya validez expiró; el resto se REUTILIZA y el resultado lo cuenta. La selección se EXPLICA: cada sujeto afectado lleva el motivo con lo que declaró y lo que el deployment ejecuta ahora. El efecto pasa por el ciclo reactivo: los mismos planificadores, los mismos intents, el mismo outbox durable -- un reinicio los retoma o los deja declarados, nunca los pierde. La identidad de la operación es persistida: repetir el mismo cuerpo devuelve la MISMA operación.
+         * @description Requiere Bearer verificado y permiso Cedar ManageTrustReevaluation sobre el repositorio. La SELECCIÓN es del repositorio llamado: las concesiones del repositorio cuya versión declarada ya no es la activa (el cambio de las versiones de evaluación que 478 declaró dependencia) y las cuya validez expiró; el resto del repositorio se REUTILIZA y el resultado lo cuenta. La selección se EXPLICA: cada sujeto afectado lleva el motivo con lo que declaró y lo que el deployment ejecuta ahora. El EFECTO cabalga el ciclo reactivo del deployment: el pase selectivo del reactor barre las concesiones no revocadas del deployment en un lote acotado, de modo que puede reevaluar concesiones fuera del repositorio llamado; sus contadores son la contabilidad del pase, van aparte de los de la selección y no se suman entre sí. El pase dice los mismos intents que el ciclo siempre dice, por el mismo outbox durable -- un reinicio los retoma o los deja declarados, nunca los pierde. La identidad de la operación es persistida: repetir el mismo cuerpo devuelve la MISMA operación.
          */
         post: operations["trust_reevaluation"];
         delete?: never;
@@ -4818,13 +4818,19 @@ export interface components {
         };
         /** @description What the reactive pass did with the intents it planned. */
         ReevaluationEffectView: {
-            /** @description Passes already said: the reactive cycle does not repeat effects. */
+            /** @description Effects already said: the reactive cycle does not repeat effects. */
             already_said: number;
-            /** @description Lapsed concessions the pass reevaluated. */
+            /**
+             * @description Lapsed concessions the pass reevaluated, of the WHOLE deployment
+             *     the sweep walked -- not only this repository's.
+             */
             expired_reevaluated: number;
-            /** @description Concessions the reevaluation granted again. */
+            /** @description Concessions the pass granted again, wherever they belonged. */
             regenerated: number;
-            /** @description Concessions whose declared version is no longer the active one. */
+            /**
+             * @description Concessions of the whole sweep whose declared version is no
+             *     longer the active one of their account.
+             */
             superseded_reevaluated: number;
         };
         /**
@@ -4838,29 +4844,37 @@ export interface components {
             message: string;
         };
         /**
-         * @description The result of a selective reevaluation: the explained selection and
-         *     what the pass did.
+         * @description The result of a selective reevaluation: the explained selection of
+         *     the repository this operation named, and the counters of the pass the
+         *     reactive cycle ran. The two are DIFFERENT planes and their numbers do
+         *     not add up to one another: the selection is of the repository's own
+         *     grants, while the pass is the deployment's own sweep and may name
+         *     concessions outside the repository.
          */
         ReevaluationResultView: {
             /**
-             * @description The subjects that ARE reevaluated, each with the reason that
-             *     named it.
+             * @description The subjects of THIS repository the selection named, each with
+             *     the reason that named it.
              */
             affected: components["schemas"]["AffectedSubjectView"][];
             /**
              * @description Why these subjects and no others: the criterion the selection
-             *     applied, said so a reader can check it.
+             *     applied to this repository's grants, said so a reader can check
+             *     it, and what the pass that rides the cycle is.
              */
             criterion: string;
             /**
-             * @description What the reactive pass said: the intents it planned and the
-             *     receipts it wrote.
+             * @description The counters of the deployment's own sweep, NOT scoped to this
+             *     repository: the pass rides the reactive cycle and may reevaluate
+             *     concessions of any account. These numbers are the pass's own
+             *     accounting; they neither add to nor subtract from `affected` and
+             *     `reused`.
              */
             effect: components["schemas"]["ReevaluationEffectView"];
             /** @description The repository the reevaluation is about. */
             repository: string;
             /**
-             * @description How many concessions of the repository are NOT touched, because
+             * @description How many subjects of THIS repository the selection left, because
              *     they declare the active version and their validity holds: the
              *     analysis they cost is reused.
              */
@@ -9065,6 +9079,15 @@ export interface operations {
                     "application/json": components["schemas"]["OperationView"];
                 };
             };
+            /** @description Credencial ausente o inválida: la puerta administrativa de la ruta la produce antes de que el handler decida nada; texto plano. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
             /** @description La operación no existe, ya expiró su retención, o pertenece a otra cuenta: la ausencia es indistinguible; texto plano. */
             404: {
                 headers: {
@@ -10334,7 +10357,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description La reevaluación quedó dicha y ejecutada: el cuerpo es la operación con la selección explicada (afectados con su motivo, reutilizados con su recuento) y lo que el ciclo dijo. Repetir el mismo cuerpo devuelve la misma operación. */
+            /** @description La reevaluación quedó dicha y ejecutada: el cuerpo es la operación con la selección explicada del repositorio (afectados con su motivo, reutilizados con su recuento) y los contadores del pase del ciclo, que son del deployment y no de este repositorio. Repetir el mismo cuerpo devuelve la misma operación. */
             200: {
                 headers: {
                     [name: string]: unknown;

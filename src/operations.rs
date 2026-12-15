@@ -58,6 +58,10 @@ pub const LEASE_SECS: u64 = 300;
 /// How many rows one resume or prune pass touches at most.
 pub const PASS_LIMIT: usize = 16;
 
+/// The reason a declared row carries when no worker for its kind exists
+/// in this deployment.
+const NO_WORKER_FOR_KIND: &str = "no worker for this kind of operation exists in this deployment";
+
 /// What the operation is. The kind names the work and nothing else: it is
 /// not an authorization decision and it carries no credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -234,6 +238,19 @@ pub trait OperationLedger: Send + Sync {
         state: OperationState,
         result: Option<Value>,
         failure: Option<OperationFailure>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OperationRecord>, LedgerFailure>;
+
+    /// Declares a non-terminal row whose work nobody in this deployment
+    /// can retake as `interrupted`, with the reason it stands. Only a
+    /// row that is not terminal and holds no live lease changes; a row
+    /// already `interrupted` stays as it is. The declaration carries no
+    /// retryable answer and is never read as a success or a failure: a
+    /// deployment that names a worker for the kind retakes the row.
+    async fn declare_interrupted(
+        &self,
+        identity: &str,
+        reason: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<OperationRecord>, LedgerFailure>;
 
@@ -422,24 +439,32 @@ pub struct PlacementEntryView {
     pub hold: Option<String>,
 }
 
-/// The result of a selective reevaluation: the explained selection and
-/// what the pass did.
+/// The result of a selective reevaluation: the explained selection of
+/// the repository this operation named, and the counters of the pass the
+/// reactive cycle ran. The two are DIFFERENT planes and their numbers do
+/// not add up to one another: the selection is of the repository's own
+/// grants, while the pass is the deployment's own sweep and may name
+/// concessions outside the repository.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct ReevaluationResultView {
     /// The repository the reevaluation is about.
     pub repository: String,
     /// Why these subjects and no others: the criterion the selection
-    /// applied, said so a reader can check it.
+    /// applied to this repository's grants, said so a reader can check
+    /// it, and what the pass that rides the cycle is.
     pub criterion: String,
-    /// The subjects that ARE reevaluated, each with the reason that
-    /// named it.
+    /// The subjects of THIS repository the selection named, each with
+    /// the reason that named it.
     pub affected: Vec<AffectedSubjectView>,
-    /// How many concessions of the repository are NOT touched, because
+    /// How many subjects of THIS repository the selection left, because
     /// they declare the active version and their validity holds: the
     /// analysis they cost is reused.
     pub reused: usize,
-    /// What the reactive pass said: the intents it planned and the
-    /// receipts it wrote.
+    /// The counters of the deployment's own sweep, NOT scoped to this
+    /// repository: the pass rides the reactive cycle and may reevaluate
+    /// concessions of any account. These numbers are the pass's own
+    /// accounting; they neither add to nor subtract from `affected` and
+    /// `reused`.
     pub effect: ReevaluationEffectView,
 }
 
@@ -466,13 +491,15 @@ pub struct AffectedSubjectView {
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, Default,
 )]
 pub struct ReevaluationEffectView {
-    /// Lapsed concessions the pass reevaluated.
+    /// Lapsed concessions the pass reevaluated, of the WHOLE deployment
+    /// the sweep walked -- not only this repository's.
     pub expired_reevaluated: usize,
-    /// Concessions whose declared version is no longer the active one.
+    /// Concessions of the whole sweep whose declared version is no
+    /// longer the active one of their account.
     pub superseded_reevaluated: usize,
-    /// Concessions the reevaluation granted again.
+    /// Concessions the pass granted again, wherever they belonged.
     pub regenerated: usize,
-    /// Passes already said: the reactive cycle does not repeat effects.
+    /// Effects already said: the reactive cycle does not repeat effects.
     pub already_said: usize,
 }
 
@@ -607,8 +634,11 @@ impl OperationsAuthority {
 
     /// The recovery pass: retakes the rows a restart left behind and
     /// runs their work again. The work is the caller's to name per
-    /// kind; a kind nobody can retake here stays `interrupted` --
-    /// declared, never deleted. The pass is bounded.
+    /// kind; a row whose work nobody can retake here is DECLARED
+    /// `interrupted`, with the reason it stands -- never deleted, never
+    /// readable as a success or a failure, and retakeable by a
+    /// deployment that names a worker for the kind. A row an earlier
+    /// pass already declared stays declared. The pass is bounded.
     pub async fn resume(
         &self,
         work_for: impl Fn(&OperationRecord) -> Option<OperationWork>,
@@ -617,6 +647,25 @@ impl OperationsAuthority {
         let mut retaken = 0usize;
         for record in rows.into_iter().take(PASS_LIMIT) {
             let Some(work) = work_for(&record) else {
+                // Nobody in this deployment can retake this row's work.
+                // A row already declared stays declared; any other row a
+                // restart left behind is DECLARED interrupted, with the
+                // reason it stands -- never deleted, never readable as a
+                // success or a failure.
+                if record.state != OperationState::Interrupted {
+                    match self
+                        .ledger
+                        .declare_interrupted(&record.identity, NO_WORKER_FOR_KIND, Utc::now())
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(
+                            identity = %record.identity,
+                            %error,
+                            "the row a restart left behind could not be declared interrupted"
+                        ),
+                    }
+                }
                 continue;
             };
             match self.run(&record.identity, |_| work).await {
@@ -797,6 +846,42 @@ impl OperationLedger for InMemoryOperationLedger {
         record.state = state;
         record.result = result;
         record.failure = failure;
+        record.lease_owner = None;
+        record.lease_until = None;
+        record.updated_at = now;
+        Ok(Some(record.clone()))
+    }
+
+    async fn declare_interrupted(
+        &self,
+        identity: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OperationRecord>, LedgerFailure> {
+        let mut rows = self
+            .rows
+            .lock()
+            .map_err(|_| LedgerFailure::Unavailable("the registry lock is poisoned".into()))?;
+        let Some(record) = rows.get_mut(identity) else {
+            return Ok(None);
+        };
+        // A terminal row is what it is, and a row under a live lease
+        // belongs to its owner: only a row a restart left behind is
+        // declared. A row already interrupted stays as it is -- the
+        // declaration is idempotent and does not churn the row.
+        let declarable =
+            !record.is_terminal() && record.lease_until.is_none_or(|until| until <= now);
+        if !declarable {
+            return Ok(None);
+        }
+        if record.state == OperationState::Interrupted {
+            return Ok(Some(record.clone()));
+        }
+        record.state = OperationState::Interrupted;
+        record.failure = Some(OperationFailure {
+            reason: reason.to_string(),
+            retryable: None,
+        });
         record.lease_owner = None;
         record.lease_until = None;
         record.updated_at = now;
@@ -1039,6 +1124,69 @@ mod tests {
             Some(json!({"resumed": true})),
             "the retaken work finished in the SAME row"
         );
+    }
+
+    /// A row a restart left behind whose work nobody here can retake is
+    /// DECLARED interrupted, with the reason it stands: never deleted,
+    /// never read as a success or a failure. The declaration stands on a
+    /// second pass, and a deployment that names a worker for the kind
+    /// retakes the declared row.
+    #[tokio::test]
+    async fn a_row_nobody_can_retake_is_declared_interrupted() {
+        let (authority, _ledger, record) = said().await;
+        // The dead shape: the row was said and nobody took it.
+        let retaken = authority
+            .resume(|_: &OperationRecord| None)
+            .await
+            .expect("the pass runs");
+        assert_eq!(retaken, 0, "nothing was retaken");
+        let standing = authority
+            .read(&record.identity)
+            .await
+            .expect("the row is readable")
+            .expect("the row is there");
+        assert_eq!(standing.state, OperationState::Interrupted);
+        let failure = standing
+            .failure
+            .expect("the declaration carries its reason");
+        assert_eq!(failure.reason, NO_WORKER_FOR_KIND);
+        assert_eq!(
+            failure.retryable, None,
+            "a declaration is not a retryable answer"
+        );
+        assert_eq!(standing.lease_owner, None, "the dead lease went");
+        assert_eq!(standing.lease_until, None);
+
+        // The second pass finds the declaration standing and does not
+        // churn the row.
+        let declared_at = standing.updated_at;
+        let retaken = authority
+            .resume(|_: &OperationRecord| None)
+            .await
+            .expect("the second pass runs");
+        assert_eq!(retaken, 0);
+        let standing = authority
+            .read(&record.identity)
+            .await
+            .expect("the row is readable")
+            .expect("the row is there");
+        assert_eq!(standing.state, OperationState::Interrupted);
+        assert_eq!(standing.updated_at, declared_at, "the row did not churn");
+
+        // A deployment that names a worker for the kind retakes the
+        // declared row: the same operation, finished.
+        let retaken = authority
+            .resume(|_| Some(Box::pin(async { Ok(json!({"late": true})) }) as OperationWork))
+            .await
+            .expect("the retaking pass runs");
+        assert_eq!(retaken, 1, "the declared row is retakeable");
+        let standing = authority
+            .read(&record.identity)
+            .await
+            .expect("the row is readable")
+            .expect("the row is there");
+        assert_eq!(standing.state, OperationState::Completed);
+        assert_eq!(standing.result, Some(json!({"late": true})));
     }
 
     /// A live lease belongs to its owner: the recovery pass does not

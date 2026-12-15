@@ -530,3 +530,80 @@ async fn the_placement_moves_the_bytes_and_keeps_the_origin() {
     assert_eq!(status, StatusCode::OK, "{read}");
     assert_eq!(read["result"]["entries"][0]["switch"], "switched");
 }
+
+/// A row a restart left behind whose work nobody here can retake is
+/// DECLARED interrupted over the graph, with the reason it stands and
+/// its dead lease released; the declaration stands on a second pass,
+/// and the row is never readable as a success or a failure.
+#[tokio::test]
+async fn a_row_nobody_can_retake_is_declared_interrupted() {
+    let Some(world) = mount().await else {
+        return;
+    };
+
+    // The dead process got as far as saying the reevaluation.
+    let (record, fresh) = world
+        .authority_first
+        .start(
+            hodei_artifacts_api::operations::OperationKind::Reevaluation,
+            ACCOUNT,
+            "hrn:hodei:iam::acme:User/alice",
+            json!({"repository": REPOSITORY}),
+            Utc::now(),
+        )
+        .await
+        .expect("the row is said");
+    assert!(fresh, "the row is new");
+
+    // A pass whose work answers nothing for the kind declares the row.
+    let retaken = world
+        .authority_fresh
+        .resume(|_: &hodei_artifacts_api::operations::OperationRecord| None)
+        .await
+        .expect("the pass runs");
+    assert_eq!(retaken, 0, "nothing was retaken");
+    let standing = world
+        .authority_fresh
+        .read(&record.identity)
+        .await
+        .expect("the row is readable")
+        .expect("the row is there");
+    assert_eq!(
+        standing.state,
+        hodei_artifacts_api::operations::OperationState::Interrupted
+    );
+    let failure = standing
+        .failure
+        .expect("the declaration carries its reason");
+    assert!(
+        failure.reason.contains("no worker"),
+        "the reason says why it stands: {}",
+        failure.reason
+    );
+    assert_eq!(
+        failure.retryable, None,
+        "a declaration is not a retryable answer"
+    );
+    assert_eq!(standing.lease_owner, None, "the dead lease went");
+
+    // The second pass finds the declaration standing: the row is not
+    // re-marked and not read as work to do.
+    let declared_at = standing.updated_at;
+    let retaken = world
+        .authority_fresh
+        .resume(|_: &hodei_artifacts_api::operations::OperationRecord| None)
+        .await
+        .expect("the second pass runs");
+    assert_eq!(retaken, 0);
+    let standing = world
+        .authority_fresh
+        .read(&record.identity)
+        .await
+        .expect("the row is readable")
+        .expect("the row is there");
+    assert_eq!(
+        standing.state,
+        hodei_artifacts_api::operations::OperationState::Interrupted
+    );
+    assert_eq!(standing.updated_at, declared_at, "the row did not churn");
+}
