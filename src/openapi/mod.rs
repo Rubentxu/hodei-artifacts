@@ -137,6 +137,7 @@ use utoipa::OpenApi;
         // confirm them: the operator decides, the client confirms plan
         // and version, and a placement never retires the origin
         crate::handlers::storage_tiering::plan,
+        crate::handlers::storage_tiering::plans,
         crate::handlers::storage_tiering::placements,
 
         // The operations the surface starts and consults: the selective
@@ -487,6 +488,7 @@ use utoipa::OpenApi;
             crate::handlers::storage_tiering::PlanBody,
             crate::handlers::storage_tiering::PlanDecisionBody,
             crate::handlers::storage_tiering::PlanRefusal,
+            crate::handlers::storage_tiering::PlansView,
             crate::handlers::storage_tiering::PlacementBody,
             crate::handlers::storage_tiering::PlacementRefusal,
             crate::operations::OperationView,

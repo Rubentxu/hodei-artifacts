@@ -1511,7 +1511,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Leer los planes de niveles fijados de un repositorio
+         * @description Requiere Bearer verificado y permiso Cedar ExploreStorageTiering sobre el repositorio. Es la lectura descubrible del plan que el operador fijó: el cliente que confirma plan y versión no necesita conocer el identificador de la operación para leerlo. Devuelve los planes de la cuenta verificada para ese repositorio, del más reciente al más viejo, acotados: cada uno con su identidad durable, su estado con camino real (accepted, running, completed, failed, interrupted), su versión, quién decidió y sus decisiones digest a nivel con el veredicto del executor. Los planes de otra cuenta no aparecen; un lote que vuelve lleno dice `truncated`, porque el acote pudo dejar planes más viejos fuera.
+         */
+        get: operations["storage_tiering_plans"];
         put?: never;
         /**
          * Fijar el plan de niveles de un repositorio
@@ -4426,6 +4430,19 @@ export interface components {
              *     stable, and the same for the same plan.
              */
             version: number;
+        };
+        /**
+         * @description The answer of the plans read: the operations of one repository, in
+         *     the shapes the operations resource already serves.
+         */
+        PlansView: {
+            /**
+             * @description The plans of the caller's account for the repository, newest
+             *     first, each in the shape of one operation.
+             */
+            items: components["schemas"]["OperationView"][];
+            /** @description Whether the bounded read may have left plans out. */
+            truncated: boolean;
         };
         /** @description Authorization request DTO for playground evaluation */
         PlaygroundAuthorizationRequestDto: {
@@ -11379,6 +11396,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TieringRefusal"];
+                };
+            };
+        };
+    };
+    storage_tiering_plans: {
+        parameters: {
+            query: {
+                /** @description The repository whose plans are listed. */
+                repository: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Los planes del repositorio en la cuenta verificada, del más reciente al más viejo, con su identidad, estado, versión, quién decidió y decisiones juzgadas; `truncated` dice si el acote pudo dejar fuera planes más viejos. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlansView"];
+                };
+            };
+            /** @description La consulta no es interpretable; texto plano del extractor. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar denegó ExploreStorageTiering sobre el repositorio; la denegación queda auditada; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El repositorio no existe en la cuenta verificada o no se sirve en esta entrega; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El registro de operaciones no está cableado en este deployment; texto plano. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo durable o el registro de operaciones fallaron; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
                 };
             };
         };

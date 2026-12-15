@@ -6153,6 +6153,27 @@
         ],
         "type": "object"
       },
+      "PlansView": {
+        "description": "The answer of the plans read: the operations of one repository, in\nthe shapes the operations resource already serves.",
+        "properties": {
+          "items": {
+            "description": "The plans of the caller's account for the repository, newest\nfirst, each in the shape of one operation.",
+            "items": {
+              "$ref": "#/components/schemas/OperationView"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "Whether the bounded read may have left plans out.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "PlaygroundAuthorizationRequestDto": {
         "description": "Authorization request DTO for playground evaluation",
         "properties": {
@@ -9812,7 +9833,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 78 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 79 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -16624,6 +16645,120 @@
       }
     },
     "/api/v1/storage/tiering/plans": {
+      "get": {
+        "description": "Requiere Bearer verificado y permiso Cedar ExploreStorageTiering sobre el repositorio. Es la lectura descubrible del plan que el operador fijó: el cliente que confirma plan y versión no necesita conocer el identificador de la operación para leerlo. Devuelve los planes de la cuenta verificada para ese repositorio, del más reciente al más viejo, acotados: cada uno con su identidad durable, su estado con camino real (accepted, running, completed, failed, interrupted), su versión, quién decidió y sus decisiones digest a nivel con el veredicto del executor. Los planes de otra cuenta no aparecen; un lote que vuelve lleno dice `truncated`, porque el acote pudo dejar planes más viejos fuera.",
+        "operationId": "storage_tiering_plans",
+        "parameters": [
+          {
+            "description": "The repository whose plans are listed.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlansView"
+                }
+              }
+            },
+            "description": "Los planes del repositorio en la cuenta verificada, del más reciente al más viejo, con su identidad, estado, versión, quién decidió y decisiones juzgadas; `truncated` dice si el acote pudo dejar fuera planes más viejos."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La consulta no es interpretable; texto plano del extractor."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denegó ExploreStorageTiering sobre el repositorio; la denegación queda auditada; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega; texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El registro de operaciones no está cableado en este deployment; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo durable o el registro de operaciones fallaron; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Leer los planes de niveles fijados de un repositorio",
+        "tags": [
+          "storage"
+        ]
+      },
       "post": {
         "description": "Requiere Bearer verificado y permiso Cedar ManageStorageTieringPlans sobre el repositorio. El operador fija qué digest va a qué nivel; el executor juzga cada decisión contra los hechos del blob (tamaño, edad, referencias) y cita las reglas que usó. El plan NO coloca nada: mueve cero bytes y no conmuta ninguna lectura. Un hecho que nadie pudo leer (la edad, las referencias) deja la decisión en `unknown` cuando el nivel lo exige, nunca en una negación disfrazada. El destino nunca lo nombra la petición: cada nivel resuelve al destino que el deployment configuró, y el plan no lleva credenciales. La identidad del plan es persistida: repetir el mismo cuerpo devuelve el MISMO plan, no uno nuevo.",
         "operationId": "storage_tiering_plan",

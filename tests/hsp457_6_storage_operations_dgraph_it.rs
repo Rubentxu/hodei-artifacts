@@ -391,6 +391,25 @@ async fn the_identity_survives_the_restart() {
         "the same body is the same operation across boots"
     );
     assert_eq!(again["result"]["version"], version);
+
+    // The discoverable read of the plans walks the SAME ledger: the
+    // fresh authority lists the account's plans and names the said row,
+    // with the repository it was said for.
+    let listed = world
+        .authority_fresh
+        .list_by_kind(
+            ACCOUNT,
+            hodei_artifacts_api::operations::OperationKind::TieringPlan,
+            25,
+        )
+        .await
+        .expect("the account's plans list");
+    assert_eq!(listed.len(), 1, "the one plan the account said");
+    assert_eq!(listed[0].identity, id, "the list names the SAME operation");
+    assert_eq!(
+        listed[0].payload["repository"], REPOSITORY,
+        "the list carries what the plan is about"
+    );
 }
 
 /// An operation said and abandoned (the shape of a process that died

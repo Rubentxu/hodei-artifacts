@@ -308,6 +308,31 @@ impl OperationLedger for DgraphOperationLedger {
         rows.iter().map(|node| row_of(node, "")).collect()
     }
 
+    async fn list_by_kind(
+        &self,
+        account: &str,
+        kind: OperationKind,
+        limit: usize,
+    ) -> Result<Vec<OperationRecord>, LedgerFailure> {
+        // The account's rows of one kind, newest first, in one bounded
+        // read. Whether the bound may have hidden older rows is the
+        // caller's to say, from whether the batch came back full.
+        let query = format!(
+            "{{ q(func: eq(hodei.operation.account, {account}), orderdesc: hodei.operation.updated_at, first: {limit}) @filter(eq(hodei.operation.kind, {kind})) {{ {fields} }} }}",
+            account = dql_string(account),
+            kind = dql_string(kind.as_str()),
+            limit = limit,
+            fields = ROW_FIELDS,
+        );
+        let answer = query_dql(&self.client, &query).await?;
+        let rows = answer
+            .get("q")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        rows.iter().map(|node| row_of(node, "")).collect()
+    }
+
     async fn prune(
         &self,
         now: DateTime<Utc>,

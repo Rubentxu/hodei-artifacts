@@ -2308,6 +2308,13 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             "/storage/tiering/plans",
             post(crate::handlers::storage_tiering::plan),
         )
+        // The discoverable read of the fixed plans: the client that
+        // confirms plan and version reads them here without knowing the
+        // operation id; the read action is `ExploreStorageTiering`.
+        .route(
+            "/storage/tiering/plans",
+            get(crate::handlers::storage_tiering::plans),
+        )
         // The placement of a confirmed plan: the tiering executor copies,
         // verifies and switches; it never retires the origin and it
         // respects the holds; the dedicated action `PlaceStorageTiering`.

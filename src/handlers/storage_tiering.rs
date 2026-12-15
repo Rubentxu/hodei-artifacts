@@ -438,6 +438,95 @@ pub struct PlacementBody {
     pub plan_version: u64,
 }
 
+/// The query of `GET /api/v1/storage/tiering/plans`.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+pub struct PlansQuery {
+    /// The repository whose plans are listed.
+    pub repository: String,
+}
+
+/// How many plans one answer lists at most.
+const PLANS_LIST_LIMIT: usize = 25;
+
+/// `GET /api/v1/storage/tiering/plans`
+#[utoipa::path(
+    get,
+    path = "/api/v1/storage/tiering/plans",
+    operation_id = "storage_tiering_plans",
+    tag = "storage",
+    summary = "Leer los planes de niveles fijados de un repositorio",
+    description = "Requiere Bearer verificado y permiso Cedar ExploreStorageTiering sobre el repositorio. Es la lectura descubrible del plan que el operador fijó: el cliente que confirma plan y versión no necesita conocer el identificador de la operación para leerlo. Devuelve los planes de la cuenta verificada para ese repositorio, del más reciente al más viejo, acotados: cada uno con su identidad durable, su estado con camino real (accepted, running, completed, failed, interrupted), su versión, quién decidió y sus decisiones digest a nivel con el veredicto del executor. Los planes de otra cuenta no aparecen; un lote que vuelve lleno dice `truncated`, porque el acote pudo dejar planes más viejos fuera.",
+    security(("bearer_auth" = [])),
+    params(PlansQuery),
+    responses(
+        (status = 200, description = "Los planes del repositorio en la cuenta verificada, del más reciente al más viejo, con su identidad, estado, versión, quién decidió y decisiones juzgadas; `truncated` dice si el acote pudo dejar fuera planes más viejos.", body = PlansView, content_type = "application/json"),
+        (status = 400, description = "La consulta no es interpretable; texto plano del extractor.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar denegó ExploreStorageTiering sobre el repositorio; la denegación queda auditada; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El registro de operaciones no está cableado en este deployment; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo durable o el registro de operaciones fallaron; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
+pub async fn plans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PlansQuery>,
+) -> Result<Response, FreezeFailure> {
+    let context = the_context(&state, &headers).await?;
+    let correlation = correlation_id(&headers, &state.identity);
+    // The repository is the caller's own or it does not exist; Cedar
+    // decides afterwards and a denial never degrades to a 404.
+    let origin = the_repository_in(&state, &context, &query.repository, &ANY_FORMAT).await?;
+    let action = crate::actions::explore_storage_tiering();
+    gate(&state, &context, &origin, action.clone(), &correlation)?;
+
+    let authority = the_operations(&state)?;
+    let account = context.account().as_str().to_string();
+    let batch = authority
+        .list_by_kind(&account, OperationKind::TieringPlan, PLANS_LIST_LIMIT)
+        .await
+        .map_err(the_ledger_failure)?;
+    // The repository filter runs in code: the payload travels as data.
+    let mut items: Vec<OperationView> = batch
+        .iter()
+        .filter(|record| {
+            record
+                .payload
+                .get("repository")
+                .and_then(|value| value.as_str())
+                == Some(query.repository.as_str())
+        })
+        .map(OperationView::of)
+        .collect();
+    // A full batch may have hidden older rows behind the filter: the
+    // answer says so instead of reading as complete.
+    let truncated = batch.len() >= PLANS_LIST_LIMIT;
+    items.truncate(PLANS_LIST_LIMIT);
+    crate::handlers::freezes::audit(
+        &state,
+        &context,
+        &action.to_string(),
+        &format!("{} plans={}", query.repository, items.len()),
+        crate::audit::AuditResult::Allowed,
+        &correlation,
+    );
+    Ok((StatusCode::OK, Json(PlansView { items, truncated })).into_response())
+}
+
+/// The answer of the plans read: the operations of one repository, in
+/// the shapes the operations resource already serves.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct PlansView {
+    /// The plans of the caller's account for the repository, newest
+    /// first, each in the shape of one operation.
+    pub items: Vec<OperationView>,
+    /// Whether the bounded read may have left plans out.
+    pub truncated: bool,
+}
+
 /// How many digests one plan or one placement names at most.
 const MAX_DECISIONS: usize = 64;
 

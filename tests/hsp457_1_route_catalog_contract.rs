@@ -39,7 +39,9 @@ const OCI_TOKEN_SOURCE: &str = include_str!("../src/oci/token.rs");
 const SERVED_CONTRACT_SOURCE: &str = include_str!("../docs/openapi/served.json");
 
 /// The methods a route can declare and the document can announce.
-const HTTP_METHODS: [&str; 8] = ["delete", "get", "head", "options", "patch", "post", "put", "trace"];
+const HTTP_METHODS: [&str; 8] = [
+    "delete", "get", "head", "options", "patch", "post", "put", "trace",
+];
 
 /// The prefix the administrative surface is nested under.
 const ADMIN_PREFIX: &str = "/api/v1";
@@ -59,7 +61,7 @@ const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("packslip_routes", "", 2),
     ("raw_routes", "", 14),
     ("mcp_routes", "", 6),
-    ("repository_v1_routes", ADMIN_PREFIX, 34),
+    ("repository_v1_routes", ADMIN_PREFIX, 35),
     ("investigation_route", ADMIN_PREFIX, 3),
     ("knowledge_route", ADMIN_PREFIX, 3),
     ("simulation_route", ADMIN_PREFIX, 2),
@@ -87,7 +89,11 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
     ("admin_v1_routes", &["policy_studio_routes("]),
     (
         "repository_v1_routes",
-        &["investigation_route(", "knowledge_route(", "simulation_route("],
+        &[
+            "investigation_route(",
+            "knowledge_route(",
+            "simulation_route(",
+        ],
     ),
     ("policy_studio_routes", &[]),
     ("oci_routes", &[]),
@@ -101,7 +107,8 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
 const DATA_PLANE_GRAMMAR: &str = "the data plane of a format dialect: the grammar of the ecosystem travels on catch-all paths and is not an administrative operation of this catalog";
 const OCI_PROTOCOL: &str = "the OCI distribution protocol: container clients speak its own specification, served by a surface of its own";
 const MCP_DIALECT: &str = "the descriptor registry dialect: the upstream contract of the MCP registry, which a client written for it expects verbatim";
-const WELL_KNOWN_CONTRACT: &str = "a well-known document of its own contract, read by clients that never consult this catalog";
+const WELL_KNOWN_CONTRACT: &str =
+    "a well-known document of its own contract, read by clients that never consult this catalog";
 
 /// A route the router serves and the derived document does not announce,
 /// with the written justification for the absence.
@@ -448,9 +455,9 @@ fn const_string_value(source: &str, name: &str, file: &str) -> String {
 fn route_path(expression: &str, builder: &str) -> String {
     let expression = expression.trim();
     if let Some(rest) = expression.strip_prefix('"') {
-        let end = rest
-            .find('"')
-            .unwrap_or_else(|| panic!("the path of a route of {builder} does not close its literal"));
+        let end = rest.find('"').unwrap_or_else(|| {
+            panic!("the path of a route of {builder} does not close its literal")
+        });
         let literal = &rest[..end];
         assert!(
             !literal.contains('\\'),
@@ -558,10 +565,7 @@ fn the_served_plan() -> BTreeMap<String, BTreeSet<String>> {
             let path = format!("{prefix}{}", route_path(path_expression, builder));
             let methods = chain_methods(chain, builder, &path);
             for method in methods {
-                let previous = plan
-                    .entry(path.clone())
-                    .or_default()
-                    .insert(method.clone());
+                let previous = plan.entry(path.clone()).or_default().insert(method.clone());
                 assert!(
                     previous,
                     "the operation {method} {path} is declared twice: {builder} and another builder"
@@ -610,7 +614,12 @@ fn assert_mounts(plan_builders: &[(String, String, usize)]) {
         build.contains("let api = admin_api.merge(repositories)"),
         "the two surfaces under the nest are not the administrative and the repository one"
     );
-    for pinned in [".merge(raw)", ".merge(packslip)", ".merge(mcp)", ".merge(oci)"] {
+    for pinned in [
+        ".merge(raw)",
+        ".merge(packslip)",
+        ".merge(mcp)",
+        ".merge(oci)",
+    ] {
         let at = build
             .find(pinned)
             .unwrap_or_else(|| panic!("the mount {pinned} is missing from build_router"));
@@ -768,7 +777,10 @@ fn the_announced_plan() -> BTreeMap<String, BTreeSet<String>> {
     let document: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
         .expect("docs/openapi/served.json is a JSON document");
     let announced = the_announced_plan_of(&document);
-    assert!(!announced.is_empty(), "the served contract announces nothing");
+    assert!(
+        !announced.is_empty(),
+        "the served contract announces nothing"
+    );
     announced
 }
 
@@ -883,9 +895,10 @@ fn every_unannounced_entry_carries_a_written_justification() {
 
 #[test]
 fn the_embedded_contract_is_the_fresh_derivation() {
-    let fresh: serde_json::Value =
-        serde_json::from_slice(&hodei_artifacts_api::openapi::export_api_doc().expect("the catalog derives"))
-            .expect("the fresh derivation is a JSON document");
+    let fresh: serde_json::Value = serde_json::from_slice(
+        &hodei_artifacts_api::openapi::export_api_doc().expect("the catalog derives"),
+    )
+    .expect("the fresh derivation is a JSON document");
     let embedded: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
         .expect("docs/openapi/served.json is a JSON document");
     let fresh_operations = the_announced_plan_of(&fresh);

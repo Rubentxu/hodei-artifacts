@@ -242,6 +242,17 @@ pub trait OperationLedger: Send + Sync {
     /// live lease are NOT here: they belong to their owner.
     async fn resume_set(&self, now: DateTime<Utc>) -> Result<Vec<OperationRecord>, LedgerFailure>;
 
+    /// The account's rows of one kind, newest first, in a bounded
+    /// batch. The answer does NOT claim completeness: whether the bound
+    /// may have hidden older rows is the caller's to say, from whether
+    /// the batch came back full.
+    async fn list_by_kind(
+        &self,
+        account: &str,
+        kind: OperationKind,
+        limit: usize,
+    ) -> Result<Vec<OperationRecord>, LedgerFailure>;
+
     /// Removes terminal rows past their retention, in a bounded batch,
     /// and answers with how many went.
     async fn prune(
@@ -656,6 +667,18 @@ impl OperationsAuthority {
         self.ledger.read(identity).await
     }
 
+    /// The account's rows of one kind, newest first, in a bounded
+    /// batch. Whether the bound may have hidden older rows is the
+    /// caller's to say, from whether the batch came back full.
+    pub async fn list_by_kind(
+        &self,
+        account: &str,
+        kind: OperationKind,
+        limit: usize,
+    ) -> Result<Vec<OperationRecord>, LedgerFailure> {
+        self.ledger.list_by_kind(account, kind, limit).await
+    }
+
     async fn read_or_inconsistent(&self, identity: &str) -> Result<OperationRecord, LedgerFailure> {
         self.ledger
             .read(identity)
@@ -796,6 +819,26 @@ impl OperationLedger for InMemoryOperationLedger {
             })
             .cloned()
             .collect())
+    }
+
+    async fn list_by_kind(
+        &self,
+        account: &str,
+        kind: OperationKind,
+        limit: usize,
+    ) -> Result<Vec<OperationRecord>, LedgerFailure> {
+        let rows = self
+            .rows
+            .lock()
+            .map_err(|_| LedgerFailure::Unavailable("the registry lock is poisoned".into()))?;
+        let mut matched: Vec<OperationRecord> = rows
+            .values()
+            .filter(|record| record.account == account && record.kind == kind)
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        matched.truncate(limit);
+        Ok(matched)
     }
 
     async fn prune(

@@ -189,14 +189,12 @@ struct MemoryRow {
 /// A location journal in memory, with the owners the holds read.
 struct MemoryJournal {
     rows: Mutex<HashMap<String, MemoryRow>>,
-    tokens: std::sync::atomic::AtomicU64,
 }
 
 impl MemoryJournal {
     fn empty() -> Arc<Self> {
         Arc::new(Self {
             rows: Mutex::new(HashMap::new()),
-            tokens: std::sync::atomic::AtomicU64::new(1),
         })
     }
 }
@@ -799,19 +797,6 @@ async fn the_consultation_is_account_scoped_and_declares_its_retention() {
     .await;
     let id = body["id"].as_str().expect("the identity").to_string();
 
-    let response = lab
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/operations/{id}"))
-                .header("authorization", "Bearer alice")
-                .body(Body::empty())
-                .expect("the request builds"),
-        )
-        .await
-        .expect("the response arrives");
-    let (status, read) = get(&lab.app, &format!("/api/v1/operations/{id}"), "alice").await;
     let (status, read) = get(&lab.app, &format!("/api/v1/operations/{id}"), "alice").await;
     assert_eq!(status, StatusCode::OK, "{read}");
     assert_eq!(read["id"], id);
@@ -835,6 +820,114 @@ async fn the_consultation_is_account_scoped_and_declares_its_retention() {
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/operations/{id}"))
+                .body(Body::empty())
+                .expect("the request builds"),
+        )
+        .await
+        .expect("the response arrives");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The fixed plans are discoverable without knowing the operation id:
+/// the read lists the plans of the caller's account for one repository,
+/// newest first, each with its decisions, who decided, its version and
+/// its state with the real path. The repository of another account is
+/// the same absence; a caller whose account owns the repository but
+/// lacks the read action is `403`; a caller without any credential is
+/// `401`.
+#[tokio::test]
+async fn the_fixed_plans_are_discoverable_without_the_operation_id() {
+    let lab = the_laboratory().await;
+    let digest = the_digest(&lab.origin).await;
+
+    let (_, first) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &plan_body(&digest),
+    )
+    .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let second_body = json!({
+        "repository": REPOSITORY,
+        "decisions": [{"digest": digest, "tier": "hot"}],
+        "decided_by": "operator/alice-on-a-ticket"
+    });
+    let (_, second) = post(
+        &lab.app,
+        "/api/v1/storage/tiering/plans",
+        "alice",
+        &second_body,
+    )
+    .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    assert_ne!(
+        first["id"], second["id"],
+        "a different body is another plan"
+    );
+
+    let (status, list) = get(
+        &lab.app,
+        &format!("/api/v1/storage/tiering/plans?repository={REPOSITORY}"),
+        "alice",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().expect("the plans are listed");
+    assert_eq!(items.len(), 2, "both plans of the repository are listed");
+    assert_eq!(items[0]["id"], second["id"], "the newest comes first");
+    assert_eq!(items[1]["id"], first["id"]);
+    for item in items {
+        assert_eq!(item["kind"], "tiering_plan");
+        assert_eq!(item["state"], "completed");
+        assert_eq!(
+            item["retention_secs"].as_u64(),
+            Some(TERMINAL_RETENTION_SECS),
+            "the retention is declared, not guessed"
+        );
+        let result = &item["result"];
+        assert_eq!(result["repository"], REPOSITORY);
+        assert!(
+            result["version"].as_u64().is_some(),
+            "the version the placement confirms is readable"
+        );
+        assert!(
+            result["decided_by"].as_str().is_some(),
+            "who decided is readable"
+        );
+        assert_eq!(result["entries"][0]["digest"], digest);
+        assert_eq!(result["entries"][0]["tier"], "hot");
+        assert_eq!(result["entries"][0]["decision"], "eligible");
+    }
+
+    // The repository of another account is the same absence: carol never
+    // learns that the name exists anywhere else, and her account's plans
+    // are the only ones her account could ever list.
+    let (status, foreign) = get(
+        &lab.app,
+        &format!("/api/v1/storage/tiering/plans?repository={REPOSITORY}"),
+        "carol",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{foreign}");
+
+    // A caller whose account owns the repository but lacks the read
+    // action is `403`; a caller without any credential is `401`.
+    let (status, denied) = get(
+        &lab.app,
+        &format!("/api/v1/storage/tiering/plans?repository={REPOSITORY}"),
+        "bob",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let response = lab
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/storage/tiering/plans?repository={REPOSITORY}"
+                ))
                 .body(Body::empty())
                 .expect("the request builds"),
         )
