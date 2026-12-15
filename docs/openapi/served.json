@@ -569,6 +569,45 @@
         ],
         "type": "object"
       },
+      "AffectedSubjectView": {
+        "description": "One subject the selection named, with the reason.",
+        "properties": {
+          "active": {
+            "description": "The version the deployment runs now, when the reason is a\nversion.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "declared": {
+            "description": "The version the subject declared, when the reason is a version.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lapsed_at": {
+            "description": "When the validity it carried ended, when the reason is a lapse.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "The subject, as an HRN.",
+            "type": "string"
+          },
+          "what": {
+            "description": "What moved under it: `policy_version` when the version it\ndeclared is no longer the active one, `validity` when the\nvalidity it carried lapsed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "what"
+        ],
+        "type": "object"
+      },
       "AttributeValueDto": {
         "description": "Attribute value DTO for context",
         "oneOf": [
@@ -5599,6 +5638,88 @@
         ],
         "type": "string"
       },
+      "OperationResultView": {
+        "description": "What the work of an operation produced: one shape per kind, typed.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PlanResultView",
+            "description": "The plan the operator fixed: the entries the executor judged."
+          },
+          {
+            "$ref": "#/components/schemas/PlacementResultView",
+            "description": "The placement the plan drove: the phases of every digest."
+          },
+          {
+            "$ref": "#/components/schemas/ReevaluationResultView",
+            "description": "The reevaluation: the explained selection and what the pass did."
+          }
+        ]
+      },
+      "OperationView": {
+        "description": "The views the served contract answers with: one operation, its state\nand the result its work produced. Every shape is typed with derive;\nthere is no free JSON on this surface.\n\nThe states say only paths the work actually walks: `accepted` before\na worker takes it, `running` under a live lease, `completed` and\n`failed` terminal, and `interrupted` for a row a restart left behind\n-- declared, never deleted, never read as a success.\nOne operation as the caller reads it.",
+        "properties": {
+          "created_at": {
+            "description": "When the operation was said.",
+            "type": "string"
+          },
+          "failure": {
+            "description": "Why the work failed, when it failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The durable identity: the same body is this same id.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "What the operation is: `tiering_plan`, `placement` or\n`reevaluation`.",
+            "type": "string"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OperationResultView",
+                "description": "What the work produced, when it produced something."
+              }
+            ]
+          },
+          "retention_secs": {
+            "description": "How long the terminal answer stays readable, in seconds: the\ndeclared retention of this surface.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retryable": {
+            "description": "Whether trying again can work (`null` when nobody could tell;\nonly a failed operation carries it).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "Where the operation stands: `accepted`, `running`, `completed`,\n`failed` or `interrupted`.",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the row last changed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "retention_secs",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "PageInfo": {
         "description": "Pagination information",
         "properties": {
@@ -5721,6 +5842,140 @@
         ],
         "type": "object"
       },
+      "PlacementBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/placements`.",
+        "properties": {
+          "plan": {
+            "description": "The plan the caller confirms: the identifier the plan operation\nanswered with.",
+            "type": "string"
+          },
+          "plan_version": {
+            "description": "The version of the plan the caller read. A placement that\nconfirms a version the plan does not carry anymore is refused:\nthe plan moved under it.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository": {
+            "description": "The repository whose digests are placed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "plan",
+          "plan_version"
+        ],
+        "type": "object"
+      },
+      "PlacementEntryView": {
+        "description": "One digest of a placement, with its phases named apart.",
+        "properties": {
+          "copy": {
+            "description": "The copy phase: `copied`, `already_in_destination`,\n`not_attempted`, `failed`, `deferred` or `unknown`.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The content, `sha256:<hex>`.",
+            "type": "string"
+          },
+          "hold": {
+            "description": "The hold that reached the digest, when the caller's account owns\nit; a hold of another account, or a digest hold (which names no\naccount), is reported without its identifier.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`placed`, `partially_placed`, `held`, `failed`, `deferred` or\n`unknown`.",
+            "type": "string"
+          },
+          "switch": {
+            "description": "The switch phase: `switched`, `already_switched`,\n`not_attempted`, `held`, `failed`, `deferred` or `unknown`.",
+            "type": "string"
+          },
+          "tier": {
+            "description": "The tier the plan names for it.",
+            "type": "string"
+          },
+          "verify": {
+            "description": "The verification phase: `verified`, `not_attempted`, `failed`,\n`deferred` or `unknown`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest",
+          "tier",
+          "outcome",
+          "copy",
+          "verify",
+          "switch"
+        ],
+        "type": "object"
+      },
+      "PlacementRefusal": {
+        "description": "Documentation-only schema of the JSON a refused placement answers\nwith.",
+        "properties": {
+          "error": {
+            "description": "The stable code of the refusal, e.g. `E_PLACEMENT_UNAVAILABLE`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The text that explains the refusal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "type": "object"
+      },
+      "PlacementResultView": {
+        "description": "The result of a placement: the phases of every digest it drove.",
+        "properties": {
+          "bytes_copied": {
+            "description": "The bytes the placement copied and verified.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries": {
+            "description": "One entry per digest of the plan, in the plan's order.",
+            "items": {
+              "$ref": "#/components/schemas/PlacementEntryView"
+            },
+            "type": "array"
+          },
+          "origin_retained": {
+            "description": "Always `true`: a placement copies, verifies and switches -- it\nnever retires the origin copy and never deletes. The retirement\nis the operator's separate, hold-gated relocation call.",
+            "type": "boolean"
+          },
+          "plan": {
+            "description": "The plan that was confirmed.",
+            "type": "string"
+          },
+          "plan_version": {
+            "description": "The version of the plan that was confirmed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository": {
+            "description": "The repository the placement is about.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "plan",
+          "plan_version",
+          "entries",
+          "bytes_copied",
+          "origin_retained"
+        ],
+        "type": "object"
+      },
       "Plan": {
         "description": "The complete plan.",
         "properties": {
@@ -5745,6 +6000,155 @@
         "required": [
           "grace_secs",
           "summary",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "PlanBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/storage/tiering/plans`.",
+        "properties": {
+          "decided_by": {
+            "description": "Who decided (the operator or the ticket that speaks for one). A\nplan with no decider is refused: an unnamed decision is a\ndecision nobody made.",
+            "type": "string"
+          },
+          "decisions": {
+            "description": "The decisions the operator made: which digest goes to which tier.\nA plan names between 1 and 64 digests, each once.",
+            "items": {
+              "$ref": "#/components/schemas/PlanDecisionBody"
+            },
+            "type": "array"
+          },
+          "repository": {
+            "description": "The repository the plan is about.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "decisions",
+          "decided_by"
+        ],
+        "type": "object"
+      },
+      "PlanDecisionBody": {
+        "additionalProperties": false,
+        "description": "One decision of a plan body.",
+        "properties": {
+          "digest": {
+            "description": "The content, `sha256:<hex>`.",
+            "type": "string"
+          },
+          "tier": {
+            "description": "The tier it goes to. It must exist in the ladder and the blob's\nfacts must satisfy it: the decision is the operator choosing\namong the tiers the facts allow, never a license to break the\npolicy.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest",
+          "tier"
+        ],
+        "type": "object"
+      },
+      "PlanEntryView": {
+        "description": "One judged decision of a plan.",
+        "properties": {
+          "blocked_by": {
+            "description": "The first condition that refused the digest, when it was\nrefused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision": {
+            "description": "`eligible`, `not_eligible` or `unknown`: an unknown fact is\nneither a refusal nor an acceptance.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The content, `sha256:<hex>`.",
+            "type": "string"
+          },
+          "matches_recommendation": {
+            "description": "Whether the decision chose the recommended tier (`null` when the\nrecommendation could not be computed).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "recommended_tier": {
+            "description": "The coldest eligible tier the advisor would have recommended,\nwhen it could be computed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tier": {
+            "description": "The tier the decision named.",
+            "type": "string"
+          },
+          "unknown_facts": {
+            "description": "The facts nobody could read for this digest: `age_secs`,\n`references`. A tier that requires a fact nobody could read is\nanswered `unknown`, never `not_eligible`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "digest",
+          "tier",
+          "decision",
+          "unknown_facts"
+        ],
+        "type": "object"
+      },
+      "PlanRefusal": {
+        "description": "Documentation-only schema of the JSON a refused plan answers with.",
+        "properties": {
+          "error": {
+            "description": "The stable code of the refusal, e.g. `E_TIERING_PLAN_UNAVAILABLE`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The text that explains the refusal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "type": "object"
+      },
+      "PlanResultView": {
+        "description": "The result of a fixed plan: what the executor judged, digest by\ndigest.",
+        "properties": {
+          "decided_by": {
+            "description": "Who decided: the operator or the ticket that speaks for one.",
+            "type": "string"
+          },
+          "entries": {
+            "description": "One entry per decision, in the order the plan named.",
+            "items": {
+              "$ref": "#/components/schemas/PlanEntryView"
+            },
+            "type": "array"
+          },
+          "repository": {
+            "description": "The repository the plan is about.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The version the placement confirms: derived from the exact body,\nstable, and the same for the same plan.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "version",
+          "decided_by",
           "entries"
         ],
         "type": "object"
@@ -6552,6 +6956,107 @@
         "required": [
           "name",
           "version"
+        ],
+        "type": "object"
+      },
+      "ReevaluationBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/reevaluations`.",
+        "properties": {
+          "repository": {
+            "description": "The repository whose trust is reevaluated selectively.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository"
+        ],
+        "type": "object"
+      },
+      "ReevaluationEffectView": {
+        "description": "What the reactive pass did with the intents it planned.",
+        "properties": {
+          "already_said": {
+            "description": "Passes already said: the reactive cycle does not repeat effects.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expired_reevaluated": {
+            "description": "Lapsed concessions the pass reevaluated.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "regenerated": {
+            "description": "Concessions the reevaluation granted again.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded_reevaluated": {
+            "description": "Concessions whose declared version is no longer the active one.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expired_reevaluated",
+          "superseded_reevaluated",
+          "regenerated",
+          "already_said"
+        ],
+        "type": "object"
+      },
+      "ReevaluationRefusal": {
+        "description": "Documentation-only schema of the JSON a refused reevaluation answers\nwith.",
+        "properties": {
+          "error": {
+            "description": "The stable code of the refusal, e.g. `E_REEVALUATION_UNAVAILABLE`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The text that explains the refusal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ReevaluationResultView": {
+        "description": "The result of a selective reevaluation: the explained selection and\nwhat the pass did.",
+        "properties": {
+          "affected": {
+            "description": "The subjects that ARE reevaluated, each with the reason that\nnamed it.",
+            "items": {
+              "$ref": "#/components/schemas/AffectedSubjectView"
+            },
+            "type": "array"
+          },
+          "criterion": {
+            "description": "Why these subjects and no others: the criterion the selection\napplied, said so a reader can check it.",
+            "type": "string"
+          },
+          "effect": {
+            "$ref": "#/components/schemas/ReevaluationEffectView",
+            "description": "What the reactive pass said: the intents it planned and the\nreceipts it wrote."
+          },
+          "repository": {
+            "description": "The repository the reevaluation is about.",
+            "type": "string"
+          },
+          "reused": {
+            "description": "How many concessions of the repository are NOT touched, because\nthey declare the active version and their validity holds: the\nanalysis they cost is reused.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "criterion",
+          "affected",
+          "reused",
+          "effect"
         ],
         "type": "object"
       },
@@ -9307,7 +9812,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 74 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 78 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -12984,6 +13489,74 @@
         ]
       }
     },
+    "/api/v1/operations/{id}": {
+      "get": {
+        "description": "Requiere Bearer verificado y el permiso de la superficie administrativa sobre la ruta. Responde con la operación que la identidad nombra: su estado (accepted, running, completed, failed, interrupted), su resultado tipado y la retención declarada. La consulta es de la cuenta del principal verificado: la operación de otra cuenta es la MISMA ausencia que una que no existe. Una operación que el reinicio dejó a medias se lee `interrupted`, nunca como un éxito ni como un fallo.",
+        "operationId": "operations_show",
+        "parameters": [
+          {
+            "description": "La identidad durable de la operación.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationView"
+                }
+              }
+            },
+            "description": "La operación, con su estado, su resultado y su retención declarada."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La operación no existe, ya expiró su retención, o pertenece a otra cuenta: la ausencia es indistinguible; texto plano."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReactionsErrorBody"
+                }
+              }
+            },
+            "description": "El registro de operaciones no está cableado en este deployment; objeto JSON con error y estado."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReactionsErrorBody"
+                }
+              }
+            },
+            "description": "El registro de operaciones no se pudo leer; el detalle va al registro, no al cliente; objeto JSON con error y estado."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar una operación por su identidad durable",
+        "tags": [
+          "reactions"
+        ]
+      }
+    },
     "/api/v1/passports/verify": {
       "post": {
         "operationId": "verify",
@@ -13146,6 +13719,132 @@
         "summary": "`POST /api/v1/passports/verify?repository=<key>`",
         "tags": [
           "passports"
+        ]
+      }
+    },
+    "/api/v1/placements": {
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar PlaceStorageTiering sobre el repositorio. El cliente confirma plan y versión, y NUNCA elige credenciales ni destino físico: el plan nombra los niveles, y cada nivel resuelve al destino que el deployment configuró. La colocación va por el TieringExecutor y su maquinaria de migración y reubicación: copia verificada por re-hash y conmutación de lecturas por el diario de localizaciones. Respeta las retenciones: un digest con una retención activa (sobre el digest, sobre el repositorio o sobre la cuenta) no se conmuta y la entrada lo dice. Jamás implica retire: la copia de origen queda intacta y `origin_retained` es siempre true. El resultado distingue las fases (copiar, verificar, conmutar) y deja el desconocido declarado en vez de convertirlo en un false. La identidad de la operación es persistida: repetir el mismo cuerpo devuelve la MISMA operación, y una operación que el reinicio dejó a medias se retoma o queda declarada.",
+        "operationId": "storage_placement",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlacementBody"
+              }
+            }
+          },
+          "description": "Repositorio de la cuenta verificada, el plan confirmado y su versión.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationView"
+                }
+              }
+            },
+            "description": "La colocación quedó ejecutada (o ya lo estaba): el cuerpo es la operación con sus fases por digest. Repetir el mismo cuerpo devuelve la misma operación, no una nueva."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es un pedido interpretable (rechazo del extractor) o supera el tamaño; texto plano."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denegó PlaceStorageTiering sobre el repositorio; la denegación queda auditada; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta verificada, o el plan confirmado no existe, o no es de la cuenta verificada, o no está terminado: la ausencia es indistinguible; texto plano."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La versión confirmada no es la que el plan lleva (el plan se movió bajo la confirmación) o el executor falló antes de colocar nada; texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no tiene el placement habilitado (opt-in), la maquinaria de migración/reubicación, la escalera, el registro de operaciones o el catálogo durable; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El almacén, el catálogo o el registro de operaciones fallaron antes de empezar; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Colocar los digests de un plan confirmado",
+        "tags": [
+          "storage"
         ]
       }
     },
@@ -14474,6 +15173,122 @@
           }
         ],
         "summary": "`GET /api/v1/reactions/intents`",
+        "tags": [
+          "reactions"
+        ]
+      }
+    },
+    "/api/v1/reevaluations": {
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar ManageTrustReevaluation sobre el repositorio. La reevaluación toca SOLO a los afectados: las concesiones del repositorio cuya versión declarada ya no es la activa (el cambio de las versiones de evaluación que 478 declaró dependencia) y las cuya validez expiró; el resto se REUTILIZA y el resultado lo cuenta. La selección se EXPLICA: cada sujeto afectado lleva el motivo con lo que declaró y lo que el deployment ejecuta ahora. El efecto pasa por el ciclo reactivo: los mismos planificadores, los mismos intents, el mismo outbox durable -- un reinicio los retoma o los deja declarados, nunca los pierde. La identidad de la operación es persistida: repetir el mismo cuerpo devuelve la MISMA operación.",
+        "operationId": "trust_reevaluation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReevaluationBody"
+              }
+            }
+          },
+          "description": "El repositorio de la cuenta verificada cuya confianza se reevalúa.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationView"
+                }
+              }
+            },
+            "description": "La reevaluación quedó dicha y ejecutada: el cuerpo es la operación con la selección explicada (afectados con su motivo, reutilizados con su recuento) y lo que el ciclo dijo. Repetir el mismo cuerpo devuelve la misma operación."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es un pedido interpretable (rechazo del extractor) o supera el tamaño; texto plano."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denegó ManageTrustReevaluation sobre el repositorio; la denegación queda auditada; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega; texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El ciclo reactivo, el plano de confianza o el registro de operaciones no están cableados en este deployment: una reevaluación que nadie puede decidir no se ofrece; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El libro de concesiones, el plano de confianza o el registro de operaciones fallaron antes de empezar; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reevaluar de forma selectiva la confianza de un repositorio",
         "tags": [
           "reactions"
         ]
@@ -15808,6 +16623,122 @@
         ]
       }
     },
+    "/api/v1/storage/tiering/plans": {
+      "post": {
+        "description": "Requiere Bearer verificado y permiso Cedar ManageStorageTieringPlans sobre el repositorio. El operador fija qué digest va a qué nivel; el executor juzga cada decisión contra los hechos del blob (tamaño, edad, referencias) y cita las reglas que usó. El plan NO coloca nada: mueve cero bytes y no conmuta ninguna lectura. Un hecho que nadie pudo leer (la edad, las referencias) deja la decisión en `unknown` cuando el nivel lo exige, nunca en una negación disfrazada. El destino nunca lo nombra la petición: cada nivel resuelve al destino que el deployment configuró, y el plan no lleva credenciales. La identidad del plan es persistida: repetir el mismo cuerpo devuelve el MISMO plan, no uno nuevo.",
+        "operationId": "storage_tiering_plan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanBody"
+              }
+            }
+          },
+          "description": "Repositorio de la cuenta verificada, las decisiones (digest y nivel) y quién decidió.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationView"
+                }
+              }
+            },
+            "description": "El plan quedó fijado y juzgado; el cuerpo es la operación: su identidad, su estado y las entradas por digest con el veredicto, el nivel recomendado y los hechos que faltaron. Repetir el mismo cuerpo devuelve la misma operación."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo no es un pedido interpretable: supera el tamaño, no nombra entre 1 y 64 decisiones, un digest no es sha256:<64 hex>, el nivel excede el nombre de un nivel, o `decided_by` está vacío; texto plano."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar denegó ManageStorageTieringPlans sobre el repositorio; la denegación queda auditada; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta verificada o no se sirve en esta entrega, o algún digest no está referenciado por ninguna fila del repositorio: la ausencia es indistinguible y nada se juzga; texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar no pudo evaluar la decisión (resultado indeterminado o fallo del autorizador); texto plano."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no tiene escalera de niveles, maquinaria de colocación con el opt-in explícito, catálogo durable o registro de operaciones: un plan que nunca podría colocarse no se ofrece; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El almacén de contenido, el catálogo durable o el registro de operaciones fallaron antes de juzgar; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Fijar el plan de niveles de un repositorio",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
     "/api/v1/trusted-publishers/{repository}": {
       "get": {
         "operationId": "list",
@@ -16356,7 +17287,7 @@
       "name": "migrations"
     },
     {
-      "description": "Migración verificada, reubicación de lecturas y consejo de niveles del almacén de contenido: el destino lo configura el deployment y el origen nunca se borra",
+      "description": "Migración verificada, reubicación de lecturas, consejo de niveles, planes fijados por el operador y colocaciones confirmadas del almacén de contenido: el destino lo configura el deployment, el origen nunca se borra y una colocación jamás implica retire",
       "name": "storage"
     },
     {
@@ -16374,6 +17305,10 @@
     {
       "description": "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real",
       "name": "simulation"
+    },
+    {
+      "description": "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada",
+      "name": "reactions"
     }
   ]
 }

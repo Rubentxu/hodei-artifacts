@@ -2289,6 +2289,36 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             "/storage/tiering/advice",
             get(crate::handlers::storage_tiering::advice),
         )
+        // The tiering plan the operator fixes (which digest goes to which
+        // tier): judged by the executor, placed by nothing; the dedicated
+        // action `ManageStorageTieringPlans`.
+        .route(
+            "/storage/tiering/plans",
+            post(crate::handlers::storage_tiering::plan),
+        )
+        // The placement of a confirmed plan: the tiering executor copies,
+        // verifies and switches; it never retires the origin and it
+        // respects the holds; the dedicated action `PlaceStorageTiering`.
+        .route(
+            "/placements",
+            post(crate::handlers::storage_tiering::placements),
+        )
+        // The selective reevaluation of a repository's trust: the same
+        // criteria, intents and outbox the reactive cycle already runs,
+        // with the selection explained; the dedicated action
+        // `ManageTrustReevaluation`.
+        .route(
+            "/reevaluations",
+            post(crate::handlers::reactions::reevaluations),
+        )
+        // The consultation of any started operation by its durable
+        // identity: the state, the result and the declared retention; the
+        // read rides the gate's route permission and filters by the
+        // verified account.
+        .route(
+            "/operations/{id}",
+            get(crate::handlers::reactions::operations_show),
+        )
         // Verification of a trust passport against the roots the deployment
         // pinned (HSP-321). A verdict, never a credential; the dedicated action
         // `VerifyTrustPassport`. The repository is a query parameter so that

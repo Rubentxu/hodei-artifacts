@@ -12,7 +12,7 @@ deterministas. El build incrusta esos bytes y los entrega en
 `x-openapi-sha256`; Swagger consume ese mismo recurso. El gate contrasta
 exportación, snapshot y documento HTTP, byte a byte.
 
-El alcance actual es **74 operaciones anunciadas**: el catálogo derivado está
+El alcance actual es **78 operaciones anunciadas**: el catálogo derivado está
 **completo para el plano JSON administrativo**, versión de contrato
 `0.1.0-preview.1` sobre OpenAPI 3.1.0, separado de la versión del binario.
 Cada ruta que el router sirve queda anunciada o excluida con justificación
@@ -23,7 +23,7 @@ no son operaciones JSON de este catálogo. El comparador de catálogo de rutas
 ambas direcciones: ninguna ruta servida sin anunciar ni sin exclusión
 escrita, y ninguna operación anunciada que el router no sirva.
 
-De las 74, dos son de la vertical de simulación y contrafactual: la pregunta
+De las 78, dos son de la vertical de simulación y contrafactual: la pregunta
 de hipótesis tipadas (`POST /api/v1/simulations`, el servidor construye el
 fork, la política base, el reloj, el checkpoint y el alcance; la respuesta
 lleva el read_set de la UNA ejecución y `applied` siempre false) y la misma
@@ -33,7 +33,7 @@ sello compartido). La simulación nunca muta el mundo real, y la baseline de
 riesgo que ambas respuestas llevan sale de las mismas fuentes que la
 promoción, con desconocido honesto cuando algo no se midió.
 
-De las 74, tres son del corte de configuración y revisión: la lectura y la
+De las 78, tres son del corte de configuración y revisión: la lectura y la
 edición parcial y condicional de la configuración declarada de un
 repositorio de catálogo (`GET`/`PATCH
 /api/v1/catalog/repositories/{name}/configuration`, con la vista redactada:
@@ -43,6 +43,26 @@ la cola administrativa de revisión del espejo MCP (`GET
 completo para la inspección previa a la decisión). El `PUT` de revisión del
 espejo sigue excluido con el dialecto del registro: su decisión se liga al
 digest inspeccionado en el propio cuerpo.
+
+De las 78, cuatro son de la vertical de planes de almacenamiento y
+operaciones reanudables. El operador fija el plan de niveles (`POST
+/api/v1/storage/tiering/plans`: qué digest va a qué nivel, juzgado por el
+executor con los hechos citados, sin colocar nada; el destino nunca lo nombra
+la petición y el plan no lleva credenciales). El cliente confirma plan y
+versión (`POST /api/v1/placements`: copia verificada por re-hash y conmutación
+por el diario, respetando las retenciones y jamás implicando retire;
+`origin_retained` es siempre true, y el resultado distingue las fases de
+copiar, verificar y conmutar, con el desconocido declarado en vez de
+convertirlo en un false). La reevaluación selectiva de la confianza de un
+repositorio (`POST /api/v1/reevaluations`: sólo los afectados --versiones
+declaradas que ya no son las activas y valideces vencidas--, el resto
+reutilizado, con la selección explicada sujeto a sujeto, por el ciclo
+reactivo y su outbox durable). Y la consulta de cualquiera de esas
+operaciones por su identidad durable (`GET /api/v1/operations/{id}`: el
+estado con camino real y la retención declarada). La identidad de todas es
+persistida: repetir el mismo cuerpo devuelve la MISMA operación, no una
+nueva, y una operación que el reinicio dejó a medias se retoma o queda
+declarada como `interrupted`; nunca desaparece.
 
 Las formas y parámetros se describen desde los tipos y el parser reales. Los
 errores de la superficie compartida son `String` con

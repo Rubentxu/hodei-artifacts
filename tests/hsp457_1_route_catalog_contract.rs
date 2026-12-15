@@ -59,7 +59,7 @@ const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("packslip_routes", "", 2),
     ("raw_routes", "", 14),
     ("mcp_routes", "", 6),
-    ("repository_v1_routes", ADMIN_PREFIX, 31),
+    ("repository_v1_routes", ADMIN_PREFIX, 35),
     ("investigation_route", ADMIN_PREFIX, 3),
     ("knowledge_route", ADMIN_PREFIX, 3),
     ("simulation_route", ADMIN_PREFIX, 2),

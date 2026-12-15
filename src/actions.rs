@@ -122,6 +122,40 @@ pub fn explore_storage_tiering() -> ActionId {
     ActionId::new("artifacts", "ExploreStorageTiering").expect("a valid action")
 }
 
+/// Fixing the tiering plan of a repository: which digest the operator
+/// decided goes to which tier.
+///
+/// The plan moves no byte and switches no read, but it is the decision a
+/// placement executes verbatim, so it is its own action: advising (which
+/// only reads), migrating or relocating never implies it, and neither does
+/// `PlaceStorageTiering` (which moves the bytes the plan names).
+pub fn manage_storage_tiering_plans() -> ActionId {
+    ActionId::new("artifacts", "ManageStorageTieringPlans").expect("a valid action")
+}
+
+/// Placing the digests a confirmed tiering plan names: copying them to
+/// the destination the deployment configured, verifying the copy and
+/// switching the reads through the journal.
+///
+/// It moves bytes and changes where reads are served from, so it is its
+/// own action: planning, advising or migrating never implies it. A
+/// placement never retires the origin and never deletes; the retirement
+/// stays `ManageStorageRelocation`'s separate, hold-gated call.
+pub fn place_storage_tiering() -> ActionId {
+    ActionId::new("artifacts", "PlaceStorageTiering").expect("a valid action")
+}
+
+/// Asking the selective reevaluation of a repository's trust: the
+/// concessions whose declared version is no longer the active one, and
+/// the ones whose validity lapsed, are said again through the reactive
+/// cycle.
+///
+/// It can revoke and re-grant concessions, so it is its own action:
+/// promoting, investigating or reading the repository never implies it.
+pub fn manage_trust_reevaluation() -> ActionId {
+    ActionId::new("artifacts", "ManageTrustReevaluation").expect("a valid action")
+}
+
 /// Reading or re-baselining the rollback/freeze state of the signed index of
 /// a proxy repository (HSP-167).
 ///

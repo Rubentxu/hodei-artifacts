@@ -63,7 +63,7 @@
 use hodei_evidence::ContentDigest;
 use serde::{Deserialize, Serialize};
 
-use crate::recovery::{Migrator, RelocateOperation, Relocator};
+use crate::recovery::{Migrator, Moved, Relocated, RelocateOperation, Relocator};
 
 /// Facts unavailable across the deployment. Process-local measurements are
 /// cited separately and do not imply complete per-digest coverage.
@@ -1059,12 +1059,14 @@ pub enum PlacementError {
     /// The places of the migration or the relocation are taken.
     #[error("too many placements are running")]
     Busy,
-    /// The copy to the tier's destination did not verify.
-    #[error("the copy did not verify: {0}")]
-    TransferFailed(String),
-    /// The switch of reads did not verify through the journal.
-    #[error("the switch did not verify: {0}")]
-    SwitchFailed(String),
+    /// The copy to the tier's destination did not verify: the verdict
+    /// the migration machinery gave, said as it said it.
+    #[error("the copy did not verify: {0:?}")]
+    TransferFailed(Moved),
+    /// The switch of reads did not verify through the journal: the
+    /// verdict the journal gave, said as it said it.
+    #[error("the switch did not verify: {0:?}")]
+    SwitchFailed(Relocated),
 }
 
 /// What a placement did (HSP-418). It never reports a deletion: a placement
@@ -1084,7 +1086,12 @@ pub struct PlacementReport {
     pub matches_recommendation: bool,
     /// The bytes copied and verified in the destination.
     pub bytes_copied: u64,
-    /// Whether the reads now go to the destination (through the journal).
+    /// The verdict of the copy-and-verify phase, said as the migration
+    /// machinery said it: the phases of a placement travel apart, so a
+    /// reader can tell what was copied, what was re-read and what was
+    /// not attempted.
+    pub copy: Moved,
+    /// The verdict of the switch phase, said as the journal said it.
     pub switched: bool,
     /// Always `true`: the origin copy is intact, and tiering holds no delete
     /// capability at all. Retirement is a separate, explicit relocation.
@@ -1184,7 +1191,7 @@ impl TieringExecutor {
             .map_err(|_| PlacementError::Busy)?;
         let moved = &report.entries[0].moved;
         if !moved.is_verified() {
-            return Err(PlacementError::TransferFailed(format!("{moved:?}")));
+            return Err(PlacementError::TransferFailed(moved.clone()));
         }
         let bytes_copied = report.bytes_copied;
         drop(migrator_place);
@@ -1205,10 +1212,9 @@ impl TieringExecutor {
             .map_err(|_| PlacementError::Busy)?;
         let switched = relocation.entries[0].result.is_done();
         if !switched {
-            return Err(PlacementError::SwitchFailed(format!(
-                "{:?}",
-                relocation.entries[0].result
-            )));
+            return Err(PlacementError::SwitchFailed(
+                relocation.entries[0].result.clone(),
+            ));
         }
         Ok(PlacementReport {
             digest: decision.digest.to_string(),
@@ -1217,6 +1223,7 @@ impl TieringExecutor {
             matches_recommendation: recommended_tier == decision.tier,
             recommended_tier,
             bytes_copied,
+            copy: moved.clone(),
             switched,
             origin_retained: true,
             reasons,
