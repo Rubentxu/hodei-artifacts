@@ -1683,6 +1683,33 @@ mod tests {
         ));
     }
 
+    /// The wire shape of a hypothesis is the one the served schema
+    /// declares: the variant tag names the claim and its typed content
+    /// travels nested, the same shape the domain's own hypothetical
+    /// facts use. Unknown fields are refused.
+    #[test]
+    fn the_wire_shape_of_the_question_deserializes() {
+        let body = r#"{
+            "subject": "hrn:hodei:artifacts:eu:acme:artifact/app-1.0.0",
+            "subjects": ["hrn:hodei:artifacts:eu:acme:artifact/app-1.0.0"],
+            "hypotheses": [{"relation": {"relation": "contains", "from": "hrn:hodei:artifacts:eu:acme:artifact/app-1.0.0", "to": "hrn:hodei:artifacts:eu:acme:artifact/lib-2.0.0", "replaces": {"relation": "contains", "from": "hrn:hodei:artifacts:eu:acme:artifact/app-1.0.0", "to": "hrn:hodei:artifacts:eu:acme:artifact/lib-1.0.0"}}}]
+        }"#;
+        let request: SimulationRequest = serde_json::from_str(body).expect("the wire shape parses");
+        assert_eq!(request.hypotheses.len(), 1);
+        assert!(
+            serde_json::from_str::<SimulationRequest>(
+                body.replace("\"subjects\":", "\"surprise\":").as_str(),
+            )
+            .is_err(),
+            "an unknown field is refused"
+        );
+        let free = r#"{"subject": "hrn:hodei:artifacts:eu:acme:artifact/app-1.0.0", "hypotheses": [{"anything": true}]}"#;
+        assert!(
+            serde_json::from_str::<SimulationRequest>(free).is_err(),
+            "a hypothesis nobody types is refused: no free JSON"
+        );
+    }
+
     /// The served contract describes the two operations the router
     /// serves: their identity, their bearer security, their request and
     /// the `applied` field that never changes.

@@ -34,6 +34,7 @@ use chrono::{DateTime, Utc};
 use hodei_evidence::domain::graph::RelationType;
 use hodei_evidence::domain::read_set::{ReadKind, ReadSet};
 use hodei_trust_policy::TrustPolicy;
+use hodei_evidence::domain::capsule::HrnSchema;
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 
@@ -143,7 +144,7 @@ pub struct Hypothesis {
     /// What the hypothetical says.
     pub kind: HypothesisKind,
     /// The subjects the hypothetical touches.
-    #[schema(value_type = Vec<String>)]
+    #[schema(value_type = Vec<HrnSchema>)]
     pub subjects: Vec<Hrn>,
 }
 
@@ -159,10 +160,10 @@ pub enum HypothesisKind {
         /// Which relation it is.
         relation: RelationType,
         /// The node it starts from.
-        #[schema(value_type = String)]
+        #[schema(value_type = HrnSchema)]
         from: Hrn,
         /// The node it arrives at.
-        #[schema(value_type = String)]
+        #[schema(value_type = HrnSchema)]
         to: Hrn,
         /// The identity of the relation it REPLACES, if it replaces
         /// any.
@@ -171,7 +172,7 @@ pub enum HypothesisKind {
     /// A risk that there would be.
     Risk {
         /// The subject it reaches.
-        #[schema(value_type = String)]
+        #[schema(value_type = HrnSchema)]
         subject: Hrn,
         /// The vulnerability.
         advisory: String,
@@ -187,7 +188,7 @@ pub enum HypothesisKind {
         /// The end of the window.
         to: DateTime<Utc>,
         /// The subjects the window reaches.
-        #[schema(value_type = Vec<String>)]
+        #[schema(value_type = Vec<HrnSchema>)]
         subjects: Vec<Hrn>,
     },
     /// A policy that would be in force.
@@ -245,10 +246,10 @@ impl Hypothesis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Coverage {
     /// The DECLARED subjects: those someone named.
-    #[schema(value_type = Vec<String>)]
+    #[schema(value_type = Vec<HrnSchema>)]
     pub declared_subjects: Vec<Hrn>,
     /// The EVALUATED subjects: the declared ones and those brought by the facts.
-    #[schema(value_type = Vec<String>)]
+    #[schema(value_type = Vec<HrnSchema>)]
     pub evaluated_subjects: Vec<Hrn>,
     /// The relations that were read from the real graph.
     pub relations_read: usize,
@@ -265,7 +266,7 @@ pub struct Coverage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Omission {
     /// The subject that was left out, if it is known which one it is.
-    #[schema(value_type = String)]
+    #[schema(value_type = HrnSchema)]
     pub subject: Option<Hrn>,
     /// The reason.
     pub reason: String,
@@ -283,7 +284,7 @@ pub struct Conflict {
     /// The detail, as text.
     pub detail: String,
     /// The subjects the conflict touches.
-    #[schema(value_type = Vec<String>)]
+    #[schema(value_type = Vec<HrnSchema>)]
     pub subjects: Vec<Hrn>,
 }
 

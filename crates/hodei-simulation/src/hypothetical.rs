@@ -13,6 +13,7 @@
 use chrono::{DateTime, Utc};
 use hodei_evidence::domain::graph::RelationType;
 use hodei_trust_policy::TrustPolicy;
+use hodei_evidence::domain::capsule::HrnSchema;
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 
@@ -146,10 +147,10 @@ pub struct RelationFact {
     /// Which relation it is.
     pub relation: RelationType,
     /// The node it starts from.
-    #[schema(value_type = String)]
+    #[schema(value_type = HrnSchema)]
     pub from: Hrn,
     /// The node it arrives at.
-    #[schema(value_type = String)]
+    #[schema(value_type = HrnSchema)]
     pub to: Hrn,
     /// The evidence that supports it, if known.
     ///

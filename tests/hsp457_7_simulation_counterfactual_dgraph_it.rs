@@ -437,13 +437,15 @@ async fn the_world_identity(world: &SimulationWorld) -> (String, u64) {
 
 fn the_hypothesis(world: &SimulationWorld) -> Value {
     json!({
-        "relation": "contains",
-        "from": world.subject.to_string(),
-        "to": world.upgraded.to_string(),
-        "replaces": {
+        "relation": {
             "relation": "contains",
             "from": world.subject.to_string(),
-            "to": world.component.to_string(),
+            "to": world.upgraded.to_string(),
+            "replaces": {
+                "relation": "contains",
+                "from": world.subject.to_string(),
+                "to": world.component.to_string(),
+            },
         },
     })
 }
@@ -480,8 +482,8 @@ async fn the_simulation_answers_with_one_manifest_and_the_world_does_not_move() 
         Some(1)
     );
     assert_eq!(
-        body["result"]["structural"]["appeared"][0]["to"],
-        json!(world.upgraded.to_string()),
+        body["result"]["structural"]["appeared"][0]["to"]["resource_id"],
+        json!("lib-2.0.0"),
         "the relation that appears is the one the hypothesis names"
     );
     // The manifest of the one execution: the graph source is named with
@@ -493,13 +495,18 @@ async fn the_simulation_answers_with_one_manifest_and_the_world_does_not_move() 
             .any(|source| source[0] == json!("graph")),
         "the manifest names the graph: {generations:?}"
     );
-    // The baseline is honest: this deployment wires no risk catalog, so
-    // the world is UNMEASURED -- established false with version zero,
-    // never an established zero by absence.
+    // The baseline is honest: the deployment wires the SAME impact view
+    // the promotion measures against, and with no advisory ever accepted
+    // nothing was measured. Established FALSE, the legacy exposure
+    // UNKNOWN, the accepted statements 0: never an established zero by
+    // absence. The version the view declares travels beside it.
     assert_eq!(body["risk_baseline"]["established"], json!(false));
     assert_eq!(body["risk_baseline"]["exposure"], json!("UNKNOWN"));
     assert_eq!(body["risk_baseline"]["vex_accepted"], json!(0));
-    assert_eq!(body["risk_baseline"]["risk_version"], json!(0));
+    assert!(
+        body["risk_baseline"]["risk_version"].is_u64(),
+        "the baseline says which version of the sources it read"
+    );
 
     let after = the_world_identity(&world).await;
     assert_eq!(before, after, "the world did not move");

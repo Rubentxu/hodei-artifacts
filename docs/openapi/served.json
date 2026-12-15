@@ -1474,7 +1474,7 @@
           "subjects": {
             "description": "The subjects the conflict touches.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/HrnSchema"
             },
             "type": "array"
           }
@@ -1705,14 +1705,14 @@
           "declared_subjects": {
             "description": "The DECLARED subjects: those someone named.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/HrnSchema"
             },
             "type": "array"
           },
           "evaluated_subjects": {
             "description": "The EVALUATED subjects: the declared ones and those brought by the facts.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/HrnSchema"
             },
             "type": "array"
           },
@@ -1994,12 +1994,12 @@
         "description": "A decision that changes.",
         "properties": {
           "after": {
-            "description": "What would be decided now. One of `ALLOW`, `WARN`,\n`REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.",
-            "type": "string"
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "What would be decided now. One of `ALLOW`, `WARN`,\n`REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`."
           },
           "before": {
-            "description": "What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,\n`DENY` or `INDETERMINATE`.",
-            "type": "string"
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,\n`DENY` or `INDETERMINATE`."
           },
           "policy_version_after": {
             "description": "The version of the current policy.",
@@ -2010,8 +2010,8 @@
             "type": "string"
           },
           "subject": {
-            "description": "The subject whose decision changes.",
-            "type": "string"
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The subject whose decision changes."
           }
         },
         "required": [
@@ -4236,7 +4236,7 @@
           "subjects": {
             "description": "The subjects the hypothetical touches.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/HrnSchema"
             },
             "type": "array"
           }
@@ -4379,8 +4379,8 @@
                 "description": "A relation that would exist.",
                 "properties": {
                   "from": {
-                    "description": "The node it starts from.",
-                    "type": "string"
+                    "$ref": "#/components/schemas/HrnSchema",
+                    "description": "The node it starts from."
                   },
                   "relation": {
                     "$ref": "#/components/schemas/RelationType",
@@ -4394,8 +4394,8 @@
                     ]
                   },
                   "to": {
-                    "description": "The node it arrives at.",
-                    "type": "string"
+                    "$ref": "#/components/schemas/HrnSchema",
+                    "description": "The node it arrives at."
                   }
                 },
                 "required": [
@@ -4430,8 +4430,8 @@
                     "type": "boolean"
                   },
                   "subject": {
-                    "description": "The subject it reaches.",
-                    "type": "string"
+                    "$ref": "#/components/schemas/HrnSchema",
+                    "description": "The subject it reaches."
                   }
                 },
                 "required": [
@@ -4462,7 +4462,7 @@
                   "subjects": {
                     "description": "The subjects the window reaches.",
                     "items": {
-                      "type": "string"
+                      "$ref": "#/components/schemas/HrnSchema"
                     },
                     "type": "array"
                   },
@@ -5580,8 +5580,8 @@
             "type": "string"
           },
           "subject": {
-            "description": "The subject that was left out, if it is known which one it is.",
-            "type": "string"
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The subject that was left out, if it is known which one it is."
           }
         },
         "required": [
@@ -6618,16 +6618,16 @@
             ]
           },
           "from": {
-            "description": "The node it starts from.",
-            "type": "string"
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The node it starts from."
           },
           "relation": {
             "$ref": "#/components/schemas/RelationType",
             "description": "Which relation it is."
           },
           "to": {
-            "description": "The node it arrives at.",
-            "type": "string"
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The node it arrives at."
           }
         },
         "required": [
@@ -8702,14 +8702,14 @@
           "affected_deployments": {
             "description": "The deployments of those subjects.\n\nA deployment is where the change hurts: an artifact that stops being\npromotable hurts at the deployment that runs it, and the diff\nhas to say so.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/HrnSchema"
             },
             "type": "array"
           },
           "affected_subjects": {
             "description": "The subjects the change reaches.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/HrnSchema"
             },
             "type": "array"
           },

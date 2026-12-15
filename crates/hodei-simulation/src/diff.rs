@@ -7,6 +7,7 @@
 use hodei_evidence::domain::read_set::ReadSet;
 use hodei_trust_policy::TrustPolicy;
 use hodei_trust_policy::decision::Outcome;
+use hodei_evidence::domain::capsule::HrnSchema;
 use kernel::Hrn;
 use serde::{Deserialize, Serialize};
 
@@ -20,14 +21,14 @@ pub struct StructuralDiff {
     /// The relations that disappear.
     pub disappeared: Vec<RelationFact>,
     /// The subjects the change reaches.
-    #[schema(value_type = Vec<String>)]
+    #[schema(value_type = Vec<HrnSchema>)]
     pub affected_subjects: Vec<Hrn>,
     /// The deployments of those subjects.
     ///
     /// A deployment is where the change hurts: an artifact that stops being
     /// promotable hurts at the deployment that runs it, and the diff
     /// has to say so.
-    #[schema(value_type = Vec<String>)]
+    #[schema(value_type = Vec<HrnSchema>)]
     pub affected_deployments: Vec<Hrn>,
 }
 
@@ -94,15 +95,15 @@ impl StructuralDiff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DecisionChange {
     /// The subject whose decision changes.
-    #[schema(value_type = String)]
+    #[schema(value_type = HrnSchema)]
     pub subject: Hrn,
     /// What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,
     /// `DENY` or `INDETERMINATE`.
-    #[schema(value_type = String)]
+    #[schema(value_type = HrnSchema)]
     pub before: Outcome,
     /// What would be decided now. One of `ALLOW`, `WARN`,
     /// `REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.
-    #[schema(value_type = String)]
+    #[schema(value_type = HrnSchema)]
     pub after: Outcome,
     /// The version of the previous policy.
     pub policy_version_before: String,
