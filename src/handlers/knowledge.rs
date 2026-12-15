@@ -54,7 +54,8 @@ use hodei_evidence::application::knowledge::{
 use hodei_evidence::application::projector::evidence_hrn;
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_evidence::domain::evidence::{
-    EvidenceId, EvidenceType, EvidenceVerification, Normalization, Producer, SourceRef,
+    EvidenceId, EvidenceRecord, EvidenceType, EvidenceVerification, Normalization, Producer,
+    SourceRef,
 };
 use hodei_evidence::domain::graph::{NodeKind, RelationClaim};
 use hodei_evidence::domain::ingestion::IngestionEnvelope;
@@ -393,9 +394,15 @@ pub(crate) async fn evidence_view(
             .relations_to(record.tenant_hrn(), subject)
             .await
             .map_err(|_| KnowledgeApiError::Unavailable)?;
+        // The graph names the support of a relation under the content
+        // digest of the evidence that said it; the record answers to
+        // both names, its identity and its digest.
+        let digest_name = record.content().digest.to_string();
         for relation in from.into_iter().chain(to) {
+            let named = relation.evidence_id.as_str() == evidence_id
+                || relation.evidence_id.as_str() == digest_name;
             let edge = KnowledgeEdge::of(&relation);
-            if relation.evidence_id.as_str() == evidence_id
+            if named
                 && !relations
                     .iter()
                     .any(|held: &KnowledgeEdge| held.key() == edge.key())
@@ -638,32 +645,71 @@ pub(crate) async fn run_query(
             None => false,
         });
 
-    // The supports of the admitted edges, read under the wall-clock
-    // budget. What the budget leaves behind is declared unread, and
-    // the dimensions it feeds answer partial because of it.
+    // The evidence of the subject, read once: it is the map that
+    // resolves the support a relation names — the graph keeps the
+    // support under the content digest of the evidence that said it —
+    // to the record the citation resolves to. A support that no
+    // record of the subject holds stays the claim it is: the edge
+    // still travels, and the authenticity dimension says so.
+    let mut by_digest: std::collections::BTreeMap<String, EvidenceRecord> =
+        std::collections::BTreeMap::new();
+    let mut by_identity: std::collections::BTreeMap<String, EvidenceRecord> =
+        std::collections::BTreeMap::new();
+    let subject_evidence_readable = match stores
+        .evidence
+        .evidence_of_subject(account, &subject)
+        .await
+    {
+        Ok(records) => {
+            for record in records {
+                by_digest
+                    .entry(record.content().digest.to_string())
+                    .and_modify(|held| {
+                        if (record.recorded_at(), record.id().as_str())
+                            > (held.recorded_at(), held.id().as_str())
+                        {
+                            *held = record.clone();
+                        }
+                    })
+                    .or_insert(record.clone());
+                by_identity.insert(record.id().to_string(), record);
+            }
+            true
+        }
+        Err(_) => false,
+    };
+
+    // The supports of the admitted edges, resolved through the map,
+    // under the wall-clock budget. What the budget leaves behind is
+    // declared unread, and the dimensions it feeds answer partial
+    // because of it. A subject read that failed answers unknown for
+    // every dimension it feeds, never a clean bill.
     let deadline = Instant::now() + SUPPORT_BUDGET;
     let mut supports = SupportReads::default();
-    let mut seen = std::collections::BTreeSet::new();
-    for edge in &admitted {
-        if !seen.insert(edge.evidence_id.clone()) {
-            continue;
-        }
-        if Instant::now() >= deadline {
+    let mut edges = Vec::with_capacity(admitted.len());
+    for edge in admitted {
+        let mut edge = edge;
+        if !subject_evidence_readable || Instant::now() >= deadline {
             supports.unread.push(edge.evidence_id.clone());
+            edges.push(edge);
             continue;
         }
-        match stores
-            .evidence
-            .get(&EvidenceId::new(edge.evidence_id.clone()))
-            .await
-        {
-            Ok(Some(record)) => supports.records.push((edge.evidence_id.clone(), record)),
-            Ok(None) => supports.absent.push(edge.evidence_id.clone()),
-            Err(_) => supports.unread.push(edge.evidence_id.clone()),
+        let resolution = by_identity
+            .get(&edge.evidence_id)
+            .or_else(|| by_digest.get(&edge.evidence_id));
+        match resolution {
+            Some(record) => {
+                supports
+                    .records
+                    .push((record.id().to_string(), record.clone()));
+                edge.evidence_id = record.id().to_string();
+            }
+            None => supports.absent.push(edge.evidence_id.clone()),
         }
+        edges.push(edge);
     }
 
-    let read_set = knowledge::read_set_of(&admitted, &supports);
+    let read_set = knowledge::read_set_of(&edges, &supports);
     let report = knowledge::knowledge_report(
         trace_detail,
         walk.edges.len(),
@@ -671,7 +717,7 @@ pub(crate) async fn run_query(
         subject_projected,
         walk.trace.incomplete,
         false,
-        &admitted,
+        &edges,
         &supports,
         read_set,
         chrono::Utc::now(),
@@ -683,8 +729,8 @@ pub(crate) async fn run_query(
         .page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
-    let QueryPage { edges, next_cursor } =
-        knowledge::page_of(&admitted, request.cursor.as_deref(), page_size)?;
+    let QueryPage { edges: page, next_cursor } =
+        knowledge::page_of(&edges, request.cursor.as_deref(), page_size)?;
 
     Ok(KnowledgeQueryResponse {
         subject: subject.to_string(),
@@ -702,9 +748,9 @@ pub(crate) async fn run_query(
                 observed_at: node.observed_at.to_rfc3339(),
             })
             .collect(),
-        edges,
+        edges: page,
         withheld_edges: withheld,
-        total_edges: admitted.len(),
+        total_edges: edges.len(),
         next_cursor,
     })
 }
@@ -774,7 +820,7 @@ pub async fn admit_content(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<AdmissionRequest>,
-) -> Result<Json<AdmissionResponse>, KnowledgeApiError> {
+) -> Result<(StatusCode, Json<AdmissionResponse>), KnowledgeApiError> {
     let context = the_context(&state, &headers)
         .await
         .map_err(|failure| match failure {
@@ -792,7 +838,12 @@ pub async fn admit_content(
         &correlation,
     )
     .await?;
-    Ok(Json(response))
+    let status = if response.result == "created" {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(response)))
 }
 
 /// The admission, over the stores, after the gates. The pipeline is
