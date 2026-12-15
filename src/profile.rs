@@ -846,6 +846,10 @@ const AUDIT_DELIVERY_PAGE_BUDGET: usize = 200;
 /// wants it gone earlier calls [`AuditDelivery::stop`], which ends the
 /// passes without losing what was already delivered.
 pub struct AuditDelivery {
+    /// The stop STATE, not just a wake-up: the flag carries the decision, so
+    /// a stop that lands while a pass is in flight is never lost with the
+    /// waker.
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
     worker: String,
@@ -866,16 +870,29 @@ impl AuditDelivery {
         cadence: std::time::Duration,
     ) -> Self {
         let worker = format!("audit-delivery:{}", std::process::id());
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::new(tokio::sync::Notify::new());
+        let stop_flag_for_task = Arc::clone(&stop_flag);
         let stop_for_task = Arc::clone(&stop);
         let worker_for_task = worker.clone();
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(cadence);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                // The stop STATE lives in the flag, and it is read at the
+                // door of every pass: a stop that lands while a pass is in
+                // flight is honored when the pass ends, without a new pass
+                // starting and without the worker ever waiting on a waker
+                // that already fired.
+                if stop_flag_for_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 tokio::select! {
                     _ = ticker.tick() => {}
-                    _ = stop_for_task.notified() => break,
+                    _ = stop_for_task.notified() => {}
+                }
+                if stop_flag_for_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
                 }
                 let now = chrono::Utc::now();
                 let Ok(shape) = queue.queue(now).await else {
@@ -937,6 +954,7 @@ impl AuditDelivery {
             tracing::info!(worker = %worker_for_task, "the audit delivery worker stopped");
         });
         Self {
+            stop_flag,
             stop,
             task,
             worker,
@@ -952,7 +970,15 @@ impl AuditDelivery {
     /// Stops the worker: the pass in flight finishes, and no new pass
     /// starts. The events still claimed recover by lease, as after any
     /// other death.
+    ///
+    /// The decision is carried by the FLAG, set before the waker fires: a
+    /// stop that lands while the worker is inside a pass cannot be lost
+    /// with the waker, because the pass that ends reads the flag at the
+    /// door of the next one. The notify only wakes a worker parked at the
+    /// tick, so the stop does not wait out the cadence.
     pub async fn stop(self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.stop.notify_waiters();
         if let Err(error) = self.task.await {
             if !error.is_panic() {
@@ -1158,6 +1184,70 @@ mod tests {
             0,
             "the recovery never redelivered the other account's evidence: its \
              delivery happened in a life this replica was not part of"
+        );
+    }
+
+    /// A sink that enters visibly and takes its time: the stop lands while
+    /// the pass is INSIDE a delivery, which is exactly the moment a waker
+    /// alone loses the decision.
+    struct SlowSink {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl hodei_audit::AuditSink for SlowSink {
+        fn record(
+            &self,
+            _event: &hodei_audit::AuditEvent,
+        ) -> Result<(), hodei_audit::AuditError> {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok(())
+        }
+    }
+
+    /// The stop lands DURING a pass in flight: the pass finishes, no new
+    /// pass starts, and the worker ENDS -- the stop completes instead of
+    /// hanging on a waker that already fired. The timeout is part of the
+    /// contract: a stop that cannot finish is the failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_that_lands_inside_a_pass_ends_the_worker_without_hanging() {
+        let outbox = Arc::new(hodei_audit::InMemoryAuditOutbox::empty());
+        outbox
+            .put_pending(&the_event_of("one", "e-flying"))
+            .await
+            .expect("put");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(SlowSink {
+            entered: Arc::clone(&entered),
+        });
+        let dispatcher = hodei_audit::AuditDispatcher::new(outbox.clone(), sink)
+            .with_lease(Duration::from_secs(30))
+            .with_budget(10);
+        let delivery = AuditDelivery::start(dispatcher, outbox.clone(), Duration::from_millis(5));
+
+        // The pass is inside the delivery when the stop lands.
+        wait_until("the pass enters the sink", || {
+            entered.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(5), delivery.stop()).await;
+        assert!(
+            stopped.is_ok(),
+            "a stop inside a pass must complete, not hang on a lost signal"
+        );
+
+        // The pass that was in flight carried its event to the end.
+        let entry = hodei_audit::AuditOutbox::entry(outbox.as_ref(), "e-flying")
+            .await
+            .expect("entry")
+            .expect("the entry");
+        assert_eq!(
+            entry.state,
+            hodei_audit::EntryState::Delivered,
+            "the pass in flight was finished, not abandoned"
         );
     }
 
