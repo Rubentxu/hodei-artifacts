@@ -524,6 +524,34 @@ pub async fn plan(
     let decided_by = body.decided_by.clone();
     let work_state = state.clone();
 
+    // One stranger digest refuses the whole plan BEFORE the identity of
+    // the plan exists: the absence is indistinguishable and nothing is
+    // said, exactly as a migration refuses it before anything moves. The
+    // work re-checks on a retake.
+    {
+        let gc = the_gc(&state).map_err(|failure| {
+            ResolutionError::runtime(StatusCode::SERVICE_UNAVAILABLE, failure.reason)
+        })?;
+        let digests: Vec<ContentDigest> = decisions.iter().map(|(digest, _)| digest.clone()).collect();
+        let referenced = tokio::time::timeout(
+            PLAN_REFERENCES_TIMEOUT,
+            gc.references_all(&account, &repository, &digests),
+        )
+        .await;
+        match referenced {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Err(ResolutionError::NotFound.into()),
+            Ok(Err(error)) => {
+                tracing::error!(%error, "the plan could not read the references");
+                return Err(ResolutionError::Unavailable.into());
+            }
+            Err(_) => {
+                tracing::error!("the plan timed out reading the references");
+                return Err(ResolutionError::Unavailable.into());
+            }
+        }
+    }
+
     let (record, fresh) = authority
         .start(OperationKind::TieringPlan, &account, &principal, payload, chrono::Utc::now())
         .await

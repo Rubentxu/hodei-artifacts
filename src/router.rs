@@ -1380,6 +1380,10 @@ async fn admin_gate(
         Some("/api/v1/mcp/mirror/descriptors/{name}/versions/{version}") => {
             "mcp-mirror-descriptors-name-versions-version".to_string()
         }
+        // The consultation of a started operation is authorized by its
+        // static route identity: the identity the caller names is
+        // untrusted data and must not reach the HRN.
+        Some("/api/v1/operations/{id}") => "operations-id".to_string(),
         _ if path.is_empty() => "surface".to_string(),
         _ => path.replace('/', "-"),
     };
@@ -1733,6 +1737,14 @@ fn admin_v1_routes(app_state: AppState) -> Router {
             post(crate::handlers::schemas::build_schema),
         )
         .route("/schemas/load", get(crate::handlers::schemas::load_schema))
+        // The consultation of any started operation by its durable
+        // identity: the state, the result and the declared retention; the
+        // gate's route permission opens the read, and the handler filters
+        // by the verified account.
+        .route(
+            "/operations/{id}",
+            get(crate::handlers::reactions::operations_show),
+        )
         .route(
             "/schemas/register-iam",
             post(crate::handlers::schemas::register_iam_schema),
@@ -2310,14 +2322,6 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         .route(
             "/reevaluations",
             post(crate::handlers::reactions::reevaluations),
-        )
-        // The consultation of any started operation by its durable
-        // identity: the state, the result and the declared retention; the
-        // read rides the gate's route permission and filters by the
-        // verified account.
-        .route(
-            "/operations/{id}",
-            get(crate::handlers::reactions::operations_show),
         )
         // Verification of a trust passport against the roots the deployment
         // pinned (HSP-321). A verdict, never a credential; the dedicated action

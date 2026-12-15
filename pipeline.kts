@@ -289,6 +289,16 @@ pipeline {
                                     // con contador de materializaciones, holds y decision
                                     // explicita de tiering, sin contenedores.
                                     "--test hsp418_storage_migration_tiering",
+                                    // La vertical de los planes de niveles y las
+                                    // operaciones reanudables: el plan que fija el
+                                    // operador no coloca nada, la colocacion confirma
+                                    // plan y version, respeta los holds, jamas
+                                    // implica retire y distingue fases; la identidad
+                                    // de cada operacion es persistida (el mismo
+                                    // cuerpo es la misma operacion) y la consulta es
+                                    // por cuenta. Dos stores pequenos en proceso,
+                                    // journal y ledger en memoria; sin contenedores.
+                                    "--test hsp457_6_storage_operations",
                                     // El journal de ubicaciones y la identidad del destino
                                     // declarado: el arranque prueba que las filas colocadas
                                     // pertenecen al destino que va a servir, y una
