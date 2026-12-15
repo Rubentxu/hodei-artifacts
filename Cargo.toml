@@ -224,6 +224,12 @@ aws-sdk-s3 = "1"
 # investigacion los sirve; no reescribe nada de lo que hacen.
 hodei-investigator = { path = "crates/hodei-investigator" }
 hodei-investigator-storage = { path = "crates/hodei-investigator-storage", default-features = false }
+# La simulacion y el contrafactual: el dominio del que pasaria si y su
+# anclaje sobre el grafo real. La superficie los sirve tal cual; no
+# reescribe nada de lo que hacen.
+hodei-simulation = { path = "crates/hodei-simulation" }
+hodei-simulation-storage = { path = "crates/hodei-simulation-storage" }
+hodei-counterfactual = { path = "crates/hodei-counterfactual" }
 # Published core; no path/git dependency to a sibling checkout.
 hodei-authz = { workspace = true }
 

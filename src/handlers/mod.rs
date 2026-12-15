@@ -54,6 +54,7 @@ pub mod repositories;
 pub mod schemas;
 pub mod scrub;
 pub mod search;
+pub mod simulation;
 pub mod storage_migration;
 pub mod storage_relocation;
 pub mod storage_tiering;

@@ -150,6 +150,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/counterfactuals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/counterfactuals`
+         * @description The question joined with its cause. The simulation runs FIRST -- a
+         *     rejected hypothesis spends no reads -- then the investigation answers
+         *     why, the shared seal says whether both halves spoke of the same
+         *     world, and the report carries the whole with its epistemic labels.
+         */
+        post: operations["create_counterfactual"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/evidence/admissions": {
         parameters: {
             query?: never;
@@ -1337,6 +1360,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/simulations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/simulations`
+         * @description The typed hypothesis question. The server builds the fork over the
+         *     real state, decides the base policy, fixes the clock and the
+         *     checkpoint, and bounds the walk. The answer carries the result and
+         *     the read manifest of the ONE execution that produced both, and
+         *     `applied` is always `false`.
+         */
+        post: operations["create_simulation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/storage/migrate": {
         parameters: {
             query?: never;
@@ -1884,6 +1931,38 @@ export interface components {
         Availability: "present" | "gone";
         /** @enum {string} */
         Backend: "proxy_plane" | "upload_admission";
+        /**
+         * @description The base's stamp: which world the result was computed over.
+         *
+         *     It is what makes the result auditable: without it, an answer says
+         *     what would happen and does not say over which version of the truth.
+         */
+        BaseStamp: {
+            /** @description The account the simulation belongs to. */
+            account: string;
+            /**
+             * Format: int64
+             * @description The ledger position that declares the starting point, if
+             *     known. It is a DECLARED position, not a verified one.
+             */
+            declared_ledger_position?: number | null;
+            /**
+             * Format: date-time
+             * @description The instant it was evaluated.
+             */
+            evaluated_at: string;
+            /** @description The fingerprint of the read manifest. */
+            fingerprint: string;
+            /**
+             * Format: int64
+             * @description The graph generation it was evaluated against.
+             */
+            generation?: number | null;
+            /** @description The stamp of the content read: the digest of the relations read. */
+            seal: string;
+            /** @description The version of each source that was read. */
+            sources: components["schemas"]["SourceStamp"][];
+        };
         BudgetDeclared: {
             deployment_ceiling_bytes: components["schemas"]["Declaration_usize"];
             per_replica_bytes: components["schemas"]["Declaration_usize"];
@@ -2149,6 +2228,26 @@ export interface components {
              */
             version: number;
         };
+        /**
+         * @description A conflict that the simulation declares.
+         *
+         *     A conflict is not a failure: it is a contradiction in the scenario that is
+         *     stated instead of being hidden. An overlay that closes a cycle and presents
+         *     itself as a normal overlay is an overlay nobody can read.
+         */
+        Conflict: {
+            /** @description The detail, as text. */
+            detail: string;
+            /** @description The conflict's kind. */
+            kind: components["schemas"]["ConflictKind"];
+            /** @description The subjects the conflict touches. */
+            subjects: string[];
+        };
+        /**
+         * @description The conflict kinds.
+         * @enum {string}
+         */
+        ConflictKind: "cycle" | "duplicate" | "contradiction";
         /** @enum {string} */
         Consistency: "approximate_non_transactional";
         /**
@@ -2173,20 +2272,117 @@ export interface components {
         /** @enum {string} */
         CounterLifetime: "retained_source_instance";
         /**
-         * @description How much of what exists was delivered.
+         * @description The complete counterfactual report.
          *
-         *     A partial retrieval is DECLARED: a known but incomplete scope
-         *     cannot be presented as an exhaustive answer.
+         *     It is versioned and serializable, and decides nothing: it describes the cause
+         *     with references, the hypothesis as a hypothesis and the difference in
+         *     decisions as a computed difference.
          */
-        Coverage: "complete" | {
+        CounterfactualReport: {
+            /** @description The seal of the base on which it was simulated. */
+            base: components["schemas"]["BaseStamp"];
+            /** @description The identifier of the counterfactual investigation. */
+            counterfactual: string;
+            /** @description The entire investigation, as its own contract. */
+            investigation: components["schemas"]["InvestigationReport"];
+            /** @description The question that was answered. */
+            question: string;
+            /** @description The check of the shared seal. */
+            seal: components["schemas"]["SealCoherence"];
+            /** @description The entire simulation, as a versioned contract. */
+            simulation: components["schemas"]["SimulationResult"];
             /**
-             * @description A part was delivered. The count includes only authorized budget omissions;
-             *     zero may also mean that coverage is unknown without disclosing why.
+             * @description The labeled statements, in canonical order: first the
+             *     investigation, then the counter-history.
              */
-            partial: {
-                /** @description How many authorized facts were left out by the budget. */
-                omitted: number;
-            };
+            statements: components["schemas"]["Statement"][];
+            /** @description The subject that was asked about. */
+            subject: string;
+            /** @description The contract version. */
+            version: string;
+        };
+        /** @description The question `POST /api/v1/counterfactuals` answers. */
+        CounterfactualRequest: {
+            /** @description The typed hypotheses of the question. */
+            hypotheses?: components["schemas"]["HypothesisBody"][];
+            /**
+             * Format: int64
+             * @description How many bytes of evidence content the investigation may read.
+             *     It can only narrow.
+             */
+            max_bytes?: number | null;
+            /**
+             * @description How many evidence pieces the investigation may read. It can only
+             *     narrow the deployment's limit.
+             */
+            max_evidence?: number | null;
+            /** @description How many hypotheses the question may carry. It can only narrow. */
+            max_hypotheticals?: number | null;
+            /**
+             * @description How many relations the investigation may read. It can only
+             *     narrow.
+             */
+            max_relations?: number | null;
+            /** @description How many subjects the question may touch. It can only narrow. */
+            max_subjects?: number | null;
+            /**
+             * @description The question: why is this blocked, and what would change. The
+             *     investigation keeps it in its trace.
+             */
+            question: string;
+            /**
+             * @description The subject the question is about: a canonical HRN of an
+             *     artifact of the caller's account.
+             */
+            subject: string;
+            /** @description The subjects the question touches, beside the subject itself. */
+            subjects?: string[];
+        };
+        /** @description The answer of a counterfactual. */
+        CounterfactualResponse: {
+            /**
+             * @description Always `false`: nothing was executed and the world was not
+             *     touched.
+             */
+            applied: boolean;
+            /**
+             * @description The report: the investigation of the cause and the simulation of
+             *     the hypothesis, joined by epistemic labels and the shared seal.
+             */
+            report: components["schemas"]["CounterfactualReport"];
+            /**
+             * @description The risk baseline, from the same sources the promotion measures
+             *     against.
+             */
+            risk_baseline: components["schemas"]["RiskBaselineView"];
+            /**
+             * @description The manifest of what the ONE simulation execution read. The
+             *     investigation's own manifest travels inside the report.
+             */
+            simulation_read_set: components["schemas"]["ReadSet"];
+        };
+        /**
+         * @description Coverage: what has been looked at and what has not.
+         *
+         *     A result that does not say what it has not seen seems complete, and a
+         *     result that seems complete gets used as if it were.
+         */
+        Coverage: {
+            /** @description The DECLARED subjects: those someone named. */
+            declared_subjects: string[];
+            /** @description The EVALUATED subjects: the declared ones and those brought by the facts. */
+            evaluated_subjects: string[];
+            /** @description What was left out, with its reason. */
+            omitted: components["schemas"]["Omission"][];
+            /**
+             * @description The account's relations that were NOT read.
+             *
+             *     The simulation reads the relations of the subjects it touches, not those
+             *     of the whole account. The number says what has not been seen.
+             */
+            relations_not_read: number;
+            /** @description The relations that were read from the real graph. */
+            relations_read: number;
         };
         /** @description The coverage dimension: what the walk covered. */
         CoverageDimension: {
@@ -2330,6 +2526,25 @@ export interface components {
             id: string;
             /** @description How many distinct contents it pins. */
             pinned_digests: number;
+        };
+        /** @description A decision that changes. */
+        DecisionChange: {
+            /**
+             * @description What would be decided now. One of `ALLOW`, `WARN`,
+             *     `REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.
+             */
+            after: string;
+            /**
+             * @description What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,
+             *     `DENY` or `INDETERMINATE`.
+             */
+            before: string;
+            /** @description The version of the current policy. */
+            policy_version_after: string;
+            /** @description The version of the previous policy. */
+            policy_version_before: string;
+            /** @description The subject whose decision changes. */
+            subject: string;
         };
         /** @description A configuration declaration, not a measured gauge or a durability promise. */
         Declaration_Profile: {
@@ -2582,6 +2797,15 @@ export interface components {
              */
             length: number;
         };
+        /**
+         * @description The epistemic class of a report statement.
+         *
+         *     The classes are not mixed: what is verified is verified by the deterministic
+         *     verifier, what is hypothetical is so under the declared hypothesis, and the
+         *     recommendation is stated by whoever asks -- never by the policy engine.
+         * @enum {string}
+         */
+        EpistemicLabel: "verified" | "observed" | "hypothetical" | "inference" | "unknown" | "recommendation";
         /** @enum {string} */
         EpochSemantics: "state_composition";
         /** @description Request to evaluate the IAM policies of a principal */
@@ -2758,6 +2982,19 @@ export interface components {
             source: components["schemas"]["SourceRef"];
             /** @description How far the verification of it goes. */
             verification: components["schemas"]["EvidenceVerification"];
+        };
+        /**
+         * @description An evidence's stamp: its identifier and the digest of its
+         *     content.
+         *
+         *     The digest is what allows checking the origin: if the evidence
+         *     changes content, the digest changes.
+         */
+        EvidenceStamp: {
+            /** @description The digest of its content. */
+            digest: string;
+            /** @description The evidence's identifier. */
+            id: string;
         };
         /**
          * @description The kind of evidence.
@@ -3189,6 +3426,126 @@ export interface components {
             resource_type: string;
             /** @description The logical namespace of the service. */
             service: string;
+        };
+        /**
+         * @description A hypothetical scenario, in portable form.
+         *
+         *     It is a hypothetical and says so: it travels in its own field and is never
+         *     mixed with the observed relations.
+         */
+        Hypothesis: {
+            /**
+             * Format: date-time
+             * @description The moment the hypothetical was created.
+             */
+            created_at: string;
+            /** @description What the hypothetical says. */
+            kind: components["schemas"]["HypothesisKind"];
+            /** @description The simulation the hypothetical belongs to. */
+            simulation: string;
+            /** @description The subjects the hypothetical touches. */
+            subjects: string[];
+        };
+        /**
+         * @description One typed hypothesis of the question. The variants are bounded on
+         *     purpose: the client says what would change, and nothing else -- the
+         *     fork, the policy, the clock and the checkpoint are the server's.
+         */
+        HypothesisBody: {
+            /**
+             * @description A relation that would exist, and the relation it replaces, if
+             *     any.
+             */
+            relation: {
+                /** @description The node it starts from: a canonical HRN. */
+                from: string;
+                /** @description Which relation it is. */
+                relation: components["schemas"]["RelationType"];
+                replaces?: null | components["schemas"]["ReplacedRelationBody"];
+                /** @description The node it arrives at: a canonical HRN. */
+                to: string;
+            };
+        } | {
+            /** @description A risk that would reach a subject. */
+            risk: {
+                /** @description The vulnerability. */
+                advisory: string;
+                /** @description Whether it is critical. */
+                critical: boolean;
+                /** @description Whether it is reachable. */
+                reachable: boolean;
+                /** @description The subject the risk reaches: a canonical HRN. */
+                subject: string;
+            };
+        } | {
+            /**
+             * @description A window in which a builder is not trusted: everything observed
+             *     inside it stops being verified.
+             */
+            untrusted_window: {
+                /** @description The start of the window, RFC 3339. */
+                from: string;
+                /** @description The subjects the window reaches. */
+                subjects: string[];
+                /** @description The end of the window, RFC 3339. */
+                to: string;
+            };
+        };
+        /**
+         * @description What a hypothetical says.
+         *
+         *     And in none of the variants does the full policy travel: the
+         *     policy hypothetical carries its stamp.
+         */
+        HypothesisKind: {
+            /** @description A relation that would exist. */
+            relation: {
+                /** @description The node it starts from. */
+                from: string;
+                /** @description Which relation it is. */
+                relation: components["schemas"]["RelationType"];
+                /**
+                 * @description The identity of the relation it REPLACES, if it replaces
+                 *     any.
+                 */
+                replaces?: string | null;
+                /** @description The node it arrives at. */
+                to: string;
+            };
+        } | {
+            /** @description A risk that there would be. */
+            risk: {
+                /** @description The vulnerability. */
+                advisory: string;
+                /** @description Whether it is critical. */
+                critical: boolean;
+                /** @description Whether it is reachable. */
+                reachable: boolean;
+                /** @description The subject it reaches. */
+                subject: string;
+            };
+        } | {
+            /** @description A window in which a builder is not trusted. */
+            untrusted_window: {
+                /**
+                 * Format: date-time
+                 * @description The start of the window.
+                 */
+                from: string;
+                /** @description The subjects the window reaches. */
+                subjects: string[];
+                /**
+                 * Format: date-time
+                 * @description The end of the window.
+                 */
+                to: string;
+            };
+        } | {
+            /** @description A policy that would be in force. */
+            policy: {
+                /** @description The policy's stamp, not the policy. */
+                policy: components["schemas"]["PolicyStamp"];
+            };
         };
         /** @description The JSON payload serialized by IAM handler errors. */
         IamErrorBody: {
@@ -3667,6 +4024,26 @@ export interface components {
             version: string;
         };
         /**
+         * @description The OBSERVED: the real state, as it was read.
+         *
+         *     What is here was in the world. What is not here, was not.
+         */
+        ObservedState: {
+            /** @description The evidence that was consumed to decide. */
+            evidence: components["schemas"]["EvidenceStamp"][];
+            /** @description The policy that was in force. */
+            policy: components["schemas"]["PolicyStamp"];
+            /** @description The observed relations, in canonical order and without duplicates. */
+            relations: components["schemas"]["RelationFact"][];
+        };
+        /** @description What was left out of coverage. */
+        Omission: {
+            /** @description The reason. */
+            reason: string;
+            /** @description The subject that was left out, if it is known which one it is. */
+            subject: string;
+        };
+        /**
          * @description What is asked of a digest.
          * @enum {string}
          */
@@ -3783,6 +4160,18 @@ export interface components {
             diagnostics: components["schemas"]["EvaluationDiagnosticsDto"];
             /** @description Errors encountered during evaluation (if any) */
             errors: string[];
+        };
+        /**
+         * @description A policy's stamp: its identifier and its version.
+         *
+         *     It is what travels instead of the policy: what is needed to know
+         *     which rules were applied, without dragging the whole object along.
+         */
+        PolicyStamp: {
+            /** @description The ruleset's identifier. */
+            id: string;
+            /** @description The ruleset's version. */
+            version: string;
         };
         /** @description Policy summary for listing */
         PolicySummary: {
@@ -4109,6 +4498,26 @@ export interface components {
             /** @description Whether the schema was validated */
             validated: boolean;
         };
+        /** @description A relation, with the shape the diff needs. */
+        RelationFact: {
+            /**
+             * @description The evidence that supports it, if known.
+             *
+             *     It is not part of the relation's IDENTITY, which is the type and the
+             *     two ends: two relations with the same identity are the same
+             *     relation, and the structural diff speaks of relations and not of
+             *     supports. But it is part of its VALUE: a relation whose
+             *     support is changed is not the same relation that was read before, and
+             *     comparing only by identity would hide it.
+             */
+            evidence?: string | null;
+            /** @description The node it starts from. */
+            from: string;
+            /** @description Which relation it is. */
+            relation: components["schemas"]["RelationType"];
+            /** @description The node it arrives at. */
+            to: string;
+        };
         /**
          * @description The type of a relation of the graph.
          *
@@ -4330,6 +4739,15 @@ export interface components {
             /** @description What was wrong with it. */
             was: components["schemas"]["Was"];
         };
+        /** @description The relation a hypothesis replaces. */
+        ReplacedRelationBody: {
+            /** @description The node it starts from. */
+            from: string;
+            /** @description Which relation it is. */
+            relation: components["schemas"]["RelationType"];
+            /** @description The node it arrives at. */
+            to: string;
+        };
         /** @description The repositories of the account. */
         RepositoryList: {
             /** @description The repositories the principal may read. */
@@ -4418,6 +4836,48 @@ export interface components {
              * @description Actual ledger count, including zero when no grants were withdrawn.
              */
             revoked: number;
+        };
+        /**
+         * @description The risk baseline the answer was measured against.
+         *
+         *     It comes from the SAME reader and the SAME translation the promotion
+         *     decision uses. `exposure` is always `UNKNOWN` on this baseline and
+         *     `vex_accepted` is always `0`: that is what the legacy translation
+         *     says, and an exposure nobody measured is not invented here. A world
+         *     nobody measured carries `established: false` and version `0` -- never
+         *     an established zero by absence.
+         */
+        RiskBaselineView: {
+            /**
+             * Format: int32
+             * @description How many critical risks the impact view measured.
+             */
+            critical_known: number;
+            /**
+             * Format: int32
+             * @description How many of them reach the subject.
+             */
+            critical_reachable: number;
+            /**
+             * @description Whether the risk was measured at all. False with zero counts
+             *     means UNMEASURED, never a clean bill.
+             */
+            established: boolean;
+            /**
+             * @description The exposure the legacy translation declares. One of `INTERNAL`,
+             *     `NETWORK`, `INTERNET`, `UNKNOWN`.
+             */
+            exposure: string;
+            /**
+             * Format: int64
+             * @description The version of the risk feed the baseline was read at.
+             */
+            risk_version: number;
+            /**
+             * Format: int32
+             * @description The accepted VEX statements the baseline counts.
+             */
+            vex_accepted: number;
         };
         /**
          * @description The rollback of the head to an older revision. Like every activation
@@ -4659,6 +5119,24 @@ export interface components {
             orphans_in_grace: number;
         };
         /**
+         * @description The check that both halves spoke of the same world.
+         *
+         *     The generations shared between the investigation manifest
+         *     and the sources of the simulated base must match: otherwise there is no
+         *     answer, there are two questions about different worlds.
+         */
+        SealCoherence: {
+            /** @description Whether the seal is coherent. */
+            coherent: boolean;
+            /** @description The discrepancies, in text, without subject identifiers. */
+            mismatched: string[];
+            /** @description The shared sources with the version in which they match. */
+            shared: [
+                string,
+                number
+            ][];
+        };
+        /**
          * @description Documentation-only schema of the wire shape of a content digest.
          *
          *     This is not a runtime response type: the hit carries
@@ -4792,6 +5270,75 @@ export interface components {
              */
             effects: unknown;
         };
+        /** @description The question `POST /api/v1/simulations` answers. */
+        SimulationRequest: {
+            /** @description The typed hypotheses of the question. */
+            hypotheses?: components["schemas"]["HypothesisBody"][];
+            /**
+             * @description How many hypotheses the question may carry. It can only narrow
+             *     the deployment's limit.
+             */
+            max_hypotheticals?: number | null;
+            /** @description How many subjects the question may touch. It can only narrow. */
+            max_subjects?: number | null;
+            /**
+             * @description The subject the question is about: a canonical HRN of an
+             *     artifact of the caller's account.
+             */
+            subject: string;
+            /**
+             * @description The subjects the question touches, beside the subject itself.
+             *     It can only narrow: the server authorizes each one of them
+             *     before anything is read.
+             */
+            subjects?: string[];
+        };
+        /** @description The answer of a simulation. */
+        SimulationResponse: {
+            /**
+             * @description Always `false`: the simulation never mutates the real world, and
+             *     the answer declares it.
+             */
+            applied: boolean;
+            /**
+             * @description The manifest of what the ONE execution read: the evidence the
+             *     decisions consumed and the version of every source.
+             */
+            read_set: components["schemas"]["ReadSet"];
+            /**
+             * @description The versioned result of the simulation: the observed, the
+             *     hypothetical, the diffs, the coverage and the conflicts.
+             */
+            result: components["schemas"]["SimulationResult"];
+            /**
+             * @description The risk baseline, from the same sources the promotion measures
+             *     against.
+             */
+            risk_baseline: components["schemas"]["RiskBaselineView"];
+        };
+        /** @description The versioned contract of a simulation's result. */
+        SimulationResult: {
+            /** @description The simulation's account. */
+            account: string;
+            /** @description The base's stamp: which world it was computed over. */
+            base: components["schemas"]["BaseStamp"];
+            /** @description The conflicts the scenario declares. */
+            conflicts: components["schemas"]["Conflict"][];
+            /** @description The coverage. */
+            coverage: components["schemas"]["Coverage"];
+            /** @description The decisions that change, in canonical order. */
+            decisions: components["schemas"]["DecisionChange"][];
+            /** @description The hypothetical scenarios, in canonical order. */
+            hypotheses: components["schemas"]["Hypothesis"][];
+            /** @description What was observed. */
+            observed: components["schemas"]["ObservedState"];
+            /** @description The simulation the result belongs to. */
+            simulation: string;
+            /** @description The relations diff. */
+            structural: components["schemas"]["StructuralDiff"];
+            /** @description The contract version. */
+            version: string;
+        };
         /** @description The closed projection of the sources retained by this application state. */
         Snapshot: {
             /** @description Available gauges and configuration declarations occupy separate objects. */
@@ -4844,6 +5391,33 @@ export interface components {
             /** @description Where the evidence can be found, when it lives somewhere known. */
             uri?: string | null;
         };
+        /** @description The version of a read source. */
+        SourceStamp: {
+            /** @description The source: the graph, the evidence, the policy. */
+            source: string;
+            /**
+             * Format: int64
+             * @description The version that was read from that source.
+             */
+            version: number;
+        };
+        /** @description A statement of the report, with its class and its references. */
+        Statement: {
+            /** @description The epistemic class of the statement. */
+            label: components["schemas"]["EpistemicLabel"];
+            /**
+             * @description Where it comes from: verifier, model, counter-history or policy
+             *     engine.
+             */
+            origin: string;
+            /**
+             * @description The references: cited evidence, policy seals and
+             *     scenario identifiers.
+             */
+            references: string[];
+            /** @description What is asserted. */
+            statement: string;
+        };
         /** @description The answer. */
         StatusView: {
             /** @description The effects of the caller's tenant, ordered by identity. */
@@ -4853,6 +5427,23 @@ export interface components {
              *     than `limit` matched.
              */
             truncated: boolean;
+        };
+        /** @description The diff of the graph relations. */
+        StructuralDiff: {
+            /**
+             * @description The deployments of those subjects.
+             *
+             *     A deployment is where the change hurts: an artifact that stops being
+             *     promotable hurts at the deployment that runs it, and the diff
+             *     has to say so.
+             */
+            affected_deployments: string[];
+            /** @description The subjects the change reaches. */
+            affected_subjects: string[];
+            /** @description The relations that appear. */
+            appeared: components["schemas"]["RelationFact"][];
+            /** @description The relations that disappear. */
+            disappeared: components["schemas"]["RelationFact"][];
         };
         /**
          * @description Documentation-only schema of the JSON a studio failure answers with.
@@ -5893,6 +6484,95 @@ export interface operations {
                 };
             };
             /** @description El lector o el escritor del catálogo no están disponibles; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    create_counterfactual: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CounterfactualRequest"];
+            };
+        };
+        responses: {
+            /** @description El informe contrafactual: la investigación de la causa y la simulación de la hipótesis con sus etiquetas epistémicas y su sello compartido, junto al manifiesto de lecturas de la UNA ejecución de simulación; `applied` es siempre false. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CounterfactualResponse"];
+                };
+            };
+            /** @description El sujeto no es un HRN canónico de artefacto, una hipótesis no está bien formada, la pregunta excede el límite del deployment o no dice ninguna; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega la lectura de un sujeto que la pregunta toca o la investigación del sujeto; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El mundo se movió mientras se respondía, el checkpoint no declara versión verificable o la investigación y la simulación no hablan del mismo mundo (sello incoherente); texto plano de la superficie compartida. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este deployment no sirve el contrafactual (falta el contexto de evidencia); texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El grafo, el almacén de evidencia, la investigación o la política de confianza de la cuenta no estuvieron disponibles; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -9623,6 +10303,95 @@ export interface operations {
                 };
             };
             /** @description El catálogo no está disponible para responder, o un repositorio del canal confiado no tiene libro mayor de grants; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    create_simulation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulationRequest"];
+            };
+        };
+        responses: {
+            /** @description El resultado de la simulación y el manifiesto de lecturas de la UNA ejecución que produjo ambos: lo observado, lo hipotético, las decisiones que cambian, la cobertura y los conflictos; `applied` es siempre false y la simulación nunca muta el mundo real. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulationResponse"];
+                };
+            };
+            /** @description El sujeto no es un HRN canónico de artefacto, una hipótesis no está bien formada o la pregunta excede los límites del deployment; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega la lectura de un sujeto que la pregunta toca: la pregunta se rechaza entera antes de leer nada; texto plano de la superficie compartida. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio; la ausencia responde igual en todos los casos; texto plano de la superficie compartida. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El mundo se movió mientras se respondía o el checkpoint no declara versión verificable: la simulación se declara rancia en lugar de responder sobre un mundo que ya no existe; texto plano de la superficie compartida. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Este deployment no sirve la simulación (falta el contexto de evidencia); texto plano de la superficie compartida. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El grafo, el almacén de evidencia, la política de confianza de la cuenta o el presupuesto de lectura no estuvieron disponibles; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
