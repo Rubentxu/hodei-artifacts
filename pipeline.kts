@@ -649,6 +649,7 @@ pipeline {
                         // de no mutacion (huella de estado y marca de agua
                         // identicas antes y despues), sobre el router real,
                         // Cedar real y Dgraph real.
+                        "--test hsp457_7_simulation_counterfactual_dgraph_it",
                         // La vertical de planes de niveles y operaciones
                         // reanudables sobre el binding real: la identidad
                         // persistida en el grafo sobrevive al reinicio y
