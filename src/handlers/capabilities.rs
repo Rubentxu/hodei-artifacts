@@ -19,19 +19,24 @@
 //! the people who are signed in, and the answer says what this
 //! deployment serves.
 
+use std::sync::OnceLock;
+
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use hodei_authz::model::ActionId;
 use hodei_catalog::{
     ObservationReport, RepositoryFormat, RepositoryMode, Verification, conformance_cell,
     envelope_mismatch, parse_observation_report, verify_cell, verify_observation,
 };
+use serde_json::Value;
 
 use crate::app_state::AppState;
 use crate::handlers::{error_body, the_context};
+use crate::openapi::{CONTRACT_VERSION, SERVED_DOCUMENT};
 
 /// What can fail when the capabilities are asked for.
 #[derive(Debug)]
@@ -272,6 +277,92 @@ pub struct CaseConformance {
     pub route: Option<String>,
 }
 
+/// One operation of the served contract, and what the server asks for it.
+///
+/// The identity, the path and the schemas are read from the served document
+/// itself, so they cannot drift from the contract the deployment serves. The
+/// conditions are the gates the router runs in front of the handler. The
+/// entry declares what the server will require; it never grants anything:
+/// the authorization is decided by the server, on the resource, when the
+/// caller asks for it, and no annotation of this list substitutes it.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct OperationAction {
+    /// The operationId of the served contract, exactly as the document carries it.
+    pub operation_id: String,
+    /// The HTTP method of the operation.
+    pub method: String,
+    /// The path template of the operation, placeholders included.
+    pub path: String,
+    /// The URL of the operation with the runtime prefix: the origin the
+    /// request came through, or the public base the deployment declares.
+    /// When neither can be resolved, the prefix is the caller's own and the
+    /// href is the plain path. The placeholders stay as they are: the href
+    /// names the operation, never one concrete resource.
+    pub href: String,
+    /// The surface the operation lives in (`admin`, `tenant` or `public`).
+    pub profile: &'static str,
+    /// The version of the contract the operation belongs to.
+    pub contract_version: String,
+    /// What the server requires before the handler runs.
+    pub conditions: ActionConditions,
+    /// The component schemas the contract declares for the operation, when
+    /// it declares any; an operation whose body or answer the contract
+    /// describes without a named component omits the side.
+    pub schema: ActionSchemas,
+    /// The bounds the server applies to the operation, when it applies any.
+    pub limits: ActionLimits,
+}
+
+/// What the server requires of a caller before the handler of an operation runs.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ActionConditions {
+    /// The credential the operation asks for: `bearer` or `none`.
+    pub credential: &'static str,
+    /// The Cedar action the server asks, when it asks one, in the exact
+    /// form the authorizer evaluates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cedar_action: Option<String>,
+    /// What the Cedar decision is made on, when a decision is asked: the
+    /// administrative surface is decided on a resource the gate derives
+    /// from the method and the route, and everything else is decided on
+    /// the HRN the handler resolves from the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cedar_resource: Option<String>,
+    /// The configuration gate that closes the surface when it is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_gate: Option<&'static str>,
+    /// The deployment features the operation needs to be served; what each
+    /// key means is what `deployment` says about the same key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deployment_features: Vec<&'static str>,
+    /// What a single field of the conditions cannot say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// The component schemas of the served contract that describe one operation.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ActionSchemas {
+    /// The component schemas of the request body, when the contract names any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub request: Vec<String>,
+    /// The component schemas of the success answer, when the contract names any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub response: Vec<String>,
+}
+
+/// The bounds the server applies to one operation.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ActionLimits {
+    /// The most bytes of a request body the server reads: the bound the
+    /// route enforces itself, or the framework default every body carries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_max_bytes: Option<u64>,
+    /// The largest page the handler serves, when the operation is a page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_max: Option<u64>,
+}
+
 /// What this deployment knows about **observed** conformance results.
 ///
 /// This is the observed side, kept strictly apart from the declared
@@ -467,6 +558,11 @@ pub struct Capabilities {
     pub profiles: Vec<ProfileCapability>,
     /// Deployment-level capabilities wired in this instance.
     pub deployment: DeploymentCapabilities,
+    /// Every operation of the served contract, with the conditions the
+    /// server applies to it. The list says what the server will require;
+    /// it never grants anything: what the caller may do is decided by the
+    /// server, on the resource, when the caller asks for it.
+    pub actions: Vec<OperationAction>,
     /// The canonical public base URL declared by the deployment, when configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_base_url: Option<String>,
@@ -735,16 +831,853 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
     }
 }
 
+/// The kind of surface an operation lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// Behind the administrative gate of the router: the configuration
+    /// switch, the credential and the `AccessAdminApi` decision of Cedar.
+    Admin,
+    /// Authenticated by the handler; some of these ask Cedar for a decision
+    /// of their own, on the resource the request names.
+    Tenant,
+    /// Served without a credential.
+    Public,
+}
+
+/// The body bound every route carries unless a route enforces its own: the
+/// framework default the router does not raise for the JSON plane.
+const FRAMEWORK_BODY_LIMIT: u64 = 2 * 1024 * 1024;
+
+/// The gate one operation of the served contract runs through, as the
+/// router and the handlers enforce it. The table is paired with the served
+/// document by `operation_id`, and a test keeps the two in both directions:
+/// every operation of the contract names its gate here, and no entry names
+/// an operation the contract does not carry. A drift between the two is
+/// red, never a silent hole in the list.
+struct OperationGate {
+    operation_id: &'static str,
+    surface: Surface,
+    /// The Cedar action the handler asks, when it asks one. The
+    /// administrative surface is decided at the gate, not in the handler,
+    /// and its action is named by `Surface::Admin` itself.
+    cedar: Option<fn() -> ActionId>,
+    /// What the Cedar decision is made on, when a decision is asked. The
+    /// administrative resource is derived from the method and the route,
+    /// so it is filled in from them and stays empty here.
+    cedar_resource: Option<&'static str>,
+    config_gate: Option<&'static str>,
+    deployment_features: &'static [&'static str],
+    note: Option<&'static str>,
+    /// A body bound the route enforces itself, instead of the framework default.
+    body_limit_override: Option<u64>,
+    /// The largest page the handler serves.
+    page_max: Option<u64>,
+}
+
+/// The body bound of the policy studio: the route layer enforces it on every
+/// revision the studio keeps, because a policy document is small and a
+/// revision is stored forever.
+const STUDIO_BODY_LIMIT_BYTES: u64 = 512 * 1024;
+
+/// One gate of the table, with every field said out loud: a table of
+/// constants cannot call builders, and a full parameter list leaves nothing
+/// implicit to drift.
+#[allow(clippy::too_many_arguments)]
+const fn gate(
+    operation_id: &'static str,
+    surface: Surface,
+    cedar: Option<fn() -> ActionId>,
+    cedar_resource: Option<&'static str>,
+    config_gate: Option<&'static str>,
+    deployment_features: &'static [&'static str],
+    note: Option<&'static str>,
+    body_limit_override: Option<u64>,
+    page_max: Option<u64>,
+) -> OperationGate {
+    OperationGate {
+        operation_id,
+        surface,
+        cedar,
+        cedar_resource,
+        config_gate,
+        deployment_features,
+        note,
+        body_limit_override,
+        page_max,
+    }
+}
+
+/// The gates of the 79 operations the served contract announces. The Cedar
+/// actions come from `crate::actions`, so the wire carries the same uid the
+/// authorizer evaluates and cannot rename an action behind its back.
+static GATES: &[OperationGate] = &[
+    // --- The administrative surface: the gate of the router asks the
+    // configuration switch, the credential and the AccessAdminApi decision
+    // on the resource it derives from the method and the route.
+    gate("get_metrics", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("build_schema", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("load_schema", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("register_iam_schema", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("validate_policy", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("evaluate_policies", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("create_policy", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("list_policies", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("get_policy", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("update_policy", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("delete_policy", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("evaluate_iam_policies", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("plan", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("sweep", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("list_holds", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("place_hold", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("release_hold", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("accept", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("list_intents", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, Some(500)),
+    gate("report", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate(
+        "migrations_inventory",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(64 * 1024 * 1024),
+        None,
+    ),
+    gate(
+        "migrations_import",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(1024 * 1024 * 1024),
+        None,
+    ),
+    gate("playground_evaluate", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("load_policy_studio_revision", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("get_policy_studio_head", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("get_policy_studio_history", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, Some(200)),
+    gate("list_mirror_descriptors", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate("operations_show", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    gate(
+        "save_policy_studio_revision",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(STUDIO_BODY_LIMIT_BYTES),
+        None,
+    ),
+    gate(
+        "validate_policy_studio_draft",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(STUDIO_BODY_LIMIT_BYTES),
+        None,
+    ),
+    gate(
+        "simulate_policy_studio",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(STUDIO_BODY_LIMIT_BYTES),
+        None,
+    ),
+    gate(
+        "activate_policy_studio_revision",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(STUDIO_BODY_LIMIT_BYTES),
+        None,
+    ),
+    gate(
+        "rollback_policy_studio_revision",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &[],
+        None,
+        Some(STUDIO_BODY_LIMIT_BYTES),
+        None,
+    ),
+    // --- The tenant surface: each handler asks for the credential, and the
+    // ones that ask Cedar name the action and the resource it decides on.
+    gate("get_usage", Surface::Tenant, None, None, None, &[], None, None, None),
+    gate("get_capabilities", Surface::Tenant, None, None, None, &[], None, None, None),
+    gate(
+        "list_repositories",
+        Surface::Tenant,
+        Some(crate::actions::read_repository),
+        Some("each repository of the account, one by one"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "create_catalog_repository",
+        Surface::Tenant,
+        Some(crate::actions::create_repository),
+        Some("the proposed repository Hrn"),
+        None,
+        &["catalog_writer"],
+        Some(
+            "declaring tags, admission or a freeze in the body also requires ManageRepositoryTags, ManageRepositoryAdmission or ManageRepositoryFreeze; the served modalities of the chosen (format, mode) apply as the matrix of the formats says",
+        ),
+        Some(1024 * 1024),
+        None,
+    ),
+    gate(
+        "get_catalog_repository_configuration",
+        Surface::Tenant,
+        Some(crate::actions::manage_repository_configuration),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "patch_catalog_repository_configuration",
+        Surface::Tenant,
+        Some(crate::actions::manage_repository_configuration),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "put_repository_freeze",
+        Surface::Tenant,
+        Some(crate::actions::manage_repository_freeze),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "delete_repository_freeze",
+        Surface::Tenant,
+        Some(crate::actions::manage_repository_freeze),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "get_repository",
+        Surface::Tenant,
+        Some(crate::actions::read_repository),
+        Some("the repository Hrn named in the query"),
+        None,
+        &[],
+        Some(
+            "without the hrn query parameter the read lists the repositories of the caller's own account",
+        ),
+        None,
+        None,
+    ),
+    gate(
+        "create_repository",
+        Surface::Tenant,
+        Some(crate::actions::create_repository),
+        Some("the proposed repository Hrn"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "get_capsule",
+        Surface::Tenant,
+        Some(crate::actions::read_capsule),
+        Some("the artifact Hrn named in the query"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "get_search",
+        Surface::Tenant,
+        Some(crate::actions::download_asset),
+        Some("each repository of the account, one by one"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "provenance",
+        Surface::Tenant,
+        Some(crate::actions::download_asset),
+        Some("the repository the digest belongs to"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "exchange",
+        Surface::Tenant,
+        None,
+        None,
+        None,
+        &["trusted_publishers"],
+        Some(
+            "the credential is the OIDC ID token of the workload, carried as Bearer; no Cedar decision is asked for the exchange itself",
+        ),
+        None,
+        None,
+    ),
+    gate(
+        "list",
+        Surface::Tenant,
+        Some(crate::actions::manage_trusted_publishers),
+        Some("the named repository"),
+        None,
+        &["trusted_publishers"],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "put_publisher",
+        Surface::Tenant,
+        Some(crate::actions::manage_trusted_publishers),
+        Some("the named repository"),
+        None,
+        &["trusted_publishers"],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "delete_publisher",
+        Surface::Tenant,
+        Some(crate::actions::manage_trusted_publishers),
+        Some("the named repository"),
+        None,
+        &["trusted_publishers"],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "create",
+        Surface::Tenant,
+        Some(crate::actions::manage_dependency_freeze),
+        Some("the origin repository of the freeze"),
+        None,
+        &[],
+        None,
+        Some(16 * 1024),
+        None,
+    ),
+    gate(
+        "unpin",
+        Surface::Tenant,
+        Some(crate::actions::manage_dependency_freeze),
+        Some("the origin repository of the freeze, when it still exists"),
+        None,
+        &[],
+        Some(
+            "when the origin repository is gone or its manifest cannot be read, only the principal that created the freeze may release it; anyone else needs the administrative hold release",
+        ),
+        Some(4 * 1024),
+        None,
+    ),
+    gate(
+        "manifest",
+        Surface::Tenant,
+        Some(crate::actions::download_asset),
+        Some("the origin repository of the freeze"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "diff_freezes",
+        Surface::Tenant,
+        Some(crate::actions::explore_repository_history),
+        Some("the repository of the two freezes"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "ingest",
+        Surface::Tenant,
+        Some(crate::actions::ingest_execution_receipt),
+        Some("the repository of the artifact"),
+        None,
+        &[],
+        None,
+        Some(16 * 1024),
+        None,
+    ),
+    gate(
+        "repair",
+        Surface::Tenant,
+        Some(crate::actions::manage_storage_repair),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "storage_migrate",
+        Surface::Tenant,
+        Some(crate::actions::manage_storage_migration),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "storage_relocate",
+        Surface::Tenant,
+        Some(crate::actions::manage_storage_relocation),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "storage_tiering_advice",
+        Surface::Tenant,
+        Some(crate::actions::explore_storage_tiering),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "storage_tiering_plans",
+        Surface::Tenant,
+        Some(crate::actions::explore_storage_tiering),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "storage_tiering_plan",
+        Surface::Tenant,
+        Some(crate::actions::manage_storage_tiering_plans),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "storage_placement",
+        Surface::Tenant,
+        Some(crate::actions::place_storage_tiering),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "trust_reevaluation",
+        Surface::Tenant,
+        Some(crate::actions::manage_trust_reevaluation),
+        Some("the named repository"),
+        None,
+        &[],
+        None,
+        Some(4 * 1024),
+        None,
+    ),
+    gate(
+        "verify",
+        Surface::Tenant,
+        Some(crate::actions::verify_trust_passport),
+        Some("the repository named in the query"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "show",
+        Surface::Tenant,
+        Some(crate::actions::manage_mirror_metadata),
+        Some("the repository and distribution named in the request"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "reset",
+        Surface::Tenant,
+        Some(crate::actions::manage_mirror_metadata),
+        Some("the repository and distribution named in the request"),
+        None,
+        &[],
+        None,
+        Some(4 * 1024),
+        None,
+    ),
+    gate(
+        "promote",
+        Surface::Tenant,
+        Some(crate::actions::promote_asset),
+        Some("the named repository"),
+        None,
+        &["promotions"],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "revoke",
+        Surface::Tenant,
+        Some(crate::actions::revoke_promotion),
+        Some("the named repository"),
+        None,
+        &["promotions"],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "investigate",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "resolve_citation",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "freshness",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "knowledge_query",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "evidence_detail",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "admit_content",
+        Surface::Tenant,
+        Some(crate::actions::ingest_execution_receipt),
+        Some("the repository the admission names"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "create_simulation",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "create_counterfactual",
+        Surface::Tenant,
+        Some(crate::actions::investigate),
+        Some("each subject the request touches"),
+        Some("investigation_api_enabled"),
+        &[],
+        None,
+        None,
+        None,
+    ),
+    // --- The health surface: served without a credential.
+    gate("health_check", Surface::Public, None, None, None, &[], None, None, None),
+    gate("liveness", Surface::Public, None, None, None, &[], None, None, None),
+    gate("readiness", Surface::Public, None, None, None, &[], None, None, None),
+];
+
+/// One operation of the served document, read from the document itself.
+#[derive(Debug)]
+struct ServedOperation {
+    operation_id: String,
+    method: String,
+    path: String,
+    has_body: bool,
+    request_schemas: Vec<String>,
+    response_schemas: Vec<String>,
+}
+
+/// The names a schema reference carries, through the wrappers the contract
+/// uses (`oneOf`, `anyOf`, arrays): the component names the document names,
+/// and nothing more.
+fn the_component_names(schema: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        if let Some(name) = reference.rsplit('/').next() {
+            names.push(name.to_string());
+        }
+    }
+    for key in ["oneOf", "anyOf", "items"] {
+        if let Some(wrapped) = schema.get(key) {
+            match wrapped {
+                Value::Array(variants) => {
+                    for variant in variants {
+                        names.extend(the_component_names(variant));
+                    }
+                }
+                Value::Object(_) => names.extend(the_component_names(wrapped)),
+                _ => {}
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The operations of the served contract, parsed once: the identity, the
+/// method, the path and the schemas are the document's own, so the actions
+/// of the capabilities answer cannot drift from the contract served.
+fn served_operations() -> &'static Vec<ServedOperation> {
+    static OPERATIONS: OnceLock<Vec<ServedOperation>> = OnceLock::new();
+    OPERATIONS.get_or_init(|| {
+        let document: Value = serde_json::from_slice(SERVED_DOCUMENT)
+            .expect("the served contract is valid JSON");
+        let paths = document
+            .get("paths")
+            .and_then(Value::as_object)
+            .expect("the served contract carries its paths");
+        let mut operations = Vec::new();
+        for (path, item) in paths {
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let Some(operation) = item.get(method).filter(|operation| {
+                    operation.get("operationId").and_then(Value::as_str).is_some()
+                }) else {
+                    continue;
+                };
+                let request_schemas = operation
+                    .pointer("/requestBody/content/application/json/schema")
+                    .map(the_component_names)
+                    .unwrap_or_default();
+                let response_schemas = ["200", "201", "202", "207"]
+                    .iter()
+                    .find_map(|status| {
+                        operation
+                            .pointer(&format!("/responses/{status}/content/application/json/schema"))
+                            .map(the_component_names)
+                    })
+                    .unwrap_or_default();
+                operations.push(ServedOperation {
+                    operation_id: operation["operationId"]
+                        .as_str()
+                        .expect("the operationId checked above")
+                        .to_string(),
+                    method: method.to_ascii_uppercase(),
+                    path: path.clone(),
+                    has_body: operation.get("requestBody").is_some(),
+                    request_schemas,
+                    response_schemas,
+                });
+            }
+        }
+        operations.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.method.cmp(&right.method))
+        });
+        operations
+    })
+}
+
+/// The resource the administrative gate decides on, derived the same way
+/// the gate derives it: the method and the route with its separators and
+/// its parameter braces flattened.
+fn the_admin_resource(method: &str, path: &str) -> String {
+    let route = path
+        .strip_prefix("/api/v1/")
+        .unwrap_or(path)
+        .replace('/', "-")
+        .replace(['{', '}'], "");
+    format!("AdminApi/{}-{}", method.to_ascii_lowercase(), route)
+}
+
+/// Every operation of the served contract, with the runtime prefix on it.
+///
+/// `origin` is the origin the request came through, or the public base the
+/// deployment declares; when neither can be resolved the href is the plain
+/// path, and the caller resolves it against the prefix it used.
+fn operation_actions(origin: Option<&str>) -> Vec<OperationAction> {
+    served_operations()
+        .iter()
+        .map(|operation| {
+            let gate = GATES
+                .iter()
+                .find(|gate| gate.operation_id == operation.operation_id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the served operation {} declares no gate on the capabilities",
+                        operation.operation_id
+                    )
+                });
+            let (cedar_action, cedar_resource) = match gate.surface {
+                Surface::Admin => (
+                    Some(crate::actions::access_admin_api().to_string()),
+                    Some(the_admin_resource(&operation.method, &operation.path)),
+                ),
+                Surface::Tenant => (
+                    gate.cedar.map(|action| action().to_string()),
+                    gate.cedar_resource.map(str::to_string),
+                ),
+                Surface::Public => (None, None),
+            };
+            let profile = match gate.surface {
+                Surface::Admin => "admin",
+                Surface::Tenant => "tenant",
+                Surface::Public => "public",
+            };
+            let credential = match gate.surface {
+                Surface::Public => "none",
+                _ => "bearer",
+            };
+            let body_max_bytes = if operation.has_body {
+                Some(gate.body_limit_override.unwrap_or(FRAMEWORK_BODY_LIMIT))
+            } else {
+                None
+            };
+            let href = match origin {
+                Some(origin) => format!("{}{}", origin.trim_end_matches('/'), operation.path),
+                None => operation.path.clone(),
+            };
+            OperationAction {
+                operation_id: operation.operation_id.clone(),
+                method: operation.method.clone(),
+                path: operation.path.clone(),
+                href,
+                profile,
+                contract_version: CONTRACT_VERSION.to_string(),
+                conditions: ActionConditions {
+                    credential,
+                    cedar_action,
+                    cedar_resource,
+                    config_gate: gate.config_gate,
+                    deployment_features: gate.deployment_features.to_vec(),
+                    note: gate.note,
+                },
+                schema: ActionSchemas {
+                    request: operation.request_schemas.clone(),
+                    response: operation.response_schemas.clone(),
+                },
+                limits: ActionLimits {
+                    body_max_bytes,
+                    page_max: gate.page_max,
+                },
+            }
+        })
+        .collect()
+}
+
 /// Pure builder for the operational capabilities snapshot.
 ///
 /// `evidence` is what the deployment knows about **observed** conformance;
 /// a deployment that says nothing (`None`, or an evidence that declares no
 /// build and carries no report) gets the exact answer it always gave, with
-/// no verification block anywhere.
+/// no verification block anywhere. `origin` is the runtime prefix the hrefs
+/// of the actions carry; without one they are plain paths.
 pub(crate) fn capabilities_for_wiring(
     wiring: DeploymentWiring,
     public_base_url: Option<String>,
     evidence: Option<&ConformanceEvidence>,
+    origin: Option<&str>,
 ) -> Capabilities {
     let evidence = evidence.filter(|evidence| !evidence.is_silent());
     let formats = RepositoryFormat::served()
@@ -795,16 +1728,28 @@ pub(crate) fn capabilities_for_wiring(
         declared_formats,
         profiles: deployment_profiles(wiring),
         deployment: deployment_capabilities(wiring),
+        actions: operation_actions(origin),
         public_base_url,
     }
 }
 
 /// Build the operational capabilities snapshot for `state`.
-pub(crate) fn capabilities_for(state: &AppState) -> Capabilities {
+///
+/// The hrefs of the actions carry the origin the request came through when
+/// it can be resolved —a trusted proxy only counts when the peer is known,
+/// so the forwarded headers of an unknown peer are ignored— and fall back
+/// to the declared public base, and to the plain path when nothing else is
+/// decidable.
+pub(crate) fn capabilities_for(state: &AppState, headers: &HeaderMap) -> Capabilities {
+    let origin = state
+        .public_url
+        .the_origin(None, headers)
+        .map(|origin| origin.as_str());
     capabilities_for_wiring(
         DeploymentWiring::from_state(state),
         state.public_url.public_base_url(),
         Some(&state.conformance_evidence),
+        origin.as_deref(),
     )
 }
 
@@ -841,7 +1786,7 @@ pub async fn get_capabilities(
             crate::handlers::Authentication::Unavailable => CapabilitiesApiError::Unavailable,
         })?;
 
-    Ok(Json(capabilities_for(&state)))
+    Ok(Json(capabilities_for(&state, &headers)))
 }
 
 #[cfg(test)]
@@ -876,7 +1821,7 @@ mod tests {
     /// what it is missing.
     #[test]
     fn the_requires_of_a_profile_are_the_capabilities_that_decide_that_it_is_served() {
-        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        let caps = capabilities_for_wiring(full_wiring(), None, None, None);
         let profile = caps
             .profiles
             .iter()
@@ -908,7 +1853,7 @@ mod tests {
                 content_store: missing != "content_store",
                 mcp_mirror: true,
             };
-            let caps = capabilities_for_wiring(wiring, None, None);
+            let caps = capabilities_for_wiring(wiring, None, None, None);
             let profile = caps
                 .profiles
                 .iter()
@@ -937,7 +1882,7 @@ mod tests {
     /// says so instead of mirroring nothing and saying it did.
     #[test]
     fn the_mirror_of_the_upstream_registry_is_a_declared_capability() {
-        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        let caps = capabilities_for_wiring(full_wiring(), None, None, None);
         assert!(
             caps.deployment.mcp_mirror.available,
             "a deployment that declares the upstream and has the catalog mirrors"
@@ -948,7 +1893,7 @@ mod tests {
             mcp_mirror: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(without_upstream, None, None);
+        let caps = capabilities_for_wiring(without_upstream, None, None, None);
         assert!(!caps.deployment.mcp_mirror.available);
         assert_eq!(
             caps.deployment.mcp_mirror.reason,
@@ -963,7 +1908,7 @@ mod tests {
                 content_store: missing != "content_store",
                 ..full_wiring()
             };
-            let caps = capabilities_for_wiring(wiring, None, None);
+            let caps = capabilities_for_wiring(wiring, None, None, None);
             assert!(
                 !caps.deployment.mcp_mirror.available,
                 "without {missing} the deployment does not mirror"
@@ -976,6 +1921,7 @@ mod tests {
         let caps = capabilities_for_wiring(
             full_wiring(),
             Some("https://artifacts.example.com".to_string()),
+            None,
             None,
         );
         assert_eq!(caps.formats.len(), RepositoryFormat::served().len());
@@ -1175,7 +2121,7 @@ mod tests {
             signed_urls: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(degraded, None, None);
+        let caps = capabilities_for_wiring(degraded, None, None, None);
 
         assert!(!caps.deployment.proxy.available);
         assert!(!caps.deployment.apt_snapshots.available);
@@ -1223,7 +2169,7 @@ mod tests {
             rpm_snapshot_store: false,
             ..full_wiring()
         };
-        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None, None);
+        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None, None, None);
         assert!(rpm_degraded_caps.deployment.proxy.available);
         assert!(!rpm_degraded_caps.deployment.rpm_snapshots.available);
         let rpm = rpm_degraded_caps
@@ -1271,7 +2217,7 @@ mod tests {
             catalog_writer: false,
             ..full_wiring()
         };
-        let empty_caps = capabilities_for_wiring(no_writer, None, None);
+        let empty_caps = capabilities_for_wiring(no_writer, None, None, None);
         assert!(empty_caps.formats.is_empty());
         assert!(!empty_caps.deployment.repository_creation.available);
         assert_eq!(
@@ -1286,7 +2232,7 @@ mod tests {
             signed_urls: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(no_signing, None, None);
+        let caps = capabilities_for_wiring(no_signing, None, None, None);
 
         assert!(!caps.deployment.signed_urls.available);
         let expected_reason = caps
@@ -1384,7 +2330,7 @@ mod tests {
     #[test]
     fn a_silent_deployment_changes_nothing_on_the_wire() {
         let silent = ConformanceEvidence::default();
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&silent));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&silent), None);
         for format in &caps.declared_formats {
             for op in &format.operations {
                 assert!(
@@ -1396,7 +2342,7 @@ mod tests {
             }
         }
         // And a `None` evidence behaves the same.
-        let none = capabilities_for_wiring(full_wiring(), None, None);
+        let none = capabilities_for_wiring(full_wiring(), None, None, None);
         for format in &none.declared_formats {
             for op in &format.operations {
                 assert!(op.conformance.is_none());
@@ -1416,7 +2362,7 @@ mod tests {
             report: None,
             report_unreadable: false,
         };
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
         let npm_proxy = the_mode_of(&caps, "npm", "proxy");
         let block = npm_proxy.conformance.as_ref().expect("the block exists");
         assert!(!block.verified);
@@ -1447,7 +2393,7 @@ mod tests {
             "b1",
             &[the_entry(case.suite, case.case, "pass", "another-build")],
         );
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -1489,7 +2435,7 @@ mod tests {
 
         // The mixed report: the envelope says b1, the observation says b2.
         let evidence = the_report("b1", &[the_entry(case.suite, case.case, "pass", "b2")]);
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -1519,7 +2465,7 @@ mod tests {
         // And the coherent report of the same shape verifies as before:
         // the cross-check refuses the contradiction, not the report.
         let coherent = the_report("b1", &[the_entry(case.suite, case.case, "pass", "b1")]);
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&coherent));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&coherent), None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -1540,7 +2486,7 @@ mod tests {
             report: None,
             report_unreadable: true,
         };
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
         let npm_proxy = the_mode_of(&caps, "npm", "proxy");
         let block = npm_proxy.conformance.as_ref().expect("the block exists");
         assert!(!block.verified);
@@ -1562,7 +2508,7 @@ mod tests {
         let npm = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
         let case = npm.cases.first().expect("npm group declares a case");
         let evidence = the_report("b1", &[the_entry(case.suite, case.case, "not_run", "b1")]);
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
         let block = the_mode_of(&caps, "npm", "group")
             .conformance
             .as_ref()
@@ -1591,7 +2537,7 @@ mod tests {
             "b1",
             &[the_entry(group_case.suite, group_case.case, "pass", "b1")],
         );
-        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence), None);
 
         let group_block = the_mode_of(&caps, "npm", "group")
             .conformance
@@ -1621,7 +2567,7 @@ mod tests {
 
     #[test]
     fn apm_carries_experimental_flag_and_note_while_stable_formats_omit_it() {
-        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        let caps = capabilities_for_wiring(full_wiring(), None, None, None);
         let serialized = serde_json::to_value(&caps).expect("capabilities serialize");
 
         let apm_served = serialized["formats"]
