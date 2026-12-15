@@ -923,8 +923,10 @@ impl TheQuestion {
 
         // The checkpoint is the server's: the generation the graph's
         // story has reached NOW, declared so the answer can be checked
-        // against the world it was read from.
-        let frontier = DgraphProjectionFrontier::open(stores.client.clone(), tenant.to_string().as_str())
+        // against the world it was read from. The ledger this question
+        // opens is a READER: the watermark is asked by the tenant the
+        // story is told about, and the question never writes one.
+        let frontier = DgraphProjectionFrontier::open(stores.client.clone(), account)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "the projection frontier of the simulation could not open");
