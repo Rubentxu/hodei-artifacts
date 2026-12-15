@@ -2241,7 +2241,7 @@ export interface components {
             /** @description The conflict's kind. */
             kind: components["schemas"]["ConflictKind"];
             /** @description The subjects the conflict touches. */
-            subjects: string[];
+            subjects: components["schemas"]["HrnSchema"][];
         };
         /**
          * @description The conflict kinds.
@@ -2369,9 +2369,9 @@ export interface components {
          */
         Coverage: {
             /** @description The DECLARED subjects: those someone named. */
-            declared_subjects: string[];
+            declared_subjects: components["schemas"]["HrnSchema"][];
             /** @description The EVALUATED subjects: the declared ones and those brought by the facts. */
-            evaluated_subjects: string[];
+            evaluated_subjects: components["schemas"]["HrnSchema"][];
             /** @description What was left out, with its reason. */
             omitted: components["schemas"]["Omission"][];
             /**
@@ -2533,18 +2533,18 @@ export interface components {
              * @description What would be decided now. One of `ALLOW`, `WARN`,
              *     `REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.
              */
-            after: string;
+            after: components["schemas"]["HrnSchema"];
             /**
              * @description What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,
              *     `DENY` or `INDETERMINATE`.
              */
-            before: string;
+            before: components["schemas"]["HrnSchema"];
             /** @description The version of the current policy. */
             policy_version_after: string;
             /** @description The version of the previous policy. */
             policy_version_before: string;
             /** @description The subject whose decision changes. */
-            subject: string;
+            subject: components["schemas"]["HrnSchema"];
         };
         /** @description A configuration declaration, not a measured gauge or a durability promise. */
         Declaration_Profile: {
@@ -3444,7 +3444,7 @@ export interface components {
             /** @description The simulation the hypothetical belongs to. */
             simulation: string;
             /** @description The subjects the hypothetical touches. */
-            subjects: string[];
+            subjects: components["schemas"]["HrnSchema"][];
         };
         /**
          * @description One typed hypothesis of the question. The variants are bounded on
@@ -3501,7 +3501,7 @@ export interface components {
             /** @description A relation that would exist. */
             relation: {
                 /** @description The node it starts from. */
-                from: string;
+                from: components["schemas"]["HrnSchema"];
                 /** @description Which relation it is. */
                 relation: components["schemas"]["RelationType"];
                 /**
@@ -3510,7 +3510,7 @@ export interface components {
                  */
                 replaces?: string | null;
                 /** @description The node it arrives at. */
-                to: string;
+                to: components["schemas"]["HrnSchema"];
             };
         } | {
             /** @description A risk that there would be. */
@@ -3522,7 +3522,7 @@ export interface components {
                 /** @description Whether it is reachable. */
                 reachable: boolean;
                 /** @description The subject it reaches. */
-                subject: string;
+                subject: components["schemas"]["HrnSchema"];
             };
         } | {
             /** @description A window in which a builder is not trusted. */
@@ -3533,7 +3533,7 @@ export interface components {
                  */
                 from: string;
                 /** @description The subjects the window reaches. */
-                subjects: string[];
+                subjects: components["schemas"]["HrnSchema"][];
                 /**
                  * Format: date-time
                  * @description The end of the window.
@@ -4041,7 +4041,7 @@ export interface components {
             /** @description The reason. */
             reason: string;
             /** @description The subject that was left out, if it is known which one it is. */
-            subject: string;
+            subject: components["schemas"]["HrnSchema"];
         };
         /**
          * @description What is asked of a digest.
@@ -4512,11 +4512,11 @@ export interface components {
              */
             evidence?: string | null;
             /** @description The node it starts from. */
-            from: string;
+            from: components["schemas"]["HrnSchema"];
             /** @description Which relation it is. */
             relation: components["schemas"]["RelationType"];
             /** @description The node it arrives at. */
-            to: string;
+            to: components["schemas"]["HrnSchema"];
         };
         /**
          * @description The type of a relation of the graph.
@@ -5437,9 +5437,9 @@ export interface components {
              *     promotable hurts at the deployment that runs it, and the diff
              *     has to say so.
              */
-            affected_deployments: string[];
+            affected_deployments: components["schemas"]["HrnSchema"][];
             /** @description The subjects the change reaches. */
-            affected_subjects: string[];
+            affected_subjects: components["schemas"]["HrnSchema"][];
             /** @description The relations that appear. */
             appeared: components["schemas"]["RelationFact"][];
             /** @description The relations that disappear. */
