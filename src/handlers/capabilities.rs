@@ -1502,10 +1502,12 @@ struct ServedOperation {
 /// and nothing more.
 fn the_component_names(schema: &Value) -> Vec<String> {
     let mut names = Vec::new();
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        if let Some(name) = reference.rsplit('/').next() {
-            names.push(name.to_string());
-        }
+    if let Some(name) = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.rsplit('/').next())
+    {
+        names.push(name.to_string());
     }
     for key in ["oneOf", "anyOf", "items"] {
         if let Some(wrapped) = schema.get(key) {
