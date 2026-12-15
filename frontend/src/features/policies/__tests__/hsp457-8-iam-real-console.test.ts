@@ -211,7 +211,7 @@ describe('IAM policies on the real console wire', () => {
     const result = await iamPolicyService.update(
       body.policy_hrn,
       body.policy_content,
-      body.description
+      body.description ?? ''
     );
 
     expect(wire).toMatchObject({
