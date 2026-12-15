@@ -510,18 +510,32 @@ pub async fn assemble_graph_profile(
         journal,
     );
 
-    // The profile's audit: the same diagnostic sink (tracing) and the
-    // durable outbox over the graph (the ledger HSP-190/220
-    // drain). The outbox dispatcher is left wired in the embedded
-    // profile as in it: the HTTP surface records, the outbox stores,
-    // the drain is proven by its own IT.
+    // The profile's audit delivery machine: the durable outbox over the
+    // graph has a consumer at last. The dispatcher is started here, in
+    // the composition, with its lease, its page budget and its owner, and
+    // it runs for the replica's lifetime: every pass claims the waiting
+    // events, delivers them to the sink and marks only what the sink said
+    // so, so the history the catalog wrote transactionally survives
+    // restarts and lost marks without duplicating the delivery.
+    //
+    // The HTTP surface's sink stays the diagnostic one (tracing): the
+    // events with a REQUIRED trail are the ones the catalog writes inside
+    // its own transaction, and the ones this worker carries; the generic
+    // HTTP audit is declared best-effort at its seam (`crate::handlers`).
     let outbox = Arc::new(hodei_catalog_storage::DgraphAuditOutbox::new(Arc::clone(
         &client,
     )));
-    // `outbox` stays available for the drain; the service's sink remains
-    // the tracing one while there is no HTTP consumer of the
-    // dispatcher in production (same state as the embedded profile).
-    let _ = &outbox;
+    let dispatcher = hodei_audit::AuditDispatcher::new(
+        outbox.clone(),
+        Arc::new(hodei_audit::TracingAuditSink),
+    )
+    .with_lease(std::time::Duration::from_secs(AUDIT_DELIVERY_LEASE_SECS))
+    .with_budget(AUDIT_DELIVERY_PAGE_BUDGET);
+    AuditDelivery::start(
+        dispatcher,
+        outbox,
+        std::time::Duration::from_secs(AUDIT_DELIVERY_CADENCE_SECS),
+    );
 
     // The verified spool: the private, EPHEMERAL place
     // the strict read above 1 MiB stages in, declared by the deployment
@@ -797,15 +811,445 @@ pub fn composition_root_for_graph(
 /// `AppConfig::validate`, and this one states it.
 pub const REFUSAL_MESSAGE: &str = crate::config::REFUSED_DATABASE_TYPE;
 
+/// How often the delivery worker makes a pass. A cadence that is too tight
+/// costs the store a count on every tick; one that is too loose leaves the
+/// queue's head old. Thirty seconds drains a production queue without
+/// leaning on it.
+const AUDIT_DELIVERY_CADENCE_SECS: u64 = 30;
+
+/// How long the worker may hold a claimed event without delivering it. When
+/// it expires, the event goes back to the market: a dead replica's claim is
+/// recovered by the next live one, which is what makes the delivery
+/// survive a restart.
+const AUDIT_DELIVERY_LEASE_SECS: u64 = 120;
+
+/// How many waiting events ONE pass may carry. A pass that names the whole
+/// census on every tick is the failure the pagination refuses: the pass
+/// costs the store its page, and the queue beyond it waits for the next
+/// tick.
+const AUDIT_DELIVERY_PAGE_BUDGET: usize = 200;
+
+/// The durable audit delivery of the profile: the worker that carries the
+/// events the catalog left waiting to the sink.
+///
+/// The ownership is stated, not implied: the worker is **started** here, in
+/// the composition, and its claims name **who** holds them (`the_worker`:
+/// one identity per replica process). The lease is the recovery: a replica
+/// that dies leaves its claims expired, and the next live worker takes the
+/// events back and delivers them, without duplicating the delivery (the
+/// same `event_id` is the same event). Nothing is ever deleted: the
+/// delivered rows stay in the graph as the history, and the recovery of one
+/// account's events never touches another account's evidence.
+///
+/// The worker stops when the process stops: the claims it holds mid-flight
+/// expire by lease and are recovered by whoever comes next. An owner that
+/// wants it gone earlier calls [`AuditDelivery::stop`], which ends the
+/// passes without losing what was already delivered.
+pub struct AuditDelivery {
+    /// The stop STATE, not just a wake-up: the flag carries the decision, so
+    /// a stop that lands while a pass is in flight is never lost with the
+    /// waker.
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+    worker: String,
+}
+
+impl AuditDelivery {
+    /// Starts the delivery worker over a dispatcher and its queue.
+    ///
+    /// Every pass first reads the queue as NUMBERS (how many wait, how old
+    /// the oldest wait is, how many retries the worst one spent) and only
+    /// then delivers its page: the queue is visible without being listed.
+    /// The report of every pass is logged with its three outcomes apart --
+    /// delivered, not delivered, uncertain -- because the three are three
+    /// facts and saying one for another is a lie about a delivery.
+    pub fn start(
+        dispatcher: hodei_audit::AuditDispatcher,
+        queue: Arc<dyn hodei_audit::AuditOutbox>,
+        cadence: std::time::Duration,
+    ) -> Self {
+        let worker = format!("audit-delivery:{}", std::process::id());
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stop_flag_for_task = Arc::clone(&stop_flag);
+        let stop_for_task = Arc::clone(&stop);
+        let worker_for_task = worker.clone();
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(cadence);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                // The stop STATE lives in the flag, and it is read at the
+                // door of every pass: a stop that lands while a pass is in
+                // flight is honored when the pass ends, without a new pass
+                // starting and without the worker ever waiting on a waker
+                // that already fired.
+                if stop_flag_for_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = stop_for_task.notified() => {}
+                }
+                if stop_flag_for_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let now = chrono::Utc::now();
+                let Ok(shape) = queue.queue(now).await else {
+                    tracing::warn!(
+                        worker = %worker_for_task,
+                        "the audit delivery queue could not be read"
+                    );
+                    continue;
+                };
+                if shape.waiting == 0 {
+                    continue;
+                }
+                tracing::info!(
+                    worker = %worker_for_task,
+                    waiting = shape.waiting,
+                    lag_secs = ?shape.oldest_waiting_secs,
+                    max_attempts = shape.max_attempts,
+                    "the audit delivery queue has work"
+                );
+                match dispatcher
+                    .dispatch_pending(&worker_for_task, now)
+                    .await
+                {
+                    Ok(report) => {
+                        tracing::info!(
+                            worker = %worker_for_task,
+                            delivered = report.delivered(),
+                            not_delivered = report.not_delivered.len(),
+                            uncertain = report.uncertain.len(),
+                            "the audit delivery pass finished"
+                        );
+                        for (event_id, detail) in &report.not_delivered {
+                            tracing::warn!(
+                                worker = %worker_for_task,
+                                event_id = %event_id,
+                                detail = %detail,
+                                "an audit event was not delivered and stays pending"
+                            );
+                        }
+                        for (event_id, detail) in &report.uncertain {
+                            tracing::warn!(
+                                worker = %worker_for_task,
+                                event_id = %event_id,
+                                detail = %detail,
+                                "an audit event was delivered but its mark was lost: \
+                                 it is uncertain and will be redelivered as the same event"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            worker = %worker_for_task,
+                            %error,
+                            "the audit delivery pass could not run"
+                        );
+                    }
+                }
+            }
+            tracing::info!(worker = %worker_for_task, "the audit delivery worker stopped");
+        });
+        Self {
+            stop_flag,
+            stop,
+            task,
+            worker,
+        }
+    }
+
+    /// The identity the worker's claims name: the owner of every lease it
+    /// holds.
+    pub fn the_worker(&self) -> &str {
+        &self.worker
+    }
+
+    /// Stops the worker: the pass in flight finishes, and no new pass
+    /// starts. The events still claimed recover by lease, as after any
+    /// other death.
+    ///
+    /// The decision is carried by the FLAG, set before the waker fires: a
+    /// stop that lands while the worker is inside a pass cannot be lost
+    /// with the waker, because the pass that ends reads the flag at the
+    /// door of the next one. The notify only wakes a worker parked at the
+    /// tick, so the stop does not wait out the cadence.
+    pub async fn stop(self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop.notify_waiters();
+        if let Err(error) = self.task.await {
+            if !error.is_panic() {
+                tracing::debug!(%error, "the audit delivery worker ended on a cancelled runtime");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use crate::config::DatabaseConfig;
     use crate::upload_budget::{BudgetProfile, DataPlaneLimits, UploadBudget, UploadBudgetLimits};
 
+    use super::AuditDelivery;
     use super::REFUSAL_MESSAGE;
     use super::the_destination_s3_config;
+    use hodei_audit::AuditOutbox as _;
+
+    /// The event of one account, with the account in its tenant: the two
+    /// accounts of a recovery never share a trail.
+    fn the_event_of(account: &str, event_id: &str) -> hodei_audit::AuditEvent {
+        hodei_audit::AuditEvent::new(
+            event_id.to_string(),
+            hodei_audit::AuditContext::new(
+                format!("hrn:hodei:iam:{account}:User/one"),
+                account.to_string(),
+                "corr-1".to_string(),
+            ),
+            chrono::Utc::now(),
+            "publish",
+            "raw/app/one.bin".to_string(),
+            Some("sha256:00".to_string()),
+            hodei_audit::AuditResult::Allowed,
+        )
+    }
+
+    /// Waits until the condition holds, letting the spawned worker run
+    /// between the polls. A condition that never holds ends the wait.
+    async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        for _poll in 0..2000 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the wait for {what} ended without the condition");
+    }
+
+    /// The started worker carries the waiting events of BOTH accounts to the
+    /// sink, exactly once each, and stops when its owner says so: after the
+    /// stop, no new pass is made.
+    #[tokio::test]
+    async fn the_delivery_worker_carries_the_queue_and_stops_when_told() {
+        let outbox = Arc::new(hodei_audit::InMemoryAuditOutbox::empty());
+        outbox
+            .put_pending(&the_event_of("one", "e-one"))
+            .await
+            .expect("put");
+        outbox
+            .put_pending(&the_event_of("two", "e-two"))
+            .await
+            .expect("put");
+        let sink = Arc::new(hodei_audit::InMemoryAuditSink::new());
+        let dispatcher = hodei_audit::AuditDispatcher::new(outbox.clone(), sink.clone())
+            .with_lease(Duration::from_secs(10))
+            .with_budget(10);
+
+        let delivery = AuditDelivery::start(dispatcher, outbox.clone(), Duration::from_millis(5));
+        assert!(
+            delivery.the_worker().starts_with("audit-delivery:"),
+            "the owner is stated: {}",
+            delivery.the_worker()
+        );
+
+        wait_until("the queue drains", || {
+            // The in-memory queue answers without awaiting, so a plain read
+            // is enough to see it drained.
+            outbox.states().iter().all(|(_, state)| state == "delivered")
+        })
+        .await;
+        assert_eq!(sink.len(), 2, "each account's event was delivered once");
+
+        // The stop: the worker ends, and an event that arrives after it is
+        // NOT carried by the stopped worker.
+        delivery.stop().await;
+        outbox
+            .put_pending(&the_event_of("one", "e-later"))
+            .await
+            .expect("put");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let entry = hodei_audit::AuditOutbox::entry(outbox.as_ref(), "e-later")
+            .await
+            .expect("entry")
+            .expect("the entry");
+        assert_eq!(
+            entry.state,
+            hodei_audit::EntryState::Pending,
+            "a stopped worker carries nothing else"
+        );
+    }
+
+    /// The recovery: a replica claimed an event and died before delivering
+    /// it. The lease expires, the NEXT worker takes the event back and
+    /// delivers it -- once, to the account it belongs to -- and the other
+    /// account's already-delivered evidence is exactly as it was.
+    #[tokio::test]
+    async fn a_dead_replica_claims_are_recovered_by_lease_without_touching_other_evidence() {
+        let outbox = Arc::new(hodei_audit::InMemoryAuditOutbox::empty());
+        outbox
+            .put_pending(&the_event_of("one", "e-recovered"))
+            .await
+            .expect("put");
+        outbox
+            .put_pending(&the_event_of("two", "e-other"))
+            .await
+            .expect("put");
+
+        // The other account's evidence: delivered BEFORE the recovery, by
+        // the worker of a life that is over.
+        let until = chrono::Utc::now() + chrono::Duration::seconds(10);
+        let claimed = hodei_audit::AuditOutbox::claim(
+            outbox.as_ref(),
+            "e-other",
+            "the-previous-replica",
+            until,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim")
+        .expect("the claim");
+        hodei_audit::AuditOutbox::mark_delivered(
+            outbox.as_ref(),
+            "e-other",
+            "the-previous-replica",
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("mark");
+        drop(claimed);
+
+        // The death: the first account's event stays CLAIMED by a replica
+        // that never delivered it, under a lease that expires.
+        let short_lease = chrono::Utc::now() + chrono::Duration::seconds(1);
+        hodei_audit::AuditOutbox::claim(
+            outbox.as_ref(),
+            "e-recovered",
+            "the-dead-replica",
+            short_lease,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim")
+        .expect("the claim");
+
+        // The recovery: a new life of the same machine, a new worker.
+        let sink = Arc::new(hodei_audit::InMemoryAuditSink::new());
+        let dispatcher = hodei_audit::AuditDispatcher::new(outbox.clone(), sink.clone())
+            .with_lease(Duration::from_secs(10))
+            .with_budget(10);
+        let delivery = AuditDelivery::start(dispatcher, outbox.clone(), Duration::from_millis(5));
+
+        wait_until("the recovery delivers", || {
+            outbox
+                .states()
+                .iter()
+                .any(|(id, state)| id == "e-recovered" && state == "delivered")
+        })
+        .await;
+        delivery.stop().await;
+
+        let recovered = hodei_audit::AuditOutbox::entry(outbox.as_ref(), "e-recovered")
+            .await
+            .expect("entry")
+            .expect("the entry");
+        assert_eq!(recovered.state, hodei_audit::EntryState::Delivered);
+        assert_eq!(
+            sink.events()
+                .iter()
+                .filter(|event| event.event_id == "e-recovered")
+                .count(),
+            1,
+            "the recovery delivered the event exactly once"
+        );
+
+        // The other account's evidence is untouched: same state, same
+        // delivery moment, and no extra line in the sink.
+        let other = hodei_audit::AuditOutbox::entry(outbox.as_ref(), "e-other")
+            .await
+            .expect("entry")
+            .expect("the entry");
+        assert_eq!(other.state, hodei_audit::EntryState::Delivered);
+        assert!(other.last_error.is_none());
+        assert_eq!(other.attempts, 0);
+        assert_eq!(
+            sink.events()
+                .iter()
+                .filter(|event| event.event_id == "e-other")
+                .count(),
+            0,
+            "the recovery never redelivered the other account's evidence: its \
+             delivery happened in a life this replica was not part of"
+        );
+    }
+
+    /// A sink that enters visibly and takes its time: the stop lands while
+    /// the pass is INSIDE a delivery, which is exactly the moment a waker
+    /// alone loses the decision.
+    struct SlowSink {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl hodei_audit::AuditSink for SlowSink {
+        fn record(
+            &self,
+            _event: &hodei_audit::AuditEvent,
+        ) -> Result<(), hodei_audit::AuditError> {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok(())
+        }
+    }
+
+    /// The stop lands DURING a pass in flight: the pass finishes, no new
+    /// pass starts, and the worker ENDS -- the stop completes instead of
+    /// hanging on a waker that already fired. The timeout is part of the
+    /// contract: a stop that cannot finish is the failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_that_lands_inside_a_pass_ends_the_worker_without_hanging() {
+        let outbox = Arc::new(hodei_audit::InMemoryAuditOutbox::empty());
+        outbox
+            .put_pending(&the_event_of("one", "e-flying"))
+            .await
+            .expect("put");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(SlowSink {
+            entered: Arc::clone(&entered),
+        });
+        let dispatcher = hodei_audit::AuditDispatcher::new(outbox.clone(), sink)
+            .with_lease(Duration::from_secs(30))
+            .with_budget(10);
+        let delivery = AuditDelivery::start(dispatcher, outbox.clone(), Duration::from_millis(5));
+
+        // The pass is inside the delivery when the stop lands.
+        wait_until("the pass enters the sink", || {
+            entered.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(5), delivery.stop()).await;
+        assert!(
+            stopped.is_ok(),
+            "a stop inside a pass must complete, not hang on a lost signal"
+        );
+
+        // The pass that was in flight carried its event to the end.
+        let entry = hodei_audit::AuditOutbox::entry(outbox.as_ref(), "e-flying")
+            .await
+            .expect("entry")
+            .expect("the entry");
+        assert_eq!(
+            entry.state,
+            hodei_audit::EntryState::Delivered,
+            "the pass in flight was finished, not abandoned"
+        );
+    }
 
     #[test]
     fn the_refusal_names_the_backend_it_refuses() {
