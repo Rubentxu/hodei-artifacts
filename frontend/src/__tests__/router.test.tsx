@@ -318,27 +318,32 @@ describe('Published browser router', () => {
       await act(async () => {
         await router.navigate('/repositories/repo-1');
       });
-      // This legacy page still uses its production OpenAPI adapter's canned data.
-      // The page, its breadcrumb anchors and its adapter are not replaced here.
+      // The detail route serves no repository-detail operation: the page says
+      // so instead of rendering a fabricated repository, and its manual link
+      // opens the catalog console, where the repositories really live.
       expect(
-        await screen.findByRole('heading', { name: 'example-repo' })
+        await screen.findByRole('heading', {
+          name: 'Detalle de repositorio no disponible',
+        })
       ).toBeInTheDocument();
       const home = screen.getByRole('link', { name: 'Home' });
-      const repositories = screen
-        .getAllByRole('link', { name: 'Repositories' })
-        .find(link => link.closest('nav') === home.closest('nav'))!;
+      const catalog = screen.getByRole('link', {
+        name: 'Abrir el catálogo de repositorios',
+      });
       expect(
         new URL(home.getAttribute('href')!, window.location.href).pathname
       ).toMatch(/^\/portal\/tools\/?$/);
       expect(
-        new URL(repositories.getAttribute('href')!, window.location.href)
-          .pathname
-      ).toBe('/portal/tools/repositories');
-      await userEvent.click(repositories);
+        new URL(catalog.getAttribute('href')!, window.location.href).pathname
+      ).toBe('/portal/tools/console/repositories');
+      // The address stays while the notice is shown: nothing navigates by
+      // itself, the person decides when to leave.
+      expect(window.location.pathname).toBe('/portal/tools/repositories/repo-1');
+      await userEvent.click(catalog);
       expect(
-        await screen.findByTestId('registry-repositories-page')
+        await screen.findByTestId('catalog-repositories-page')
       ).toBeInTheDocument();
-      expect(window.location.pathname).toBe('/portal/tools/repositories');
+      expect(window.location.pathname).toBe('/portal/tools/console/repositories');
       await userEvent.click(
         screen.getAllByRole('button', { name: 'Logout' })[0]
       );
