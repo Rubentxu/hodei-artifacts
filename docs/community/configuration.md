@@ -173,6 +173,15 @@ fijar con variable de entorno.
 
 La sección `[migration_import]` limita cada solicitud de inventario o importación. Sus valores predeterminados son `max_inventory_bytes = 67108864`, `max_items = 50000`, `max_search_pages = 1000`, `max_import_bytes = 1073741824`, `overall_timeout_secs = 300` y `max_redirects = 5`. El operador puede elevarlos o reducirlos, por ejemplo con `HODEI_MIGRATION_IMPORT__MAX_IMPORT_BYTES=2147483648`. Los límites de bytes, elementos, páginas y tiempo deben ser positivos; los campos desconocidos se rechazan. El límite por artefacto también está sujeto a `server.max_body_size` y `proxy.max_bytes`; el plazo HTTP general del servidor puede ser más corto.
 
+| Clave | Por defecto | Qué hace |
+| --- | --- | --- |
+| `migration_import.max_inventory_bytes` | `67108864` | Bytes totales de las respuestas de inventario a lo largo de la solicitud. |
+| `migration_import.max_items` | `50000` | Máximo de elementos del inventario. |
+| `migration_import.max_search_pages` | `1000` | Máximo de páginas de búsqueda o listados de directorio. |
+| `migration_import.max_import_bytes` | `1073741824` | Bytes totales de descarga de artefactos a lo largo de la importación. |
+| `migration_import.overall_timeout_secs` | `300` | Plazo en segundos para el inventario y las descargas de artefactos. |
+| `migration_import.max_redirects` | `5` | Máximo de redirecciones por cada solicitud al origen. Un presupuesto con el valor máximo representable se rechaza en el arranque. |
+
 La importación verifica todos los artefactos antes de publicar en el catálogo, sin lotes ni cursor de reanudación. Si una ejecución excede el presupuesto, repetirla con los mismos límites no permite avanzar; el operador debe ajustar los límites. La publicación posterior se hace una entrada cada vez, por lo que un fallo en esa fase puede dejar entradas publicadas. Una cancelación o timeout durante el commit al almacén o la publicación en el catálogo tiene **resultado incierto**: la operación remota puede haberse completado aunque no haya respuesta. El intento de abortar el staging es de mejor esfuerzo y puede no ejecutarse si el plazo ya venció. El timeout no demuestra rollback; compruebe el almacén y el catálogo antes de reintentar. Las solicitudes al origen están sujetas a `proxy.allowed_hosts` y a sus permisos explícitos de red privada y HTTP.
 
 El permiso administrativo se comprueba antes de contactar el origen. Además, para cada destino se evalúa el permiso de subida: si el administrador no lo tiene, la operación omite sus artefactos y los incluye como `skipped`, en lugar de publicarlos o devolver necesariamente un 403 global. En Nexus, si el endpoint de modalidades responde 404, 405, 410 o 501, se continúa sin modalidades; otras respuestas erróneas o documentos inválidos o truncados fallan la solicitud.
@@ -226,6 +235,11 @@ el patrón `HODEI_SECURITY__<CLAVE>` en mayúsculas (sección 2.1):
 | `content.hot_cache.max_bytes` | `4294967296` | Cuota de la reserva en bytes; la caché nunca guarda más. Debe ser > 0 si la caché está encendida. Un objeto mayor que la cuota nunca se cachea. La eviction es LRU (por entradas y por bytes) y es atómica respecto al índice. |
 | `content.hot_cache.max_entries` | `65536` | Tope de entradas: acota la memoria del índice y los inodos del directorio. Debe ser > 0 si la caché está encendida. |
 | `content.hot_cache.entry_lease_secs` | `5` | Lease de revalidación: cuánto tiempo se puede servir un acierto sin preguntar a la autoridad si el contenido sigue ahí. Es el límite declarado de cuánto puede quedar invisible un borrado en la fuente para un digest caliente (misma forma que `trust.revocation_verify_secs`). `0` es el perfil estricto: cada acierto revalida (una consulta de existencia por lectura) y ningún acierto sobrevive a un borrado. |
+| `content.manifest.min_bytes` | `1048576` | El contenido más pequeño que la ruta toma, en bytes: por debajo, el *buffer* reservado de la ruta estricta sale más barato que un bloque de evidencia y la ruta no estorba. |
+| `content.located_read_max_bytes` | `1073741824` | Techo de cada lectura localizada del plano de datos (el mayor contenido que el plano admite). Debe ser mayor que cero; un techo cero se rechaza en el arranque, nunca se recorta en silencio. |
+| `content.manifest.enabled` | `false` | Ruta de integridad por fragmentos (**opt-in**, apagada por defecto): el contenido cuya evidencia está registrada se sirve bloque a bloque, verificando cada bloque antes de servirlo, sin *spool* proporcional al objeto. Sin esta tabla la ruta no existe y las lecturas siguen la estricta. |
+| `content.manifest.block_bytes` | `4194304` | Tamaño de un bloque de la evidencia sellada, en bytes. Acota la memoria que una lectura mantiene (un bloque cada vez) y hasta dónde llega la ruta: un manifiesto nombra un máximo de bloques, así que un bloque de este tamaño cubre como máximo `block_bytes` por ese límite de bytes de contenido; un contenido mayor no se sella y su lectura sigue la ruta estricta. Debe estar entre el mínimo admitido por el manifiesto y 64 MiB; un valor fuera de rango se rechaza en el arranque, nunca se recorta en silencio. |
+| `content.s3.backend_version` | ausente | Versión del ancla del backend S3, **declarada y nunca sondeada**: no se gasta una escritura para descubrirla. Si falta, se hereda la suposición del ancla. |
 | `schema.version` | ninguna | Versión concreta del esquema (opcional). |
 
 #### Recuperación de temporales de la caché caliente
@@ -704,6 +718,19 @@ pilas de tareas del runtime. Ese margen declarado son 64 MiB
 | Clave | Por defecto | Variable de entorno | Qué hace |
 | --- | --- | --- | --- |
 | `resources.limits.memory_bytes` | ausente | `HODEI_RESOURCES__LIMITS__MEMORY_BYTES` | La memoria que el contenedor da a esta réplica, en bytes. Si se declara, el presupuesto conjunto (`max_in_flight_bytes`) más el margen descubierto declarado (64 MiB) tiene que caber dentro; un presupuesto que se come el contenedor entero pasa hambre a todo lo que el presupuesto no puede nombrar, y el rechazo dice los dos números. |
+
+### 5.14 `[console]`
+
+La consola de un despliegue se sirve solo cuando esta sección declara un
+directorio de build con su `index.html`; sin directorio no hay consola y el
+arranque no la inventa. Un fichero que viva fuera del directorio declarado no
+es parte de la consola: la resolución del directorio lo deja fuera.
+
+| Clave | Por defecto | Qué hace |
+| --- | --- | --- |
+| `console.root` | vacío | Directorio del build de la consola. Vacío o ausente: no se sirve consola. Debe existir, ser un directorio y contener su `index.html`; si no, el arranque falla nombrando el directorio que falta. |
+| `console.api_base_url` | vacío | La dirección de la API que el navegador de la consola llama. |
+| `console.base_path` | vacío | El prefijo bajo el que se sirve la consola. Debe empezar por `/`, no puede empezar por `//`, ni contener `\`, caracteres de control ni segmentos `.` o `..`; un prefijo inválido hace fallar el arranque nombrándolo. |
 
 ## 6. Perfiles: laboratorio frente a producción
 
