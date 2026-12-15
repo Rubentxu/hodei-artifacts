@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use hodei_audit::{
     AuditContext, AuditEntry, AuditError, AuditEvent, AuditOutbox, AuditResult, EntryState,
+    OutboxQueue,
 };
 use hodei_catalog::search::{
     RepositoryAttribute, SearchHit, SearchPage, SearchQuery, parse_search_cursor,
@@ -6233,11 +6234,19 @@ impl AuditOutbox for DgraphAuditOutbox {
         }
     }
 
-    async fn pending(&self, now: DateTime<Utc>) -> Result<Vec<AuditEntry>, AuditError> {
+    async fn pending(
+        &self,
+        now: DateTime<Utc>,
+        budget: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        if budget == 0 {
+            // A budget of zero admits nothing: the read is not even asked.
+            return Ok(Vec::new());
+        }
         let at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         let query = format!(
-            "{{ pend(func: eq(hodei.catalog.outbox.state, \"pending\")) {{ {OUTBOX_FIELDS} }}\n \
-             expired(func: eq(hodei.catalog.outbox.state, \"claimed\")) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ {OUTBOX_FIELDS} }} }}"
+            "{{ pend(func: eq(hodei.catalog.outbox.state, \"pending\"), first: {budget}) {{ {OUTBOX_FIELDS} }}\n \
+             expired(func: eq(hodei.catalog.outbox.state, \"claimed\"), first: {budget}) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ {OUTBOX_FIELDS} }} }}"
         );
         let response = self
             .client
@@ -6258,7 +6267,66 @@ impl AuditOutbox for DgraphAuditOutbox {
             }
         }
         entries.sort_by(|left, right| left.event.event_id.cmp(&right.event.event_id));
+        entries.truncate(budget);
         Ok(entries)
+    }
+
+    async fn queue(&self, now: DateTime<Utc>) -> Result<OutboxQueue, AuditError> {
+        let at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+        // The queue is counted, never listed: two counts, the head of each
+        // waiting class in the order of its occurred_at (the lag is the older
+        // of the two heads) and the attempt count of each head. No entry and
+        // no payload travels.
+        let query = format!(
+            "{{ pend(func: eq(hodei.catalog.outbox.state, \"pending\"), orderasc: hodei.catalog.outbox.occurred_at, first: 1) {{ hodei.catalog.outbox.occurred_at hodei.catalog.outbox.attempts }}\n \
+             expired(func: eq(hodei.catalog.outbox.state, \"claimed\"), orderasc: hodei.catalog.outbox.occurred_at, first: 1) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ hodei.catalog.outbox.occurred_at hodei.catalog.outbox.attempts }}\n \
+             pendingCount(func: eq(hodei.catalog.outbox.state, \"pending\")) {{ count(uid) }}\n \
+             expiredCount(func: eq(hodei.catalog.outbox.state, \"claimed\")) @filter(le(hodei.catalog.outbox.lease_until, \"{at}\")) {{ count(uid) }} }}"
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(the_audit_error)?;
+        let count_of = |root: &str| -> u64 {
+            response
+                .json
+                .pointer(&format!("/{root}/0/count"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let the_node_of = |root: &str| -> Option<(DateTime<Utc>, u32)> {
+            let node = response.json.get(root)?.as_array()?.first()?.clone();
+            let stamp = DateTime::parse_from_rfc3339(
+                node.get("hodei.catalog.outbox.occurred_at")?.as_str()?,
+            )
+            .ok()?
+            .with_timezone(&Utc);
+            let attempts = node
+                .get("hodei.catalog.outbox.attempts")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0);
+            Some((stamp, attempts))
+        };
+        let pending_head = the_node_of("pend");
+        let expired_head = the_node_of("expired");
+        let max_attempts = pending_head
+            .iter()
+            .chain(expired_head.iter())
+            .map(|(_, attempts)| *attempts)
+            .max()
+            .unwrap_or(0);
+        let oldest = pending_head
+            .iter()
+            .chain(expired_head.iter())
+            .map(|(stamp, _)| *stamp)
+            .min();
+        Ok(OutboxQueue {
+            waiting: count_of("pendingCount") + count_of("expiredCount"),
+            oldest_waiting_secs: oldest.map(|stamp| (now - stamp).num_seconds()),
+            max_attempts,
+        })
     }
 
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError> {

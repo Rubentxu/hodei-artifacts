@@ -130,10 +130,27 @@ pub(crate) async fn the_context(
 /// Record a security event.
 ///
 /// The event never carries a credential: it identifies who acted, in which
-/// verified account, what they acted on and how it ended. The sink is
-/// best-effort -- a sink that is unavailable is reported and never turns
-/// into a decision, because losing the trail must not change the answer the
-/// caller gets. The durability limit is declared in `docs/security/audit-events.md`.
+/// verified account, what they acted on and how it ended.
+///
+/// **The coverage of each operation is declared, and the two kinds are
+/// never confused:**
+///
+/// - The operations whose mutation is a transaction -- a publication above
+///   all -- carry a REQUIRED audit event written inside that very
+///   transaction, by the catalog (`hodei-catalog-storage`): if the event's
+///   row cannot be written, the mutation does not happen either, and the
+///   operation cannot announce a persistence it did not achieve. The event
+///   lands in the durable outbox and the composition's delivery worker
+///   carries it; the attempt and the denial travel as their own `result`,
+///   never as the effect.
+/// - Every OTHER audited surface goes through this seam, and this seam is
+///   **diagnostic, best-effort** (`tracing`): a sink that is unavailable is
+///   reported and never turns into a decision, because losing the trail
+///   must not change the answer the caller gets, and an operation that
+///   already happened cannot un-happen to make room for its trail. This is
+///   the declared limit (`docs/security/audit-events.md`), and the
+///   composition's durable delivery machine does not change it: what it
+///   carries is what the catalog wrote transactionally.
 pub(crate) fn record_audit(
     state: &AppState,
     actor: &str,
