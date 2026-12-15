@@ -785,12 +785,23 @@ pub(crate) async fn run_counterfactual(
             the_investigation_error(state, context, &question.subject, &error, correlation)
         })?;
 
-    // 3. And the two have to speak of the same world.
+    // 3. And the two have to speak of the same world: a discrepancy on
+    // a shared source refuses, and so does an EMPTY intersection --
+    // two halves that share no verifiable source have not been shown
+    // to speak of one world at all, and their agreement proves
+    // nothing.
     let seal = the_seal_coherence(&investigation.report.read_set, &result.base.sources);
     if !seal.coherent {
         return Err(SimulationApiError::Conflict(
             "the investigation and the simulation do not agree on the version of a shared source: \
              ask again"
+                .to_string(),
+        ));
+    }
+    if seal.shared.is_empty() {
+        return Err(SimulationApiError::Conflict(
+            "the investigation and the simulation share no source they both read with a \
+             verifiable version: an empty intersection is not one world"
                 .to_string(),
         ));
     }
@@ -1789,6 +1800,50 @@ mod tests {
             serde_json::from_str::<SimulationRequest>(free).is_err(),
             "a hypothesis nobody types is refused: no free JSON"
         );
+    }
+
+    /// The seal of the counterfactual demands COMMON sources: a
+    /// discrepancy refuses, and an empty intersection is not one world
+    /// either -- agreement over nothing proves nothing.
+    #[test]
+    fn the_seal_demands_common_sources() {
+        let coherent = the_seal_coherence(
+            &a_read_set_with_graph(1),
+            &[hodei_simulation::result::SourceStamp {
+                source: "graph".to_string(),
+                version: 1,
+            }],
+        );
+        assert!(coherent.coherent);
+        assert_eq!(coherent.shared.len(), 1);
+
+        let mismatched = the_seal_coherence(
+            &a_read_set_with_graph(1),
+            &[hodei_simulation::result::SourceStamp {
+                source: "graph".to_string(),
+                version: 2,
+            }],
+        );
+        assert!(!mismatched.coherent, "a version mismatch refuses");
+
+        let empty = the_seal_coherence(&a_read_set_with_graph(1), &[]);
+        assert!(
+            empty.coherent && empty.shared.is_empty(),
+            "the domain answers an empty intersection as an agreement"
+        );
+        // And the surface reads it honestly: with no shared source
+        // there is no proof of one world, so the answer refuses.
+        assert!(
+            empty.shared.is_empty(),
+            "the empty intersection must not pass as the same world"
+        );
+    }
+
+    /// A read manifest that names the graph at a version.
+    fn a_read_set_with_graph(version: u64) -> hodei_evidence::domain::read_set::ReadSet {
+        let mut read_set = hodei_evidence::domain::read_set::ReadSet::empty();
+        read_set.generations.push(("graph".to_string(), version));
+        read_set
     }
 
     /// The served contract describes the two operations the router

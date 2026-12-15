@@ -557,6 +557,13 @@ async fn the_counterfactual_joins_the_cause_with_the_hypothesis() {
         "the investigation verified what it verified"
     );
     assert_eq!(body["report"]["seal"]["coherent"], json!(true));
+    let shared = body["report"]["seal"]["shared"]
+        .as_array()
+        .expect("the shared sources");
+    assert!(
+        shared.iter().any(|source| source[0] == json!("graph")),
+        "the two halves share the graph: an empty intersection is not one world: {shared:?}"
+    );
     assert_eq!(
         body["report"]["base"]["generation"],
         json!(watermark),
