@@ -71,7 +71,7 @@ pub const EARLIEST_FINISH: &str = "2024-01-01T00:00:00Z";
 pub const PRODUCER_NAME: &str = "pipelinek";
 
 /// The producer of the receipt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptProducer {
     /// The producer name (always `pipelinek` in this release).
@@ -85,7 +85,7 @@ pub struct ReceiptProducer {
 /// The field order is the serialization order: the canonical bytes of a
 /// receipt are `serde_json::to_vec` of this struct, so the same receipt always
 /// has the same bytes and the same digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionReceiptV1 {
     /// Always [`RECEIPT_SCHEMA`].

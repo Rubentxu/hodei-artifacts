@@ -1,6 +1,33 @@
 {
   "components": {
     "schemas": {
+      "AcceptAdvisoryRequest": {
+        "description": "The admission body.",
+        "properties": {
+          "advisory": {
+            "description": "The OSV advisory, as the standard publishes it.",
+            "type": "object"
+          },
+          "digest": {
+            "description": "The digest of the affected artifact, as `sha256:<hex>`: it is the\nsubject the projection names, same as in the promotion.",
+            "type": "string"
+          },
+          "inventory": {
+            "description": "The CycloneDX inventory of the affected artifact, when the issuer\nhas it: it is what writes the components and the `affected_by` in\nthe graph. Without it, the advisory is admitted as a loose fact and the\nre-evaluation only touches whatever the already-projected inventory names.",
+            "type": "object"
+          },
+          "repository": {
+            "description": "The repository whose channel the cycle protects.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "digest",
+          "advisory"
+        ],
+        "type": "object"
+      },
       "AccountInFlightUsage": {
         "description": "The selected in-flight observation and the provider-presence flag.",
         "properties": {
@@ -343,6 +370,81 @@
         "required": [
           "validation",
           "maintenance"
+        ],
+        "type": "object"
+      },
+      "AdvisoryAdmission": {
+        "description": "What the cycle says about one advisory it just admitted.\n\n`admitted_at_wall` and `elapsed_millis` are the admission stamp the SLO\nneeds: the moment the event entered and what the admission itself cost.\nThe time from admission to the first blocked pull is measured by the\nreader of this answer, against the real serving path.",
+        "properties": {
+          "admitted_at_wall": {
+            "description": "Wall clock of the admission, for the reader's measurement.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "advisory": {
+            "description": "The advisory as the graph names it (its canonical HRN).",
+            "type": "string"
+          },
+          "behaviors_ran": {
+            "description": "The behaviours the event ran.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cut": {
+            "description": "The chain was cut by the budget, and this is why.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duplicate": {
+            "description": "Whether this exact event had already run.",
+            "type": "boolean"
+          },
+          "elapsed_millis": {
+            "description": "Millis the admission itself spent inside the cycle.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "event_id": {
+            "description": "The event that carries it: deterministic, so a redelivery is the\nsame event and the cycle says so instead of pretending twice.",
+            "type": "string"
+          },
+          "receipts": {
+            "description": "The receipts the cycle closed, applied or suppressed.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "advisory",
+          "event_id",
+          "duplicate",
+          "behaviors_ran",
+          "receipts",
+          "admitted_at_wall",
+          "elapsed_millis"
+        ],
+        "type": "object"
+      },
+      "AdvisoryErrorBody": {
+        "description": "Documentation-only schema of the JSON the admission failures answer with.\n\nThis is not a runtime response type: `AdvisoryApiError` builds the body\nwith `serde_json::json!` as `{ \"error\": <text>, \"status\": <code> }`.",
+        "properties": {
+          "error": {
+            "description": "The text that explains the failure.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status the failure carries.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "status"
         ],
         "type": "object"
       },
@@ -1957,6 +2059,25 @@
         ],
         "type": "string"
       },
+      "DocumentBlob": {
+        "additionalProperties": false,
+        "description": "One blob of the layout.",
+        "properties": {
+          "data_base64": {
+            "description": "The bytes, standard base64.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "`sha256:<64 lowercase hex>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest",
+          "data_base64"
+        ],
+        "type": "object"
+      },
       "DryRunResponse": {
         "description": "The answer of a sweep that did not delete.",
         "properties": {
@@ -1972,6 +2093,70 @@
         "required": [
           "dry_run",
           "plan"
+        ],
+        "type": "object"
+      },
+      "EffectView": {
+        "description": "One effect of the reactive cycle.",
+        "properties": {
+          "attempts": {
+            "description": "How many times a worker took it.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "behavior": {
+            "description": "The reaction that planned it.",
+            "type": "string"
+          },
+          "causation": {
+            "description": "The chain of events that led to it, oldest first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cause_event": {
+            "description": "The event that set it off.",
+            "type": "string"
+          },
+          "effect_id": {
+            "description": "The stable identity of the effect.",
+            "type": "string"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FailureView",
+                "description": "Why it failed, when a receipt says so."
+              }
+            ]
+          },
+          "kind": {
+            "description": "What kind of effect it is.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`pending`, `claimed`, `applied`, `failed` or `unknown`.",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "The tenant: the verified account of the caller.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "effect_id",
+          "tenant",
+          "kind",
+          "behavior",
+          "cause_event",
+          "causation",
+          "attempts",
+          "state"
         ],
         "type": "object"
       },
@@ -2427,6 +2612,79 @@
         ],
         "type": "object"
       },
+      "ExchangeRequest": {
+        "additionalProperties": false,
+        "description": "The body of an exchange request.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "repository"
+        ],
+        "type": "object"
+      },
+      "ExchangeResponse": {
+        "description": "The credential an accepted exchange hands back: it uploads into one\nrepository of one account until it expires.",
+        "properties": {
+          "credential": {
+            "description": "The publisher credential, short-lived.",
+            "type": "string"
+          },
+          "expires_in": {
+            "description": "Seconds the credential lives.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ExchangeScope",
+            "description": "What the credential is bound to."
+          },
+          "token_type": {
+            "description": "Always `Bearer`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_type",
+          "credential",
+          "expires_in",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "ExchangeScope": {
+        "description": "What an exchange credential may do.",
+        "properties": {
+          "account": {
+            "description": "The verified account of the exchange.",
+            "type": "string"
+          },
+          "actions": {
+            "description": "The actions the credential carries: only `upload` in this release.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repository": {
+            "description": "The repository the credential uploads into.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "repository",
+          "actions"
+        ],
+        "type": "object"
+      },
       "ExecutedResponse": {
         "description": "The answer of a sweep that did delete.",
         "properties": {
@@ -2442,6 +2700,70 @@
         "required": [
           "dry_run",
           "report"
+        ],
+        "type": "object"
+      },
+      "ExecutionReceiptV1": {
+        "additionalProperties": false,
+        "description": "The execution receipt, version 1.\n\nThe field order is the serialization order: the canonical bytes of a\nreceipt are `serde_json::to_vec` of this struct, so the same receipt always\nhas the same bytes and the same digest.",
+        "properties": {
+          "finished_at": {
+            "description": "When the run finished (RFC 3339), as the producer recorded it.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "How the run ended. Only `success` can be linked.",
+            "type": "string"
+          },
+          "producer": {
+            "$ref": "#/components/schemas/ReceiptProducer",
+            "description": "Who ran the pipeline."
+          },
+          "run_id": {
+            "description": "The run id the producer gave to the execution.",
+            "type": "string"
+          },
+          "schema": {
+            "description": "Always [`RECEIPT_SCHEMA`].",
+            "type": "string"
+          },
+          "source_revision": {
+            "description": "The source revision the run built from, as declared by the exporter.",
+            "type": "string"
+          },
+          "subject_digest": {
+            "description": "The digest of the artifact the run produced, `sha256:<64 hex>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "producer",
+          "run_id",
+          "outcome",
+          "source_revision",
+          "subject_digest",
+          "finished_at"
+        ],
+        "type": "object"
+      },
+      "FailureView": {
+        "description": "Why a failed effect failed.",
+        "properties": {
+          "reason": {
+            "description": "The reason, redacted and bounded.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether trying again can work (`null` when it is not known).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -3081,6 +3403,68 @@
         "required": [
           "error",
           "status"
+        ],
+        "type": "object"
+      },
+      "IngestBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/execution-receipts`.",
+        "properties": {
+          "path": {
+            "description": "The path of the artifact within the repository.",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/ExecutionReceiptV1",
+            "description": "The receipt."
+          },
+          "repository": {
+            "description": "The hosted raw repository that holds the artifact.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "path",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "IngestResponse": {
+        "description": "The answer of an admission.",
+        "properties": {
+          "digest": {
+            "description": "The digest of the artifact, verified against its bytes.",
+            "type": "string"
+          },
+          "evidence_id": {
+            "description": "The id of the evidence record.",
+            "type": "string"
+          },
+          "result": {
+            "description": "`created`, `already_accepted` or `revised`.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run id of the receipt.",
+            "type": "string"
+          },
+          "source_revision": {
+            "description": "The source revision the receipt declares.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The exact identity of the artifact the receipt is linked to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result",
+          "evidence_id",
+          "subject",
+          "digest",
+          "run_id",
+          "source_revision"
         ],
         "type": "object"
       },
@@ -3791,6 +4175,33 @@
         ],
         "type": "object"
       },
+      "PassportDocument": {
+        "additionalProperties": false,
+        "description": "The passport as it travels: the files of an OCI image layout.",
+        "properties": {
+          "blobs": {
+            "description": "The blobs, each under its own digest.",
+            "items": {
+              "$ref": "#/components/schemas/DocumentBlob"
+            },
+            "type": "array"
+          },
+          "index": {
+            "description": "The text of `index.json`.",
+            "type": "string"
+          },
+          "oci_layout": {
+            "description": "The text of the `oci-layout` file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "oci_layout",
+          "index",
+          "blobs"
+        ],
+        "type": "object"
+      },
       "PlaceHoldRequest": {
         "description": "The body that places a hold.",
         "properties": {
@@ -4248,6 +4659,60 @@
           }
         ]
       },
+      "PublisherSpec": {
+        "additionalProperties": false,
+        "description": "What an administrator sends to register a publisher.",
+        "properties": {
+          "audience": {
+            "type": "string"
+          },
+          "claims": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "jwks_url": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "audience",
+          "jwks_url",
+          "subject"
+        ],
+        "type": "object"
+      },
+      "ReactionsErrorBody": {
+        "description": "Documentation-only schema of the JSON the view failures answer with.\n\nThis is not a runtime response type: `ReactionsApiError` builds the body\nwith `serde_json::json!` as `{ \"error\": <text>, \"status\": <code> }`.",
+        "properties": {
+          "error": {
+            "description": "The text that explains the failure.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status the failure carries.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "status"
+        ],
+        "type": "object"
+      },
       "ReadKind": {
         "description": "What kind of resource was read.",
         "enum": [
@@ -4485,6 +4950,43 @@
             "type": "object"
           }
         ]
+      },
+      "ReceiptErrorBody": {
+        "description": "Documentation-only schema of the JSON the admission refusals answer with.\n\nThis is not a runtime response type: `ReceiptFailure::Plain` builds the\nbody with `serde_json::json!` as `{ \"error\": <code>, \"message\": <text> }`.",
+        "properties": {
+          "error": {
+            "description": "The stable code of the refusal, e.g. `E_RECEIPT_INVALID`,\n`E_RECEIPT_NOT_SUCCESS`, `E_RECEIPT_DIGEST_MISMATCH`,\n`E_RECEIPT_REFUSED`, `E_RECEIPT_CONFLICT`, `E_RECEIPT_BUSY`,\n`E_ARTIFACT_TOO_LARGE` or `E_ARTIFACT_BYTES_MISSING`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The text that explains the refusal; it never echoes input.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ReceiptProducer": {
+        "additionalProperties": false,
+        "description": "The producer of the receipt.",
+        "properties": {
+          "name": {
+            "description": "The producer name (always `pipelinek` in this release).",
+            "type": "string"
+          },
+          "version": {
+            "description": "The exact product version that ran the pipeline.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ],
+        "type": "object"
       },
       "RegisterIamSchemaRequest": {
         "description": "Request to register IAM schema",
@@ -5065,6 +5567,48 @@
         ],
         "type": "string"
       },
+      "RepairBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/repair`.",
+        "properties": {
+          "digest": {
+            "description": "The content, `sha256:<hex>`.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "The repository whose blob is repaired.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "RepairErrorBody": {
+        "description": "Documentation-only schema of the JSON the repair failures answer with.\n\nThis is not a runtime response type: the handler builds the body with\n`serde_json::json!` as `{ \"error\": <code>, \"message\": <text>,\n\"digest\": <sha256> }`.",
+        "properties": {
+          "digest": {
+            "description": "The digest of the blob the repair named, `sha256:<hex>`.",
+            "type": "string"
+          },
+          "error": {
+            "description": "The stable code of the failure, e.g. `E_REPAIR_UNAVAILABLE`,\n`E_REPAIR_SOURCE_MISMATCH`, `E_REPAIR_TOO_LARGE`, `E_REPAIR_RACED`,\n`E_REPAIR_UNSUPPORTED`, `E_REPAIR_TIMEOUT`, `E_REPAIR_DEFERRED` or\n`E_REPAIR_FAILED`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The text that explains the failure.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message",
+          "digest"
+        ],
+        "type": "object"
+      },
       "RepositoryList": {
         "description": "The repositories of the account.",
         "properties": {
@@ -5166,6 +5710,25 @@
           "hrn",
           "account",
           "name"
+        ],
+        "type": "object"
+      },
+      "ResetBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/v1/mirror-metadata/reset`.",
+        "properties": {
+          "distribution": {
+            "description": "The distribution.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "The apt proxy repository.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "distribution"
         ],
         "type": "object"
       },
@@ -6120,6 +6683,27 @@
         },
         "type": "object"
       },
+      "StatusView": {
+        "description": "The answer.",
+        "properties": {
+          "items": {
+            "description": "The effects of the caller's tenant, ordered by identity.",
+            "items": {
+              "$ref": "#/components/schemas/EffectView"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "Whether the outbox held more than the bounded read covered, or more\nthan `limit` matched.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "StudioErrorBody": {
         "description": "Documentation-only schema of the JSON a studio failure answers with.\n\nThis is not a runtime response type: `StudioError` builds the body with\n`serde_json::json!`. The `found_head` member only travels with a\nconflict, when the head moved under the caller.",
         "properties": {
@@ -6302,6 +6886,65 @@
         "required": [
           "subject",
           "dimensions"
+        ],
+        "type": "object"
+      },
+      "TrustedPublisher": {
+        "description": "A trusted publisher: the administrator's binding of an OIDC identity to\nthe publication into one repository.",
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "audience": {
+            "description": "The exact `aud` the token must carry.",
+            "type": "string"
+          },
+          "claims": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Further claims the token must carry with exactly these string values.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "created_by": {
+            "description": "Who registered it.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "issuer": {
+            "description": "The exact `iss` the token must carry.",
+            "type": "string"
+          },
+          "jwks_url": {
+            "description": "Where the issuer's keys are fetched from (through the egress).",
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "subject": {
+            "description": "The exact `sub` the token must carry.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "account",
+          "repository",
+          "issuer",
+          "audience",
+          "jwks_url",
+          "subject",
+          "created_by",
+          "created_at"
         ],
         "type": "object"
       },
@@ -6615,7 +7258,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Partial, unstable catalog: only the 54 currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 66 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -6677,6 +7320,112 @@
         "summary": "Consultar el uso de la cuenta del solicitante",
         "tags": [
           "account-usage"
+        ]
+      }
+    },
+    "/api/v1/advisories/accept": {
+      "post": {
+        "operationId": "accept",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptAdvisoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryAdmission"
+                }
+              }
+            },
+            "description": "La admisión ejecutó el ciclo completo: el advisory proyectado como evento determinista, los comportamientos que corrió, los recibos que cerró y si el presupuesto cortó la cadena. Cuando el advisory toca un artefacto con concesión, la reevaluación retira la concesión antes de responder."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryErrorBody"
+                }
+              }
+            },
+            "description": "El digest no es `sha256:` más 64 dígitos hexadecimales en minúsculas, o el reactor rechaza el documento del advisory; objeto JSON con error y estado. Un cuerpo con sintaxis JSON inválida llega como texto plano del extractor."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryErrorBody"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta del principal verificado o es ajeno a ella: la ausencia responde igual en todos los casos; objeto JSON con error y estado."
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler."
+          },
+          "415": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON no deserializa como AcceptAdvisoryRequest; se rechaza antes de entrar al handler."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo reactivo no está cableado en este deployment o el catálogo no está disponible; objeto JSON con error y estado."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo reactivo o el catálogo no pudieron atender la admisión; nada se retira y el advisory no queda admitido; objeto JSON con error y estado."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/advisories/accept`",
+        "tags": [
+          "advisories"
         ]
       }
     },
@@ -7265,6 +8014,170 @@
         "summary": "Declarar la congelación de publicación de un repositorio",
         "tags": [
           "catalog-repositories"
+        ]
+      }
+    },
+    "/api/v1/execution-receipts": {
+      "post": {
+        "operationId": "ingest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            },
+            "description": "El recibo ya estaba admitido para este run y artefacto (`already_accepted`): se enlaza sin duplicar evidencia."
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            },
+            "description": "El recibo queda admitido (`created`): el servicio re-hacheó los bytes del artefacto, comprobó que el digest declarado es el de esos bytes y lo admitió por el pipeline de evidencia como evidencia no verificada sobre la identidad exacta del artefacto."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo supera 16 KiB o no es un pedido de recibo válido; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `IngestExecutionReceipt` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta o el artefacto con esa ruta no tiene contenido actual; texto plano de la superficie compartida."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptErrorBody"
+                }
+              }
+            },
+            "description": "Ya existe otro recibo distinto para ese run y ese artefacto y no se reemplaza; objeto JSON con error `E_RECEIPT_CONFLICT`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptErrorBody"
+                }
+              }
+            },
+            "description": "Los bytes del artefacto superan el techo que el servicio re-hachea para un recibo; nada queda escrito; objeto JSON con error `E_ARTIFACT_TOO_LARGE`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptErrorBody"
+                }
+              }
+            },
+            "description": "El recibo no satisface su contrato (solo un run que terminó en `success` se puede enlazar), el digest declarado no es el digest de los bytes del artefacto, o el pipeline de evidencia lo rechazó; nada queda registrado; objeto JSON con error `E_RECEIPT_INVALID`, `E_RECEIPT_NOT_SUCCESS`, `E_RECEIPT_DIGEST_MISMATCH` o `E_RECEIPT_REFUSED`."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptErrorBody"
+                }
+              }
+            },
+            "description": "Hay demasiadas admisiones de recibos en curso; reintentar enseguida; objeto JSON con error `E_RECEIPT_BUSY`."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptErrorBody"
+                }
+              }
+            },
+            "description": "El catálogo nombra el artefacto pero sus bytes no están en el almacén; objeto JSON con error `E_ARTIFACT_BYTES_MISSING`. Un autorizador que no pudo decidir responde texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Este deployment no ofrece la admisión de recibos (falta el contexto de evidencia o el servicio de recolección), o el repositorio no es hosted: un recibo que no se puede conservar no se acepta; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo, el almacén o el pipeline de evidencia no respondieron; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/execution-receipts`",
+        "tags": [
+          "execution-receipts"
         ]
       }
     },
@@ -8969,6 +9882,409 @@
         ]
       }
     },
+    "/api/v1/mirror-metadata": {
+      "get": {
+        "operationId": "show",
+        "parameters": [
+          {
+            "description": "El repositorio proxy apt.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "La distribución cuyo estado de índice firmado se consulta.",
+            "in": "query",
+            "name": "distribution",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El estado de protección del índice firmado de esa distribución: la secuencia del guardián, la línea base vigente (momento y digest) cuando existe y el momento del último registro aceptado. Una distribución que nunca tuvo línea base responde sin ella."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el parámetro repository o distribution, la distribución no es un nombre válido o no la sirve ese repositorio; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageMirrorMetadata` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, no es apt o no es proxy: la ausencia responde igual en todos los casos, así otra cuenta no puede sondear las líneas base de esta; texto plano de la superficie compartida."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La protección de metadatos necesita el ledger durable del perfil de grafo y este deployment no lo tiene; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El ledger de metadatos no pudo responder: nunca un estado vacío o por defecto; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`GET /api/v1/mirror-metadata`",
+        "tags": [
+          "mirror-metadata"
+        ]
+      }
+    },
+    "/api/v1/mirror-metadata/reset": {
+      "post": {
+        "operationId": "reset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El re-baseline quedó registrado y auditado: responde la distribución reiniciada y su nueva secuencia sin línea base, para que el próximo `Release` que pase la firma fijada se convierta en la nueva base. Nunca acepta bytes él mismo."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo supera 4 KiB, no es un pedido de reset válido, la distribución no es un nombre válido o no la sirve ese repositorio; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageMirrorMetadata` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, no es apt o no es proxy: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La protección de metadatos necesita el ledger durable del perfil de grafo y este deployment no lo tiene; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El re-baseline no quedó registrado: el ledger no pudo responder y el fallo es auditable; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/mirror-metadata/reset`",
+        "tags": [
+          "mirror-metadata"
+        ]
+      }
+    },
+    "/api/v1/passports/verify": {
+      "post": {
+        "operationId": "verify",
+        "parameters": [
+          {
+            "description": "El repositorio al que se dirige la verificación: Cedar decide sobre él antes de leer el documento.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PassportDocument"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El pasaporte es válido bajo las raíces fijadas por el deployment y el ledger de revocación no lo retira: el veredicto nombra el repositorio, los digests de la imagen y del pasaporte, los momentos de verificación y caducidad, el resultado SLSA, la raíz con su revisión, la huella del firmante y las decisiones de revocación citadas. Es un veredicto, nunca una credencial: no concede grants y ningún camino de autorización lo acepta."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el parámetro repository, el cuerpo no es un documento de pasaporte o no se pudo leer; texto plano de la superficie compartida, o el objeto JSON con veredicto none en este último caso."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `VerifyTrustPassport` sobre el repositorio; el documento no se lee; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, es ajeno a ella o no es servible: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El cuerpo no llegó dentro del plazo; no hay veredicto; objeto JSON con veredicto none."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El documento supera el tamaño máximo que la verificación acepta; veredicto invalid con su código estable; objeto JSON."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El pasaporte no es válido: el veredicto invalid lleva un código estable y una explicación fija que nunca repite el documento, las raíces ni otra cuenta; nada sobre su validez se computa ni se dice cuando no va dirigido a esa cuenta y repositorio; objeto JSON."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Hay demasiadas verificaciones en curso; la cabecera `Retry-After` dice los segundos de espera; no hay veredicto; objeto JSON con veredicto none."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Este deployment no tiene raíces de confianza fijadas: sin ellas nada se verifica y nunca se responde verified; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "La verificación no alcanzó un veredicto: el ledger de revocación no está disponible o no se pudo leer, o la verificación no terminó; sin veredicto nunca hay pase; objeto JSON con veredicto none. Un almacén de credenciales que no respondió llega antes como texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/passports/verify?repository=<key>`",
+        "tags": [
+          "passports"
+        ]
+      }
+    },
     "/api/v1/playground/evaluate": {
       "post": {
         "description": "This endpoint allows ad-hoc evaluation of Cedar policies against\nauthorization requests in a playground environment, without requiring\npersistence of policies or schemas.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Playground evaluation request\n\n# Returns\n\nA JSON response with the evaluation result or an error\n\n# Example Request\n\nThe inline schema is the `cedar-schema-fragments-v1` envelope, the very\ncontent the persistence path stores. The example below declares the\nentity type `Iam::User`.\n\n```json\n{\n  \"inline_schema\": \"{\\\"format\\\":\\\"cedar-schema-fragments-v1\\\",\\\"fragments\\\":[{\\\"\\\":{\\\"entityTypes\\\":{},\\\"actions\\\":{}},\\\"Iam\\\":{\\\"entityTypes\\\":{\\\"User\\\":{\\\"shape\\\":{\\\"type\\\":\\\"Record\\\",\\\"attributes\\\":{}}}},\\\"actions\\\":{}}}]}\",\n  \"inline_policies\": [\n    \"permit(principal, action, resource);\"\n  ],\n  \"request\": {\n    \"principal\": \"hodei::iam::default::User::alice\",\n    \"action\": \"Api::Action::\\\"read\\\"\",\n    \"resource\": \"hodei::storage::default::Document::doc1\",\n    \"context\": {\n      \"ip\": {\n        \"type\": \"String\",\n        \"value\": \"192.168.1.1\"\n      }\n    }\n  }\n}\n```\n\n# Example Response\n\n```json\n{\n  \"decision\": \"ALLOW\",\n  \"determining_policies\": [\n    {\n      \"policy_id\": \"policy_0\",\n      \"effect\": \"permit\",\n      \"policy_text\": \"permit(principal, action, resource);\"\n    }\n  ],\n  \"diagnostics\": {\n    \"total_policies\": 1,\n    \"matched_policies\": 1,\n    \"schema_validated\": true,\n    \"validation_errors\": [],\n    \"warnings\": []\n  },\n  \"errors\": []\n}\n```",
@@ -9970,6 +11286,486 @@
         "summary": "Revocar grants de confianza de un repositorio",
         "tags": [
           "promotions"
+        ]
+      }
+    },
+    "/api/v1/provenance": {
+      "get": {
+        "description": "The provenance receipts of a proxy path, the most recent\nfirst. It is authorized by the same action as reading the content\n(`DownloadAsset`): whoever can download it can know where it came from.\n\nThe response carries no credentials or queries: the receipt already\nexcludes them when written.",
+        "operationId": "provenance",
+        "parameters": [
+          {
+            "description": "La clave del repositorio proxy.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "La ruta del contenido dentro del repositorio.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Los recibos de procedencia que el canal de confianza admite para esa ruta, del más reciente al más antiguo: upstream de origen, url fuente, versión de configuración, digest, tamaño, checksum, resultado, actor y momento de la obtención. Los digests que el canal ya no admite no se nombran, como si no existieran."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el parámetro repository o path, o la ruta no pasa las reglas de validación del contenido; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `DownloadAsset` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, no es servible en esta entrega o la ruta no tiene recibos que el canal admita; texto plano de la superficie compartida."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir o un registro de procedencia está corrupto; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Este servicio no guarda registro de procedencia; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo, el registro de procedencia o el canal de confianza no respondieron; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`GET /api/v1/provenance?repository=&path=`",
+        "tags": [
+          "provenance"
+        ]
+      }
+    },
+    "/api/v1/publishers/exchange": {
+      "post": {
+        "operationId": "exchange",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeResponse"
+                }
+              }
+            },
+            "description": "El intercambio aceptó el ID token OIDC: responde una credencial de publicación corta, ligada a una cuenta y un repositorio concretos y con la única acción `upload`. El motivo de una negativa nunca viaja en la respuesta ni lleva el token."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El pedido de intercambio es malformado, o el cuerpo tiene una sintaxis JSON inválida; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El ID token OIDC no ganó una credencial, o falta la credencial Bearer; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler."
+          },
+          "415": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON no deserializa como ExchangeRequest; se rechaza antes de entrar al handler."
+          },
+          "429": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El presupuesto de intercambios del servicio está gastado; la cabecera `Retry-After` dice los segundos de espera; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El registro de publicadores o las claves del emisor no se pudieron obtener: se falla cerrado; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/publishers/exchange`",
+        "tags": [
+          "trusted-publishers"
+        ]
+      }
+    },
+    "/api/v1/reactions/intents": {
+      "get": {
+        "operationId": "list_intents",
+        "parameters": [
+          {
+            "description": "Solo los efectos en este estado: `pending`, `claimed`, `applied`, `failed` o `unknown`.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Cuántos efectos como máximo; solo puede estrechar el tope de 500.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusView"
+                }
+              }
+            },
+            "description": "Los efectos de la cuenta del principal verificado, ordenados por identidad, con su causa, su cadena de causación, cuántas veces un worker los tomó, su estado y el motivo de fallo redactado y acotado cuando lo hay; `truncated` dice si la lectura acotada o el límite dejaron efectos fuera."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La consulta no es interpretable, por ejemplo un `limit` que no es un número; texto plano del extractor."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReactionsErrorBody"
+                }
+              }
+            },
+            "description": "El ciclo reactivo no está cableado en este deployment o el outbox de este deployment no se puede leer; objeto JSON con error y estado."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReactionsErrorBody"
+                }
+              }
+            },
+            "description": "El estado de las reacciones no se pudo leer; el detalle va al registro, no al cliente; objeto JSON con error y estado."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`GET /api/v1/reactions/intents`",
+        "tags": [
+          "reactions"
+        ]
+      }
+    },
+    "/api/v1/repair": {
+      "post": {
+        "operationId": "repair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepairBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El veredicto del autorreparo sobre ese blob, con el digest pedido: `already_sound` cuando el blob ya verificaba y no se leyó ni escribió nada, o `repaired` con qué estaba mal, cuántos bytes se escribieron, si los bytes dañados quedaron en cuarentena y cuánto tardó. Un blob que verifica nunca se toca y repetir el pedido es inocuo."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo supera 4 KiB, no es un pedido de reparación válido o el digest no es `sha256:` más 64 hexadecimales; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageStorageRepair` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta o ningún blob de ese repositorio referencia ese digest: la ruta no puede sondear otras cuentas; texto plano de la superficie compartida."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepairErrorBody"
+                }
+              }
+            },
+            "description": "La fuente de reparo no guarda copia del contenido o el blob dañado cambió durante el reparo y otro escritor lo posee: nada se tocó; objeto JSON con error `E_REPAIR_UNAVAILABLE` o `E_REPAIR_RACED`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepairErrorBody"
+                }
+              }
+            },
+            "description": "El contenido supera el techo de un reparo; objeto JSON con error `E_REPAIR_TOO_LARGE`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepairErrorBody"
+                }
+              }
+            },
+            "description": "La fuente devolvió bytes que no hashéan al digest: nada se escribió; objeto JSON con error `E_REPAIR_SOURCE_MISMATCH`."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El deployment no ofrece el autorreparo (falta fuente de reparo o catálogo durable), o el almacén no puede reemplazar un blob dañado de forma segura; texto plano de la superficie compartida, o el objeto JSON con error `E_REPAIR_UNSUPPORTED` en este último caso."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Las referencias no se pudieron leer, el presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`, o texto plano de la superficie compartida."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepairErrorBody"
+                }
+              }
+            },
+            "description": "La fuente de reparo o el almacén no contestaron a tiempo; nada se reclama; objeto JSON con error `E_REPAIR_TIMEOUT`."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/repair`",
+        "tags": [
+          "repair"
         ]
       }
     },
@@ -11030,6 +12826,363 @@
         "summary": "Consejo de asignación de niveles, de solo lectura",
         "tags": [
           "storage"
+        ]
+      }
+    },
+    "/api/v1/trusted-publishers/{repository}": {
+      "get": {
+        "operationId": "list",
+        "parameters": [
+          {
+            "description": "El repositorio raw o Maven2 cuyos publicadores de confianza se listan.",
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TrustedPublisher"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Los publicadores de confianza registrados en el repositorio, de la cuenta del principal verificado: cada uno ata una identidad OIDC (emisor, audiencia, sujeto y afirmaciones fijadas) a la publicación en ese repositorio, con quién la registró y cuándo."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2: la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo o el registro de publicadores no respondieron; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`GET /api/v1/trusted-publishers/{repository}`",
+        "tags": [
+          "trusted-publishers"
+        ]
+      }
+    },
+    "/api/v1/trusted-publishers/{repository}/{id}": {
+      "delete": {
+        "operationId": "delete_publisher",
+        "parameters": [
+          {
+            "description": "El repositorio raw o Maven2 del publicador.",
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "El identificador del publicador que se retira.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "El publicador existía y queda retirado: la identidad OIDC ya no publica en el repositorio."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, es ajeno a ella, no es raw ni Maven2, o el publicador con ese id no está; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo o el registro de publicadores no respondieron; nada queda retirado; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/trusted-publishers/{repository}/{id}`",
+        "tags": [
+          "trusted-publishers"
+        ]
+      },
+      "put": {
+        "operationId": "put_publisher",
+        "parameters": [
+          {
+            "description": "El repositorio raw o Maven2 al que se ata la identidad OIDC.",
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "El identificador del publicador; reemplazar el registro de un id existente nunca cuenta contra el máximo.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublisherSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustedPublisher"
+                }
+              }
+            },
+            "description": "El publicador registrado, tal y como queda guardado: identidad OIDC exacta (emisor, audiencia, sujeto y afirmaciones), url de claves dentro de la lista de egreso, quién lo registró y cuándo."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El id no es un identificador válido, el emisor o la url de claves no son urls utilizables, la url de claves está fuera de la lista de egreso del servicio, o el cuerpo tiene una sintaxis JSON inválida; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2; texto plano de la superficie compartida."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El repositorio ya tiene el máximo de publicadores de confianza y el id es nuevo; texto plano de la superficie compartida."
+          },
+          "413": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler."
+          },
+          "415": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler."
+          },
+          "422": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El cuerpo JSON no deserializa como PublisherSpec; se rechaza antes de entrar al handler."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo o el registro de publicadores no respondieron; nada queda registrado; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`PUT /api/v1/trusted-publishers/{repository}/{id}`",
+        "tags": [
+          "trusted-publishers"
         ]
       }
     },

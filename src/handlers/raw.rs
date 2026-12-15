@@ -642,6 +642,26 @@ pub struct ProvenanceQuery {
 ///
 /// The response carries no credentials or queries: the receipt already
 /// excludes them when written.
+#[utoipa::path(
+    get,
+    path = "/api/v1/provenance",
+    tag = "provenance",
+    params(
+        ("repository" = String, Query, description = "La clave del repositorio proxy."),
+        ("path" = String, Query, description = "La ruta del contenido dentro del repositorio."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Los recibos de procedencia que el canal de confianza admite para esa ruta, del más reciente al más antiguo: upstream de origen, url fuente, versión de configuración, digest, tamaño, checksum, resultado, actor y momento de la obtención. Los digests que el canal ya no admite no se nombran, como si no existieran.", body = Object, content_type = "application/json"),
+        (status = 400, description = "Falta el parámetro repository o path, o la ruta no pasa las reglas de validación del contenido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `DownloadAsset` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, no es servible en esta entrega o la ruta no tiene recibos que el canal admita; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El autorizador no pudo decidir o un registro de procedencia está corrupto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Este servicio no guarda registro de procedencia; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo, el registro de procedencia o el canal de confianza no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn provenance(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<ProvenanceQuery>,

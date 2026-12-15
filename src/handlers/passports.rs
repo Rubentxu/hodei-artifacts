@@ -81,6 +81,30 @@ fn no_verdict(reason: &'static str) -> Response {
 }
 
 /// `POST /api/v1/passports/verify?repository=<key>`
+#[utoipa::path(
+    post,
+    path = "/api/v1/passports/verify",
+    tag = "passports",
+    request_body(content = crate::passport_verify::PassportDocument, content_type = "application/json"),
+    params(
+        ("repository" = String, Query, description = "El repositorio al que se dirige la verificación: Cedar decide sobre él antes de leer el documento."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El pasaporte es válido bajo las raíces fijadas por el deployment y el ledger de revocación no lo retira: el veredicto nombra el repositorio, los digests de la imagen y del pasaporte, los momentos de verificación y caducidad, el resultado SLSA, la raíz con su revisión, la huella del firmante y las decisiones de revocación citadas. Es un veredicto, nunca una credencial: no concede grants y ningún camino de autorización lo acepta.", body = Object, content_type = "application/json"),
+        (status = 400, description = "Falta el parámetro repository, el cuerpo no es un documento de pasaporte o no se pudo leer; texto plano de la superficie compartida, o el objeto JSON con veredicto none en este último caso.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `VerifyTrustPassport` sobre el repositorio; el documento no se lee; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, es ajeno a ella o no es servible: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 408, description = "El cuerpo no llegó dentro del plazo; no hay veredicto; objeto JSON con veredicto none.", body = Object, content_type = "application/json"),
+        (status = 413, description = "El documento supera el tamaño máximo que la verificación acepta; veredicto invalid con su código estable; objeto JSON.", body = Object, content_type = "application/json"),
+        (status = 422, description = "El pasaporte no es válido: el veredicto invalid lleva un código estable y una explicación fija que nunca repite el documento, las raíces ni otra cuenta; nada sobre su validez se computa ni se dice cuando no va dirigido a esa cuenta y repositorio; objeto JSON.", body = Object, content_type = "application/json"),
+        (status = 429, description = "Hay demasiadas verificaciones en curso; la cabecera `Retry-After` dice los segundos de espera; no hay veredicto; objeto JSON con veredicto none.", body = Object, content_type = "application/json"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Este deployment no tiene raíces de confianza fijadas: sin ellas nada se verifica y nunca se responde verified; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "La verificación no alcanzó un veredicto: el ledger de revocación no está disponible o no se pudo leer, o la verificación no terminó; sin veredicto nunca hay pase; objeto JSON con veredicto none. Un almacén de credenciales que no respondió llega antes como texto plano de la superficie compartida.", body = Object, content_type = "application/json")
+    )
+)]
 pub async fn verify(
     State(state): State<AppState>,
     headers: HeaderMap,

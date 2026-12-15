@@ -28,29 +28,59 @@ use crate::publishers::{ExchangeError, PublisherSpec, TrustedPublisher};
 use crate::resolution::{ResolutionError, authorize_repository, the_context, the_repository_in};
 
 /// The body of an exchange request.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExchangeRequest {
     pub account: String,
     pub repository: String,
 }
 
-#[derive(Debug, Serialize)]
-struct ExchangeResponse {
-    token_type: &'static str,
-    credential: String,
-    expires_in: u64,
-    scope: ExchangeScope,
+/// The credential an accepted exchange hands back: it uploads into one
+/// repository of one account until it expires.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ExchangeResponse {
+    /// Always `Bearer`.
+    #[schema(value_type = String)]
+    pub token_type: &'static str,
+    /// The publisher credential, short-lived.
+    pub credential: String,
+    /// Seconds the credential lives.
+    pub expires_in: u64,
+    /// What the credential is bound to.
+    pub scope: ExchangeScope,
 }
 
-#[derive(Debug, Serialize)]
-struct ExchangeScope {
-    account: String,
-    repository: String,
-    actions: Vec<&'static str>,
+/// What an exchange credential may do.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ExchangeScope {
+    /// The verified account of the exchange.
+    pub account: String,
+    /// The repository the credential uploads into.
+    pub repository: String,
+    /// The actions the credential carries: only `upload` in this release.
+    #[schema(value_type = Vec<String>)]
+    pub actions: Vec<&'static str>,
 }
 
 /// `POST /api/v1/publishers/exchange`
+#[utoipa::path(
+    post,
+    path = "/api/v1/publishers/exchange",
+    tag = "trusted-publishers",
+    request_body(content = ExchangeRequest, content_type = "application/json"),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El intercambio aceptó el ID token OIDC: responde una credencial de publicación corta, ligada a una cuenta y un repositorio concretos y con la única acción `upload`. El motivo de una negativa nunca viaja en la respuesta ni lleva el token.", body = ExchangeResponse, content_type = "application/json"),
+        (status = 400, description = "El pedido de intercambio es malformado, o el cuerpo tiene una sintaxis JSON inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "El ID token OIDC no ganó una credencial, o falta la credencial Bearer; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como ExchangeRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 429, description = "El presupuesto de intercambios del servicio está gastado; la cabecera `Retry-After` dice los segundos de espera; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El registro de publicadores o las claves del emisor no se pudieron obtener: se falla cerrado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn exchange(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -206,6 +236,23 @@ fn service(state: &AppState) -> Result<&crate::publishers::PublishersService, Re
 }
 
 /// `GET /api/v1/trusted-publishers/{repository}`
+#[utoipa::path(
+    get,
+    path = "/api/v1/trusted-publishers/{repository}",
+    tag = "trusted-publishers",
+    params(
+        ("repository" = String, Path, description = "El repositorio raw o Maven2 cuyos publicadores de confianza se listan."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Los publicadores de confianza registrados en el repositorio, de la cuenta del principal verificado: cada uno ata una identidad OIDC (emisor, audiencia, sujeto y afirmaciones fijadas) a la publicación en ese repositorio, con quién la registró y cuándo.", body = Vec<crate::publishers::TrustedPublisher>, content_type = "application/json"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo o el registro de publicadores no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -222,6 +269,30 @@ pub async fn list(
 }
 
 /// `PUT /api/v1/trusted-publishers/{repository}/{id}`
+#[utoipa::path(
+    put,
+    path = "/api/v1/trusted-publishers/{repository}/{id}",
+    tag = "trusted-publishers",
+    request_body(content = crate::publishers::PublisherSpec, content_type = "application/json"),
+    params(
+        ("repository" = String, Path, description = "El repositorio raw o Maven2 al que se ata la identidad OIDC."),
+        ("id" = String, Path, description = "El identificador del publicador; reemplazar el registro de un id existente nunca cuenta contra el máximo."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El publicador registrado, tal y como queda guardado: identidad OIDC exacta (emisor, audiencia, sujeto y afirmaciones), url de claves dentro de la lista de egreso, quién lo registró y cuándo.", body = crate::publishers::TrustedPublisher, content_type = "application/json"),
+        (status = 400, description = "El id no es un identificador válido, el emisor o la url de claves no son urls utilizables, la url de claves está fuera de la lista de egreso del servicio, o el cuerpo tiene una sintaxis JSON inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, es ajeno a ella o no es raw ni Maven2; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "El repositorio ya tiene el máximo de publicadores de confianza y el id es nuevo; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como PublisherSpec; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo o el registro de publicadores no respondieron; nada queda registrado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn put_publisher(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -283,6 +354,24 @@ pub async fn put_publisher(
 }
 
 /// `DELETE /api/v1/trusted-publishers/{repository}/{id}`
+#[utoipa::path(
+    delete,
+    path = "/api/v1/trusted-publishers/{repository}/{id}",
+    tag = "trusted-publishers",
+    params(
+        ("repository" = String, Path, description = "El repositorio raw o Maven2 del publicador."),
+        ("id" = String, Path, description = "El identificador del publicador que se retira."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 204, description = "El publicador existía y queda retirado: la identidad OIDC ya no publica en el repositorio."),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `ManageTrustedPublishers` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, es ajeno a ella, no es raw ni Maven2, o el publicador con ese id no está; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "Los trusted publishers no están configurados en este deployment; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo o el registro de publicadores no respondieron; nada queda retirado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn delete_publisher(
     State(state): State<AppState>,
     headers: HeaderMap,

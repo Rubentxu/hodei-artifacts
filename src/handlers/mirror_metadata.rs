@@ -43,7 +43,7 @@ pub struct StateQuery {
 }
 
 /// The body of `POST /api/v1/mirror-metadata/reset`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResetBody {
     /// The apt proxy repository.
@@ -115,6 +115,26 @@ async fn resolve(
 }
 
 /// `GET /api/v1/mirror-metadata`
+#[utoipa::path(
+    get,
+    path = "/api/v1/mirror-metadata",
+    tag = "mirror-metadata",
+    params(
+        ("repository" = String, Query, description = "El repositorio proxy apt."),
+        ("distribution" = String, Query, description = "La distribución cuyo estado de índice firmado se consulta."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El estado de protección del índice firmado de esa distribución: la secuencia del guardián, la línea base vigente (momento y digest) cuando existe y el momento del último registro aceptado. Una distribución que nunca tuvo línea base responde sin ella.", body = Object, content_type = "application/json"),
+        (status = 400, description = "Falta el parámetro repository o distribution, la distribución no es un nombre válido o no la sirve ese repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `ManageMirrorMetadata` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, no es apt o no es proxy: la ausencia responde igual en todos los casos, así otra cuenta no puede sondear las líneas base de esta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "La protección de metadatos necesita el ledger durable del perfil de grafo y este deployment no lo tiene; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El ledger de metadatos no pudo responder: nunca un estado vacío o por defecto; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn show(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -143,6 +163,23 @@ pub async fn show(
 }
 
 /// `POST /api/v1/mirror-metadata/reset`
+#[utoipa::path(
+    post,
+    path = "/api/v1/mirror-metadata/reset",
+    tag = "mirror-metadata",
+    request_body(content = ResetBody, content_type = "application/json"),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El re-baseline quedó registrado y auditado: responde la distribución reiniciada y su nueva secuencia sin línea base, para que el próximo `Release` que pase la firma fijada se convierta en la nueva base. Nunca acepta bytes él mismo.", body = Object, content_type = "application/json"),
+        (status = 400, description = "El cuerpo supera 4 KiB, no es un pedido de reset válido, la distribución no es un nombre válido o no la sirve ese repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `ManageMirrorMetadata` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta, no es apt o no es proxy: la ausencia responde igual en todos los casos; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "La protección de metadatos necesita el ledger durable del perfil de grafo y este deployment no lo tiene; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El re-baseline no quedó registrado: el ledger no pudo responder y el fallo es auditable; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn reset(
     State(state): State<AppState>,
     headers: HeaderMap,

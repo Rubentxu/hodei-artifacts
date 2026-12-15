@@ -122,7 +122,7 @@ impl PublisherSettings {
 
 /// A trusted publisher: the administrator's binding of an OIDC identity to
 /// the publication into one repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TrustedPublisher {
     pub id: String,
     pub account: String,
@@ -166,7 +166,7 @@ impl TrustedPublisher {
 }
 
 /// What an administrator sends to register a publisher.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PublisherSpec {
     pub issuer: String,

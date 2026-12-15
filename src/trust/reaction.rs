@@ -126,7 +126,7 @@ impl std::error::Error for ReactorError {}
 /// needs: the moment the event entered and what the admission itself cost.
 /// The time from admission to the first blocked pull is measured by the
 /// reader of this answer, against the real serving path.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AdvisoryAdmission {
     /// The advisory as the graph names it (its canonical HRN).
     pub advisory: String,
@@ -144,6 +144,7 @@ pub struct AdvisoryAdmission {
     /// Wall clock of the admission, for the reader's measurement.
     pub admitted_at_wall: DateTime<Utc>,
     /// Millis the admission itself spent inside the cycle.
+    #[schema(value_type = u64)]
     pub elapsed_millis: u128,
 }
 

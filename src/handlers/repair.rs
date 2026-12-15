@@ -35,12 +35,30 @@ use crate::recovery::RepairError;
 use crate::resolution::{ResolutionError, the_context, the_repository_in};
 
 /// The body of `POST /api/v1/repair`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepairBody {
     /// The repository whose blob is repaired.
     pub repository: String,
     /// The content, `sha256:<hex>`.
+    pub digest: String,
+}
+
+/// Documentation-only schema of the JSON the repair failures answer with.
+///
+/// This is not a runtime response type: the handler builds the body with
+/// `serde_json::json!` as `{ "error": <code>, "message": <text>,
+/// "digest": <sha256> }`.
+#[derive(utoipa::ToSchema)]
+pub struct RepairErrorBody {
+    /// The stable code of the failure, e.g. `E_REPAIR_UNAVAILABLE`,
+    /// `E_REPAIR_SOURCE_MISMATCH`, `E_REPAIR_TOO_LARGE`, `E_REPAIR_RACED`,
+    /// `E_REPAIR_UNSUPPORTED`, `E_REPAIR_TIMEOUT`, `E_REPAIR_DEFERRED` or
+    /// `E_REPAIR_FAILED`.
+    pub error: String,
+    /// The text that explains the failure.
+    pub message: String,
+    /// The digest of the blob the repair named, `sha256:<hex>`.
     pub digest: String,
 }
 
@@ -72,6 +90,27 @@ fn parse_digest(text: &str) -> Option<ContentDigest> {
 }
 
 /// `POST /api/v1/repair`
+#[utoipa::path(
+    post,
+    path = "/api/v1/repair",
+    tag = "repair",
+    request_body(content = RepairBody, content_type = "application/json"),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "El veredicto del autorreparo sobre ese blob, con el digest pedido: `already_sound` cuando el blob ya verificaba y no se leyó ni escribió nada, o `repaired` con qué estaba mal, cuántos bytes se escribieron, si los bytes dañados quedaron en cuarentena y cuánto tardó. Un blob que verifica nunca se toca y repetir el pedido es inocuo.", body = Object, content_type = "application/json"),
+        (status = 400, description = "El cuerpo supera 4 KiB, no es un pedido de reparación válido o el digest no es `sha256:` más 64 hexadecimales; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Cedar deniega `ManageStorageRepair` sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "El repositorio no existe en la cuenta o ningún blob de ese repositorio referencia ese digest: la ruta no puede sondear otras cuentas; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "La fuente de reparo no guarda copia del contenido o el blob dañado cambió durante el reparo y otro escritor lo posee: nada se tocó; objeto JSON con error `E_REPAIR_UNAVAILABLE` o `E_REPAIR_RACED`.", body = RepairErrorBody, content_type = "application/json"),
+        (status = 413, description = "El contenido supera el techo de un reparo; objeto JSON con error `E_REPAIR_TOO_LARGE`.", body = RepairErrorBody, content_type = "application/json"),
+        (status = 422, description = "La fuente devolvió bytes que no hashéan al digest: nada se escribió; objeto JSON con error `E_REPAIR_SOURCE_MISMATCH`.", body = RepairErrorBody, content_type = "application/json"),
+        (status = 500, description = "El autorizador no pudo decidir sobre el repositorio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El deployment no ofrece el autorreparo (falta fuente de reparo o catálogo durable), o el almacén no puede reemplazar un blob dañado de forma segura; texto plano de la superficie compartida, o el objeto JSON con error `E_REPAIR_UNSUPPORTED` en este último caso.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "Las referencias no se pudieron leer, el presupuesto de mantenimiento no admitió el reparo o la fuente o el almacén fallaron; objeto JSON con error `E_REPAIR_DEFERRED` o `E_REPAIR_FAILED`, o texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 504, description = "La fuente de reparo o el almacén no contestaron a tiempo; nada se reclama; objeto JSON con error `E_REPAIR_TIMEOUT`.", body = RepairErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn repair(
     State(state): State<AppState>,
     headers: HeaderMap,
