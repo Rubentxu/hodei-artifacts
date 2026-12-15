@@ -58,12 +58,13 @@
 //! a statement whose builder is outside the expectation is refused even
 //! when every digest holds.
 //!
-//! A verified statement is projected onto the lineage as the two relations
-//! the graph defines for a build - one evidence delivery per relation, both
+//! A verified statement is projected onto the lineage as the relations
+//! the graph defines for a build - one evidence delivery per relation, all
 //! carrying the same signed statement as their content: `Build` ->
-//! `Produced` -> `Artifact` and `Build` -> `UsedSource` ->
-//! `SourceRevision`. A material the statement does not identify is not
-//! invented: what the exporter does not know stays unknown.
+//! `Produced` -> `Artifact`, `Build` -> `UsedSource` -> `SourceRevision`,
+//! and the source revision the build came from -> `Triggered` -> the
+//! build. A material the statement does not identify is not invented: what
+//! the exporter does not know stays unknown.
 //!
 //! What this admission still does **not** prove: that the real PipelineK
 //! issued the statement. The roots and the expectations come from the
@@ -875,12 +876,13 @@ impl ReceiptIngestor {
     /// The statement is verified through the chain against the producer
     /// trust the deployment pins, and its bindings are checked against the
     /// receipt: the subject digest, the run and the source revision. What
-    /// verifies is projected onto the lineage as the two relations a build
-    /// speaks about, one delivery per relation, both carrying the SAME
+    /// verifies is projected onto the lineage as the relations a build
+    /// speaks about, one delivery per relation, all carrying the SAME
     /// signed statement as their content:
     ///
     /// - `Build/<run>` `Produced` the artifact of `subject`;
-    /// - `Build/<run>` `UsedSource` the source revision the receipt declares.
+    /// - `Build/<run>` `UsedSource` the source revision the receipt declares;
+    /// - that source revision `Triggered` the build.
     ///
     /// A material the statement does not resolve is not invented: only the
     /// supported material of the source revision materializes, and what the
@@ -971,9 +973,29 @@ impl ReceiptIngestor {
                     RelationClaim {
                         relation: RelationType::UsedSource,
                         from: build.clone(),
-                        to: revision,
+                        to: revision.clone(),
                         from_kind: NodeKind::Build,
                         to_kind: NodeKind::SourceRevision,
+                    },
+                ),
+                bytes.clone(),
+                content.clone(),
+                RevisionPolicy::Revise,
+            )
+            .await
+            .map_err(ProvenanceIngestError::from)?;
+
+        let triggered = self
+            .admit(
+                account,
+                claim_delivery(
+                    "#triggered",
+                    RelationClaim {
+                        relation: RelationType::Triggered,
+                        from: revision.clone(),
+                        to: build.clone(),
+                        from_kind: NodeKind::SourceRevision,
+                        to_kind: NodeKind::Build,
                     },
                 ),
                 bytes,
@@ -986,6 +1008,7 @@ impl ReceiptIngestor {
         Ok(ProvenanceLinked {
             produced: claim_linked_of(produced),
             used_source: claim_linked_of(used_source),
+            triggered: claim_linked_of(triggered),
         })
     }
 
@@ -1108,6 +1131,9 @@ pub struct ProvenanceLinked {
     pub produced: ClaimLinked,
     /// The link of the used-source claim: the build that used the revision.
     pub used_source: ClaimLinked,
+    /// The link of the triggered claim: the revision that the build came
+    /// from, named the way the lineage walk reads it.
+    pub triggered: ClaimLinked,
 }
 
 /// Maps an admission to the claim it left behind.

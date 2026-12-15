@@ -17,6 +17,16 @@
 //!    not authenticated): it never makes `builder_trust` Verified. See
 //!    `docs/security/execution-receipts.md`.
 //!
+//! The same ingestor also admits the **authenticated provenance** of the
+//! contract the receipt derives from: a DSSE statement signed by a key of the
+//! producer trust the deployment pins, verified through the chain and
+//! projected onto the lineage as the relations a build speaks about. The
+//! admission is not part of this surface yet: the deployment wires the
+//! producer trust where the ingestor is built, and the producer integration
+//! carries its own surface. A correct checksum over the artifact bytes never
+//! vouches for a builder, and the declared receipt keeps its verdict whatever
+//! the authenticated evidence says.
+//!
 //! Every outcome after the authorization is audited: `Allowed`, `Denied` for a
 //! refusal the caller caused (422, 409, 413, 429) and `Failed` for the rest
 //! (404, 5xx).
