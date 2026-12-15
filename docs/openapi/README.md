@@ -80,6 +80,29 @@ convierte ese texto en un DTO JSON público ni se cambia el runtime para
 ajustar la documentación. El registro en memoria no acredita persistencia
 durable.
 
+## Las acciones del descubrimiento
+
+La respuesta de `GET /api/v1/capabilities` lleva `actions[]`: una entrada por
+cada una de las 79 operaciones de este contrato, con el `operationId` exacto
+del documento (la lista se deriva del snapshot embebido, no de una tabla a
+mano), el `href` resuelto con el prefijo del runtime —el origen de la
+petición, la base pública declarada, o la ruta a secas cuando no hay nada
+contra lo que resolver—, y las `condiciones` que el servidor aplicará:
+credencial, acción Cedar en la forma exacta que el autorizador evalúa,
+recurso de la decisión, interruptor de configuración y características del
+deployment. La entrada lleva además perfil (`admin`/`tenant`/`public`),
+versión de contrato, los esquemas con nombre que el contrato declara para el
+cuerpo y la respuesta, y los límites que el servidor aplica de verdad (el
+tope de cuerpo que la ruta impone, el tamaño máximo de página cuando hay
+paginación acotada). Lo que no existe queda ausente declarado: ninguna
+entrada inventa un permiso, un límite o una operación. Las anotaciones
+orientan al cliente; la autorización la decide el servidor sobre el recurso
+cuando se le pide, y nada de esta lista la sustituye. El oráculo
+(`tests/hsp457_8_capabilities_actions.rs`) contrasta la lista con el cable en
+ambas direcciones: una operación sin entrada o una entrada sin operación es
+rojo, una condición más débil que la puerta que el router corre es rojo, y un
+límite declarado que el servidor no aplica es rojo.
+
 ## Honestidad del transporte
 
 Tres garantías del cable acompañan a las 79 operaciones y no añaden

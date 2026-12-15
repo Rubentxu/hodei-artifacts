@@ -451,6 +451,12 @@ pipeline {
                                     // la escritura versionada que decide la tienda
                                     // real y upstream del espejo en proceso).
                                     "--test hsp457_3_catalog_configuration",
+                                    // HSP-457.8: las actions del descubrimiento de
+                                    // capacidades contra el cable real, en memoria:
+                                    // cada operacion del contrato anunciada una vez,
+                                    // con la puerta que el router corre y los limites
+                                    // que el servidor aplica de verdad.
+                                    "--test hsp457_8_capabilities_actions",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",

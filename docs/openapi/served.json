@@ -222,6 +222,98 @@
         ],
         "type": "object"
       },
+      "ActionConditions": {
+        "description": "What the server requires of a caller before the handler of an operation runs.",
+        "properties": {
+          "cedar_action": {
+            "description": "The Cedar action the server asks, when it asks one, in the exact\nform the authorizer evaluates.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cedar_resource": {
+            "description": "What the Cedar decision is made on, when a decision is asked. The\nadministrative surface is decided on the HRN the gate derives from\nthe method and the route -- in full,\n`hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,\nof which this field carries the resource fragment. Everything else\nis decided on the HRN the handler resolves from the request (the\nrepository, the artifact, the subjects), named by its shape here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "config_gate": {
+            "description": "The configuration gate that closes the surface when it is disabled.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "The credential the operation asks for: `bearer` or `none`.",
+            "type": "string"
+          },
+          "deployment_features": {
+            "description": "The deployment features the operation needs to be served; what each\nkey means is what `deployment` says about the same key.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "note": {
+            "description": "What a single field of the conditions cannot say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "credential"
+        ],
+        "type": "object"
+      },
+      "ActionLimits": {
+        "description": "The bounds the server applies to one operation.",
+        "properties": {
+          "body_max_bytes": {
+            "description": "The most bytes of a request body the server reads: the bound the\nroute enforces itself, or the framework default every body carries.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_max": {
+            "description": "The largest page the handler serves, when the operation is a page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ActionSchemas": {
+        "description": "The component schemas of the served contract that describe one operation.",
+        "properties": {
+          "request": {
+            "description": "The component schemas of the request body, when the contract names any.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "response": {
+            "description": "The component schemas of the success answer, when the contract names any.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "ActivateRequest": {
         "description": "The activation of a saved revision — the real lifecycle CAS.",
         "properties": {
@@ -1021,6 +1113,13 @@
       "Capabilities": {
         "description": "What can be created and operated in this deployment.",
         "properties": {
+          "actions": {
+            "description": "Every operation of the served contract, with the conditions the\nserver applies to it. The list says what the server will require;\nit never grants anything: what the caller may do is decided by the\nserver, on the resource, when the caller asks for it.",
+            "items": {
+              "$ref": "#/components/schemas/OperationAction"
+            },
+            "type": "array"
+          },
           "declared_formats": {
             "description": "Complete matrix over every format in the catalog vocabulary. Each\noperation separately states release support, deployment availability,\nand conformance accreditation.",
             "items": {
@@ -1058,7 +1157,8 @@
           "formats",
           "declared_formats",
           "profiles",
-          "deployment"
+          "deployment",
+          "actions"
         ],
         "type": "object"
       },
@@ -5637,6 +5737,59 @@
           "rollback"
         ],
         "type": "string"
+      },
+      "OperationAction": {
+        "description": "One operation of the served contract, and what the server asks for it.\n\nThe identity, the path and the schemas are read from the served document\nitself, so they cannot drift from the contract the deployment serves. The\nconditions are the gates the router runs in front of the handler. The\nentry declares what the server will require; it never grants anything:\nthe authorization is decided by the server, on the resource, when the\ncaller asks for it, and no annotation of this list substitutes it.",
+        "properties": {
+          "conditions": {
+            "$ref": "#/components/schemas/ActionConditions",
+            "description": "What the server requires before the handler runs."
+          },
+          "contract_version": {
+            "description": "The version of the contract the operation belongs to.",
+            "type": "string"
+          },
+          "href": {
+            "description": "The URL of the operation with the runtime prefix: the origin the\nrequest came through, or the public base the deployment declares.\nWhen neither can be resolved, the prefix is the caller's own and the\nhref is the plain path. The placeholders stay as they are: the href\nnames the operation, never one concrete resource.",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ActionLimits",
+            "description": "The bounds the server applies to the operation, when it applies any."
+          },
+          "method": {
+            "description": "The HTTP method of the operation.",
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "The operationId of the served contract, exactly as the document carries it.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path template of the operation, placeholders included.",
+            "type": "string"
+          },
+          "profile": {
+            "description": "The surface the operation lives in (`admin`, `tenant` or `public`).",
+            "type": "string"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/ActionSchemas",
+            "description": "The component schemas the contract declares for the operation, when\nit declares any; an operation whose body or answer the contract\ndescribes without a named component omits the side."
+          }
+        },
+        "required": [
+          "operation_id",
+          "method",
+          "path",
+          "href",
+          "profile",
+          "contract_version",
+          "conditions",
+          "schema",
+          "limits"
+        ],
+        "type": "object"
       },
       "OperationResultView": {
         "description": "What the work of an operation produced: one shape per kind, typed.",

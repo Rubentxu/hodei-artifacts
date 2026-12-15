@@ -436,6 +436,9 @@ const capabilitiesPayload = (
           degradedReasons['hf:hosted'],
       },
     },
+    // The matrix projection reads formats and profiles; the fixture carries
+    // no operation actions because none of these tests consult them.
+    actions: [],
     public_base_url: 'https://artifacts.example.com',
   };
 };

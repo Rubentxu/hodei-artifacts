@@ -358,6 +358,10 @@ use utoipa::OpenApi;
             crate::handlers::capabilities::DeploymentFeatureCapability,
             crate::handlers::capabilities::CellConformance,
             crate::handlers::capabilities::CaseConformance,
+            crate::handlers::capabilities::OperationAction,
+            crate::handlers::capabilities::ActionConditions,
+            crate::handlers::capabilities::ActionSchemas,
+            crate::handlers::capabilities::ActionLimits,
 
             crate::handlers::repositories::RepositoryListView,
             crate::handlers::repositories::CreateRepositoryRequest,
