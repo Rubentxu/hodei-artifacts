@@ -173,6 +173,17 @@ async fn the_delivery_recovers_from_a_restart_without_duplicating_or_touching_ot
     let client = Arc::new(a_client_that_logged_in(&endpoint, RESTART_LOGIN_TIMEOUT_SECS).await);
     eprintln!("lab up: the alpha at {endpoint} answered the login");
 
+    // The schema: the additive DDL of the catalog store is the one that
+    // names the outbox predicates. The open is idempotent: a fresh alpha
+    // receives the whole slice, a lived-in one keeps what it has. After the
+    // restart the schema is still there -- it lives in the graph.
+    let _catalog = hodei_catalog_storage::DgraphCatalogStore::open(
+        client.clone(),
+        Arc::new(hodei_catalog::AllowAllAuthorizer),
+    )
+    .await
+    .expect("the catalog schema is declared");
+
     let outbox = Arc::new(hodei_catalog_storage::DgraphAuditOutbox::new(client.clone()));
     let sink = Arc::new(InMemoryAuditSink::new());
 
