@@ -41,6 +41,8 @@ pub mod mirror;
 pub mod oci;
 pub mod openapi;
 pub mod openpgp;
+pub mod operations;
+pub mod operations_dgraph;
 pub mod packslip;
 pub mod passport_verify;
 pub mod profile;

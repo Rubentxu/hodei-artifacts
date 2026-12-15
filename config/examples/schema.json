@@ -208,6 +208,36 @@
           ]
         }
       },
+      "ManageStorageTieringPlans": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User"
+          ],
+          "resourceTypes": [
+            "Artifacts::Repository"
+          ]
+        }
+      },
+      "PlaceStorageTiering": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User"
+          ],
+          "resourceTypes": [
+            "Artifacts::Repository"
+          ]
+        }
+      },
+      "ManageTrustReevaluation": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User"
+          ],
+          "resourceTypes": [
+            "Artifacts::Repository"
+          ]
+        }
+      },
       "ManageStorageMigration": {
         "appliesTo": {
           "principalTypes": [

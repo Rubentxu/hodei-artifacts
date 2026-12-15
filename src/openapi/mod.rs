@@ -52,11 +52,12 @@ use utoipa::OpenApi;
         (name = "freezes", description = "Vistas inmutables de un repositorio y sus retenciones"),
         (name = "policy-studio", description = "Edición, validación, simulación y activación de la política de confianza sobre su ciclo de vida durable"),
         (name = "migrations", description = "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen"),
-        (name = "storage", description = "Migración verificada, reubicación de lecturas y consejo de niveles del almacén de contenido: el destino lo configura el deployment y el origen nunca se borra"),
+        (name = "storage", description = "Migración verificada, reubicación de lecturas, consejo de niveles, planes fijados por el operador y colocaciones confirmadas del almacén de contenido: el destino lo configura el deployment, el origen nunca se borra y una colocación jamás implica retire"),
         (name = "search", description = "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer"),
         (name = "evidence", description = "La evidencia original con su trazabilidad y la admisión de contenido ya almacenado mediante el perfil de productor del principal verificado"),
         (name = "knowledge", description = "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe"),
-        (name = "simulation", description = "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real")
+        (name = "simulation", description = "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real"),
+        (name = "reactions", description = "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada")
     ),
     paths(
         // Health endpoints
@@ -131,6 +132,20 @@ use utoipa::OpenApi;
         crate::handlers::storage_migration::migrate,
         crate::handlers::storage_relocation::relocate,
         crate::handlers::storage_tiering::advice,
+
+        // The tiering plans the operator fixes and the placements that
+        // confirm them: the operator decides, the client confirms plan
+        // and version, and a placement never retires the origin
+        crate::handlers::storage_tiering::plan,
+        crate::handlers::storage_tiering::plans,
+        crate::handlers::storage_tiering::placements,
+
+        // The operations the surface starts and consults: the selective
+        // reevaluation of a repository's trust with its explained
+        // selection, and the read of any operation by its durable
+        // identity
+        crate::handlers::reactions::reevaluations,
+        crate::handlers::reactions::operations_show,
 
         // The trust plane: the reactive CVE cycle, its status and the
         // provenance of what a proxy brought from upstream
@@ -466,6 +481,27 @@ use utoipa::OpenApi;
 
             // Storage tiering schemas
             crate::handlers::storage_tiering::TieringRefusal,
+
+            // The tiering plans the operator fixes and the placements
+            // that confirm them: the bodies, the refusals and the typed
+            // results of the operations resource
+            crate::handlers::storage_tiering::PlanBody,
+            crate::handlers::storage_tiering::PlanDecisionBody,
+            crate::handlers::storage_tiering::PlanRefusal,
+            crate::handlers::storage_tiering::PlansView,
+            crate::handlers::storage_tiering::PlacementBody,
+            crate::handlers::storage_tiering::PlacementRefusal,
+            crate::operations::OperationView,
+            crate::operations::OperationResultView,
+            crate::operations::PlanResultView,
+            crate::operations::PlanEntryView,
+            crate::operations::PlacementResultView,
+            crate::operations::PlacementEntryView,
+            crate::handlers::reactions::ReevaluationBody,
+            crate::handlers::reactions::ReevaluationRefusal,
+            crate::operations::ReevaluationResultView,
+            crate::operations::AffectedSubjectView,
+            crate::operations::ReevaluationEffectView,
 
             // Catalog search schemas
             crate::handlers::search::SearchView,

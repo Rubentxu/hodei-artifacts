@@ -1003,7 +1003,12 @@ impl CatalogSearch for MemoryCatalog {
         &self,
         principal_account: &str,
     ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
-        if let Some(error) = &self.state.lock().expect("the catalog").repository_listing_error {
+        if let Some(error) = &self
+            .state
+            .lock()
+            .expect("the catalog")
+            .repository_listing_error
+        {
             return Err(error.clone());
         }
         Ok(self
@@ -3819,7 +3824,7 @@ async fn capabilities_contract_matches_the_authenticated_discovery_surface() {
         // The pin is a conscious-change tripwire: it moves when the
         // served surface grows, and the growth itself carries the
         // review (the route-catalog comparator keeps it honest).
-        74
+        79
     );
 }
 
@@ -5394,8 +5399,10 @@ fn the_declared_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
             let answers = answers
                 .iter()
                 .map(|(status, media)| {
-                    let media: BTreeSet<String> =
-                        media.iter().map(|media_type| (*media_type).to_string()).collect();
+                    let media: BTreeSet<String> = media
+                        .iter()
+                        .map(|media_type| (*media_type).to_string())
+                        .collect();
                     (*status, media)
                 })
                 .collect();

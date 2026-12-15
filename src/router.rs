@@ -1380,6 +1380,10 @@ async fn admin_gate(
         Some("/api/v1/mcp/mirror/descriptors/{name}/versions/{version}") => {
             "mcp-mirror-descriptors-name-versions-version".to_string()
         }
+        // The consultation of a started operation is authorized by its
+        // static route identity: the identity the caller names is
+        // untrusted data and must not reach the HRN.
+        Some("/api/v1/operations/{id}") => "operations-id".to_string(),
         _ if path.is_empty() => "surface".to_string(),
         _ => path.replace('/', "-"),
     };
@@ -1733,6 +1737,14 @@ fn admin_v1_routes(app_state: AppState) -> Router {
             post(crate::handlers::schemas::build_schema),
         )
         .route("/schemas/load", get(crate::handlers::schemas::load_schema))
+        // The consultation of any started operation by its durable
+        // identity: the state, the result and the declared retention; the
+        // gate's route permission opens the read, and the handler filters
+        // by the verified account.
+        .route(
+            "/operations/{id}",
+            get(crate::handlers::reactions::operations_show),
+        )
         .route(
             "/schemas/register-iam",
             post(crate::handlers::schemas::register_iam_schema),
@@ -2288,6 +2300,35 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         .route(
             "/storage/tiering/advice",
             get(crate::handlers::storage_tiering::advice),
+        )
+        // The tiering plan the operator fixes (which digest goes to which
+        // tier): judged by the executor, placed by nothing; the dedicated
+        // action `ManageStorageTieringPlans`.
+        .route(
+            "/storage/tiering/plans",
+            post(crate::handlers::storage_tiering::plan),
+        )
+        // The discoverable read of the fixed plans: the client that
+        // confirms plan and version reads them here without knowing the
+        // operation id; the read action is `ExploreStorageTiering`.
+        .route(
+            "/storage/tiering/plans",
+            get(crate::handlers::storage_tiering::plans),
+        )
+        // The placement of a confirmed plan: the tiering executor copies,
+        // verifies and switches; it never retires the origin and it
+        // respects the holds; the dedicated action `PlaceStorageTiering`.
+        .route(
+            "/placements",
+            post(crate::handlers::storage_tiering::placements),
+        )
+        // The selective reevaluation of a repository's trust: the same
+        // criteria, intents and outbox the reactive cycle already runs,
+        // with the selection explained; the dedicated action
+        // `ManageTrustReevaluation`.
+        .route(
+            "/reevaluations",
+            post(crate::handlers::reactions::reevaluations),
         )
         // Verification of a trust passport against the roots the deployment
         // pinned (HSP-321). A verdict, never a credential; the dedicated action

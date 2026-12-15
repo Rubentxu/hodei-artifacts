@@ -311,6 +311,13 @@ pub struct AppState {
     /// F3b-3) each wire their own; a deployment that wires none answers
     /// `501` by construction.
     pub(crate) reactor: Option<Arc<crate::trust::reaction::VulnerabilityReactor>>,
+    /// The persisted registry of the operations the administrative
+    /// surface starts (reevaluations, tiering plans, placements).
+    ///
+    /// Optional, and fail-closed: a deployment without it answers `501`
+    /// and starts nothing, so an operation whose identity could not be
+    /// persisted is never started at all.
+    pub(crate) operations: Option<Arc<crate::operations::OperationsAuthority>>,
     /// The investigation of a subject.
     ///
     /// Optional, and fail-closed: a deployment without the evidence and
@@ -524,6 +531,7 @@ impl AppState {
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
             reactor: None,
+            operations: None,
             uploads: Arc::new(crate::oci::uploads::UploadRegistry::default()),
             quota: Arc::new(crate::quota::QuotaGate::shaping(
                 crate::quota::QuotaLimits::default(),
@@ -631,6 +639,7 @@ impl AppState {
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
             reactor: None,
+            operations: None,
             uploads: Arc::new(crate::oci::uploads::UploadRegistry::default()),
             quota: Arc::new(crate::quota::QuotaGate::shaping(
                 crate::quota::QuotaLimits::default(),
@@ -904,6 +913,16 @@ impl AppState {
         reactor: Arc<crate::trust::reaction::VulnerabilityReactor>,
     ) -> Self {
         self.reactor = Some(reactor);
+        self
+    }
+
+    /// Inject the persisted registry of the operations the surface
+    /// starts.
+    pub fn with_operations(
+        mut self,
+        operations: Arc<crate::operations::OperationsAuthority>,
+    ) -> Self {
+        self.operations = Some(operations);
         self
     }
 
