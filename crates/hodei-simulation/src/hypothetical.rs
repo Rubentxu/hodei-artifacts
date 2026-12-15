@@ -11,6 +11,7 @@
 //! graph.
 
 use chrono::{DateTime, Utc};
+use hodei_evidence::domain::capsule::HrnSchema;
 use hodei_evidence::domain::graph::RelationType;
 use hodei_trust_policy::TrustPolicy;
 use kernel::Hrn;
@@ -141,13 +142,15 @@ impl HypotheticalClaim {
 }
 
 /// A relation, with the shape the diff needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RelationFact {
     /// Which relation it is.
     pub relation: RelationType,
     /// The node it starts from.
+    #[schema(value_type = HrnSchema)]
     pub from: Hrn,
     /// The node it arrives at.
+    #[schema(value_type = HrnSchema)]
     pub to: Hrn,
     /// The evidence that supports it, if known.
     ///

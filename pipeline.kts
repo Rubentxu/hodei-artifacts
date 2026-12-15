@@ -632,6 +632,14 @@ pipeline {
                         // registro original, sobre el router real, Cedar real y
                         // Dgraph real.
                         "--test evidence_knowledge_vertical_dgraph_it",
+                        // La simulacion y el contrafactual: la pregunta de
+                        // hipotesis tipadas sobre el mundo proyectado, el
+                        // manifiesto de la UNA ejecucion, la union con la causa
+                        // bajo un sello comun, la baseline honesta y la prueba
+                        // de no mutacion (huella de estado y marca de agua
+                        // identicas antes y despues), sobre el router real,
+                        // Cedar real y Dgraph real.
+                        "--test hsp457_7_simulation_counterfactual_dgraph_it",
                         // HSP-321 tramo j: trusted publishers (HSP-152) de extremo a extremo por el router real y Dgraph.
                         "--test hsp321j_publishers_dgraph_it",
                         // HSP-320 tramo 1: two independent nodes over one Dgraph; a revocation by A stops B within the watermark lease, fail-closed on partition.

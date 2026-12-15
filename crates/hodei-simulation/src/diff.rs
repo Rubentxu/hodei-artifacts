@@ -4,6 +4,7 @@
 //! appear and which relations disappear, and which decisions change, without
 //! having to deploy anything to find out.
 
+use hodei_evidence::domain::capsule::HrnSchema;
 use hodei_evidence::domain::read_set::ReadSet;
 use hodei_trust_policy::TrustPolicy;
 use hodei_trust_policy::decision::Outcome;
@@ -13,19 +14,21 @@ use serde::{Deserialize, Serialize};
 use crate::hypothetical::RelationFact;
 
 /// The diff of the graph relations.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct StructuralDiff {
     /// The relations that appear.
     pub appeared: Vec<RelationFact>,
     /// The relations that disappear.
     pub disappeared: Vec<RelationFact>,
     /// The subjects the change reaches.
+    #[schema(value_type = Vec<HrnSchema>)]
     pub affected_subjects: Vec<Hrn>,
     /// The deployments of those subjects.
     ///
     /// A deployment is where the change hurts: an artifact that stops being
     /// promotable hurts at the deployment that runs it, and the diff
     /// has to say so.
+    #[schema(value_type = Vec<HrnSchema>)]
     pub affected_deployments: Vec<Hrn>,
 }
 
@@ -89,13 +92,18 @@ impl StructuralDiff {
 }
 
 /// A decision that changes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DecisionChange {
     /// The subject whose decision changes.
+    #[schema(value_type = HrnSchema)]
     pub subject: Hrn,
-    /// What was decided before.
+    /// What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,
+    /// `DENY` or `INDETERMINATE`.
+    #[schema(value_type = HrnSchema)]
     pub before: Outcome,
-    /// What would be decided now.
+    /// What would be decided now. One of `ALLOW`, `WARN`,
+    /// `REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.
+    #[schema(value_type = HrnSchema)]
     pub after: Outcome,
     /// The version of the previous policy.
     pub policy_version_before: String,

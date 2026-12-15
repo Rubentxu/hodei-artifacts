@@ -2326,6 +2326,29 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             investigation_enabled,
         ))
         .merge(knowledge_route(app_state.clone(), investigation_enabled))
+        .merge(simulation_route(app_state.clone(), investigation_enabled))
+}
+
+/// The simulation and the counterfactual: the typed hypothesis question
+/// and the same question joined with its cause. Both are reads, both
+/// answer with `applied: false`, and both are mounted under the same
+/// flag as the investigations because they ask for the same Cedar
+/// action on every subject they touch: a bundle that does not declare
+/// it cannot grant it, and a surface mounted without that declaration
+/// would answer `500` to every request, which is a worse answer than a
+/// `404`.
+fn simulation_route(app_state: AppState, enabled: bool) -> axum::Router {
+    if enabled {
+        axum::Router::new()
+            .route("/simulations", post(crate::handlers::simulation::simulate))
+            .route(
+                "/counterfactuals",
+                post(crate::handlers::simulation::counterfactual),
+            )
+            .with_state(app_state)
+    } else {
+        axum::Router::new()
+    }
 }
 
 /// The knowledge surface: the original evidence with its traceability,

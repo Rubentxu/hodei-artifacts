@@ -21,7 +21,9 @@ pub const COUNTERFACTUAL_REPORT_VERSION: &str = "1.0.0";
 /// The classes are not mixed: what is verified is verified by the deterministic
 /// verifier, what is hypothetical is so under the declared hypothesis, and the
 /// recommendation is stated by whoever asks -- never by the policy engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EpistemicLabel {
     /// The deterministic verifier verified it against the current
@@ -43,7 +45,7 @@ pub enum EpistemicLabel {
 }
 
 /// A statement of the report, with its class and its references.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Statement {
     /// The epistemic class of the statement.
     pub label: EpistemicLabel,
@@ -62,7 +64,7 @@ pub struct Statement {
 /// The generations shared between the investigation manifest
 /// and the sources of the simulated base must match: otherwise there is no
 /// answer, there are two questions about different worlds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SealCoherence {
     /// Whether the seal is coherent.
     pub coherent: bool,
@@ -77,7 +79,7 @@ pub struct SealCoherence {
 /// It is versioned and serializable, and decides nothing: it describes the cause
 /// with references, the hypothesis as a hypothesis and the difference in
 /// decisions as a computed difference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CounterfactualReport {
     /// The contract version.
     pub version: String,

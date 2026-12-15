@@ -581,3 +581,48 @@ async fn the_report_travels_as_json_with_its_version() {
         "las clases viajan en el JSON"
     );
 }
+
+/// The answer and the simulation's manifest are two views of ONE
+/// execution: the manifest names the sources the report's own base
+/// declares, and a consumer that lost the manifest can say so instead
+/// of simulating a second time.
+#[tokio::test]
+async fn the_answer_carries_the_manifest_of_its_one_execution() {
+    let graph = the_world();
+    let (investigator, _retriever) = the_investigator(7);
+    let simulation = the_simulation(graph.clone());
+    let service = CounterfactualService::new(investigator, simulation.clone());
+
+    let (report, reads) = service
+        .answer_with_reads(
+            "cf-7",
+            &the_scope(),
+            "why is the release blocked?",
+            &the_fork(),
+            the_now(),
+        )
+        .await
+        .expect("la contrahistoria responde");
+
+    // The base the report declares and the manifest are the same world:
+    // the sources the base names with their versions are the
+    // generations the manifest pins.
+    for source in &report.base.sources {
+        let named = reads
+            .generations
+            .iter()
+            .find(|(name, _)| name == &source.source);
+        assert_eq!(
+            named,
+            Some(&(source.source.clone(), source.version)),
+            "la fuente {} es la version que la ejecucion leyo",
+            source.source
+        );
+    }
+    // And the seal of the answer was computed against that same
+    // manifest's world: coherent, with the shared sources named.
+    assert!(
+        report.seal.coherent,
+        "el sello de la respuesta es coherente"
+    );
+}

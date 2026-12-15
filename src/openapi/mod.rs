@@ -55,7 +55,8 @@ use utoipa::OpenApi;
         (name = "storage", description = "Migración verificada, reubicación de lecturas y consejo de niveles del almacén de contenido: el destino lo configura el deployment y el origen nunca se borra"),
         (name = "search", description = "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer"),
         (name = "evidence", description = "La evidencia original con su trazabilidad y la admisión de contenido ya almacenado mediante el perfil de productor del principal verificado"),
-        (name = "knowledge", description = "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe")
+        (name = "knowledge", description = "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe"),
+        (name = "simulation", description = "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real")
     ),
     paths(
         // Health endpoints
@@ -85,6 +86,11 @@ use utoipa::OpenApi;
         crate::handlers::knowledge::evidence_detail,
         crate::handlers::knowledge::knowledge_query,
         crate::handlers::knowledge::admit_content,
+
+        // The simulation and the counterfactual: the typed hypothesis
+        // question and the same question joined with its cause
+        crate::handlers::simulation::simulate,
+        crate::handlers::simulation::counterfactual,
         crate::handlers::capsules::get_capsule,
         crate::handlers::repositories::get_repository,
         crate::handlers::repositories::create_repository,
@@ -253,6 +259,36 @@ use utoipa::OpenApi;
             hodei_evidence::application::knowledge::KnowledgeSource,
             hodei_evidence::application::knowledge::KnowledgeEdge,
             hodei_evidence::domain::graph::RelationType,
+
+            // The simulation and the counterfactual: the typed
+            // hypotheses, the versioned result of the one execution and
+            // the report that joins it with the cause
+            crate::handlers::simulation::SimulationRequest,
+            crate::handlers::simulation::CounterfactualRequest,
+            crate::handlers::simulation::HypothesisBody,
+            crate::handlers::simulation::ReplacedRelationBody,
+            crate::handlers::simulation::SimulationResponse,
+            crate::handlers::simulation::CounterfactualResponse,
+            crate::handlers::simulation::RiskBaselineView,
+            hodei_simulation::result::SimulationResult,
+            hodei_simulation::result::BaseStamp,
+            hodei_simulation::result::SourceStamp,
+            hodei_simulation::result::ObservedState,
+            hodei_simulation::result::PolicyStamp,
+            hodei_simulation::result::EvidenceStamp,
+            hodei_simulation::result::Hypothesis,
+            hodei_simulation::result::HypothesisKind,
+            hodei_simulation::result::Coverage,
+            hodei_simulation::result::Omission,
+            hodei_simulation::result::Conflict,
+            hodei_simulation::result::ConflictKind,
+            hodei_simulation::diff::StructuralDiff,
+            hodei_simulation::diff::DecisionChange,
+            hodei_simulation::hypothetical::RelationFact,
+            hodei_counterfactual::report::CounterfactualReport,
+            hodei_counterfactual::report::Statement,
+            hodei_counterfactual::report::EpistemicLabel,
+            hodei_counterfactual::report::SealCoherence,
 
             // The trust capsule of a release, over the domain types of the
             // evidence crate; the resource name inside the profile is said

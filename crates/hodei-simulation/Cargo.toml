@@ -12,6 +12,7 @@ hodei-evidence = { path = "../hodei-evidence" }
 hodei-trust-policy = { path = "../hodei-trust-policy" }
 kernel = { path = "../kernel" }
 serde = { workspace = true }
+utoipa = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

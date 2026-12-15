@@ -763,6 +763,61 @@
         ],
         "type": "string"
       },
+      "BaseStamp": {
+        "description": "The base's stamp: which world the result was computed over.\n\nIt is what makes the result auditable: without it, an answer says\nwhat would happen and does not say over which version of the truth.",
+        "properties": {
+          "account": {
+            "description": "The account the simulation belongs to.",
+            "type": "string"
+          },
+          "declared_ledger_position": {
+            "description": "The ledger position that declares the starting point, if\nknown. It is a DECLARED position, not a verified one.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "evaluated_at": {
+            "description": "The instant it was evaluated.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "The fingerprint of the read manifest.",
+            "type": "string"
+          },
+          "generation": {
+            "description": "The graph generation it was evaluated against.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "seal": {
+            "description": "The stamp of the content read: the digest of the relations read.",
+            "type": "string"
+          },
+          "sources": {
+            "description": "The version of each source that was read.",
+            "items": {
+              "$ref": "#/components/schemas/SourceStamp"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account",
+          "evaluated_at",
+          "seal",
+          "fingerprint",
+          "sources"
+        ],
+        "type": "object"
+      },
       "BudgetDeclared": {
         "properties": {
           "deployment_ceiling_bytes": {
@@ -1405,6 +1460,41 @@
         ],
         "type": "object"
       },
+      "Conflict": {
+        "description": "A conflict that the simulation declares.\n\nA conflict is not a failure: it is a contradiction in the scenario that is\nstated instead of being hidden. An overlay that closes a cycle and presents\nitself as a normal overlay is an overlay nobody can read.",
+        "properties": {
+          "detail": {
+            "description": "The detail, as text.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ConflictKind",
+            "description": "The conflict's kind."
+          },
+          "subjects": {
+            "description": "The subjects the conflict touches.",
+            "items": {
+              "$ref": "#/components/schemas/HrnSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "detail",
+          "subjects"
+        ],
+        "type": "object"
+      },
+      "ConflictKind": {
+        "description": "The conflict kinds.",
+        "enum": [
+          "cycle",
+          "duplicate",
+          "contradiction"
+        ],
+        "type": "string"
+      },
       "Consistency": {
         "enum": [
           "approximate_non_transactional"
@@ -1451,40 +1541,207 @@
         ],
         "type": "string"
       },
-      "Coverage": {
-        "description": "How much of what exists was delivered.\n\nA partial retrieval is DECLARED: a known but incomplete scope\ncannot be presented as an exhaustive answer.",
-        "oneOf": [
-          {
-            "description": "Everything that exists was delivered.",
-            "enum": [
-              "complete"
-            ],
+      "CounterfactualReport": {
+        "description": "The complete counterfactual report.\n\nIt is versioned and serializable, and decides nothing: it describes the cause\nwith references, the hypothesis as a hypothesis and the difference in\ndecisions as a computed difference.",
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/BaseStamp",
+            "description": "The seal of the base on which it was simulated."
+          },
+          "counterfactual": {
+            "description": "The identifier of the counterfactual investigation.",
             "type": "string"
           },
-          {
-            "description": "A part was delivered. The count includes only authorized budget omissions;\nzero may also mean that coverage is unknown without disclosing why.",
-            "properties": {
-              "partial": {
-                "description": "A part was delivered. The count includes only authorized budget omissions;\nzero may also mean that coverage is unknown without disclosing why.",
-                "properties": {
-                  "omitted": {
-                    "description": "How many authorized facts were left out by the budget.",
-                    "minimum": 0,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "omitted"
-                ],
-                "type": "object"
-              }
+          "investigation": {
+            "$ref": "#/components/schemas/InvestigationReport",
+            "description": "The entire investigation, as its own contract."
+          },
+          "question": {
+            "description": "The question that was answered.",
+            "type": "string"
+          },
+          "seal": {
+            "$ref": "#/components/schemas/SealCoherence",
+            "description": "The check of the shared seal."
+          },
+          "simulation": {
+            "$ref": "#/components/schemas/SimulationResult",
+            "description": "The entire simulation, as a versioned contract."
+          },
+          "statements": {
+            "description": "The labeled statements, in canonical order: first the\ninvestigation, then the counter-history.",
+            "items": {
+              "$ref": "#/components/schemas/Statement"
             },
-            "required": [
-              "partial"
-            ],
-            "type": "object"
+            "type": "array"
+          },
+          "subject": {
+            "description": "The subject that was asked about.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The contract version.",
+            "type": "string"
           }
-        ]
+        },
+        "required": [
+          "version",
+          "counterfactual",
+          "question",
+          "subject",
+          "statements",
+          "seal",
+          "base",
+          "investigation",
+          "simulation"
+        ],
+        "type": "object"
+      },
+      "CounterfactualRequest": {
+        "additionalProperties": false,
+        "description": "The question `POST /api/v1/counterfactuals` answers.",
+        "properties": {
+          "hypotheses": {
+            "description": "The typed hypotheses of the question.",
+            "items": {
+              "$ref": "#/components/schemas/HypothesisBody"
+            },
+            "type": "array"
+          },
+          "max_bytes": {
+            "description": "How many bytes of evidence content the investigation may read.\nIt can only narrow.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_evidence": {
+            "description": "How many evidence pieces the investigation may read. It can only\nnarrow the deployment's limit.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_hypotheticals": {
+            "description": "How many hypotheses the question may carry. It can only narrow.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_relations": {
+            "description": "How many relations the investigation may read. It can only\nnarrow.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_subjects": {
+            "description": "How many subjects the question may touch. It can only narrow.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "question": {
+            "description": "The question: why is this blocked, and what would change. The\ninvestigation keeps it in its trace.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The subject the question is about: a canonical HRN of an\nartifact of the caller's account.",
+            "type": "string"
+          },
+          "subjects": {
+            "description": "The subjects the question touches, beside the subject itself.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "subject",
+          "question"
+        ],
+        "type": "object"
+      },
+      "CounterfactualResponse": {
+        "description": "The answer of a counterfactual.",
+        "properties": {
+          "applied": {
+            "description": "Always `false`: nothing was executed and the world was not\ntouched.",
+            "type": "boolean"
+          },
+          "report": {
+            "$ref": "#/components/schemas/CounterfactualReport",
+            "description": "The report: the investigation of the cause and the simulation of\nthe hypothesis, joined by epistemic labels and the shared seal."
+          },
+          "risk_baseline": {
+            "$ref": "#/components/schemas/RiskBaselineView",
+            "description": "The risk baseline, from the same sources the promotion measures\nagainst."
+          },
+          "simulation_read_set": {
+            "$ref": "#/components/schemas/ReadSet",
+            "description": "The manifest of what the ONE simulation execution read. The\ninvestigation's own manifest travels inside the report."
+          }
+        },
+        "required": [
+          "applied",
+          "report",
+          "simulation_read_set",
+          "risk_baseline"
+        ],
+        "type": "object"
+      },
+      "Coverage": {
+        "description": "Coverage: what has been looked at and what has not.\n\nA result that does not say what it has not seen seems complete, and a\nresult that seems complete gets used as if it were.",
+        "properties": {
+          "declared_subjects": {
+            "description": "The DECLARED subjects: those someone named.",
+            "items": {
+              "$ref": "#/components/schemas/HrnSchema"
+            },
+            "type": "array"
+          },
+          "evaluated_subjects": {
+            "description": "The EVALUATED subjects: the declared ones and those brought by the facts.",
+            "items": {
+              "$ref": "#/components/schemas/HrnSchema"
+            },
+            "type": "array"
+          },
+          "omitted": {
+            "description": "What was left out, with its reason.",
+            "items": {
+              "$ref": "#/components/schemas/Omission"
+            },
+            "type": "array"
+          },
+          "relations_not_read": {
+            "description": "The account's relations that were NOT read.\n\nThe simulation reads the relations of the subjects it touches, not those\nof the whole account. The number says what has not been seen.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "relations_read": {
+            "description": "The relations that were read from the real graph.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "declared_subjects",
+          "evaluated_subjects",
+          "relations_read",
+          "relations_not_read",
+          "omitted"
+        ],
+        "type": "object"
       },
       "CoverageDimension": {
         "description": "The coverage dimension: what the walk covered.",
@@ -1730,6 +1987,39 @@
           "id",
           "entries",
           "pinned_digests"
+        ],
+        "type": "object"
+      },
+      "DecisionChange": {
+        "description": "A decision that changes.",
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "What would be decided now. One of `ALLOW`, `WARN`,\n`REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`."
+          },
+          "before": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,\n`DENY` or `INDETERMINATE`."
+          },
+          "policy_version_after": {
+            "description": "The version of the current policy.",
+            "type": "string"
+          },
+          "policy_version_before": {
+            "description": "The version of the previous policy.",
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The subject whose decision changes."
+          }
+        },
+        "required": [
+          "subject",
+          "before",
+          "after",
+          "policy_version_before",
+          "policy_version_after"
         ],
         "type": "object"
       },
@@ -2479,6 +2769,18 @@
         ],
         "description": "The verdict of a blob."
       },
+      "EpistemicLabel": {
+        "description": "The epistemic class of a report statement.\n\nThe classes are not mixed: what is verified is verified by the deterministic\nverifier, what is hypothetical is so under the declared hypothesis, and the\nrecommendation is stated by whoever asks -- never by the policy engine.",
+        "enum": [
+          "verified",
+          "observed",
+          "hypothetical",
+          "inference",
+          "unknown",
+          "recommendation"
+        ],
+        "type": "string"
+      },
       "EpochSemantics": {
         "enum": [
           "state_composition"
@@ -2884,6 +3186,24 @@
           "normalizer_version",
           "source",
           "observed_at"
+        ],
+        "type": "object"
+      },
+      "EvidenceStamp": {
+        "description": "An evidence's stamp: its identifier and the digest of its\ncontent.\n\nThe digest is what allows checking the origin: if the evidence\nchanges content, the digest changes.",
+        "properties": {
+          "digest": {
+            "description": "The digest of its content.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The evidence's identifier.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "digest"
         ],
         "type": "object"
       },
@@ -3896,6 +4216,298 @@
           "resource_id"
         ],
         "type": "object"
+      },
+      "Hypothesis": {
+        "description": "A hypothetical scenario, in portable form.\n\nIt is a hypothetical and says so: it travels in its own field and is never\nmixed with the observed relations.",
+        "properties": {
+          "created_at": {
+            "description": "The moment the hypothetical was created.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HypothesisKind",
+            "description": "What the hypothetical says."
+          },
+          "simulation": {
+            "description": "The simulation the hypothetical belongs to.",
+            "type": "string"
+          },
+          "subjects": {
+            "description": "The subjects the hypothetical touches.",
+            "items": {
+              "$ref": "#/components/schemas/HrnSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "simulation",
+          "created_at",
+          "kind",
+          "subjects"
+        ],
+        "type": "object"
+      },
+      "HypothesisBody": {
+        "description": "One typed hypothesis of the question. The variants are bounded on\npurpose: the client says what would change, and nothing else -- the\nfork, the policy, the clock and the checkpoint are the server's.",
+        "oneOf": [
+          {
+            "description": "A relation that would exist, and the relation it replaces, if\nany.",
+            "properties": {
+              "relation": {
+                "description": "A relation that would exist, and the relation it replaces, if\nany.",
+                "properties": {
+                  "from": {
+                    "description": "The node it starts from: a canonical HRN.",
+                    "type": "string"
+                  },
+                  "relation": {
+                    "$ref": "#/components/schemas/RelationType",
+                    "description": "Which relation it is."
+                  },
+                  "replaces": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/ReplacedRelationBody",
+                        "description": "The relation it REPLACES: what would disappear because of\nit."
+                      }
+                    ]
+                  },
+                  "to": {
+                    "description": "The node it arrives at: a canonical HRN.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "relation",
+                  "from",
+                  "to"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "relation"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A risk that would reach a subject.",
+            "properties": {
+              "risk": {
+                "description": "A risk that would reach a subject.",
+                "properties": {
+                  "advisory": {
+                    "description": "The vulnerability.",
+                    "type": "string"
+                  },
+                  "critical": {
+                    "description": "Whether it is critical.",
+                    "type": "boolean"
+                  },
+                  "reachable": {
+                    "description": "Whether it is reachable.",
+                    "type": "boolean"
+                  },
+                  "subject": {
+                    "description": "The subject the risk reaches: a canonical HRN.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "subject",
+                  "advisory",
+                  "critical",
+                  "reachable"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "risk"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A window in which a builder is not trusted: everything observed\ninside it stops being verified.",
+            "properties": {
+              "untrusted_window": {
+                "description": "A window in which a builder is not trusted: everything observed\ninside it stops being verified.",
+                "properties": {
+                  "from": {
+                    "description": "The start of the window, RFC 3339.",
+                    "type": "string"
+                  },
+                  "subjects": {
+                    "description": "The subjects the window reaches.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "to": {
+                    "description": "The end of the window, RFC 3339.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to",
+                  "subjects"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "untrusted_window"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HypothesisKind": {
+        "description": "What a hypothetical says.\n\nAnd in none of the variants does the full policy travel: the\npolicy hypothetical carries its stamp.",
+        "oneOf": [
+          {
+            "description": "A relation that would exist.",
+            "properties": {
+              "relation": {
+                "description": "A relation that would exist.",
+                "properties": {
+                  "from": {
+                    "$ref": "#/components/schemas/HrnSchema",
+                    "description": "The node it starts from."
+                  },
+                  "relation": {
+                    "$ref": "#/components/schemas/RelationType",
+                    "description": "Which relation it is."
+                  },
+                  "replaces": {
+                    "description": "The identity of the relation it REPLACES, if it replaces\nany.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "to": {
+                    "$ref": "#/components/schemas/HrnSchema",
+                    "description": "The node it arrives at."
+                  }
+                },
+                "required": [
+                  "relation",
+                  "from",
+                  "to"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "relation"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A risk that there would be.",
+            "properties": {
+              "risk": {
+                "description": "A risk that there would be.",
+                "properties": {
+                  "advisory": {
+                    "description": "The vulnerability.",
+                    "type": "string"
+                  },
+                  "critical": {
+                    "description": "Whether it is critical.",
+                    "type": "boolean"
+                  },
+                  "reachable": {
+                    "description": "Whether it is reachable.",
+                    "type": "boolean"
+                  },
+                  "subject": {
+                    "$ref": "#/components/schemas/HrnSchema",
+                    "description": "The subject it reaches."
+                  }
+                },
+                "required": [
+                  "subject",
+                  "advisory",
+                  "critical",
+                  "reachable"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "risk"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A window in which a builder is not trusted.",
+            "properties": {
+              "untrusted_window": {
+                "description": "A window in which a builder is not trusted.",
+                "properties": {
+                  "from": {
+                    "description": "The start of the window.",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "subjects": {
+                    "description": "The subjects the window reaches.",
+                    "items": {
+                      "$ref": "#/components/schemas/HrnSchema"
+                    },
+                    "type": "array"
+                  },
+                  "to": {
+                    "description": "The end of the window.",
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to",
+                  "subjects"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "untrusted_window"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A policy that would be in force.",
+            "properties": {
+              "policy": {
+                "description": "A policy that would be in force.",
+                "properties": {
+                  "policy": {
+                    "$ref": "#/components/schemas/PolicyStamp",
+                    "description": "The policy's stamp, not the policy."
+                  }
+                },
+                "required": [
+                  "policy"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "policy"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "IamErrorBody": {
         "description": "The JSON payload serialized by IAM handler errors.",
@@ -4931,6 +5543,53 @@
         ],
         "type": "object"
       },
+      "ObservedState": {
+        "description": "The OBSERVED: the real state, as it was read.\n\nWhat is here was in the world. What is not here, was not.",
+        "properties": {
+          "evidence": {
+            "description": "The evidence that was consumed to decide.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceStamp"
+            },
+            "type": "array"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PolicyStamp",
+            "description": "The policy that was in force."
+          },
+          "relations": {
+            "description": "The observed relations, in canonical order and without duplicates.",
+            "items": {
+              "$ref": "#/components/schemas/RelationFact"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "relations",
+          "policy",
+          "evidence"
+        ],
+        "type": "object"
+      },
+      "Omission": {
+        "description": "What was left out of coverage.",
+        "properties": {
+          "reason": {
+            "description": "The reason.",
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The subject that was left out, if it is known which one it is."
+          }
+        },
+        "required": [
+          "subject",
+          "reason"
+        ],
+        "type": "object"
+      },
       "Operation": {
         "description": "What is asked of a digest.",
         "enum": [
@@ -5189,6 +5848,24 @@
           "determining_policies",
           "diagnostics",
           "errors"
+        ],
+        "type": "object"
+      },
+      "PolicyStamp": {
+        "description": "A policy's stamp: its identifier and its version.\n\nIt is what travels instead of the policy: what is needed to know\nwhich rules were applied, without dragging the whole object along.",
+        "properties": {
+          "id": {
+            "description": "The ruleset's identifier.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The ruleset's version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version"
         ],
         "type": "object"
       },
@@ -5930,6 +6607,36 @@
         ],
         "type": "object"
       },
+      "RelationFact": {
+        "description": "A relation, with the shape the diff needs.",
+        "properties": {
+          "evidence": {
+            "description": "The evidence that supports it, if known.\n\nIt is not part of the relation's IDENTITY, which is the type and the\ntwo ends: two relations with the same identity are the same\nrelation, and the structural diff speaks of relations and not of\nsupports. But it is part of its VALUE: a relation whose\nsupport is changed is not the same relation that was read before, and\ncomparing only by identity would hide it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The node it starts from."
+          },
+          "relation": {
+            "$ref": "#/components/schemas/RelationType",
+            "description": "Which relation it is."
+          },
+          "to": {
+            "$ref": "#/components/schemas/HrnSchema",
+            "description": "The node it arrives at."
+          }
+        },
+        "required": [
+          "relation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
       "RelationType": {
         "description": "The type of a relation of the graph.\n\nThe types are named after what they say. They are not anonymous links,\nbecause the question the graph answers --\"what produced this artefact?\"--\ndepends on the type of the relation and not only on its ends.",
         "enum": [
@@ -6594,6 +7301,30 @@
           }
         ]
       },
+      "ReplacedRelationBody": {
+        "additionalProperties": false,
+        "description": "The relation a hypothesis replaces.",
+        "properties": {
+          "from": {
+            "description": "The node it starts from.",
+            "type": "string"
+          },
+          "relation": {
+            "$ref": "#/components/schemas/RelationType",
+            "description": "Which relation it is."
+          },
+          "to": {
+            "description": "The node it arrives at.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "relation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
       "RepositoryList": {
         "description": "The repositories of the account.",
         "properties": {
@@ -6806,6 +7537,52 @@
         },
         "required": [
           "revoked"
+        ],
+        "type": "object"
+      },
+      "RiskBaselineView": {
+        "description": "The risk baseline the answer was measured against.\n\nIt comes from the SAME reader and the SAME translation the promotion\ndecision uses. `exposure` is always `UNKNOWN` on this baseline and\n`vex_accepted` is always `0`: that is what the legacy translation\nsays, and an exposure nobody measured is not invented here. A world\nnobody measured carries `established: false` and version `0` -- never\nan established zero by absence.",
+        "properties": {
+          "critical_known": {
+            "description": "How many critical risks the impact view measured.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "critical_reachable": {
+            "description": "How many of them reach the subject.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "established": {
+            "description": "Whether the risk was measured at all. False with zero counts\nmeans UNMEASURED, never a clean bill.",
+            "type": "boolean"
+          },
+          "exposure": {
+            "description": "The exposure the legacy translation declares. One of `INTERNAL`,\n`NETWORK`, `INTERNET`, `UNKNOWN`.",
+            "type": "string"
+          },
+          "risk_version": {
+            "description": "The version of the risk feed the baseline was read at.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vex_accepted": {
+            "description": "The accepted VEX statements the baseline counts.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "critical_known",
+          "critical_reachable",
+          "exposure",
+          "vex_accepted",
+          "established",
+          "risk_version"
         ],
         "type": "object"
       },
@@ -7329,6 +8106,46 @@
         ],
         "type": "object"
       },
+      "SealCoherence": {
+        "description": "The check that both halves spoke of the same world.\n\nThe generations shared between the investigation manifest\nand the sources of the simulated base must match: otherwise there is no\nanswer, there are two questions about different worlds.",
+        "properties": {
+          "coherent": {
+            "description": "Whether the seal is coherent.",
+            "type": "boolean"
+          },
+          "mismatched": {
+            "description": "The discrepancies, in text, without subject identifiers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "shared": {
+            "description": "The shared sources with the version in which they match.",
+            "items": {
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "format": "int64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "coherent",
+          "shared",
+          "mismatched"
+        ],
+        "type": "object"
+      },
       "SearchHitDigest": {
         "description": "Documentation-only schema of the wire shape of a content digest.\n\nThis is not a runtime response type: the hit carries\n`hodei_evidence::ContentDigest`, and this schema replicates its\nserialization exactly (`{\"algorithm\": \"sha256\", \"value\": \"<hex>\"}`),\npinned by `tests/hsp113_search_e2e.rs`.",
         "properties": {
@@ -7555,6 +8372,145 @@
         ],
         "type": "object"
       },
+      "SimulationRequest": {
+        "additionalProperties": false,
+        "description": "The question `POST /api/v1/simulations` answers.",
+        "properties": {
+          "hypotheses": {
+            "description": "The typed hypotheses of the question.",
+            "items": {
+              "$ref": "#/components/schemas/HypothesisBody"
+            },
+            "type": "array"
+          },
+          "max_hypotheticals": {
+            "description": "How many hypotheses the question may carry. It can only narrow\nthe deployment's limit.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_subjects": {
+            "description": "How many subjects the question may touch. It can only narrow.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "The subject the question is about: a canonical HRN of an\nartifact of the caller's account.",
+            "type": "string"
+          },
+          "subjects": {
+            "description": "The subjects the question touches, beside the subject itself.\nIt can only narrow: the server authorizes each one of them\nbefore anything is read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "subject"
+        ],
+        "type": "object"
+      },
+      "SimulationResponse": {
+        "description": "The answer of a simulation.",
+        "properties": {
+          "applied": {
+            "description": "Always `false`: the simulation never mutates the real world, and\nthe answer declares it.",
+            "type": "boolean"
+          },
+          "read_set": {
+            "$ref": "#/components/schemas/ReadSet",
+            "description": "The manifest of what the ONE execution read: the evidence the\ndecisions consumed and the version of every source."
+          },
+          "result": {
+            "$ref": "#/components/schemas/SimulationResult",
+            "description": "The versioned result of the simulation: the observed, the\nhypothetical, the diffs, the coverage and the conflicts."
+          },
+          "risk_baseline": {
+            "$ref": "#/components/schemas/RiskBaselineView",
+            "description": "The risk baseline, from the same sources the promotion measures\nagainst."
+          }
+        },
+        "required": [
+          "applied",
+          "result",
+          "read_set",
+          "risk_baseline"
+        ],
+        "type": "object"
+      },
+      "SimulationResult": {
+        "description": "The versioned contract of a simulation's result.",
+        "properties": {
+          "account": {
+            "description": "The simulation's account.",
+            "type": "string"
+          },
+          "base": {
+            "$ref": "#/components/schemas/BaseStamp",
+            "description": "The base's stamp: which world it was computed over."
+          },
+          "conflicts": {
+            "description": "The conflicts the scenario declares.",
+            "items": {
+              "$ref": "#/components/schemas/Conflict"
+            },
+            "type": "array"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/Coverage",
+            "description": "The coverage."
+          },
+          "decisions": {
+            "description": "The decisions that change, in canonical order.",
+            "items": {
+              "$ref": "#/components/schemas/DecisionChange"
+            },
+            "type": "array"
+          },
+          "hypotheses": {
+            "description": "The hypothetical scenarios, in canonical order.",
+            "items": {
+              "$ref": "#/components/schemas/Hypothesis"
+            },
+            "type": "array"
+          },
+          "observed": {
+            "$ref": "#/components/schemas/ObservedState",
+            "description": "What was observed."
+          },
+          "simulation": {
+            "description": "The simulation the result belongs to.",
+            "type": "string"
+          },
+          "structural": {
+            "$ref": "#/components/schemas/StructuralDiff",
+            "description": "The relations diff."
+          },
+          "version": {
+            "description": "The contract version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "simulation",
+          "account",
+          "base",
+          "observed",
+          "hypotheses",
+          "structural",
+          "decisions",
+          "coverage",
+          "conflicts"
+        ],
+        "type": "object"
+      },
       "Snapshot": {
         "description": "The closed projection of the sources retained by this application state.",
         "properties": {
@@ -7668,6 +8624,57 @@
         },
         "type": "object"
       },
+      "SourceStamp": {
+        "description": "The version of a read source.",
+        "properties": {
+          "source": {
+            "description": "The source: the graph, the evidence, the policy.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The version that was read from that source.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "version"
+        ],
+        "type": "object"
+      },
+      "Statement": {
+        "description": "A statement of the report, with its class and its references.",
+        "properties": {
+          "label": {
+            "$ref": "#/components/schemas/EpistemicLabel",
+            "description": "The epistemic class of the statement."
+          },
+          "origin": {
+            "description": "Where it comes from: verifier, model, counter-history or policy\nengine.",
+            "type": "string"
+          },
+          "references": {
+            "description": "The references: cited evidence, policy seals and\nscenario identifiers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "statement": {
+            "description": "What is asserted.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "statement",
+          "origin",
+          "references"
+        ],
+        "type": "object"
+      },
       "StatusView": {
         "description": "The answer.",
         "properties": {
@@ -7686,6 +8693,46 @@
         "required": [
           "items",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "StructuralDiff": {
+        "description": "The diff of the graph relations.",
+        "properties": {
+          "affected_deployments": {
+            "description": "The deployments of those subjects.\n\nA deployment is where the change hurts: an artifact that stops being\npromotable hurts at the deployment that runs it, and the diff\nhas to say so.",
+            "items": {
+              "$ref": "#/components/schemas/HrnSchema"
+            },
+            "type": "array"
+          },
+          "affected_subjects": {
+            "description": "The subjects the change reaches.",
+            "items": {
+              "$ref": "#/components/schemas/HrnSchema"
+            },
+            "type": "array"
+          },
+          "appeared": {
+            "description": "The relations that appear.",
+            "items": {
+              "$ref": "#/components/schemas/RelationFact"
+            },
+            "type": "array"
+          },
+          "disappeared": {
+            "description": "The relations that disappear.",
+            "items": {
+              "$ref": "#/components/schemas/RelationFact"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "appeared",
+          "disappeared",
+          "affected_subjects",
+          "affected_deployments"
         ],
         "type": "object"
       },
@@ -8260,7 +9307,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 72 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 74 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -9283,6 +10330,121 @@
         "summary": "Declarar la congelación de publicación de un repositorio",
         "tags": [
           "catalog-repositories"
+        ]
+      }
+    },
+    "/api/v1/counterfactuals": {
+      "post": {
+        "description": "The question joined with its cause. The simulation runs FIRST -- a\nrejected hypothesis spends no reads -- then the investigation answers\nwhy, the shared seal says whether both halves spoke of the same\nworld, and the report carries the whole with its epistemic labels.",
+        "operationId": "create_counterfactual",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CounterfactualRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CounterfactualResponse"
+                }
+              }
+            },
+            "description": "El informe contrafactual: la investigación de la causa y la simulación de la hipótesis con sus etiquetas epistémicas y su sello compartido, junto al manifiesto de lecturas de la UNA ejecución de simulación; `applied` es siempre false."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no es un HRN canónico de artefacto, una hipótesis no está bien formada, la pregunta excede el límite del deployment o no dice ninguna; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega la lectura de un sujeto que la pregunta toca o la investigación del sujeto; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio; texto plano de la superficie compartida."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El mundo se movió mientras se respondía, el checkpoint no declara versión verificable o la investigación y la simulación no hablan del mismo mundo (sello incoherente); texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Este deployment no sirve el contrafactual (falta el contexto de evidencia); texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El grafo, el almacén de evidencia, la investigación o la política de confianza de la cuenta no estuvieron disponibles; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/counterfactuals`",
+        "tags": [
+          "simulation"
         ]
       }
     },
@@ -14050,6 +15212,121 @@
         ]
       }
     },
+    "/api/v1/simulations": {
+      "post": {
+        "description": "The typed hypothesis question. The server builds the fork over the\nreal state, decides the base policy, fixes the clock and the\ncheckpoint, and bounds the walk. The answer carries the result and\nthe read manifest of the ONE execution that produced both, and\n`applied` is always `false`.",
+        "operationId": "create_simulation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulationResponse"
+                }
+              }
+            },
+            "description": "El resultado de la simulación y el manifiesto de lecturas de la UNA ejecución que produjo ambos: lo observado, lo hipotético, las decisiones que cambian, la cobertura y los conflictos; `applied` es siempre false y la simulación nunca muta el mundo real."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no es un HRN canónico de artefacto, una hipótesis no está bien formada o la pregunta excede los límites del deployment; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega la lectura de un sujeto que la pregunta toca: la pregunta se rechaza entera antes de leer nada; texto plano de la superficie compartida."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El sujeto no existe, es ajeno a la cuenta o no es un artefacto de este servicio; la ausencia responde igual en todos los casos; texto plano de la superficie compartida."
+          },
+          "409": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El mundo se movió mientras se respondía o el checkpoint no declara versión verificable: la simulación se declara rancia en lugar de responder sobre un mundo que ya no existe; texto plano de la superficie compartida."
+          },
+          "501": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Este deployment no sirve la simulación (falta el contexto de evidencia); texto plano de la superficie compartida."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El grafo, el almacén de evidencia, la política de confianza de la cuenta o el presupuesto de lectura no estuvieron disponibles; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "`POST /api/v1/simulations`",
+        "tags": [
+          "simulation"
+        ]
+      }
+    },
     "/api/v1/storage/migrate": {
       "post": {
         "description": "Requiere Bearer verificado y permiso Cedar ManageStorageMigration sobre el repositorio. El destino lo configura el deployment: la petición nunca nombra uno. Copia los blobs nombrados del almacén de contenido al destino verificando los bytes por hash antes de escribirlos y releyéndolos después; el origen nunca se escribe ni se borra. Repetir la petición es inocuo y reanuda lo que quedó (deferred o un destino que falló): lo ya verificado se reporta como already_present. La petición nombra entre 1 y 64 digests, cada uno referenciado por una fila del propio repositorio, y el cuerpo se limita a 32 KiB. El trabajo corre en una tarea propia y auditada: un cliente que corta deja traza y ningún puesto tomado.",
@@ -15093,6 +16370,10 @@
     {
       "description": "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe",
       "name": "knowledge"
+    },
+    {
+      "description": "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real",
+      "name": "simulation"
     }
   ]
 }

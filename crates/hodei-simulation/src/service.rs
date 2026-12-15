@@ -176,13 +176,31 @@ impl SimulationService {
         fork: &SimulationFork,
         now: DateTime<Utc>,
     ) -> Result<SimulationResult, SimulationError> {
+        Ok(self.simulate_result_with_reads(fork, now).await?.0)
+    }
+
+    /// Simulates ONCE and returns the result TOGETHER with the read
+    /// manifest of that one execution.
+    ///
+    /// Both artifacts come from the SAME walk-through: the result and its
+    /// manifest are two views of one evaluation, never two evaluations. A
+    /// caller that needs the manifest must not simulate a second time to
+    /// reconstruct one -- a lost manifest is declared lost, never
+    /// re-faked with a re-run that would answer a different world.
+    pub async fn simulate_result_with_reads(
+        &self,
+        fork: &SimulationFork,
+        now: DateTime<Utc>,
+    ) -> Result<(SimulationResult, ReadSet), SimulationError> {
         let simulation = self.the_simulation(fork, now).await?;
-        Ok(SimulationResult::of(
+        let result = SimulationResult::of(
             &simulation.diff,
             fork,
             &simulation.observed,
             simulation.relations_in_the_account,
-        ))
+        );
+        let reads = simulation.diff.base.read_set.clone();
+        Ok((result, reads))
     }
 
     /// The simulation done: the diff and what was read.
