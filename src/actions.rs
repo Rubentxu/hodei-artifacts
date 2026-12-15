@@ -24,6 +24,17 @@ pub fn read_repository() -> ActionId {
     ActionId::new("artifacts", "ReadRepository").expect("a valid action")
 }
 
+/// Editing the declared configuration of a repository.
+///
+/// The edit writes the settings a repository carries (its tags, its evidence
+/// admission, its publication freeze), so it is its own action: reading a
+/// repository or creating one never implies it, and each section a change
+/// names additionally asks for the management action of that section. A
+/// policy has to grant it explicitly.
+pub fn manage_repository_configuration() -> ActionId {
+    ActionId::new("artifacts", "ManageRepositoryConfiguration").expect("a valid action")
+}
+
 /// Creating a repository.
 pub fn create_repository() -> ActionId {
     ActionId::new("artifacts", "CreateRepository").expect("a valid action")
@@ -236,6 +247,7 @@ pub fn all() -> Vec<ActionId> {
     vec![
         read_repository(),
         create_repository(),
+        manage_repository_configuration(),
         manage_repository_tags(),
         manage_repository_admission(),
         manage_dependency_freeze(),
@@ -349,6 +361,7 @@ pub fn check_service_declared(
     check_declared(schema, &read_repository())?;
     check_declared(schema, &read_capsule())?;
     check_declared(schema, &create_repository())?;
+    check_declared(schema, &manage_repository_configuration())?;
     check_declared(schema, &manage_repository_tags())?;
     check_declared(schema, &manage_repository_admission())?;
     check_declared(schema, &manage_repository_freeze())?;
