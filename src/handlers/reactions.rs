@@ -61,7 +61,7 @@ pub struct StatusQuery {
 }
 
 /// Why a failed effect failed.
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct FailureView {
     /// The reason, redacted and bounded.
     pub reason: String,
@@ -70,7 +70,7 @@ pub struct FailureView {
 }
 
 /// One effect of the reactive cycle.
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct EffectView {
     /// The stable identity of the effect.
     pub effect_id: String,
@@ -93,13 +93,25 @@ pub struct EffectView {
 }
 
 /// The answer.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct StatusView {
     /// The effects of the caller's tenant, ordered by identity.
     pub items: Vec<EffectView>,
     /// Whether the outbox held more than the bounded read covered, or more
     /// than `limit` matched.
     pub truncated: bool,
+}
+
+/// Documentation-only schema of the JSON the view failures answer with.
+///
+/// This is not a runtime response type: `ReactionsApiError` builds the body
+/// with `serde_json::json!` as `{ "error": <text>, "status": <code> }`.
+#[derive(utoipa::ToSchema)]
+pub struct ReactionsErrorBody {
+    /// The text that explains the failure.
+    pub error: String,
+    /// The HTTP status the failure carries.
+    pub status: u16,
 }
 
 /// How the view can fail.
@@ -119,6 +131,22 @@ impl IntoResponse for ReactionsApiError {
 }
 
 /// `GET /api/v1/reactions/intents`
+#[utoipa::path(
+    get,
+    path = "/api/v1/reactions/intents",
+    tag = "reactions",
+    params(
+        ("state" = Option<String>, Query, description = "Solo los efectos en este estado: `pending`, `claimed`, `applied`, `failed` o `unknown`."),
+        ("limit" = Option<usize>, Query, description = "Cuántos efectos como máximo; solo puede estrechar el tope de 500."),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Los efectos de la cuenta del principal verificado, ordenados por identidad, con su causa, su cadena de causación, cuántas veces un worker los tomó, su estado y el motivo de fallo redactado y acotado cuando lo hay; `truncated` dice si la lectura acotada o el límite dejaron efectos fuera.", body = StatusView, content_type = "application/json"),
+        (status = 400, description = "La consulta no es interpretable, por ejemplo un `limit` que no es un número; texto plano del extractor.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 501, description = "El ciclo reactivo no está cableado en este deployment o el outbox de este deployment no se puede leer; objeto JSON con error y estado.", body = ReactionsErrorBody, content_type = "application/json"),
+        (status = 503, description = "El estado de las reacciones no se pudo leer; el detalle va al registro, no al cliente; objeto JSON con error y estado.", body = ReactionsErrorBody, content_type = "application/json")
+    )
+)]
 pub async fn list_intents(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,

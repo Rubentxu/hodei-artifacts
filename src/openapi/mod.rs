@@ -3,13 +3,16 @@
 //! This module derives the served contract: the one and only authority of the
 //! API documentation. The code annotations are its source, the exported
 //! document is embedded and served byte-identically, and no other document
-//! competes with it. The catalog stays partial and unstable: operations
-//! without an annotation yet are not described, and the route catalog
-//! contract keeps their gap visible. It does not describe the complete API.
+//! competes with it. Every administrative JSON route the router serves is
+//! announced here; what stays outside is excluded by its own nature and not
+//! by pending work: raw content bytes and protocol dialects are not JSON
+//! operations of this catalog, and the route catalog contract keeps each
+//! exclusion visible with its written justification.
 
 use utoipa::OpenApi;
 
-/// Derives only the currently documented operations, not the complete API.
+/// Derives the catalog of the administrative JSON plane, not the excluded
+/// data planes of raw bytes and protocol dialects.
 #[derive(OpenApi)]
 #[openapi(
     modifiers(&MetricsSecurity),
@@ -110,6 +113,26 @@ use utoipa::OpenApi;
         crate::handlers::storage_relocation::relocate,
         crate::handlers::storage_tiering::advice,
 
+        // The trust plane: the reactive CVE cycle, its status and the
+        // provenance of what a proxy brought from upstream
+        crate::handlers::advisories::accept,
+        crate::handlers::reactions::list_intents,
+        crate::handlers::raw::provenance,
+
+        // Trusted publishers: the OIDC exchange and its registry management
+        crate::handlers::publishers::exchange,
+        crate::handlers::publishers::list,
+        crate::handlers::publishers::put_publisher,
+        crate::handlers::publishers::delete_publisher,
+
+        // Execution receipts, self-healing, passport verification and the
+        // mirror metadata of the signed index
+        crate::handlers::execution_receipts::ingest,
+        crate::handlers::repair::repair,
+        crate::handlers::passports::verify,
+        crate::handlers::mirror_metadata::show,
+        crate::handlers::mirror_metadata::reset,
+
         // The catalog search
         crate::handlers::search::get_search,
 
@@ -135,6 +158,41 @@ use utoipa::OpenApi;
     ),
     components(
         schemas(
+            // The trust plane: the reactive cycle, its status and the
+            // provenance view (the provenance answer is free JSON built
+            // in the handler and is said by `Object` at the operation)
+            crate::trust::reaction::AdvisoryAdmission,
+            crate::handlers::advisories::AcceptAdvisoryRequest,
+            crate::handlers::advisories::AdvisoryErrorBody,
+            crate::handlers::reactions::StatusView,
+            crate::handlers::reactions::EffectView,
+            crate::handlers::reactions::FailureView,
+            crate::handlers::reactions::ReactionsErrorBody,
+
+            // Trusted publishers, execution receipts, repair, passports
+            // and the mirror metadata: the repair verdict is said by the
+            // typed enum of the recovery crate beside the digest the
+            // handler adds; the passport verdict and the mirror answers
+            // are free JSON built in the handlers
+            crate::handlers::publishers::ExchangeRequest,
+            crate::handlers::publishers::ExchangeResponse,
+            crate::handlers::publishers::ExchangeScope,
+            crate::publishers::TrustedPublisher,
+            crate::publishers::PublisherSpec,
+            crate::handlers::execution_receipts::IngestBody,
+            crate::handlers::execution_receipts::IngestResponse,
+            crate::handlers::execution_receipts::ReceiptErrorBody,
+            crate::execution_receipt::ExecutionReceiptV1,
+            crate::execution_receipt::ReceiptProducer,
+            crate::handlers::repair::RepairBody,
+            crate::handlers::repair::RepairAnswer,
+            crate::handlers::repair::RepairErrorBody,
+            crate::recovery::RepairOutcome,
+            crate::recovery::Was,
+            crate::passport_verify::PassportDocument,
+            crate::passport_verify::DocumentBlob,
+            crate::handlers::mirror_metadata::ResetBody,
+
             crate::investigation::CitationRequest,
             crate::investigation::CitationView,
             crate::investigation::CitationSupportState,
@@ -353,7 +411,7 @@ impl utoipa::Modify for MetricsSecurity {
     }
 }
 
-/// Version of the partial served contract, independent of the binary and dialect.
+/// Version of the served contract, independent of the binary and dialect.
 pub const CONTRACT_VERSION: &str = "0.1.0-preview.1";
 
 /// Stable URL retained for existing documentation consumers.
@@ -370,13 +428,13 @@ pub fn served_document_sha256() -> &'static str {
     DIGEST.get_or_init(|| format!("{:x}", Sha256::digest(SERVED_DOCUMENT)))
 }
 
-/// Derives the existing partial catalog for export, not for HTTP responses.
+/// Derives the served catalog for export, not for HTTP responses.
 pub fn create_api_doc() -> utoipa::openapi::OpenApi {
     let mut document = ApiDoc::openapi();
     document.info.version = CONTRACT_VERSION.to_owned();
     let operations = documented_operation_count(&document);
     let description = document.info.description.get_or_insert_default();
-    description.insert_str(0, &format!("Partial, unstable catalog: only the {operations} currently documented operations. Not the complete API. Derived from the annotated handlers; the annotations are the only contract authority.\n\n"));
+    description.insert_str(0, &format!("Complete catalog of the administrative JSON plane: the {operations} operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\n"));
     document
 }
 
@@ -513,7 +571,7 @@ mod tests {
             document["info"]["description"]
                 .as_str()
                 .unwrap()
-                .starts_with("Partial, unstable")
+                .starts_with("Complete catalog of the administrative JSON plane")
         );
         assert!(document.get("sha256").is_none());
         let methods = [

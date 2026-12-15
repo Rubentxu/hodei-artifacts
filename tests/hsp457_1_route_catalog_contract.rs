@@ -96,7 +96,6 @@ const DATA_PLANE_GRAMMAR: &str = "the data plane of a format dialect: the gramma
 const OCI_PROTOCOL: &str = "the OCI distribution protocol: container clients speak its own specification, served by a surface of its own";
 const MCP_DIALECT: &str = "the descriptor registry dialect: the upstream contract of the MCP registry, which a client written for it expects verbatim";
 const WELL_KNOWN_CONTRACT: &str = "a well-known document of its own contract, read by clients that never consult this catalog";
-const PENDING_DERIVATION: &str = "not yet documented by the derived catalog: the gap stays visible and is closed by the following batches";
 
 /// A route the router serves and the derived document does not announce,
 /// with the written justification for the absence.
@@ -283,62 +282,8 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         methods: &["get"],
         reason: MCP_DIALECT,
     },
-    // The operations the derived catalog has not documented yet.
-    UnannouncedRoute {
-        path: "/api/v1/advisories/accept",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/reactions/intents",
-        methods: &["get"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/publishers/exchange",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/provenance",
-        methods: &["get"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/trusted-publishers/{repository}",
-        methods: &["get"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/trusted-publishers/{repository}/{id}",
-        methods: &["put", "delete"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/execution-receipts",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/repair",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/passports/verify",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/mirror-metadata",
-        methods: &["get"],
-        reason: PENDING_DERIVATION,
-    },
-    UnannouncedRoute {
-        path: "/api/v1/mirror-metadata/reset",
-        methods: &["post"],
-        reason: PENDING_DERIVATION,
-    },
+    // The bytes of one frozen path: raw octet-stream content, not a JSON
+    // operation of the administrative plane.
     UnannouncedRoute {
         path: "/api/v1/freezes/{id}/content/{*path}",
         methods: &["get"],

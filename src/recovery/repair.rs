@@ -50,7 +50,7 @@ pub const MAX_CONCURRENT: usize = 4;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What was wrong with the blob that was repaired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Was {
     /// The bytes no longer hashed to the digest of their name.
@@ -60,7 +60,7 @@ pub enum Was {
 }
 
 /// What a repair did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum RepairOutcome {
     /// The blob already verified: nothing was read from the source and

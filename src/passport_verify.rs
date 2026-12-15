@@ -423,7 +423,7 @@ impl PassportVerifier {
 }
 
 /// The passport as it travels: the files of an OCI image layout.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PassportDocument {
     /// The text of the `oci-layout` file.
@@ -435,7 +435,7 @@ pub struct PassportDocument {
 }
 
 /// One blob of the layout.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentBlob {
     /// `sha256:<64 lowercase hex>`.
