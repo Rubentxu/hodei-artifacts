@@ -457,6 +457,14 @@ pipeline {
                                     // con la puerta que el router corre y los limites
                                     // que el servidor aplica de verdad.
                                     "--test hsp457_8_capabilities_actions",
+                                    // HSP-457.8: el endpoint JSON-RPC de las
+                                    // herramientas MCP contra el router real, en
+                                    // memoria: tools/list emparejada con el contrato
+                                    // servido en ambas direcciones, el catalogo sin
+                                    // mutaciones, la llamada detras de la credencial
+                                    // de la casa con la decision delegada al gate del
+                                    // handler, y el protocolo JSON-RPC por sus codigos.
+                                    "--test hsp457_8_mcp_tools",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
