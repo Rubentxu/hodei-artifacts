@@ -145,7 +145,14 @@ pub struct KnowledgeEdge {
     /// The node the relation ends at.
     pub to: String,
     /// The evidence that supports the relation: the identity a
-    /// citation resolves.
+    /// citation resolves to. The guarantee is exact: the citation
+    /// resolves to a REAL record of the same subject holding the
+    /// same content the support names, as the query answers NOW.
+    /// It does not promise more: when several records hold the same
+    /// content, the answer does not distinguish which delivery
+    /// asserted the edge, and a later admission of the same content
+    /// can name another record — an answer continued across pages
+    /// refuses to mix the two worlds and asks to be read again.
     pub evidence_id: String,
     /// When the relation was observed.
     pub observed_at: DateTime<Utc>,

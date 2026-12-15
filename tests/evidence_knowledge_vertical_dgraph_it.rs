@@ -25,9 +25,11 @@
 //!   last page closes the answer.
 //! - `every_returned_edge_is_authorized_and_the_question_is_not_the_answer`:
 //!   a principal who may investigate the artifact but not the nodes it
-//!   reaches gets a `200` with every edge held back and counted: the
-//!   edges are withheld per edge, and the answer says so instead of
-//!   returning them.
+//!   reaches gets a `200` with every edge held back and counted, and
+//!   the node the held-back edge reached does not travel either: the
+//!   edges are withheld per edge, the nodes travel only behind an
+//!   allowed edge and their own decision, and the answer says so
+//!   instead of returning them.
 //! - `the_profile_and_the_gate_fail_closed`: a principal without the
 //!   read action is `403`; a principal without an admission profile is
 //!   `403`; a kind of evidence the profile does not admit is `403`; a
@@ -513,6 +515,13 @@ async fn the_vertical_admits_projects_queries_and_resolves_the_citation() {
     let edges = edges_of(&answer);
     assert_eq!(edges.len(), 1, "{answer}");
     assert!(edges[0].starts_with("described_by|"), "{edges:?}");
+    let nodes = answer["nodes"].as_array().expect("the answer carries the nodes");
+    assert_eq!(nodes.len(), 1, "{answer}",);
+    assert_eq!(
+        nodes[0]["id"],
+        answer["edges"][0]["to"],
+        "the node the allowed edge reached is the one that travels"
+    );
     let cited = answer["edges"][0]["evidence_id"].as_str().unwrap().to_string();
     assert_eq!(cited, evidence_id, "the edge names the admitted record");
 
@@ -641,6 +650,13 @@ async fn every_returned_edge_is_authorized_and_the_question_is_not_the_answer() 
     );
     assert_eq!(answer["withheld_edges"], 1, "{answer}");
     assert_eq!(answer["total_edges"], 0);
+    assert!(
+        answer["nodes"]
+            .as_array()
+            .expect("the answer carries the nodes")
+            .is_empty(),
+        "the node the held-back edge reached does not travel either: the walk's visit is not a permission: {answer}"
+    );
 
     // The citation of a withheld edge is its own decision on its own
     // resource: the record speaks about the subject, and carol may

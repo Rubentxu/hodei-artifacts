@@ -3346,7 +3346,14 @@ export interface components {
         KnowledgeEdge: {
             /**
              * @description The evidence that supports the relation: the identity a
-             *     citation resolves.
+             *     citation resolves to. The guarantee is exact: the citation
+             *     resolves to a REAL record of the same subject holding the
+             *     same content the support names, as the query answers NOW.
+             *     It does not promise more: when several records hold the same
+             *     content, the answer does not distinguish which delivery
+             *     asserted the edge, and a later admission of the same content
+             *     can name another record — an answer continued across pages
+             *     refuses to mix the two worlds and asks to be read again.
              */
             evidence_id: string;
             /** @description The node the relation starts at. */
@@ -5958,6 +5965,15 @@ export interface operations {
             };
             /** @description El repositorio o el contenido con esa ruta no está en la cuenta; texto plano de la superficie compartida. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Los bytes almacenados no sostienen el digest con el que se nombran: la verificación del contenido ya almacenado falló y no hay admisión; objeto JSON de la superficie compartida con error `corruption`. */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

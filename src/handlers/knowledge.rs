@@ -144,6 +144,10 @@ pub enum KnowledgeApiError {
     NotEnabled,
     /// The stores could not answer.
     Unavailable,
+    /// The stored content does not hold the digest it is named by:
+    /// a verification failure of what is there, never treated as an
+    /// availability problem.
+    Corrupted,
     /// The result the cursor pins is not the result of this answer.
     Moved,
 }
@@ -174,6 +178,13 @@ impl IntoResponse for KnowledgeApiError {
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 error_body("unavailable", "the knowledge surface is not available"),
+            ),
+            Self::Corrupted => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_body(
+                    "corruption",
+                    "the stored content does not match the digest it is named by",
+                ),
             ),
             Self::Moved => (
                 StatusCode::CONFLICT,
@@ -430,7 +441,11 @@ pub(crate) async fn evidence_view(
             version: record.producer().version.clone(),
         },
         source: SourceRef {
-            external_id: record.source().external_id.clone(),
+            external_id: record
+                .source()
+                .external_id
+                .as_ref()
+                .map(|external| crate::config::redact_secrets(external)),
             uri: record
                 .source()
                 .uri
@@ -635,15 +650,40 @@ pub(crate) async fn run_query(
     let subject_projected = walk.root.is_some();
 
     // The authorization: every edge is decided BEFORE anything is
-    // returned. The decision is asked on the node the edge reaches,
-    // because the node the edge leaves from was already decided when
-    // the walk reached it.
+    // returned, on the node the edge reaches — the walk itself knows
+    // no gate, so its visit is not a permission. Every node the
+    // answer carries is decided as well, on its own identity, and it
+    // travels only when the walk reached it through an edge that was
+    // allowed: a node whose every edge was held back does not
+    // travel, whatever the walk saw.
     let candidates: Vec<KnowledgeEdge> = walk.edges.iter().map(KnowledgeEdge::of).collect();
     let EdgeAuthorization { admitted, withheld } =
         knowledge::authorize_edges(candidates, |edge| match Hrn::from_string(&edge.to) {
             Some(reached) => authorize_subject(state, context, &reached).is_ok(),
             None => false,
         });
+    let reached_by_allowed: std::collections::BTreeSet<String> = admitted
+        .iter()
+        .map(|edge| edge.to.clone())
+        .collect();
+    let mut nodes = Vec::new();
+    for node in &walk.nodes {
+        let identity = node.id.to_string();
+        if !reached_by_allowed.contains(&identity) {
+            continue;
+        }
+        let Some(reached) = Hrn::from_string(&identity) else {
+            continue;
+        };
+        if authorize_subject(state, context, &reached).is_err() {
+            continue;
+        }
+        nodes.push(NodeView {
+            id: identity,
+            kind: node.kind.as_str().to_string(),
+            observed_at: node.observed_at.to_rfc3339(),
+        });
+    }
 
     // The evidence of the subject, read once: it is the map that
     // resolves the support a relation names — the graph keeps the
@@ -739,15 +779,7 @@ pub(crate) async fn run_query(
         contradiction: report.contradiction,
         freshness: report.freshness,
         read_set: report.read_set,
-        nodes: walk
-            .nodes
-            .iter()
-            .map(|node| NodeView {
-                id: node.id.to_string(),
-                kind: node.kind.as_str().to_string(),
-                observed_at: node.observed_at.to_rfc3339(),
-            })
-            .collect(),
+        nodes,
         edges: page,
         withheld_edges: withheld,
         total_edges: edges.len(),
@@ -813,6 +845,7 @@ pub struct AdmissionResponse {
         (status = 403, description = "Cedar deniega la admisión sobre el repositorio, o el principal verificado no tiene un perfil que admita esa clase de evidencia: falla cerrado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 404, description = "El repositorio o el contenido con esa ruta no está en la cuenta; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 501, description = "Este deployment no sirve la admisión (falta el contexto de evidencia); texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Los bytes almacenados no sostienen el digest con el que se nombran: la verificación del contenido ya almacenado falló y no hay admisión; objeto JSON de la superficie compartida con error `corruption`.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El catálogo, el almacén o el pipeline de evidencia no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -907,7 +940,7 @@ pub(crate) async fn run_admission(
             _ => KnowledgeApiError::Unavailable,
         })?;
     if ContentDigest::of_bytes(&bytes) != digest {
-        return Err(KnowledgeApiError::Unavailable);
+        return Err(KnowledgeApiError::Corrupted);
     }
 
     // The server fixes the envelope: the tenant is the subject of the
