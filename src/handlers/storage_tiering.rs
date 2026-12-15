@@ -1273,25 +1273,14 @@ pub(crate) fn audit_operation(
 /// restart left behind are retaken or stay declared before anybody
 /// reads them.
 pub(crate) async fn resume_operations(state: &AppState) {
-    static ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    let _ = ONCE
-        .get_or_init(|| async {
-            let Some(authority) = state.operations.clone() else {
-                return;
-            };
-            match authority
-                .resume(|record| crate::handlers::reactions::resume_work_of(state, record))
-                .await
-            {
-                Ok(count) if count > 0 => {
-                    tracing::info!(retaken = count, "the operations left behind were retaken")
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    %error,
-                    "the operations left behind could not be retaken; they stay declared"
-                ),
-            }
-        })
+    let Some(authority) = state.operations.clone() else {
+        return;
+    };
+    let state = state.clone();
+    let retaken = authority
+        .resume_once(|record| crate::handlers::reactions::resume_work_of(&state, record))
         .await;
+    if retaken > 0 {
+        tracing::info!(retaken, "the operations left behind were retaken");
+    }
 }

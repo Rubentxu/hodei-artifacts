@@ -137,7 +137,15 @@ impl DgraphOperationLedger {
     ) -> Result<bool, LedgerFailure> {
         let after = self.read_row(identity).await?;
         Ok(after.is_some_and(|row| {
-            row.state.as_str() == state && row.lease_owner.as_deref() == Some(owner)
+            let held = row.lease_owner.as_deref();
+            let held = if owner.is_empty() {
+                // A close releases the lease: the graph deletes the
+                // predicate, and the absence IS the release.
+                held.is_none() || held == Some("")
+            } else {
+                held == Some(owner)
+            };
+            row.state.as_str() == state && held
         }))
     }
 }
@@ -231,11 +239,8 @@ impl OperationLedger for DgraphOperationLedger {
         );
         let mut write = format!(
             "uid(closeable) <hodei.operation.state> {state} .\n\
-             uid(closeable) <hodei.operation.lease_owner> \"\" .\n\
-             uid(closeable) <hodei.operation.lease_until> {zero} .\n\
              uid(closeable) <hodei.operation.updated_at> {at} .\n",
             state = dql_string(state.as_str()),
-            zero = dql_string(&rfc3339(DateTime::<Utc>::UNIX_EPOCH)),
             at = dql_string(&rfc3339(now)),
         );
         if let Some(result) = result {
@@ -257,9 +262,18 @@ impl OperationLedger for DgraphOperationLedger {
                 ),
             ));
         }
+        // The lease goes with the answer: an empty string value is a
+        // deletion in the graph, so the predicates are deleted by name.
+        let release = "uid(closeable) <hodei.operation.lease_owner> * .\n\
+                       uid(closeable) <hodei.operation.lease_until> * .\n"
+            .to_string();
         write_retrying(&self.client, &|| GraphUpsertTransaction {
             query: query.clone(),
-            blocks: vec![GraphMutationBlock::set_if("eq(len(closeable), 1)", write.clone())],
+            blocks: vec![GraphMutationBlock {
+                cond: Some("eq(len(closeable), 1)".to_string()),
+                set_nquads: write.clone(),
+                delete_nquads: release.clone(),
+            }],
             commit_now: true,
         })
         .await?;
@@ -272,7 +286,7 @@ impl OperationLedger for DgraphOperationLedger {
 
     async fn resume_set(&self, now: DateTime<Utc>) -> Result<Vec<OperationRecord>, LedgerFailure> {
         let query = format!(
-            "{{ q(func: eq(hodei.operation.type, \"{kind}\")) @filter({condition}) {{ {fields} }} }}",
+            "{{ q(func: type({kind})) @filter({condition}) {{ {fields} }} }}",
             kind = OPERATION_TYPE,
             condition = format!(
                 "(eq(hodei.operation.state, \"accepted\") OR \
@@ -301,7 +315,7 @@ impl OperationLedger for DgraphOperationLedger {
     ) -> Result<usize, LedgerFailure> {
         let horizon = now - chrono::Duration::seconds(retention_secs.min(i64::MAX as u64) as i64);
         let query = format!(
-            "{{\n  gone as var(func: eq(hodei.operation.type, \"{kind}\")) @filter(\
+            "{{\n  gone as var(func: type({kind})) @filter(\
              (eq(hodei.operation.state, \"completed\") OR eq(hodei.operation.state, \"failed\")) \
              AND le(hodei.operation.updated_at, {horizon}))\n}}",
             kind = OPERATION_TYPE,

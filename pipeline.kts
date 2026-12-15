@@ -649,7 +649,15 @@ pipeline {
                         // de no mutacion (huella de estado y marca de agua
                         // identicas antes y despues), sobre el router real,
                         // Cedar real y Dgraph real.
-                        "--test hsp457_7_simulation_counterfactual_dgraph_it",
+                        // La vertical de planes de niveles y operaciones
+                        // reanudables sobre el binding real: la identidad
+                        // persistida en el grafo sobrevive al reinicio y
+                        // deduplica el mismo cuerpo entre boots, una fila
+                        // dicha y abandonada se retoma antes de la primera
+                        // respuesta, y la colocacion confirma el plan, mueve
+                        // los bytes verificandolos y deja el origen intacto,
+                        // con el router real, Cedar real y Dgraph real.
+                        "--test hsp457_6_storage_operations_dgraph_it",
                         // HSP-321 tramo j: trusted publishers (HSP-152) de extremo a extremo por el router real y Dgraph.
                         "--test hsp321j_publishers_dgraph_it",
                         // HSP-320 tramo 1: two independent nodes over one Dgraph; a revocation by A stops B within the watermark lease, fail-closed on partition.

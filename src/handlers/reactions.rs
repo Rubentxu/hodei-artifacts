@@ -443,6 +443,69 @@ pub async fn reevaluations(
     Ok((StatusCode::OK, Json(OperationView::of(&closed))).into_response())
 }
 
+/// The selective criterion, said ONCE and pure: which subjects of the
+/// grants are affected and why, and how many are REUSED.
+///
+/// A subject is affected when the version it declared is no longer the
+/// active one (the versioned trust evaluation moved under it), or when
+/// the validity it carried lapsed. A grant without a canonical subject
+/// HRN belongs to a subject this cycle cannot name and is skipped, the
+/// same way the cycle's own sweep skips it. Each affected subject carries
+/// the reason that named it: what it declared, what the deployment runs
+/// now, or when its validity ended. Nobody else is touched.
+pub(crate) fn the_selection(
+    grants: &[hodei_catalog::TrustGrant],
+    active: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Vec<AffectedSubjectView>, usize) {
+    let mut affected: Vec<AffectedSubjectView> = Vec::new();
+    let mut reused = 0usize;
+    let mut seen = std::collections::BTreeSet::new();
+    for grant in grants {
+        let Some(subject) = grant.subject.as_deref() else {
+            continue;
+        };
+        if kernel::Hrn::from_string(subject).is_none() {
+            continue;
+        }
+        if !seen.insert(subject.to_string()) {
+            continue;
+        }
+        let lapsed = grant.valid_until.is_some_and(|until| until <= now);
+        let drifted = grant
+            .policy_version
+            .as_deref()
+            .is_some_and(|declared| !active.is_empty() && declared != active);
+        if lapsed || drifted {
+            let (what, declared, active_version, lapsed_at) = if drifted {
+                (
+                    "policy_version",
+                    grant.policy_version.clone(),
+                    (!active.is_empty()).then(|| active.to_string()),
+                    None,
+                )
+            } else {
+                (
+                    "validity",
+                    grant.policy_version.clone(),
+                    None,
+                    grant.valid_until.map(|until| until.to_rfc3339()),
+                )
+            };
+            affected.push(AffectedSubjectView {
+                subject: subject.to_string(),
+                what: what.into(),
+                declared,
+                active: active_version,
+                lapsed_at,
+            });
+        } else {
+            reused += 1;
+        }
+    }
+    (affected, reused)
+}
+
 /// The work of a reevaluation: the explained selection, then the
 /// reactor's own selective pass. The selection says which subjects of
 /// the repository are affected and why; the pass reevaluates exactly the
@@ -489,51 +552,7 @@ async fn run_reevaluation(
     // The selection: a subject is affected when the version it declared
     // is no longer the active one, or when the validity it carried
     // lapsed. Everything else is REUSED: its analysis is still current.
-    let mut affected: Vec<AffectedSubjectView> = Vec::new();
-    let mut reused = 0usize;
-    let mut seen = std::collections::BTreeSet::new();
-    for grant in &grants {
-        let Some(subject) = grant.subject.as_deref() else {
-            continue;
-        };
-        if kernel::Hrn::from_string(subject).is_none() {
-            continue;
-        }
-        if !seen.insert(subject.to_string()) {
-            continue;
-        }
-        let lapsed = grant.valid_until.is_some_and(|until| until <= now);
-        let drifted = grant
-            .policy_version
-            .as_deref()
-            .is_some_and(|declared| !active.is_empty() && declared != active);
-        if lapsed || drifted {
-            let (what, declared, active_version, lapsed_at) = if drifted {
-                (
-                    "policy_version",
-                    grant.policy_version.clone(),
-                    (!active.is_empty()).then(|| active.clone()),
-                    None,
-                )
-            } else {
-                (
-                    "validity",
-                    grant.policy_version.clone(),
-                    None,
-                    grant.valid_until.map(|until| until.to_rfc3339()),
-                )
-            };
-            affected.push(AffectedSubjectView {
-                subject: subject.to_string(),
-                what: what.into(),
-                declared,
-                active: active_version,
-                lapsed_at,
-            });
-        } else {
-            reused += 1;
-        }
-    }
+    let (affected, reused) = the_selection(&grants, &active, now);
 
     // The effect: the cycle's own selective pass. It says the same
     // intents the cycle always says for the affected subjects, through
@@ -718,3 +737,102 @@ pub(crate) fn resume_work_of(
     }
 }
 
+
+
+#[cfg(test)]
+mod selection_tests {
+    use super::the_selection;
+    use hodei_catalog::TrustGrant;
+
+    /// A grant of the laboratory, with the validity contract the reactor
+    /// writes.
+    fn grant(
+        subject: &str,
+        policy_version: Option<&str>,
+        valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> TrustGrant {
+        TrustGrant {
+            account: "acme".to_string(),
+            repository: "repo".to_string(),
+            digest: hodei_evidence::ContentDigest::of_bytes(b"aa"),
+            decision_id: "decision".to_string(),
+            actor: "reactor".to_string(),
+            granted_at: chrono::Utc::now(),
+            revoked_at: None,
+            revoked_by: None,
+            revoke_reason: None,
+            subject: Some(subject.to_string()),
+            policy_version: policy_version.map(str::to_string),
+            capsule_hash: None,
+            risk_version: None,
+            valid_until,
+        }
+    }
+
+    const NOW: chrono::DateTime<chrono::Utc> =
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("the now");
+
+    /// The version the deployment runs now.
+    const ACTIVE: &str = "v2";
+
+    /// Only the subjects whose declared version is no longer the active
+    /// one are affected, with the reason that names both versions; the
+    /// ones that declare the active version are reused.
+    #[test]
+    fn a_version_that_moved_under_a_subject_affects_only_it() {
+        let grants = [
+            grant("hrn:hodei:artifacts:eu:acme:artifact/old", Some("v1"), Some(NOW + chrono::Duration::days(30))),
+            grant("hrn:hodei:artifacts:eu:acme:artifact/current", Some("v2"), Some(NOW + chrono::Duration::days(30))),
+        ];
+        let (affected, reused) = the_selection(&grants, ACTIVE, NOW);
+        assert_eq!(affected.len(), 1, "only the subject that declared v1");
+        assert_eq!(affected[0].subject, "hrn:hodei:artifacts:eu:acme:artifact/old");
+        assert_eq!(affected[0].what, "policy_version");
+        assert_eq!(affected[0].declared.as_deref(), Some("v1"));
+        assert_eq!(affected[0].active.as_deref(), Some("v2"));
+        assert_eq!(reused, 1, "the subject that declares the active version is reused");
+    }
+
+    /// A lapsed validity affects its subject, with the instant it ended;
+    /// the ones that hold are reused.
+    #[test]
+    fn a_lapsed_validity_affects_only_its_subject() {
+        let grants = [
+            grant("hrn:hodei:artifacts:eu:acme:artifact/lapsed", Some("v2"), Some(NOW - chrono::Duration::days(1))),
+            grant("hrn:hodei:artifacts:eu:acme:artifact/valid", Some("v2"), Some(NOW + chrono::Duration::days(1))),
+        ];
+        let (affected, reused) = the_selection(&grants, ACTIVE, NOW);
+        assert_eq!(affected.len(), 1);
+        assert_eq!(affected[0].subject, "hrn:hodei:artifacts:eu:acme:artifact/lapsed");
+        assert_eq!(affected[0].what, "validity");
+        assert!(affected[0].lapsed_at.is_some());
+        assert_eq!(reused, 1);
+    }
+
+    /// A subject that is affected twice (drift and lapse) is named once,
+    /// and a subject nobody declared (a grant without a canonical HRN)
+    /// is not touched: what the cycle cannot name, the selection does
+    /// not invent.
+    #[test]
+    fn a_subject_is_named_once_and_the_undeclared_are_skipped() {
+        let mut drifted = grant("hrn:hodei:artifacts:eu:acme:artifact/both", Some("v1"), Some(NOW - chrono::Duration::days(1)));
+        let mut lapsed = drifted.clone();
+        drifted.repository = "repo".to_string();
+        lapsed.policy_version = Some("v2".to_string());
+        let grants = [drifted, lapsed, grant("not-an-hrn", Some("v1"), Some(NOW - chrono::Duration::days(1)))];
+        let (affected, _reused) = the_selection(&grants, ACTIVE, NOW);
+        assert_eq!(affected.len(), 1, "the same subject is named once");
+        assert_eq!(affected[0].what, "policy_version", "the drift is named before the lapse");
+    }
+
+    /// An empty active version (the deployment could not answer) is NOT
+    /// a drift for anybody: a version nobody runs now cannot move under
+    /// a declaration.
+    #[test]
+    fn an_unreadable_active_version_is_not_a_drift() {
+        let grants = [grant("hrn:hodei:artifacts:eu:acme:artifact/a", Some("v1"), Some(NOW + chrono::Duration::days(30)))];
+        let (affected, reused) = the_selection(&grants, "", NOW);
+        assert!(affected.is_empty(), "nobody drifted: the active version could not be read");
+        assert_eq!(reused, 1);
+    }
+}

@@ -464,6 +464,10 @@ fn rfc3339_of(at: DateTime<Utc>) -> String {
 pub struct OperationsAuthority {
     ledger: Arc<dyn OperationLedger>,
     lease: Duration,
+    /// The recovery runs at most once per authority instance: a fresh
+    /// instance is a fresh boot, and a boot recovers what it inherited.
+    /// The value is how many rows the pass retaken.
+    resume_gate: tokio::sync::OnceCell<usize>,
 }
 
 impl OperationsAuthority {
@@ -472,6 +476,7 @@ impl OperationsAuthority {
         Self {
             ledger,
             lease: Duration::from_secs(LEASE_SECS),
+            resume_gate: tokio::sync::OnceCell::const_new(),
         }
     }
 
@@ -593,6 +598,28 @@ impl OperationsAuthority {
             }
         }
         Ok(retaken)
+    }
+
+    /// The recovery pass, at most once per authority instance: the
+    /// surface calls it before it answers, so the rows a restart left
+    /// behind are retaken or stay declared before anybody reads them.
+    /// A second call answers what the pass that already ran retaken.
+    pub async fn resume_once(
+        &self,
+        work_for: impl Fn(&OperationRecord) -> Option<OperationWork>,
+    ) -> usize {
+        *self
+            .resume_gate
+            .get_or_init(|| async {
+                self.resume(work_for).await.unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error,
+                        "the operations left behind could not be retaken; they stay declared"
+                    );
+                    0
+                })
+            })
+            .await
     }
 
     /// The retention pass: removes the terminal rows past their
