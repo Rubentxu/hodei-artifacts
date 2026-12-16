@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 79 operations the served contract announces. The Cedar
+/// The gates of the 80 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[

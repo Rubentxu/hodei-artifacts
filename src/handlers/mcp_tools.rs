@@ -41,6 +41,22 @@
 //! they authorize nothing. The permission is decided by the authorizer
 //! inside the delegated handler, on the resource, as always.
 //!
+//! # The mount gate of the investigation surface
+//!
+//! The flat routes of the investigation and simulation operations are
+//! mounted only when the deployment enables them
+//! (`investigation_api_enabled`, off by default): with the flag off the
+//! plain route is a 404, because a bundle that does not declare the
+//! action they ask for would answer 500 to every request. This endpoint
+//! is mounted unconditionally -- it also serves the reads -- so the
+//! router layers that same flag on this route alone and the handler
+//! consults it before dispatching. The set of tools it closes is not a
+//! second list: it is read from the gates the capabilities table
+//! declares (`config_gate = "investigation_api_enabled"`). With the
+//! flag off the gated tools are absent from `tools/list` and a call to
+//! one is refused before the delegated handler runs, with the 404 the
+//! plain route answers.
+//!
 //! # Errors are the house's, never invented
 //!
 //! The authentication is the one the whole tenant surface runs: a request
@@ -54,7 +70,7 @@
 //! envelope, an unknown method, an unknown tool, arguments that do not
 //! say what the contract declares.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
@@ -62,7 +78,7 @@ use std::sync::OnceLock;
 use axum::{
     Json,
     body::Bytes,
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -113,6 +129,14 @@ impl IntoResponse for McpToolsError {
     }
 }
 
+/// The mount flag of the investigation surface, layered by the router on
+/// this endpoint alone: the flat routes mount under
+/// `investigation_api_enabled`, and the tools that delegate to them are
+/// closed by the same flag, consulted here because this endpoint also
+/// serves the reads that mount unconditionally.
+#[derive(Debug, Clone, Copy)]
+pub struct InvestigationApiEnabled(pub bool);
+
 /// The JSON-RPC 2.0 endpoint of the tools.
 ///
 /// The credential comes first: the envelope of an anonymous caller is
@@ -140,6 +164,7 @@ impl IntoResponse for McpToolsError {
 )]
 pub async fn tools(
     State(state): State<AppState>,
+    Extension(investigation_enabled): Extension<InvestigationApiEnabled>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, McpToolsError> {
@@ -208,12 +233,13 @@ pub async fn tools(
     }
 
     let params = object.get("params").cloned().unwrap_or(Value::Null);
+    let gate = MountGate::new(&state, &headers, investigation_enabled.0);
     match method {
         "tools/list" => {
-            let result = the_tools_result();
+            let result = the_tools_result(&gate);
             Ok(the_result_envelope(id, result))
         }
-        "tools/call" => Ok(the_call(state, headers, id, params).await),
+        "tools/call" => Ok(the_call(state, headers, id, params, &gate).await),
         other => Ok(the_error_envelope(
             id,
             Code::MethodNotFound,
@@ -415,15 +441,61 @@ static TOOLS: &[ToolBinding] = &[
     },
 ];
 
+/// The configuration gate the investigation operations declare in the
+/// capabilities table (`config_gate`): the condition this mount gate
+/// closes. It is the `investigation_api_enabled` switch of the
+/// deployment configuration, the same one the router mounts the flat
+/// routes under.
+const INVESTIGATION_CONFIG_GATE: &str = "investigation_api_enabled";
+
+/// The mount gate of this deployment, derived from the declared gates:
+/// the operations whose gate in the capabilities table is
+/// [`INVESTIGATION_CONFIG_GATE`] are exactly the ones the flat routes
+/// mount under that flag, so the tools that delegate to them close with
+/// it. The set is read from the capabilities snapshot the deployment
+/// already builds, never from a second list kept here: if the table
+/// declares another operation under this gate, this gate closes it too.
+#[derive(Debug, Clone)]
+struct MountGate {
+    investigation_enabled: bool,
+    gated_operations: HashSet<String>,
+}
+
+impl MountGate {
+    fn new(state: &AppState, headers: &HeaderMap, investigation_enabled: bool) -> Self {
+        let gated_operations = crate::handlers::capabilities::capabilities_for(state, headers)
+            .actions
+            .iter()
+            .filter(|action| action.conditions.config_gate == Some(INVESTIGATION_CONFIG_GATE))
+            .map(|action| action.operation_id.clone())
+            .collect();
+        Self {
+            investigation_enabled,
+            gated_operations,
+        }
+    }
+
+    /// Whether a call to this operation must be refused, and its tool
+    /// hidden from the list, before the delegated handler runs: the
+    /// operation is gated by the investigation flag and the flag is off
+    /// in this deployment.
+    fn refuses(&self, operation_id: &str) -> bool {
+        !self.investigation_enabled && self.gated_operations.contains(operation_id)
+    }
+}
+
 /// The `tools/list` result, derived from the served contract and the
 /// catalog: every tool named by its operationId, with the input schema the
 /// contract declares, the summary the contract carries and the annotation
 /// that says the tool describes a read. The list is built fresh from the
-/// contract the deployment embeds; it invents nothing and hides nothing.
-fn the_tools_result() -> Value {
+/// contract the deployment embeds; it invents nothing, and it hides only
+/// the tools the mount gate closes, whose flat routes this deployment
+/// does not mount either.
+fn the_tools_result(gate: &MountGate) -> Value {
     let operations = the_contract_operations();
     let tools: Vec<Value> = TOOLS
         .iter()
+        .filter(|binding| !gate.refuses(binding.operation_id))
         .map(|binding| {
             let operation = operations
                 .get(binding.operation_id)
@@ -632,6 +704,7 @@ async fn the_call(
     headers: HeaderMap,
     id: Value,
     params: Value,
+    gate: &MountGate,
 ) -> Response {
     let Some(params) = params.as_object() else {
         return the_error_envelope(
@@ -654,6 +727,30 @@ async fn the_call(
             &format!("no tool is named {name:?}: the tools/list of this deployment names the catalog it serves"),
         );
     };
+    // The mount gate comes before anything else the call carries: with
+    // the investigation surface not mounted, its flat route is a 404 and
+    // this call is the same absence, refused before the handler runs.
+    // The refusal travels as a tool result, like the refusals of the
+    // delegated operations, with the status the plain route answers and
+    // the correlation of this run.
+    if gate.refuses(binding.operation_id) {
+        let correlation = correlation_id(&headers, &state.identity);
+        let text = error_body(
+            "absence",
+            "the investigation surface is not enabled in this deployment (investigation_api_enabled)",
+        );
+        return the_result_envelope(
+            id,
+            serde_json::json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": true,
+                "_meta": {
+                    "hodei/status": StatusCode::NOT_FOUND.as_u16(),
+                    "hodei/correlationId": correlation,
+                },
+            }),
+        );
+    }
     let arguments = match params.get("arguments") {
         None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
         Some(arguments) if arguments.is_object() => arguments.clone(),
@@ -1060,7 +1157,10 @@ mod tests {
     /// the input schema the contract declares.
     #[test]
     fn the_tools_result_is_the_catalog_derived_from_the_contract() {
-        let result = the_tools_result();
+        let result = the_tools_result(&MountGate {
+            investigation_enabled: true,
+            gated_operations: HashSet::new(),
+        });
         let tools = result["tools"].as_array().expect("the tools");
         assert_eq!(tools.len(), TOOLS.len());
         for (descriptor, binding) in tools.iter().zip(TOOLS) {
@@ -1072,6 +1172,29 @@ mod tests {
                 binding.operation_id
             );
         }
+    }
+
+    /// The mount gate refuses only the operations the capabilities table
+    /// gates with `investigation_api_enabled`, and only when the flag is
+    /// off: a read of the catalog is never refused by it.
+    #[test]
+    fn the_mount_gate_refuses_only_the_gated_operations_when_disabled() {
+        let gated: HashSet<String> = ["investigate", "create_simulation"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let closed = MountGate {
+            investigation_enabled: false,
+            gated_operations: gated.clone(),
+        };
+        assert!(closed.refuses("investigate"));
+        assert!(closed.refuses("create_simulation"));
+        assert!(!closed.refuses("search_catalog"));
+        let open = MountGate {
+            investigation_enabled: true,
+            gated_operations: gated,
+        };
+        assert!(!open.refuses("investigate"));
     }
 
     /// The inlining of a schema dereferences the component the contract

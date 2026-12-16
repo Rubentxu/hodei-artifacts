@@ -15,7 +15,7 @@ use crate::config::AppConfig;
 use crate::handlers::health::{health_check, liveness, readiness};
 use crate::openapi::{CONTRACT_VERSION, DOCUMENT_URL, SERVED_DOCUMENT, served_document_sha256};
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::State,
     http::{HeaderValue, Method, Request, StatusCode, header},
@@ -2244,10 +2244,16 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // the handler asks for the credential like its neighbours, and
         // every call it runs goes through the very handler the plain
         // route runs, with the caller's own credential, so the Cedar
-        // decision stays where it has always been.
+        // decision stays where it has always been. The endpoint also
+        // serves the reads that mount unconditionally, so the
+        // investigation flag the flat routes mount under is layered on
+        // this route alone: the handler closes the tools that delegate
+        // to the unmounted surface before dispatching them.
         .route(
             "/mcp/tools",
-            post(crate::handlers::mcp_tools::tools),
+            post(crate::handlers::mcp_tools::tools).layer(Extension(
+                crate::handlers::mcp_tools::InvestigationApiEnabled(investigation_enabled),
+            )),
         )
         // The search of the catalog and the detail of a package. They
         // answer with the account of the verified principal and with the
