@@ -659,7 +659,12 @@ los comandos de arriba no escriben los secretos en disco.
    # (-it: el CLI pide la contraseña nueva por el terminal; no
    #  va en argv. La contraseña actual sí va en --guardian-creds,
    #  con el formato de la ayuda: en esta primera rotación es el
-   #  valor por defecto ya público.)
+   #  valor por defecto ya público. En automatización sin terminal
+   #  interactivo, el `exec -it` no basta (el CLI falla con
+   #  «inappropriate ioctl for device» al leer la contraseña):
+   #  envuelve el mismo comando en un pty real dentro del pod,
+   #  p. ej. `script -qec "dgraph acl mod …" /dev/null` alimentado
+   #  por stdin — verificado así en DPL-04.)
    ```
 
    Con otro nombre de release, el pod del Alpha es
@@ -714,7 +719,8 @@ curl -fsS "https://$HOST/health"              # {"status":"healthy",...}
 curl -fsSI "https://$HOST/"                   # la consola web, mismo origen
 curl -fsS "https://$HOST/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
-# esperado: 1.0.0  (la versión del contrato que sirve la imagen fijada)
+# esperado: 2.1.0  (la versión del contrato que sirve la imagen fijada;
+# verificado en vivo en DPL-04: el runbook decía 1.0.0)
 
 kubectl logs -n "$NS" deploy/hodei-hodei-artifacts -c api --tail=100
 ```
@@ -725,6 +731,28 @@ es del controlador/balanceador, no del chart: ver
 la proyección declarada (proveedor, perfil, redundancia,
 retenciones) sin valores secretos: es la primera comprobación
 humana de que lo instalado es lo declarado.
+
+**Crear el primer dato tras instalar: no hay camino en este
+perfil (verificado en vivo en DPL-04).** Una instalación recién
+hecha con `values-production.yaml` no ofrece ninguna vía
+documentada para dar de alta el primer dato por API: la
+superficie administrativa queda cerrada (la configuración de la
+imagen declara `admin_api_enabled = false`), el chart no declara
+el bundle `security` (sin autenticador configurado, el gate
+mantiene la superficie cerrada y el OpenAPI desplegado no expone
+ni rutas de creación ni esquemas de seguridad), y no existe
+endpoint de login, token de bootstrap ni primer usuario en
+ningún value. Publicar por la superficie raw sin credenciales
+responde `401`. Para poblar por API hace falta, fuera de este
+fichero de valores: declarar el bundle `security` completo con
+política y esquema reales montados, y habilitar
+`admin_api_enabled` en tu capa de configuración de la imagen.
+Hasta entonces, el testigo de persistencia de una instalación
+recién hecha es a nivel de almacén —un objeto en el bucket de
+Garage escrito y releído con el par S3 del operador (la
+superficie de copia de abajo)—, que es el que sobrevive a
+`helm upgrade`, `helm uninstall` y reinstalación por la
+retención `Retain` de los claims; así se ensayó en DPL-04.
 
 ### Actualización y rollback
 
@@ -1167,7 +1195,7 @@ kubectl rollout status deploy/hodei-hodei-artifacts -n "$NS" --timeout=300s
 curl -kfsS "https://$HOST_LAB/health/ready"   # -k: certificado autofirmado de laboratorio
 curl -kfsS "https://$HOST_LAB/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
-# esperado: 1.0.0
+# esperado: 2.1.0
 ```
 
 Si el Ingress sale sin `ADDRESS` (el `Service` del controlador es
