@@ -41,6 +41,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/audit/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consultar el historial durable de auditoría de la cuenta del solicitante
+         * @description Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página. La retención declarada es ninguna: el outbox no purga.
+         */
+        get: operations["list_audit_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/capabilities": {
         parameters: {
             query?: never;
@@ -749,6 +769,26 @@ export interface paths {
         put?: never;
         /** `POST /api/v1/mirror-metadata/reset` */
         post: operations["reset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consultar el estado de la fuente de auditoría
+         * @description Requiere una credencial Bearer verificada. Lee la cola real del outbox durable: eventos en espera, edad del más viejo (el lag) y peor número de intentos, como conteos del deployment sin ninguna entrada. Heartbeat y checkpoint no tienen productor todavía: se declaran `null` (desconocido), nunca como señal sana. Sin eventos en espera el lag es `null` y el conteo es el cero real de la cola vacía.
+         */
+        get: operations["list_audit_sources"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2074,6 +2114,117 @@ export interface components {
             value: {
                 [key: string]: string;
             };
+        };
+        /** @description One stated event, with the state the outbox holds for it. */
+        AuditEventView: {
+            /** @description What was done. */
+            action: string;
+            /** @description Who acted: the actor the event states. */
+            actor: string;
+            /**
+             * Format: int32
+             * @description How many deliveries were attempted and returned to the market.
+             */
+            attempts: number;
+            /** @description The correlation of the request that caused it. */
+            correlation_id: string;
+            /** @description When the sink said it was delivered and the mark was written. */
+            delivered_at: string | null;
+            /**
+             * @description The delivery state the outbox holds: `pending`, `claimed` or
+             *     `delivered`. `claimed` means a worker is carrying it; it is
+             *     never presented as delivered.
+             */
+            delivery_state: string;
+            /** @description The digest of the content, when the operation dealt with content. */
+            digest: string | null;
+            /** @description The identifier of the event: its idempotency key. */
+            event_id: string;
+            /** @description Why the last attempt did not deliver, when it did not. */
+            last_error: string | null;
+            /** @description When it occurred, RFC 3339. */
+            occurred_at: string;
+            /** @description On what it was done. */
+            resource: string;
+            /** @description How the operation ended: `allowed`, `denied`, `conflict` or `failed`. */
+            result: string;
+            /** @description The account the event belongs to: always the caller's own. */
+            tenant: string;
+        };
+        /** @description One page of the caller's durable history. */
+        AuditEventsPage: {
+            /**
+             * @description What this page is: the durable outbox history. The diagnostic
+             *     best-effort trail of the HTTP surface is not in it and is never
+             *     presented as history.
+             */
+            coverage: string;
+            /** @description The entries of the page, newest first. */
+            events: components["schemas"]["AuditEventView"][];
+            /**
+             * @description The continuation of the walk, when the history continues past
+             *     this page; `null` when it does not.
+             */
+            next_cursor: string | null;
+            /**
+             * @description The retention the outbox applies: none. Entries are not purged;
+             *     the absence is declared, not an expiry invented.
+             */
+            retention: string;
+        };
+        /**
+         * @description One source of the deployment's audit delivery, with the signals
+         *     that exist for it and `null` for the ones nobody stamps yet.
+         */
+        AuditSourceView: {
+            /**
+             * @description The last checkpoint of the source. No producer stamps one yet:
+             *     always `null`, unknown declared instead of a healthy mark.
+             */
+            checkpoint: string | null;
+            /**
+             * @description The last heartbeat of the source. No producer stamps one yet:
+             *     always `null`, unknown declared instead of a healthy instant.
+             */
+            heartbeat_at: string | null;
+            /**
+             * Format: int64
+             * @description The age in seconds of the oldest waiting event, from the real
+             *     queue. `null` when nothing waits: an empty queue has no lag,
+             *     and a missing frontier is not a zero.
+             */
+            lag_secs: number | null;
+            /**
+             * Format: int32
+             * @description The largest attempt count among the waiting events.
+             */
+            max_attempts: number;
+            /** @description The name of the source. */
+            name: string;
+            /**
+             * @description What the numbers count: the whole deployment's queue, said as
+             *     counts only — no entry and no payload of any account travels.
+             */
+            scope: string;
+            /**
+             * @description `observed` when the queue answered; the heartbeat and the
+             *     checkpoint above stay `unknown` either way until a producer
+             *     stamps them.
+             */
+            status: string;
+            /**
+             * Format: int64
+             * @description How many events are waiting now, counted by the store.
+             */
+            waiting: number;
+        };
+        /** @description The state of the audit source, for the caller who operates. */
+        AuditSourcesView: {
+            /**
+             * @description The sources there are to state, each with its real signals and
+             *     its declared unknowns.
+             */
+            sources: components["schemas"]["AuditSourceView"][];
         };
         /**
          * @description The authenticity dimension: of every edge the answer returns, does
@@ -6376,6 +6527,65 @@ export interface operations {
             };
         };
     };
+    list_audit_events: {
+        parameters: {
+            query?: {
+                /** @description How many entries at most. Default 50, capped at 100; zero is refused. */
+                limit?: number | null;
+                /**
+                 * @description The opaque continuation of a previous page: bring back the
+                 *     `next_cursor` of the page before and the walk continues where
+                 *     it ended. A cursor that does not decode is refused, never
+                 *     silently restarted from the top.
+                 */
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La página del historial durable de la cuenta del solicitante, de más nuevo a más viejo, con el cursor siguiente cuando la historia continúa. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEventsPage"];
+                };
+            };
+            /** @description El límite pedido es cero o el cursor no decodifica como continuación de este historial; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El outbox durable no está cableado en este deployment o el almacén no respondió; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
     get_capabilities: {
         parameters: {
             query?: never;
@@ -9241,6 +9451,46 @@ export interface operations {
                 };
             };
             /** @description El re-baseline no quedó registrado: el ledger no pudo responder y el fallo es auditable; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    list_audit_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La fuente de auditoría con su lag real desde la cola del outbox y heartbeat/checkpoint declarados desconocidos. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditSourcesView"];
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El outbox durable no está cableado en este deployment o el almacén no respondió; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;
