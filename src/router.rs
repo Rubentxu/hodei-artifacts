@@ -2236,6 +2236,16 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             "/audit/events",
             get(crate::handlers::audit_events::list_audit_events),
         )
+        // The transfer use this process registered for one exact triple
+        // of the verified caller's own account: the hourly windows the
+        // raw route counted, with the registry's partial coverage
+        // declared. No parameter names another account, and there is
+        // no traversal of the registry: the snapshot reads the exact
+        // triple or answers an honest empty.
+        .route(
+            "/observability/artifact-usage",
+            get(crate::handlers::artifact_usage::get_artifact_usage),
+        )
         // The Hodei view of a descriptor of the MCP registry (HSP-372):
         // the document, its digest and the verdict of the registry about
         // the packages it points at. The dialect of the contract lives in

@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 82 operations the served contract announces. The Cedar
+/// The gates of the 83 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -1016,6 +1016,12 @@ static GATES: &[OperationGate] = &[
     // source state is deployment-wide and lives on the administrative
     // surface declared above.)
     gate("list_audit_events", Surface::Tenant, None, None, None, &[], None, None, Some(100)),
+    // The registered artifact transfer use: the handler asks for the
+    // credential and snapshots only the caller's own triple, like the
+    // usage ledger above; no Cedar action is asked. No page is served:
+    // the answer is the retained windows of one triple, bounded by the
+    // registry retention itself, so no page_max is declared.
+    gate("get_artifact_usage", Surface::Tenant, None, None, None, &[], None, None, None),
     gate(
         "list_repositories",
         Surface::Tenant,

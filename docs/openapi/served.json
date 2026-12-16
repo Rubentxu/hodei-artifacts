@@ -700,6 +700,291 @@
         ],
         "type": "object"
       },
+      "ArtifactUsageTotalsView": {
+        "description": "The counters of every returned window summed: the same window\nfields without the window start, added with saturation exactly as\nthe producer's summary adds them. `authorized` is summed apart\nfrom `started`/`completed`/`failed`/`cancelled`, never into them.",
+        "properties": {
+          "authorized": {
+            "description": "Download authorizations across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes_emitted": {
+            "description": "Bytes emitted across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_hits": {
+            "description": "Hot-cache servings across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_misses": {
+            "description": "Underlying-store servings across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_mixed": {
+            "description": "Mixed-origin servings across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_unknown": {
+            "description": "Unknown-origin servings across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cancelled": {
+            "description": "Cancelled transfers across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completed": {
+            "description": "Completed transfers across the returned windows: whole body\nemitted by the server, never client receipt or installation.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "description": "Failed transfers across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "heads": {
+            "description": "`HEAD` requests across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_access": {
+            "description": "Latest last-access across the returned windows, unix seconds;\n`null` when no window holds an access.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ranges": {
+            "description": "Range requests across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started": {
+            "description": "Started transfers across the returned windows.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "authorized",
+          "heads",
+          "started",
+          "ranges",
+          "cache_hits",
+          "cache_misses",
+          "cache_mixed",
+          "cache_unknown",
+          "completed",
+          "failed",
+          "cancelled",
+          "bytes_emitted",
+          "last_access"
+        ],
+        "type": "object"
+      },
+      "ArtifactUsageView": {
+        "description": "The registered use of one exact triple of the caller's account,\nwith the coverage of the registry declared beside the numbers.",
+        "properties": {
+          "account": {
+            "description": "The account taken from the verified principal, never from\nrequest parameters.",
+            "type": "string"
+          },
+          "completion": {
+            "description": "What `completed` means, in the producer's own literal: the\nserver body only — never client receipt or installation.",
+            "type": "string"
+          },
+          "coverage": {
+            "description": "The coverage of the registry, in the producer's own literal:\npartial, one process and one asset route, losable to a restart.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The digest of the triple, canonical `sha256:<64 hex>`.",
+            "type": "string"
+          },
+          "limitations": {
+            "description": "The limits of the registry, declared one by one. Numbers are\nformatted from the producer's own bounds, so the declaration\ncannot drift from the registry it describes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repository": {
+            "description": "The repository of the triple, as asked.",
+            "type": "string"
+          },
+          "retention_seconds": {
+            "description": "The retention of the registry in seconds: volatile, in this\nprocess only.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/ArtifactUsageTotalsView",
+            "description": "The counters of the returned windows summed."
+          },
+          "window_count": {
+            "description": "How many windows the answer carries.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_seconds": {
+            "description": "The length of one window in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "windows": {
+            "description": "The retained hourly windows of the triple, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/ArtifactUsageWindowView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account",
+          "repository",
+          "digest",
+          "windows",
+          "window_count",
+          "totals",
+          "window_seconds",
+          "retention_seconds",
+          "coverage",
+          "completion",
+          "limitations"
+        ],
+        "type": "object"
+      },
+      "ArtifactUsageWindowView": {
+        "description": "One hourly window of registered use, as the producer counted it.",
+        "properties": {
+          "authorized": {
+            "description": "Download authorizations granted in the window. Not deliveries:\nsee `started`/`completed`/`failed`/`cancelled`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes_emitted": {
+            "description": "Bytes the server emitted in the window, per emitted chunk.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_hits": {
+            "description": "Transfers served wholly from the hot cache in the window.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_misses": {
+            "description": "Transfers served wholly from the underlying store.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_mixed": {
+            "description": "Transfers served from both origins mixed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_unknown": {
+            "description": "Transfers whose serving origin stayed unknown.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cancelled": {
+            "description": "Transfers the server dropped before emitting the whole body.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completed": {
+            "description": "Transfers whose whole body the server emitted. Never client\nreceipt or installation.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "description": "Transfers the server failed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "heads": {
+            "description": "`HEAD` requests served in the window.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_access": {
+            "description": "Last access in the window, unix seconds: a successful `HEAD`\nor the first server-side body poll, never completion. `null`\nwhen the window holds only authorizations or failures before\nany access.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ranges": {
+            "description": "Range requests answered in the window.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started": {
+            "description": "Transfers whose first body poll the server emitted.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_start": {
+            "description": "Start of the window, unix seconds, aligned to the hour.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window_start",
+          "authorized",
+          "heads",
+          "started",
+          "ranges",
+          "cache_hits",
+          "cache_misses",
+          "cache_mixed",
+          "cache_unknown",
+          "completed",
+          "failed",
+          "cancelled",
+          "bytes_emitted",
+          "last_access"
+        ],
+        "type": "object"
+      },
       "AttributeValueDto": {
         "description": "Attribute value DTO for context",
         "oneOf": [
@@ -10184,7 +10469,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 82 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 83 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -14043,6 +14328,97 @@
         "summary": "`POST /api/v1/mirror-metadata/reset`",
         "tags": [
           "mirror-metadata"
+        ]
+      }
+    },
+    "/api/v1/observability/artifact-usage": {
+      "get": {
+        "description": "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `repository` y `digest` son obligatorios: sin ellos, vacíos, o con un digest que no es `sha256:<64 hex>`, responde 400 con la forma de la casa. Lee el triple exacto (cuenta, repositorio, digest) del registro en proceso que solo alimenta la ruta Raw: ventanas horarias retenidas, de la más vieja a la más nueva, y sus totales sumados. `authorized` cuenta autorizaciones de descarga y va separado de `started`, `completed`, `failed` y `cancelled`: autorización de descarga no es entrega. `completed` significa que el servidor emitió el cuerpo entero, explícitamente nunca recepción ni instalación en el cliente. Cobertura honesta y parcial, declarada en la respuesta: un solo proceso (un reinicio lo olvida y cada réplica lleva el suyo), solo la ruta Raw, retención volátil de 24 horas, descarte silencioso del productor al llenar 10000 ventanas (limitación heredada del registro, no corregida aquí), y una transferencia que cruza el cambio de hora reparte sus contadores entre las ventanas que toca. Un HEAD suma `heads` y último acceso, nunca `started`. Sin observaciones para el triple exacto devuelve ventanas vacías y totales a cero, con la cobertura declarada: ausencia en este proceso, no prueba de que nada ocurrió en ningún sitio.",
+        "operationId": "get_artifact_usage",
+        "parameters": [
+          {
+            "description": "The repository of the triple. Required: absent or empty is a\n400. It names no account and enumerates nothing — a repository\nwithout observations in this process answers empty, declared.",
+            "in": "query",
+            "name": "repository",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The digest of the triple, `sha256:<64 lowercase hex>`.\nRequired: absent, empty or malformed is a 400.",
+            "in": "query",
+            "name": "digest",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactUsageView"
+                }
+              }
+            },
+            "description": "Las ventanas horarias retenidas del triple exacto de la cuenta del solicitante y sus totales, con la cobertura y las limitaciones del registro declaradas; vacío honesto con cobertura cuando el triple no tiene observaciones en este proceso."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta `repository` o `digest`, alguno viene vacío, o el digest no es `sha256:<64 hex>`; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El verificador de credenciales no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar el uso de transferencias registrado de un artefacto de la cuenta del solicitante",
+        "tags": [
+          "observability"
         ]
       }
     },
@@ -18065,7 +18441,7 @@
       "name": "audit"
     },
     {
-      "description": "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa",
+      "description": "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa; y el uso de transferencias ya registrado en proceso por cuenta, repositorio y digest, con su cobertura parcial declarada",
       "name": "observability"
     }
   ]
