@@ -917,16 +917,14 @@ async fn citation_documents_preserve_membership_live_support_revisions_and_cas_p
     ] {
         stores
             .graph
-            .apply(
-                GraphChangeSet::empty().with_relation(GraphRelation::new(
-                    relation,
-                    subject(),
-                    subject(),
-                    tenant(),
-                    EvidenceId::new(evidence),
-                    chrono::Utc::now(),
-                )),
-            )
+            .apply(GraphChangeSet::empty().with_relation(GraphRelation::new(
+                relation,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new(evidence),
+                chrono::Utc::now(),
+            )))
             .await
             .unwrap();
     }
@@ -1073,18 +1071,16 @@ async fn citation_documents_preserve_membership_live_support_revisions_and_cas_p
     // the supports, not the scalar.
     stores
         .graph
-        .apply(
-            GraphChangeSet::empty().with_withdrawal(
-                hodei_evidence::domain::graph::GraphRelationWithdrawal::new(
-                    RelationType::Contains,
-                    subject(),
-                    subject(),
-                    tenant(),
-                    EvidenceId::new("retired-document"),
-                    chrono::Utc::now(),
-                ),
+        .apply(GraphChangeSet::empty().with_withdrawal(
+            hodei_evidence::domain::graph::GraphRelationWithdrawal::new(
+                RelationType::Contains,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("retired-document"),
+                chrono::Utc::now(),
             ),
-        )
+        ))
         .await
         .unwrap();
     let response = app

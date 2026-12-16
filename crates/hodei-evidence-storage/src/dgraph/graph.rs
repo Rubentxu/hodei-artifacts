@@ -334,10 +334,8 @@ impl DgraphGraphStore {
         }
         let mut supports = Vec::with_capacity(rows.len());
         for row in rows {
-            let (Some(from), Some(to)) = (
-                Hrn::from_string(&row.from),
-                Hrn::from_string(&row.to),
-            ) else {
+            let (Some(from), Some(to)) = (Hrn::from_string(&row.from), Hrn::from_string(&row.to))
+            else {
                 // An unreadable endpoint is incomplete knowledge, not
                 // an absent support.
                 return Ok(LiveSupports::Truncated);
