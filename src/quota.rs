@@ -57,6 +57,34 @@
 //! per-ticket receipt of [`StoredBytesAuthority::consume`] is unchanged:
 //! losing the response of an already-confirmed consumption still
 //! replays that same consumption exactly once.
+//!
+//! # One protocol, a durable intent, and the legacy transition (HSP-507)
+//!
+//! Every writer settles committed content through the same two calls:
+//! it **declares** its intent -- (ticket, digest, length) -- on the
+//! durable reservation *before* the CAS commit, and after the commit it
+//! either **settles** the digest (`settle_content`, when this attempt
+//! introduced the physical bytes) or **adopts** it (`adopt_content`,
+//! when the CAS already held the blob before this attempt committed).
+//! Adoption creates the digest receipt at zero charge: content charged
+//! by the pre-HSP-507 protocol (or by any writer that never wrote the
+//! receipt) is adopted exactly once instead of being charged again --
+//! the explicit transition for existing charges. Adoption never charges
+//! and never creates the receipt while another ticket's intent for the
+//! digest still stands: the charge belongs to whoever introduced the
+//! bytes (their `settle_content`) or, once that intent expires, to the
+//! reconciler completing it -- so two live adopters of a legacy digest
+//! cannot charge a second time for bytes already paid for. A crash
+//! between the CAS commit and the settlement therefore still
+//! reconciles to exactly one charge, landed by the introducer's
+//! settlement or by the reconciler's completion, whichever comes
+//! first. The reconciler completes an expired intent without any
+//! new upload: the caller checks the CAS for the declared digest and
+//! either completes the intent's charge or releases its reservation.
+//! A first request that fails before the CAS commit leaves no servable
+//! reference and no charge; orphaned CAS bytes are never deleted as a
+//! blind compensation, because the same digest may be referenced
+//! elsewhere by the time anyone looks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -260,6 +288,106 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
         self.consume(account, ticket, stored_new_bytes).await
     }
 
+    /// Declares the durable intent to publish `content_id` under this
+    /// reservation (HSP-507): the writer names the committed-to-be
+    /// digest and its length on the ticket *before* the CAS commit, so
+    /// a crash between the commit and the settlement leaves an intent
+    /// the reconciler can complete -- CAS present, charge owed --
+    /// without any new upload. Declaring is idempotent for the same
+    /// digest and renews the reservation's lease.
+    ///
+    /// The default implementation is a no-op for authorities that hold
+    /// no intent registry: their settlements keep the exact-once
+    /// contract of [`Self::consume_content`], but nothing survives a
+    /// crash for a reconciler to complete.
+    async fn declare_content(
+        &self,
+        _account: &str,
+        _ticket: &str,
+        _content_id: &str,
+        _length: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        Ok(())
+    }
+
+    /// Adopts content that already stood in the CAS before this
+    /// attempt committed (HSP-507): the explicit transition for charges
+    /// that predate the digest receipt. The settlement creates the
+    /// digest receipt at **zero** charge when no receipt stands, so
+    /// content charged by an older protocol -- or by a writer that
+    /// never wrote one -- is never charged again for the absence of
+    /// the new receipt. While another ticket's intent for the digest
+    /// still stands, adoption settles at zero **without** creating the
+    /// receipt: the charge belongs to the writer that introduced the
+    /// bytes (its `settle_content`) or to the reconciler completing
+    /// the expired intent, so two live adopters of a legacy digest
+    /// cannot land a second charge between them.
+    ///
+    /// The default implementation delegates to
+    /// [`Self::consume_content`] for authorities that hold no digest
+    /// registry; such an authority cannot tell a legacy charge from a
+    /// missing one, and says so by keeping the plain contract.
+    async fn adopt_content(
+        &self,
+        account: &str,
+        ticket: &str,
+        content_id: &str,
+        stored_new_bytes: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        self.consume_content(account, ticket, content_id, stored_new_bytes)
+            .await
+    }
+
+    /// The expired intents a reconciler still owes an answer
+    /// (HSP-507): reservations whose lease died while carrying a
+    /// declared content. The caller checks the CAS for each declared
+    /// digest -- present means the commit landed and the charge is
+    /// owed; absent means the reservation simply goes back.
+    ///
+    /// The default implementation answers empty for authorities that
+    /// hold no intent registry.
+    async fn pending_content_intents(
+        &self,
+    ) -> Result<Vec<PendingContent>, QuotaAuthorityFailure> {
+        Ok(Vec::new())
+    }
+
+    /// Completes one expired intent whose content the CAS confirmed
+    /// (HSP-507): settles the dead reservation by its declared digest
+    /// -- charging the length only if no digest receipt stands yet --
+    /// so CAS and ledger agree without any new upload. Answers whether
+    /// the intent is resolved afterwards (settled by this call, or
+    /// already settled by a racer). An intent whose lease is alive
+    /// again, or whose ticket no longer carries the declared digest,
+    /// is left untouched and answers `false`.
+    ///
+    /// The default implementation resolves nothing, for authorities
+    /// that hold no intent registry.
+    async fn complete_content_intent(
+        &self,
+        _intent: &PendingContent,
+    ) -> Result<bool, QuotaAuthorityFailure> {
+        Ok(false)
+    }
+
+    /// Releases one expired intent whose content the CAS does **not**
+    /// hold (HSP-507): the commit never landed, so the room comes back
+    /// and no charge is owed. An authority with an intent registry
+    /// overrides this to revalidate the intent's expiry inside the
+    /// release transaction -- a renewal that landed between the
+    /// reconciler's snapshot and this call must leave the now-live
+    /// ticket standing (and pending again under its new lease), never
+    /// release it from under its renewed owner.
+    ///
+    /// The default implementation is the plain [`Self::release`] abort
+    /// path, for authorities that hold no intent registry.
+    async fn release_content_intent(
+        &self,
+        intent: &PendingContent,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        self.release(&intent.account, &intent.ticket).await
+    }
+
     /// Releases a reservation that will not land: the abort path.
     ///
     /// It is idempotent: a reservation that already settled or was
@@ -272,6 +400,22 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
     /// The name of the authority, for the usage endpoint: what the
     /// deployment's durable accounting is called.
     fn the_name(&self) -> &'static str;
+}
+
+/// One expired publication intent a reconciler still owes an answer
+/// (HSP-507): a dead reservation that declared the digest it was about
+/// to commit. `content_id` is the digest as every writer names it;
+/// `length` is the byte length the intent declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingContent {
+    /// The account whose reservation carries the intent.
+    pub account: String,
+    /// The reservation ticket id that carries the intent.
+    pub ticket: String,
+    /// The declared content digest.
+    pub content_id: String,
+    /// The declared byte length of the content.
+    pub length: u64,
 }
 
 /// What one account has, said to its owner and to nobody else.
@@ -338,6 +482,19 @@ struct Ledger {
     /// one is a logical reference and charges zero -- the same rule the
     /// durable authority keeps, at shaping fidelity.
     settled_content: HashSet<String>,
+    /// Live declared intents by digest (HSP-507), counted per ticket
+    /// that declared the digest and has not settled it yet. A count
+    /// above the adopting ticket's own tells adoption that another
+    /// ticket's intent still stands for the digest, so adoption
+    /// defers to it -- settling at zero without marking the digest
+    /// settled -- instead of charging. Dropping a ticket keeps its
+    /// intent on purpose -- a crash and an abort are the same drop
+    /// here, and treating both as "another intent may still stand" is
+    /// the shaping-fidelity reading; the durable authority arbitrates
+    /// the real promise, where the standing intent's own settlement
+    /// or its completion after expiry lands the charge. Settling a
+    /// digest clears its intents.
+    content_intents: HashMap<String, usize>,
 }
 
 /// The in-memory shaping device.
@@ -356,6 +513,7 @@ impl QuotaLedger {
             limits,
             accounts: HashMap::new(),
             settled_content: HashSet::new(),
+            content_intents: HashMap::new(),
         })))
     }
 
@@ -411,6 +569,7 @@ impl QuotaLedger {
             account: account.to_string(),
             reserved: declared.unwrap_or(0),
             settled: false,
+            declared_content: None,
         })
     }
 
@@ -449,6 +608,9 @@ pub struct ShapingTicket {
     account: String,
     reserved: u64,
     settled: bool,
+    /// The digest this ticket declared its intent for (HSP-507), when
+    /// it declared one. Settling the digest clears the registration.
+    declared_content: Option<String>,
 }
 
 impl ShapingTicket {
@@ -525,16 +687,83 @@ impl ShapingTicket {
         }
         let effective = {
             let mut ledger = self.ledger.lock();
+            ledger.content_intents.remove(content_id);
             if ledger.settled_content.insert(content_id.to_string()) {
                 length
             } else {
                 0
             }
         };
+        self.declared_content = None;
         self.settle(effective);
     }
 
-    /// Give the reservation back: the upload did not land.
+    /// Declares this ticket's intent to publish `content_id` before
+    /// the CAS commit (HSP-507), at shaping fidelity: the intent is
+    /// registered against the digest until some settlement of that
+    /// digest clears it. Re-declaring the same digest is a no-op.
+    pub fn declare_content(&mut self, content_id: &str) {
+        if self.settled || self.declared_content.as_deref() == Some(content_id) {
+            return;
+        }
+        let mut ledger = self.ledger.lock();
+        *ledger.content_intents.entry(content_id.to_string()).or_insert(0) += 1;
+        self.declared_content = Some(content_id.to_string());
+    }
+
+    /// Adopts content that already stood in the store before this
+    /// attempt committed (HSP-507): the digest becomes settled at zero
+    /// charge -- the transition for a charge an older protocol already
+    /// landed without a digest receipt -- unless another ticket's
+    /// intent for the digest still stands. While one stands, adoption
+    /// settles at zero and leaves the digest **unsettled**: the charge
+    /// belongs to the standing intent -- its owner's settlement, or
+    /// the durable reconciler completing it after expiry -- so two
+    /// live adopters of a legacy digest never charge it a second time
+    /// between them. Only this ticket's own declaration is withdrawn;
+    /// the standing intent keeps its registration.
+    pub fn adopt_content(&mut self, content_id: &str, _length: u64) {
+        if self.settled {
+            return;
+        }
+        let own = u64::from(self.declared_content.as_deref() == Some(content_id));
+        let effective = {
+            let mut ledger = self.ledger.lock();
+            let intents = ledger.content_intents.get(content_id).copied().unwrap_or(0) as u64;
+            if ledger.settled_content.contains(content_id) {
+                ledger.content_intents.remove(content_id);
+                0
+            } else if intents > own {
+                // Another ticket's intent stands: defer to it. Withdraw
+                // only this ticket's declaration and mark nothing
+                // settled -- the standing intent's settlement creates
+                // the settled mark (and, durably, the receipt).
+                if own > 0 {
+                    match ledger.content_intents.get_mut(content_id) {
+                        Some(count) if *count > 1 => *count -= 1,
+                        Some(_) => {
+                            ledger.content_intents.remove(content_id);
+                        }
+                        None => {}
+                    }
+                }
+                0
+            } else {
+                ledger.content_intents.remove(content_id);
+                ledger.settled_content.insert(content_id.to_string());
+                0
+            }
+        };
+        self.declared_content = None;
+        self.settle(effective);
+    }
+
+    /// Give the reservation back: the upload did not land. A declared
+    /// intent stays registered (HSP-507): this drop may be a crash
+    /// after the CAS commit rather than an abort before it, and only
+    /// the durable authority -- which records *when* the lease died --
+    /// can tell the two apart; here, the next adoption of the digest
+    /// is what answers.
     fn release(&mut self) {
         if self.settled {
             return;
@@ -786,6 +1015,57 @@ impl QuotaGate {
     pub fn the_authority(&self) -> Option<Arc<dyn StoredBytesAuthority>> {
         self.authority.clone()
     }
+
+    /// The expired publication intents the durable authority still
+    /// owes an answer (HSP-507). Empty without one: the shaping device
+    /// forgets its reservations with the process, and an intent only
+    /// the graph recorded can outlive the worker that declared it.
+    pub async fn pending_content_intents(
+        &self,
+    ) -> Result<Vec<PendingContent>, QuotaAdmission> {
+        let Some(authority) = self.authority.clone() else {
+            return Ok(Vec::new());
+        };
+        authority.pending_content_intents().await.map_err(Into::into)
+    }
+
+    /// Completes one expired intent whose content the caller confirmed
+    /// in the CAS (HSP-507): the dead reservation settles by its
+    /// declared digest, charging only if no receipt stands. Answers
+    /// whether the intent is resolved. Without a durable authority
+    /// there is nothing to complete and the answer is `false`.
+    pub async fn complete_content_intent(
+        &self,
+        intent: &PendingContent,
+    ) -> Result<bool, QuotaAdmission> {
+        let Some(authority) = self.authority.clone() else {
+            return Ok(false);
+        };
+        authority
+            .complete_content_intent(intent)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Gives back the reservation of one expired intent whose content
+    /// the CAS does **not** hold (HSP-507): the commit never landed,
+    /// so the room comes back and no charge is owed. The release goes
+    /// through the authority's intent-aware path, which revalidates
+    /// expiry inside its transaction: a renewal between the
+    /// reconciler's snapshot and this call leaves the ticket alive
+    /// instead of releasing it from under its owner.
+    pub async fn release_content_intent(
+        &self,
+        intent: &PendingContent,
+    ) -> Result<(), QuotaAdmission> {
+        let Some(authority) = self.authority.clone() else {
+            return Ok(());
+        };
+        authority
+            .release_content_intent(intent)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 /// One admitted upload, from admission to its last byte.
@@ -930,6 +1210,53 @@ impl QuotaTicket {
         self.shaping.settle_content(content_id, length);
         Ok(())
     }
+
+    /// Declares this ticket's intent to publish `content_id` *before*
+    /// the CAS commit (HSP-507): the durable authority records
+    /// (ticket, digest, length) on the reservation, so a crash between
+    /// the commit and the settlement leaves an intent the reconciler
+    /// can complete without a new upload. A refusal here ends the
+    /// upload before any byte is committed.
+    pub async fn declare_content(
+        &mut self,
+        content_id: &str,
+        length: u64,
+    ) -> Result<(), QuotaAdmission> {
+        if let Some(durable) = self.durable.as_mut() {
+            durable
+                .authority
+                .declare_content(&durable.account, &durable.ticket, content_id, length)
+                .await?;
+        }
+        self.shaping.declare_content(content_id);
+        Ok(())
+    }
+
+    /// Adopts content that already stood in the CAS before this
+    /// attempt committed (HSP-507) -- the one settlement every writer
+    /// uses for pre-existing bytes. The durable authority creates the
+    /// digest receipt at zero charge (the transition for a legacy
+    /// charge that never wrote one); while another ticket's intent
+    /// for the digest still stands, adoption settles at zero without
+    /// creating the receipt, deferring the charge to that intent's
+    /// owner or to the reconciler completing it after expiry.
+    /// Callers settle after the CAS commit, exactly as with
+    /// [`Self::settle_content`]; never delete shared content as a
+    /// compensation for a failed adoption.
+    pub async fn adopt_content(
+        &mut self,
+        content_id: &str,
+        length: u64,
+    ) -> Result<(), QuotaAdmission> {
+        if let Some(durable) = self.durable.as_mut() {
+            durable
+                .authority
+                .adopt_content(&durable.account, &durable.ticket, content_id, length)
+                .await?;
+        }
+        self.shaping.adopt_content(content_id, length);
+        Ok(())
+    }
 }
 
 impl Drop for QuotaTicket {
@@ -1053,5 +1380,202 @@ mod tests {
         let mut second = gate.begin("alice", Some(40)).await.expect("admitted");
         second.settle_content("digest-b", 40).await.expect("settles");
         assert_eq!(gate.usage("alice").stored_bytes, 140);
+    }
+
+    /// HSP-507 (AC2) -- the legacy transition: content charged by the
+    /// old protocol (a plain `settle`, which wrote no digest receipt)
+    /// is adopted by the new writer at zero, and a later
+    /// `settle_content` still charges nothing: the absence of the new
+    /// receipt never re-charges an existing charge.
+    #[tokio::test]
+    async fn a_legacy_charge_is_adopted_not_charged_again() {
+        let gate = QuotaGate::shaping(QuotaLimits::default());
+        // The old writer: CAS commit, then a plain settlement by size.
+        let mut legacy = gate.begin("alice", Some(100)).await.expect("admitted");
+        legacy.settle(100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+
+        // The new writer finds the blob already in the CAS and adopts.
+        let mut next = gate.begin("alice", Some(100)).await.expect("admitted");
+        next.declare_content("digest-a", 100).await.expect("declares");
+        next.adopt_content("digest-a", 100).await.expect("adopts");
+        assert_eq!(gate.usage("alice").stored_bytes, 100, "adopted, not re-charged");
+
+        // And the digest is settled from now on, by either call.
+        let mut third = gate.begin("bob", Some(100)).await.expect("admitted");
+        third.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("bob").stored_bytes, 0);
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+    }
+
+    /// HSP-507 (AC3) -- a crash after the CAS commit but before the
+    /// settlement leaves its declared intent standing. The retry
+    /// adopts (the blob pre-exists) but must **defer** to the standing
+    /// intent: adoption settles zero and marks nothing settled, so
+    /// the charge is landed exactly once by the settlement that owns
+    /// it -- durably, the introducer's own `settle_content` or the
+    /// reconciler completing the expired intent; here, an explicit
+    /// `settle_content` stands in for that owner.
+    #[tokio::test]
+    async fn adoption_after_a_crashed_intent_defers_to_the_standing_intent() {
+        let gate = QuotaGate::shaping(QuotaLimits::default());
+        {
+            let mut crashed = gate.begin("alice", Some(100)).await.expect("admitted");
+            crashed.declare_content("digest-a", 100).await.expect("declares");
+            // The CAS commit landed; the worker died before settling.
+        }
+        assert_eq!(gate.usage("alice").stored_bytes, 0, "no charge landed yet");
+
+        let mut retry = gate.begin("alice", Some(100)).await.expect("admitted");
+        retry.declare_content("digest-a", 100).await.expect("declares");
+        retry.adopt_content("digest-a", 100).await.expect("adopts");
+        assert_eq!(
+            gate.usage("alice").stored_bytes, 0,
+            "adoption defers to the standing intent instead of charging"
+        );
+
+        // The digest is still unsettled (no receipt was created), so
+        // the owner's settlement lands the charge exactly once.
+        let mut owner = gate.begin("alice", Some(100)).await.expect("admitted");
+        owner.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100, "the owed charge lands once");
+
+        let mut again = gate.begin("alice", Some(100)).await.expect("admitted");
+        again.adopt_content("digest-a", 100).await.expect("adopts");
+        assert_eq!(gate.usage("alice").stored_bytes, 100, "settled content stays settled");
+    }
+
+    /// HSP-507 review -- two live adopters of one legacy digest (charged
+    /// by the old protocol, no settled mark) must not charge it again
+    /// between them: each sees the other's intent standing and defers;
+    /// the later adoption, with no intent left standing, creates the
+    /// settled mark at zero. The legacy charge stands exactly once.
+    #[tokio::test]
+    async fn two_live_adopters_of_a_legacy_digest_do_not_recharge_it() {
+        let gate = QuotaGate::shaping(QuotaLimits::default());
+        let mut legacy = gate.begin("alice", Some(100)).await.expect("admitted");
+        legacy.settle(100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+
+        let mut first = gate.begin("alice", Some(100)).await.expect("admitted");
+        let mut second = gate.begin("alice", Some(100)).await.expect("admitted");
+        first.declare_content("digest-a", 100).await.expect("declares");
+        second.declare_content("digest-a", 100).await.expect("declares");
+
+        first.adopt_content("digest-a", 100).await.expect("adopts");
+        assert_eq!(
+            gate.usage("alice").stored_bytes, 100,
+            "the first adopter defers to the other's standing intent"
+        );
+        second.adopt_content("digest-a", 100).await.expect("adopts");
+        assert_eq!(
+            gate.usage("alice").stored_bytes, 100,
+            "the legacy charge is never charged again"
+        );
+
+        let mut third = gate.begin("alice", Some(100)).await.expect("admitted");
+        third.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100, "settled by the adoption at zero");
+    }
+
+    /// An authority that records which release path the gate drives, so
+    /// the test below can tell the intent-aware release from the plain
+    /// abort release.
+    #[derive(Debug, Default)]
+    struct RecordingAuthority {
+        intent_releases: std::sync::atomic::AtomicUsize,
+        plain_releases: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StoredBytesAuthority for RecordingAuthority {
+        async fn reserve(
+            &self,
+            _account: &str,
+            _ticket: &str,
+            declared: Option<u64>,
+        ) -> Result<u64, QuotaAuthorityFailure> {
+            Ok(declared.unwrap_or(0))
+        }
+
+        async fn pin(
+            &self,
+            _account: &str,
+            _ticket: &str,
+            _total_so_far: u64,
+        ) -> Result<(), QuotaAuthorityFailure> {
+            Ok(())
+        }
+
+        async fn consume(
+            &self,
+            _account: &str,
+            _ticket: &str,
+            _stored_new_bytes: u64,
+        ) -> Result<(), QuotaAuthorityFailure> {
+            Ok(())
+        }
+
+        async fn release_content_intent(
+            &self,
+            _intent: &PendingContent,
+        ) -> Result<(), QuotaAuthorityFailure> {
+            self.intent_releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn release(
+            &self,
+            _account: &str,
+            _ticket: &str,
+        ) -> Result<(), QuotaAuthorityFailure> {
+            self.plain_releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn observe(&self, _account: &str) -> Result<QuotaUsage, QuotaAuthorityFailure> {
+            Ok(QuotaUsage {
+                stored_bytes: 0,
+                in_flight_bytes: 0,
+                active_uploads: 0,
+                limits: QuotaLimits::default(),
+            })
+        }
+
+        fn the_name(&self) -> &'static str {
+            "recording"
+        }
+    }
+
+    /// HSP-507 review -- `QuotaGate::release_content_intent` must drive
+    /// the authority's intent-aware release (expiry revalidated inside
+    /// its transaction), never the plain abort release that would kill
+    /// a ticket renewed after the reconciler's snapshot.
+    #[tokio::test]
+    async fn releasing_an_intent_drives_the_intent_aware_release() {
+        let authority = Arc::new(RecordingAuthority::default());
+        let gate = QuotaGate::durable(
+            QuotaLimits::default(),
+            authority.clone() as Arc<dyn StoredBytesAuthority>,
+        );
+        let intent = PendingContent {
+            account: "alice".to_string(),
+            ticket: "ticket-1".to_string(),
+            content_id: "digest-a".to_string(),
+            length: 100,
+        };
+        gate.release_content_intent(&intent).await.expect("releases");
+        assert_eq!(
+            authority.intent_releases.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the intent-aware release ran"
+        );
+        assert_eq!(
+            authority.plain_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the plain release never ran"
+        );
     }
 }

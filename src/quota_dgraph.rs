@@ -43,6 +43,27 @@
 //! the per-ticket receipt first and replays. `stored` therefore counts
 //! new physical bytes per digest, and a logical reference to settled
 //! content -- from any account -- charges zero and deletes nothing.
+//!
+//! # The durable intent and adoption (HSP-507)
+//!
+//! A writer declares its intent -- ticket, digest, length -- on the
+//! reserved ticket *before* the CAS commit
+//! ([`DgraphQuotaStore::declare_content`]), so a crash between the
+//! commit and the settlement leaves an expired intent the reconciler
+//! can still answer: CAS present, the charge completes from the
+//! intent ([`DgraphQuotaStore::complete_content_intent`]); CAS
+//! absent, the reservation goes back. Content that already stood in
+//! the CAS is **adopted** ([`DgraphQuotaStore::adopt_content`]): the
+//! digest receipt is created at zero charge -- the transition for
+//! charges the previous protocol landed without a receipt -- unless
+//! another ticket's intent for the digest still stands, in which case
+//! adoption settles at zero without creating the receipt and defers
+//! the charge to that intent's owner or to its completion after
+//! expiry. The blind release sweep never releases a ticket carrying
+//! a declared content: only the CAS-aware reconciler answers those,
+//! so an intention is never destroyed before it is reconciled. The
+//! receipt gate arbitrates every race among settlers, adopters and
+//! the reconciler, and nothing here ever deletes shared content.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +79,8 @@ use kernel::application::ports::clock::{Clock, SystemClock};
 use serde_json::Value;
 
 use crate::quota::{
-    QuotaAuthorityFailure, QuotaLimits, QuotaRefusal, QuotaUsage, StoredBytesAuthority,
+    PendingContent, QuotaAuthorityFailure, QuotaLimits, QuotaRefusal, QuotaUsage,
+    StoredBytesAuthority,
 };
 
 /// How many attempts a quota operation may lose before giving up. Every
@@ -107,6 +129,8 @@ hodei.quota.ticket.bytes: int .
 hodei.quota.ticket.state: string @index(exact) .
 hodei.quota.ticket.owner: string .
 hodei.quota.ticket.lease_until: datetime .
+hodei.quota.ticket.content: string @index(exact) .
+hodei.quota.ticket.content_bytes: int .
 hodei.quota.receipt.key: string @index(exact) @upsert .
 hodei.quota.receipt.tenant: string @index(exact) .
 hodei.quota.receipt.account: string @index(exact) .
@@ -132,6 +156,8 @@ type HodeiQuotaTicket {
   hodei.quota.ticket.state
   hodei.quota.ticket.owner
   hodei.quota.ticket.lease_until
+  hodei.quota.ticket.content
+  hodei.quota.ticket.content_bytes
 }
 type HodeiQuotaReceipt {
   hodei.quota.receipt.key
@@ -343,6 +369,12 @@ struct TicketRead {
     bytes: u64,
     state: String,
     lease_until: Option<DateTime<Utc>>,
+    /// The digest this ticket declared its intent for (HSP-507), when
+    /// it declared one. Tickets written by the previous protocol
+    /// carry none.
+    content: Option<String>,
+    /// The byte length the intent declared with the digest.
+    content_bytes: Option<u64>,
 }
 
 /// One scope read: the ledger as the graph holds it now, plus the rows the
@@ -455,7 +487,8 @@ impl DgraphQuotaStore {
             query.push_str(&format!(
                 "  tick(func: eq(hodei.quota.ticket.key, {ticket})) {{ \
                  hodei.quota.ticket.bytes hodei.quota.ticket.state \
-                 hodei.quota.ticket.lease_until }}\n",
+                 hodei.quota.ticket.lease_until hodei.quota.ticket.content \
+                 hodei.quota.ticket.content_bytes }}\n",
                 ticket = dql_string(ticket),
             ));
         }
@@ -539,6 +572,8 @@ impl DgraphQuotaStore {
                                 .and_then(Value::as_str)
                                 .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
                                 .map(|instant| instant.with_timezone(&Utc)),
+                            content: text_of(node, "hodei.quota.ticket.content"),
+                            content_bytes: counter_of(node, "hodei.quota.ticket.content_bytes"),
                         })
                     }
                     n => {
@@ -786,6 +821,85 @@ impl DgraphQuotaStore {
         .into())
     }
 
+    /// Declares the durable intent to publish `content_id` under this
+    /// reservation (HSP-507): the ticket's content predicates are
+    /// written and its lease renewed in one revision of the account
+    /// scope, before the writer commits anything to the CAS. A crash
+    /// after that commit leaves this intent standing on an expiring
+    /// ticket, which the reconciler answers without a new upload.
+    /// Re-declaring the same digest is a constata; declaring a second
+    /// digest on one ticket contradicts the contract.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn declare_content(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        content_id: &str,
+        length: u64,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QuotaGraphError> {
+        Self::validate_id("ticket", ticket_id)?;
+        Self::validate_id("content", content_id)?;
+        let scope = Self::scope_of(tenant, account)?;
+        let ledger_key = Self::ledger_key(&scope);
+        let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
+        for _ in 0..MAX_ATTEMPTS {
+            let read = self
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None, None)
+                .await?;
+            let Some(ticket) = &read.ticket else {
+                return Err(QuotaGraphError::NoSuchTicket {
+                    ticket: ticket_id.to_owned(),
+                    account: account.to_owned(),
+                });
+            };
+            if ticket.state != "reserved" {
+                return Err(QuotaGraphError::NotReserved {
+                    ticket: ticket_id.to_owned(),
+                    state: ticket.state.clone(),
+                });
+            }
+            if ticket.content.as_deref() == Some(content_id) {
+                return Ok(());
+            }
+            if ticket.content.is_some() {
+                return Err(QuotaGraphError::Corrupt(format!(
+                    "the ticket '{ticket_id}' already declared a different content"
+                )));
+            }
+            if ticket.lease_until.is_none_or(|until| until <= now) {
+                return Err(QuotaGraphError::LeaseDead {
+                    ticket: ticket_id.to_owned(),
+                });
+            }
+            if self
+                .advance_scope(
+                    &ledger_key,
+                    &read.ledger,
+                    &read,
+                    &ticket_graph_key,
+                    None,
+                    None,
+                    ScopeAdvance::Declare {
+                        content_id,
+                        length,
+                        lease_until,
+                    },
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(QuotaGraphError::RetryExhausted {
+            account: account.to_owned(),
+            attempts: MAX_ATTEMPTS,
+            last: "the intent declaration conflicted".into(),
+        })
+    }
+
     /// Settles a reservation into stored bytes and writes the receipt of
     /// the consumption in the SAME transaction: the receipt cannot exist
     /// without the counters it explains, and the counters cannot move
@@ -809,6 +923,7 @@ impl DgraphQuotaStore {
             stored_new_bytes,
             receipt_id,
             None,
+            false,
             now,
         )
         .await
@@ -841,9 +956,78 @@ impl DgraphQuotaStore {
             stored_new_bytes,
             receipt_id,
             Some(digest_id),
+            false,
             now,
         )
         .await
+    }
+
+    /// Adopts content that already stood in the CAS before this
+    /// attempt committed (HSP-507): the same settlement as
+    /// [`Self::consume_content`], except that adoption never charges.
+    /// When no digest receipt stands and no other ticket's intent for
+    /// the digest stands either, the receipt is created at **zero**
+    /// bytes -- the explicit transition for a charge the previous
+    /// protocol landed without a digest receipt, which must never be
+    /// charged again for that absence. While another ticket's intent
+    /// stands, adoption settles at zero **without** creating the
+    /// receipt: the charge belongs to the writer that introduced the
+    /// bytes (its own settlement) or to the reconciler completing the
+    /// intent after expiry, so two live adopters of a legacy digest
+    /// cannot land a second charge between them.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adopt_content(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        stored_new_bytes: u64,
+        receipt_id: &str,
+        digest_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Consumed, QuotaGraphError> {
+        self.consume_timed(
+            tenant,
+            account,
+            ticket_id,
+            stored_new_bytes,
+            receipt_id,
+            Some(digest_id),
+            true,
+            now,
+        )
+        .await
+    }
+
+    /// Whether some *other* reserved ticket in this tenant still
+    /// carries an unreconciled intent for `content_id` (HSP-507): a
+    /// standing intent owns the digest's charge (its owner's
+    /// settlement, or its completion after expiry), so adoption
+    /// defers to it -- zero bytes, no receipt -- instead of charging.
+    /// The adopting ticket's own declaration never counts.
+    async fn other_intent_stands(
+        &self,
+        tenant: &Tenant,
+        content_id: &str,
+        own_ticket_key: &str,
+    ) -> Result<bool, QuotaGraphError> {
+        let query = format!(
+            "{{ q(func: eq(hodei.quota.ticket.content, {content})) \
+             @filter(eq(hodei.quota.ticket.state, \"reserved\") \
+             AND eq(hodei.quota.ticket.tenant, {tenant})) \
+             {{ hodei.quota.ticket.key }} }}",
+            content = dql_string(content_id),
+            tenant = dql_string(tenant.as_str()),
+        );
+        let response = query_json(&self.client, &query).await?;
+        let nodes = response
+            .get("q")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(nodes.iter().any(|node| {
+            text_of(node, "hodei.quota.ticket.key").as_deref() != Some(own_ticket_key)
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -855,6 +1039,7 @@ impl DgraphQuotaStore {
         stored_new_bytes: u64,
         receipt_id: &str,
         digest_id: Option<&str>,
+        adopt: bool,
         now: DateTime<Utc>,
     ) -> Result<Consumed, QuotaGraphError> {
         Self::validate_id("ticket", ticket_id)?;
@@ -914,12 +1099,35 @@ impl DgraphQuotaStore {
             // the receipt key, or by an earlier attempt -- makes this
             // settlement a logical reference at zero bytes. Only the
             // settlement that creates the receipt charges, and it
-            // creates the receipt in this same transaction.
-            let creating_digest = digest_id.is_some() && !read.digest_receipt_present;
-            let effective_bytes = if digest_id.is_some() && read.digest_receipt_present {
-                0
-            } else {
-                stored_new_bytes
+            // creates the receipt in this same transaction. Adoption
+            // (HSP-507) shares the gate with two refinements: adoption
+            // never charges; when no receipt stands and no other
+            // ticket's intent stands either, the bytes predate the
+            // receipt -- a legacy charge the previous protocol landed
+            // without one -- so the receipt this settlement creates
+            // stands at zero instead of charging twice. While another
+            // ticket's intent stands, adoption settles at zero and
+            // creates **no** receipt: the standing intent owns the
+            // charge (its owner's settlement, or completion after
+            // expiry), and creating the receipt here is what charged a
+            // legacy digest a second time when two adopters raced.
+            let deferring_to_intent = adopt
+                && !read.digest_receipt_present
+                && match digest_id {
+                    Some(digest) => {
+                        self.other_intent_stands(tenant, digest, &ticket_graph_key)
+                            .await?
+                    }
+                    None => false,
+                };
+            let creating_digest = digest_id.is_some()
+                && !read.digest_receipt_present
+                && !deferring_to_intent;
+            let effective_bytes = match digest_id {
+                None => stored_new_bytes,
+                Some(_) if read.digest_receipt_present => 0,
+                Some(_) if adopt => 0,
+                Some(_) => stored_new_bytes,
             };
             let stored_after = read.ledger.stored.saturating_add(effective_bytes);
             self.advance_scope(
@@ -938,6 +1146,8 @@ impl DgraphQuotaStore {
                     account,
                     stored_new_bytes: effective_bytes,
                     stored_after,
+                    expired_at: None,
+                    content_id: None,
                 },
             )
             .await?;
@@ -977,6 +1187,24 @@ impl DgraphQuotaStore {
         ticket_id: &str,
     ) -> Result<bool, QuotaGraphError> {
         self.release_if_expired(tenant, account, ticket_id, None)
+            .await
+    }
+
+    /// Releases one expired content intent whose bytes the CAS does
+    /// not hold (HSP-507), revalidating the expiry cutoff inside the
+    /// release transaction: the listing that produced this intent is
+    /// only a candidate set, so a renewal between the snapshot and
+    /// this call leaves the ticket reserved -- alive and pending
+    /// under its new lease -- instead of releasing it from under its
+    /// renewed owner. Answers whether the ticket was released.
+    pub async fn release_content_intent(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QuotaGraphError> {
+        self.release_if_expired(tenant, account, ticket_id, Some(now))
             .await
     }
 
@@ -1041,6 +1269,14 @@ impl DgraphQuotaStore {
     /// its lease died is not touched -- its bytes are already stored, and
     /// releasing them would un-count real content. The cutoff is revalidated
     /// in the conditional commit, so a concurrent renewal is not released.
+    ///
+    /// Tickets carrying a declared content are **excluded**: their
+    /// charge may already be owed (the CAS commit landed, the
+    /// settlement did not), and releasing them here would destroy the
+    /// intent before the CAS-aware reconciler can answer it -- the
+    /// charge would be lost for good. Those tickets are answered only
+    /// by completing or releasing the intent against the CAS
+    /// ([`Self::pending_content_intents`]).
     /// Returns only keys actually released; authority failures and exhausted
     /// revision conflicts are explicit errors.
     pub async fn release_expired(
@@ -1049,7 +1285,8 @@ impl DgraphQuotaStore {
     ) -> Result<Vec<String>, QuotaGraphError> {
         let query = format!(
             "{{ q(func: eq(hodei.quota.ticket.state, \"reserved\")) \
-             @filter(le(hodei.quota.ticket.lease_until, {now})) \
+             @filter(le(hodei.quota.ticket.lease_until, {now}) \
+             AND NOT has(hodei.quota.ticket.content)) \
              {{ hodei.quota.ticket.key hodei.quota.ticket.tenant hodei.quota.ticket.account }} }}",
             now = dql_string(&now.to_rfc3339()),
         );
@@ -1084,6 +1321,158 @@ impl DgraphQuotaStore {
             }
         }
         Ok(released)
+    }
+
+    /// The expired intents of one tenant (HSP-507): reserved tickets
+    /// whose lease died while carrying a declared content. The listing
+    /// is only a candidate set -- completion revalidates state, lease
+    /// and declared digest inside its own transaction. Sorted by
+    /// ticket key so a reconciler walks them deterministically.
+    pub async fn pending_content_intents(
+        &self,
+        tenant: &Tenant,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<PendingContent>, QuotaGraphError> {
+        let query = format!(
+            "{{ q(func: eq(hodei.quota.ticket.state, \"reserved\")) \
+             @filter(has(hodei.quota.ticket.content) \
+             AND le(hodei.quota.ticket.lease_until, {now}) \
+             AND eq(hodei.quota.ticket.tenant, {tenant})) \
+             {{ hodei.quota.ticket.key hodei.quota.ticket.account \
+             hodei.quota.ticket.content hodei.quota.ticket.content_bytes }} }}",
+            now = dql_string(&now.to_rfc3339()),
+            tenant = dql_string(tenant.as_str()),
+        );
+        let response = query_json(&self.client, &query).await?;
+        let nodes = response
+            .get("q")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut intents = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            let key = text_of(node, "hodei.quota.ticket.key").ok_or_else(|| {
+                QuotaGraphError::Corrupt("a pending intent has no key".to_owned())
+            })?;
+            let account = text_of(node, "hodei.quota.ticket.account").ok_or_else(|| {
+                QuotaGraphError::Corrupt(format!("the intent '{key}' has no account"))
+            })?;
+            let content_id = text_of(node, "hodei.quota.ticket.content").ok_or_else(|| {
+                QuotaGraphError::Corrupt(format!("the intent '{key}' has no content"))
+            })?;
+            let length = counter_of(node, "hodei.quota.ticket.content_bytes").ok_or_else(|| {
+                QuotaGraphError::Corrupt(format!("the intent '{key}' has no content length"))
+            })?;
+            intents.push(PendingContent {
+                account,
+                ticket: key.rsplit('/').next().unwrap_or(&key).to_owned(),
+                content_id,
+                length,
+            });
+        }
+        intents.sort_by(|left, right| left.ticket.cmp(&right.ticket));
+        Ok(intents)
+    }
+
+    /// Completes one expired intent whose content the caller confirmed
+    /// in the CAS (HSP-507): the dead reservation settles by its
+    /// declared digest -- charging `length` only if no digest receipt
+    /// stands yet -- in the same transaction shape as a consumption,
+    /// with the expiry and the declared digest revalidated inside the
+    /// gate. Answers whether the intent is resolved afterwards:
+    /// settled by this call, already settled by a racer, or no longer
+    /// reserved. A ticket that is alive again or no longer carries
+    /// the declared digest is left untouched (`false`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_content_intent(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        content_id: &str,
+        length: u64,
+        receipt_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QuotaGraphError> {
+        Self::validate_id("ticket", ticket_id)?;
+        Self::validate_id("receipt", receipt_id)?;
+        Self::validate_id("content", content_id)?;
+        let scope = Self::scope_of(tenant, account)?;
+        let ledger_key = Self::ledger_key(&scope);
+        let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
+        let receipt_graph_key = Self::receipt_key(&ledger_key, receipt_id);
+        let content_scope = Self::scope_of(tenant, CONTENT_SCOPE_ACCOUNT)?;
+        let digest_graph_key =
+            Self::receipt_key(&Self::ledger_key(&content_scope), content_id);
+        for _ in 0..MAX_ATTEMPTS {
+            let read = self
+                .read_scope(
+                    &ledger_key,
+                    Some(&ticket_graph_key),
+                    Some(&receipt_graph_key),
+                    Some(&digest_graph_key),
+                )
+                .await?;
+            if read.receipt_present {
+                return Ok(true);
+            }
+            let Some(ticket) = &read.ticket else {
+                return Ok(false);
+            };
+            if ticket.state != "reserved" {
+                // Already answered -- settled or released by a racer.
+                return Ok(true);
+            }
+            if ticket.content.as_deref() != Some(content_id) {
+                return Ok(false);
+            }
+            if ticket.lease_until.is_none_or(|until| until > now) {
+                // Alive again (or lease unreadable): not ours to settle.
+                return Ok(false);
+            }
+            let creating_digest = !read.digest_receipt_present;
+            // The length the ticket itself declared wins over the
+            // caller's copy: the intent on the row is the authority.
+            let declared_length = ticket.content_bytes.unwrap_or(length);
+            let effective_bytes = if creating_digest {
+                declared_length
+            } else {
+                0
+            };
+            let stored_after = read.ledger.stored.saturating_add(effective_bytes);
+            if self
+                .advance_scope(
+                    &ledger_key,
+                    &read.ledger,
+                    &read,
+                    &ticket_graph_key,
+                    Some(&receipt_graph_key),
+                    if creating_digest {
+                        Some(&digest_graph_key)
+                    } else {
+                        None
+                    },
+                    ScopeAdvance::Consume {
+                        tenant: tenant.as_str(),
+                        account,
+                        stored_new_bytes: effective_bytes,
+                        stored_after,
+                        expired_at: Some(now),
+                        content_id: Some(content_id),
+                    },
+                )
+                .await?
+            {
+                return Ok(true);
+            }
+            // The gate refused (a renewal raced us): re-read and let
+            // the checks above answer for the new state.
+        }
+        Err(QuotaGraphError::RetryExhausted {
+            account: account.to_owned(),
+            attempts: MAX_ATTEMPTS,
+            last: "the intent completion conflicted".into(),
+        })
     }
 
     /// Advances the scope by one revision: ONE transaction that carries
@@ -1140,6 +1529,20 @@ impl DgraphQuotaStore {
                 query.push_str(&format!(
                     " @filter(eq(hodei.quota.ticket.state, \"reserved\") AND le(hodei.quota.ticket.lease_until, {}))\n",
                     dql_string(&cutoff.to_rfc3339()),
+                ));
+            }
+            ScopeAdvance::Consume {
+                expired_at: Some(cutoff),
+                content_id: Some(content),
+                ..
+            } => {
+                // Intent completion (HSP-507): the listing is only a
+                // candidate -- a renewal or a re-declaration between
+                // the read and the commit must make the gate false.
+                query.push_str(&format!(
+                    " @filter(eq(hodei.quota.ticket.state, \"reserved\") AND le(hodei.quota.ticket.lease_until, {}) AND eq(hodei.quota.ticket.content, {}))\n",
+                    dql_string(&cutoff.to_rfc3339()),
+                    dql_string(content),
                 ));
             }
             _ => query.push_str(" @filter(eq(hodei.quota.ticket.state, \"reserved\"))\n"),
@@ -1291,6 +1694,7 @@ impl DgraphQuotaStore {
                 account,
                 stored_new_bytes,
                 stored_after,
+                ..
             } => {
                 let ticket_bytes = read.ticket.as_ref().map(|t| t.bytes).unwrap_or(0);
                 let in_flight = basis.in_flight.saturating_sub(ticket_bytes);
@@ -1331,6 +1735,22 @@ impl DgraphQuotaStore {
                 }
                 quads
             }
+            ScopeAdvance::Declare {
+                content_id,
+                length,
+                lease_until,
+            } => format!(
+                "uid(led) <hodei.quota.revision> \"{revision}\" .\n\
+                 uid(led) <hodei.quota.updated_at> {now} .\n\
+                 uid(tick) <hodei.quota.ticket.content> {content} .\n\
+                 uid(tick) <hodei.quota.ticket.content_bytes> \"{length}\" .\n\
+                 uid(tick) <hodei.quota.ticket.lease_until> {until} .\n",
+                revision = next,
+                now = updated_at,
+                content = dql_string(content_id),
+                length = length,
+                until = dql_string(&lease_until.to_rfc3339()),
+            ),
             ScopeAdvance::Release { ticket_bytes, .. } => {
                 let in_flight = basis.in_flight.saturating_sub(*ticket_bytes);
                 let active = basis.active.saturating_sub(1);
@@ -1445,11 +1865,26 @@ enum ScopeAdvance<'a> {
         lease_until: DateTime<Utc>,
     },
     /// A consumption: stored grows, the ticket settles, the receipt stands.
+    /// With `expired_at` set (HSP-507 intent completion), the ticket
+    /// gate additionally requires the lease dead at that cutoff and
+    /// the ticket still carrying `content_id` as its declared intent,
+    /// so a renewal between read and commit is never settled from
+    /// under its live writer.
     Consume {
         tenant: &'a str,
         account: &'a str,
         stored_new_bytes: u64,
         stored_after: u64,
+        expired_at: Option<DateTime<Utc>>,
+        content_id: Option<&'a str>,
+    },
+    /// A durable intent declaration (HSP-507): the ticket's content
+    /// predicates are written and its lease renewed; the ledger
+    /// counters do not move.
+    Declare {
+        content_id: &'a str,
+        length: u64,
+        lease_until: DateTime<Utc>,
     },
     /// An abort: the ticket's reservation comes back.
     Release {
@@ -1820,6 +2255,100 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
                 stored_new_bytes,
                 ticket,
                 content_id,
+                self.clock.now(),
+            )
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(())
+    }
+
+    async fn declare_content(
+        &self,
+        account: &str,
+        ticket: &str,
+        content_id: &str,
+        length: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        let now = self.clock.now();
+        self.store
+            .declare_content(
+                &self.tenant,
+                account,
+                ticket,
+                content_id,
+                length,
+                self.lease_until(now),
+                now,
+            )
+            .await
+            .map_err(unavailable_failure)
+    }
+
+    async fn adopt_content(
+        &self,
+        account: &str,
+        ticket: &str,
+        content_id: &str,
+        stored_new_bytes: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        // Adoption (HSP-507): the receipt answers to the ticket AND to
+        // the digest, exactly as a settlement -- the charge is always
+        // waived, and while another intent stands no digest receipt is
+        // created either: the standing intent owns the charge.
+        self.store
+            .adopt_content(
+                &self.tenant,
+                account,
+                ticket,
+                stored_new_bytes,
+                ticket,
+                content_id,
+                self.clock.now(),
+            )
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(())
+    }
+
+    async fn pending_content_intents(
+        &self,
+    ) -> Result<Vec<PendingContent>, QuotaAuthorityFailure> {
+        self.store
+            .pending_content_intents(&self.tenant, self.clock.now())
+            .await
+            .map_err(unavailable_failure)
+    }
+
+    async fn complete_content_intent(
+        &self,
+        intent: &PendingContent,
+    ) -> Result<bool, QuotaAuthorityFailure> {
+        self.store
+            .complete_content_intent(
+                &self.tenant,
+                &intent.account,
+                &intent.ticket,
+                &intent.content_id,
+                intent.length,
+                &intent.ticket,
+                self.clock.now(),
+            )
+            .await
+            .map_err(unavailable_failure)
+    }
+
+    async fn release_content_intent(
+        &self,
+        intent: &PendingContent,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        // The cutoff is revalidated inside the release transaction,
+        // so a renewal that landed after the reconciler's snapshot
+        // leaves the ticket alive instead of releasing it plain.
+        self.store
+            .release_content_intent(
+                &self.tenant,
+                &intent.account,
+                &intent.ticket,
                 self.clock.now(),
             )
             .await

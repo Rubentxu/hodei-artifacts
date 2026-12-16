@@ -1256,6 +1256,18 @@ impl StagedDistribution {
                 return Err(the_blob_error(&error).into());
             }
         };
+        // The unified protocol (HSP-507), as in every other writer:
+        // the durable intent is declared before the CAS commit, and
+        // the settlement after it names the digest -- bytes this
+        // attempt introduced settle, bytes already in the CAS are
+        // adopted (a legacy charge is adopted at zero, never charged
+        // again; a crashed attempt's owed charge lands exactly once).
+        // An existence guess settling 0-or-length double-charged two
+        // concurrent writers and lost a crash's charge forever.
+        if let Err(admission) = self.ticket.declare_content(&digest.value, length).await {
+            self.abort().await;
+            return Err(the_quota_admission(admission).into());
+        }
         let committed = match self
             .session
             .commit(CommitExpectation {
@@ -1270,10 +1282,17 @@ impl StagedDistribution {
                 return Err(the_blob_error(&error).into());
             }
         };
-        self.ticket
-            .settle(if already_had { 0 } else { length })
-            .await
-            .map_err(the_quota_admission)?;
+        if already_had {
+            self.ticket
+                .adopt_content(&digest.value, length)
+                .await
+                .map_err(the_quota_admission)?;
+        } else {
+            self.ticket
+                .settle_content(&digest.value, length)
+                .await
+                .map_err(the_quota_admission)?;
+        }
         Ok((committed, length))
     }
 }
@@ -1367,6 +1386,19 @@ async fn upload(
         }
         Some(_) => match store.exists(&digest).await {
             Ok(true) => {
+                // Idempotent retry of an already-published file: the
+                // staged bytes are discarded, but the settlement is
+                // not skipped (HSP-507) -- adopting the digest lands
+                // a crashed first attempt's missing charge exactly
+                // once and creates its receipt at zero when a legacy
+                // charge already stands. Dropping the ticket unsettled
+                // was the old path's lost charge.
+                if let Err(admission) =
+                    staged.ticket.adopt_content(&digest.value, length).await
+                {
+                    staged.abort().await;
+                    return Err(the_quota_admission(admission).into());
+                }
                 staged.abort().await;
                 (digest, length)
             }
