@@ -23,11 +23,17 @@ compatibilidad de protocolo completa.
   `POST /api/v1/iam/policies`, conservando el comportamiento existente.
 - El tipo de uso de cuenta que consume la consola se deriva del snapshot
   servido; esto no constituye un SDK completo ni migra todos los clientes.
+- El contrato servido se promueve a estable: su versión pasa de
+  `0.1.0-preview.1` a `1.0.0`, sin tocar operaciones, esquemas ni semántica.
+  La única diferencia del snapshot regenerado es la cadena de versión; el
+  catálogo sigue contando 83 operaciones. El SHA-256 de
+  [`docs/openapi/served.json`](docs/openapi/served.json) ya regenerado es
+  `4e833b13971613e410f3c397a05a3bef2f30b7c1946357f502aef376b7875d1a`.
 
-El catálogo sigue siendo parcial e inestable: 23 operaciones y 78 esquemas.
-Se distinguen el dialecto OpenAPI `3.1.0`, la versión del contrato
-`0.1.0-preview.1` y la del binario `0.7.0`. Estas entregas no declaran una
-API completa ni cambian la versión publicada.
+El contrato servido es estable en su versión `1.0.0` y completa para el
+plano JSON administrativo: 83 operaciones. Se distinguen el dialecto
+OpenAPI `3.1.0`, la versión del contrato `1.0.0` y la del binario `0.7.0`.
+Estas entregas no cambian la versión publicada del binario.
 
 ## [0.7.0] - 2026-12-09
 
