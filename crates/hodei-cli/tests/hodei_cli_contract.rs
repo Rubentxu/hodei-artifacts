@@ -497,3 +497,126 @@ async fn binary_verbose_progress_stays_on_stderr() {
     );
     assert!(stderr.contains("x-request-id:"), "stderr: {stderr}");
 }
+
+/// Mutant: passing an empty body `correlation_id` through as the
+/// correlation. An empty or blank value counts as absent, so the
+/// fallbacks run and the identifier this client sent is kept, both in
+/// the typed error and in the JSON the binary writes to `stderr`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_body_correlation_keeps_the_sent_identifier() {
+    for blank in ["", "   "] {
+        let body = serde_json::json!({
+            "error": "unavailable",
+            "message": "down",
+            "correlation_id": blank,
+        })
+        .to_string();
+        let stub = start_stub(503, &body, "text/plain; charset=utf-8").await;
+        let client = Client::new(&stub.base_url, "test-token")
+            .expect("client with a token")
+            .with_request_id("sent-correlation-1");
+        let error = client.capabilities().await.expect_err("the call fails");
+        assert_eq!(error.status(), Some(503));
+        assert_eq!(
+            error.correlation_id(),
+            Some("sent-correlation-1"),
+            "a blank body correlation ({blank:?}) must not hide the sent identifier"
+        );
+    }
+}
+
+/// The same mutant at the binary boundary, with `--verbose`: `stdout`
+/// stays empty, the progress line comes first on `stderr` and the only
+/// JSON error object is the last line, keeping the sent identifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_empty_body_correlation_keeps_the_sent_identifier_on_stderr() {
+    let stub = start_stub(
+        503,
+        "{\"error\":\"unavailable\",\"message\":\"down\",\"correlation_id\":\"\"}",
+        "text/plain; charset=utf-8",
+    )
+    .await;
+    let (code, stdout, stderr) = run_binary(
+        &["--verbose", "capabilities"],
+        Some("test-token"),
+        &stub.base_url,
+        None,
+    )
+    .await;
+    assert_eq!(code, 3);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr.lines().count(),
+        2,
+        "verbose+error: progress line first, then the only JSON error: {stderr}"
+    );
+    let progress = stderr.lines().next().expect("a progress line");
+    let sent = progress
+        .split("x-request-id: ")
+        .nth(1)
+        .expect("the progress line names the sent identifier")
+        .trim_end_matches(')');
+    let last = stderr.lines().last().expect("the JSON error line");
+    let error: serde_json::Value =
+        serde_json::from_str(last).expect("the last stderr line is the JSON error");
+    assert_eq!(error["status"], 503);
+    assert_eq!(
+        error["correlation_id"], sent,
+        "an empty body correlation keeps the sent identifier"
+    );
+}
+
+/// Mutant: accepting the last `--base-url` (or a repeated `--verbose`)
+/// in silence. A repeated global flag is incoherent: the invocation is
+/// refused as usage with exit 1 and no request is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_duplicate_flags_exit_1_and_send_nothing() {
+    let stub = start_stub(200, "{}", "application/json").await;
+    let cases: Vec<Vec<String>> = vec![
+        vec![
+            "--base-url".to_string(),
+            stub.base_url.clone(),
+            "--base-url".to_string(),
+            stub.base_url.clone(),
+            "capabilities".to_string(),
+        ],
+        vec![
+            format!("--base-url={}", stub.base_url),
+            "--base-url".to_string(),
+            stub.base_url.clone(),
+            "capabilities".to_string(),
+        ],
+        vec![
+            "--verbose".to_string(),
+            "--verbose".to_string(),
+            "capabilities".to_string(),
+        ],
+        vec![
+            "--verbose".to_string(),
+            "capabilities".to_string(),
+            "--verbose".to_string(),
+        ],
+        vec![
+            "capabilities".to_string(),
+            "--verbose".to_string(),
+            "--verbose".to_string(),
+        ],
+    ];
+    for args in &cases {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, stdout, stderr) =
+            run_binary(&refs, Some("test-token"), &stub.base_url, None).await;
+        assert_eq!(code, 1, "args {args:?} must be refused as usage: {stderr}");
+        assert_eq!(stdout, "", "args {args:?} must not write stdout");
+        let error: serde_json::Value =
+            serde_json::from_str(stderr.trim()).expect("stderr carries one JSON error object");
+        assert_eq!(error["error"], "usage", "args {args:?}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("given more than once")),
+            "args {args:?} must name the repeated flag: {error}"
+        );
+    }
+    assert_eq!(stub.count(), 0, "no refused invocation reached the stub");
+}

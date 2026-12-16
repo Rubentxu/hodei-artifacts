@@ -44,9 +44,10 @@ pub enum ClientError {
     /// The server answered with an error status. `error` and `message`
     /// come from the served error body (`{"error": ..., "message": ...}`),
     /// and `correlation_id` is the correlation of this invocation: the
-    /// `correlation_id` of the body when the body carries one, else the
-    /// `x-request-id` response header when the server echoes one, else
-    /// the identifier this client sent.
+    /// `correlation_id` of the body when the body carries a non-blank
+    /// one, else the `x-request-id` response header when the server
+    /// echoes a non-blank one, else the identifier this client sent.
+    /// An empty or blank value counts as absent at every step.
     Http {
         status: u16,
         error: String,
@@ -316,10 +317,18 @@ fn parse_http_error(
             raw.to_string()
         }
     });
-    let correlation_id = field("correlation_id")
-        .or(header_correlation)
-        .or_else(|| Some(sent_request_id.to_string()))
-        .filter(|value| !value.is_empty());
+    // An empty or blank value is absent at every step, so it never
+    // short-circuits the fallbacks: a body carrying
+    // `"correlation_id": ""` keeps the identifier this client sent
+    // instead of reporting no correlation at all.
+    let non_blank = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let correlation_id = non_blank(field("correlation_id"))
+        .or_else(|| non_blank(header_correlation))
+        .or_else(|| non_blank(Some(sent_request_id.to_string())));
     ClientError::Http {
         status,
         error,

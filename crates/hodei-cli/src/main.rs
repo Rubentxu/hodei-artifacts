@@ -192,10 +192,20 @@ fn parse(args: &[String]) -> Result<Option<Invocation>, ClientError> {
                 return Ok(None);
             }
             "--verbose" => {
+                if verbose {
+                    return Err(ClientError::Usage(
+                        "--verbose given more than once".to_string(),
+                    ));
+                }
                 verbose = true;
                 index += 1;
             }
             "--base-url" => {
+                if base_url.is_some() {
+                    return Err(ClientError::Usage(
+                        "--base-url given more than once".to_string(),
+                    ));
+                }
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| ClientError::Usage("--base-url needs a value".to_string()))?;
@@ -203,6 +213,11 @@ fn parse(args: &[String]) -> Result<Option<Invocation>, ClientError> {
                 index += 2;
             }
             _ if arg.starts_with("--base-url=") => {
+                if base_url.is_some() {
+                    return Err(ClientError::Usage(
+                        "--base-url given more than once".to_string(),
+                    ));
+                }
                 base_url = Some(arg["--base-url=".len()..].to_string());
                 index += 1;
             }
@@ -218,8 +233,16 @@ fn parse(args: &[String]) -> Result<Option<Invocation>, ClientError> {
     let mut rest: Vec<String> = args[index + 1..].to_vec();
     // --verbose is also accepted after the subcommand; it is the only
     // global flag with that courtesy, and search pairs keep their
-    // passthrough shape because a pair always contains '='.
-    if rest.iter().any(|arg| arg == "--verbose") {
+    // passthrough shape because a pair always contains '='. Like
+    // --base-url, it may appear once in total: a second occurrence,
+    // before or after the subcommand, is a usage error.
+    let verbose_after = rest.iter().filter(|arg| *arg == "--verbose").count();
+    if verbose_after > 0 {
+        if verbose || verbose_after > 1 {
+            return Err(ClientError::Usage(
+                "--verbose given more than once".to_string(),
+            ));
+        }
         verbose = true;
         rest.retain(|arg| arg != "--verbose");
     }

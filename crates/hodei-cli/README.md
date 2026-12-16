@@ -54,10 +54,13 @@ tocar la red. No hay flujo de login en este corte.
 - Error: `stdout` vacío; `stderr` = un objeto JSON
   `{"error":…,"message":…,"correlation_id":…,"status":…}`.
 - Progreso solo a `stderr` y solo con `--verbose`.
+- Verbose + error: `stdout` vacío; `stderr` lleva primero la línea de
+  progreso de `--verbose` y después el único JSON de error (los
+  consumidores deben leer la última línea).
 
 | Código | Significado |
 | --- | --- |
-| 0 | La llamada tuvo éxito |
+| 0 | éxito (incluida la ayuda con --help) |
 | 1 | Uso incorrecto, falta el token o fallo de transporte (nada respondió) |
 | 2 | El servidor respondió HTTP 4xx (401, 403, 404…) |
 | 3 | El servidor respondió HTTP 5xx o 503 |
