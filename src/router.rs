@@ -2246,6 +2246,16 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             "/observability/artifact-usage",
             get(crate::handlers::artifact_usage::get_artifact_usage),
         )
+        // The contextual risk assessment of one subject of the verified
+        // caller's own account: the separated report the impact graph
+        // measured, published for reading only. It decides nothing —
+        // the promotion keeps deciding on the legacy translation — and
+        // a subject of another account reads the same honest unknown
+        // as an unmeasured one: its tenant is never read.
+        .route(
+            "/risk/assessments",
+            get(crate::handlers::risk_assessments::get_risk_assessment),
+        )
         // The Hodei view of a descriptor of the MCP registry (HSP-372):
         // the document, its digest and the verdict of the registry about
         // the packages it points at. The dialect of the contract lives in
