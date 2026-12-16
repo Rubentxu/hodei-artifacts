@@ -1733,6 +1733,38 @@ class RealScriptTests(unittest.TestCase):
             statuses = {p["phase"]: p["status"] for p in report["gates"][0]["phases"]}
             self.assertEqual(statuses, {"compile": "FAIL", "link": "NOT_RUN", "execution": "NOT_RUN"})
 
+    def test_bare_exit77_is_blocked_and_declared_exit77_is_not_run(self):
+        # Real selective executor, legacy cargo branch (HSP-505): an
+        # executed bare 77 is BLOCKED, a declared 77 is NOT_RUN, exactly
+        # like the full-mode classifier. Neither accredits delivery.
+        cases = [
+            ("bare", "", "BLOCKED"),
+            ("declared", "echo 'NOT_RUN: podman missing'\n", "NOT_RUN"),
+        ]
+        for label, marker, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cargo_script = (
+                    "if [ \"$1\" = metadata ]; then echo '{\"packages\": [], \"workspace_members\": []}'; exit 0; fi\n"
+                    "case \"$*\" in *--no-run*) exit 0 ;; check*) exit 0 ;; esac\n"
+                    + marker
+                    + "exit 77\n"
+                )
+                bin_dir = _make_repo(root, cargo_script=cargo_script)
+                proc = _run_script(root, bin_dir)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                report = json.loads(sorted((root / "target" / "test-affected").glob("run.*/report.json"))[0].read_text(encoding="utf-8"))
+                self.assertEqual(report["result"], expected)
+                self.assertFalse(report["delivery_verdict"]["accredited"])
+                gate = report["gates"][0]
+                self.assertEqual(gate["status"], expected)
+                phases = {p["phase"]: p["status"] for p in gate["phases"]}
+                self.assertEqual(phases["execution"], expected)
+                run = json.loads(next((root / "target" / "reports" / "runs").glob("*.json")).read_text(encoding="utf-8"))
+                self.assertEqual(run["gate_counts"].get(expected), 1)
+                by_stage = {p["stage"]: p["status"] for p in run["phases"] if p["name"] == "execution"}
+                self.assertEqual(by_stage["test:foo"], expected)
+
     def test_a_failed_registration_warns_on_stderr_and_keeps_the_verdict(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2837,6 +2869,249 @@ class Aud1602OmissionPolicyTests(unittest.TestCase):
             self.assertFalse((reports2 / ".pipeline-phases.jsonl").exists())
             self.assertFalse((reports2 / "runs").exists())
 
+    def test_oci_shell_form_returns_child_code_and_archives_fail_in_own_root(self):
+        # HSP-505 probe (AUD16 REV16-02): the real OCI shell form captures
+        # the suite exit code, keeps log + status file, shows the log and
+        # returns the suite code, so the measurer records FAILED and
+        # archives the final verdict in this run root before returning 3.
+        # The old form ended in `echo $? > status`, measured 0/PASSED and
+        # archived nothing.
+        def cli(args, cwd, env):
+            return subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), *args],
+                capture_output=True, text=True, cwd=cwd, env=env,
+            )
+
+        def oci_shell(uat):
+            return (
+                f"{sys.executable} -c \"import sys; print(sys.argv[1]); raise SystemExit(int(sys.argv[2]))\" "
+                f"CHILD-OUTPUT \"$CHILD_CODE\" "
+                f"> \"{uat}/oci-e2e.log\" 2>&1; code=$?; "
+                f"printf \"%s\\n\" \"$code\" > \"{uat}/oci-e2e.status\"; "
+                f"cat \"{uat}/oci-e2e.log\"; "
+                "if [ \"$code\" -ne 0 ]; then echo \"the OCI E2E suite did not pass\" >&2; exit \"$code\"; fi; "
+                f"if [ ! -f \"{uat}/oci-compatibility.md\" ] || [ ! \"{uat}/oci-compatibility.md\" -nt \"{uat}/started-at\" ]; then "
+                "echo \"the OCI compatibility report is missing or is not from this run\" >&2; exit 1; fi; "
+                "bash scripts/check-oci-compatibility.sh "
+                f"\"{uat}/oci-compatibility.md\"; check_code=$?; exit \"$check_code\""
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir(parents=True)
+            check = scripts / "check-oci-compatibility.sh"
+            check.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            check.chmod(0o755)
+
+            def run_once(run_id, child_code):
+                reports = root / "target" / "pipeline-runs" / run_id / "target" / "reports"
+                reports.mkdir(parents=True)
+                uat = root / "target" / "uat" / "runs" / run_id
+                uat.mkdir(parents=True)
+                env = {**os.environ, "HODEI_UAT_ROOT": str(uat), "HODEI_UAT_RUN_ID": run_id, "CHILD_CODE": str(child_code)}
+                started = uat / "started-at"
+                started.touch()
+                os.utime(started, (0, 0))
+                (uat / "oci-compatibility.md").write_text("fresh report\n", encoding="utf-8")
+                self.assertEqual(
+                    cli(["pipeline-start", "--out-dir", str(reports), "--suite", "pipeline:full"], root, env).returncode, 0
+                )
+                proc = cli(
+                    [
+                        "measure", "--out-dir", str(reports),
+                        "--stage", "e2e (real clients and conformance)", "--phase", "execution",
+                        "--shell", oci_shell(uat),
+                    ],
+                    root, env,
+                )
+                phases = [
+                    json.loads(line)
+                    for line in (reports / ".pipeline-phases.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                return proc, reports, uat, phases
+
+            proc, reports, uat, phases = run_once("failrun", 3)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn("CHILD-OUTPUT", proc.stdout)
+            self.assertEqual((uat / "oci-e2e.status").read_text(encoding="utf-8").strip(), "3")
+            self.assertIn("CHILD-OUTPUT", (uat / "oci-e2e.log").read_text(encoding="utf-8"))
+            self.assertEqual(phases[-1]["status"], "FAILED")
+            self.assertEqual(phases[-1]["exit_code"], 3)
+            verdict = json.loads((reports / "delivery-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["result"], "FAIL")
+            self.assertEqual(verdict["failed"], ["e2e (real clients and conformance)"])
+            self.assertFalse(verdict["accredited"])
+            enf = cli(
+                ["enforce-verdict", "--out-dir", str(reports), "--input", str(reports / "delivery-verdict.json")],
+                root, dict(os.environ),
+            )
+            self.assertEqual(enf.returncode, 1)
+
+            proc, reports, uat, phases = run_once("okrun", 0)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(phases[-1]["status"], "PASSED")
+            self.assertEqual((uat / "oci-e2e.status").read_text(encoding="utf-8").strip(), "0")
+            self.assertFalse((reports / "delivery-verdict.json").exists())
+
+    def test_preflight_failure_archives_verdict_and_next_run_stays_isolated(self):
+        # HSP-505: a preflight measured like every other gate finalizes its
+        # own run root on failure; the next run root keeps its isolation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def cli(args, cwd):
+                return subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), *args],
+                    capture_output=True, text=True, cwd=cwd,
+                )
+
+            def fresh_root(run_id):
+                reports = root / "target" / "pipeline-runs" / run_id / "target" / "reports"
+                reports.mkdir(parents=True)
+                self.assertEqual(
+                    cli(["pipeline-start", "--out-dir", str(reports), "--suite", "pipeline:full"], root).returncode, 0
+                )
+                return reports
+
+            reports1 = fresh_root("preflight-fail")
+            fail = cli(
+                [
+                    "measure", "--out-dir", str(reports1), "--stage", "e2e:oci-preflight",
+                    "--phase", "setup", "--shell",
+                    "echo 'the tool podman is not installed' >&2; exit 1",
+                ],
+                root,
+            )
+            self.assertEqual(fail.returncode, 1)
+            # The measurer streams child stdout+stderr together to stdout.
+            self.assertIn("podman is not installed", fail.stdout)
+            verdict = json.loads((reports1 / "delivery-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["result"], "FAIL")
+            self.assertEqual(verdict["failed"], ["e2e:oci-preflight"])
+            self.assertFalse(verdict["accredited"])
+            phases = [
+                json.loads(line)
+                for line in (reports1 / ".pipeline-phases.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([(p["stage"], p["status"]) for p in phases], [("e2e:oci-preflight", "FAILED")])
+
+            reports2 = fresh_root("preflight-ok")
+            self.assertFalse((reports2 / "delivery-verdict.json").exists())
+            ok = cli(
+                [
+                    "measure", "--out-dir", str(reports2), "--stage", "controlled-ok",
+                    "--phase", "execution", "--", sys.executable, "-c", "print('ok phase')",
+                ],
+                root,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertFalse((reports2 / "delivery-verdict.json").exists())
+            # The first run's archived verdict is untouched by the second run.
+            verdict1_again = json.loads((reports1 / "delivery-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict1_again["result"], "FAIL")
+
+    def test_bare_and_declared_77_classify_the_same_in_full_and_selective_builder(self):
+        # Full mode (measure_command classifier).
+        _, record = self._measure("import sys; sys.exit(77)")
+        self.assertEqual(record["status"], "BLOCKED")
+        self.assertEqual(record["delivery_verdict"]["result"], "BLOCKED")
+        self.assertEqual(record["delivery_verdict"]["mandatory_blocked"], ["probe"])
+        self.assertFalse(record["delivery_verdict"]["accredited"])
+
+        _, record = self._measure("import sys; print('NOT_RUN: no podman'); sys.exit(77)")
+        self.assertEqual(record["status"], "NOT_RUN")
+        self.assertEqual(record["delivery_verdict"]["result"], "NOT_RUN")
+        self.assertEqual(record["delivery_verdict"]["mandatory_not_run"], ["probe"])
+        self.assertFalse(record["delivery_verdict"]["accredited"])
+
+        # Selective adapter (build_run_from_test_affected over planner rows).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "bare77.log").write_text("no marker here\n", encoding="utf-8")
+            (logs / "declared77.log").write_text("NOT_RUN: podman missing\n", encoding="utf-8")
+            rpt = root / "report.json"
+            rpt.write_text(
+                json.dumps(
+                    {
+                        "schema": "hodei.test-affected/v1",
+                        "mode": "run",
+                        "result": "BLOCKED",
+                        "duration_ms": 10,
+                        "limits": "none",
+                        "repository": {"commit": "1234567", "branch": "feat", "base": {"commit": "0"}},
+                        "affected_crates": [{"name": "bare77"}, {"name": "declared77"}],
+                        "gates": [
+                            {
+                                "gate": "bare77", "kind": "scripts", "status": "BLOCKED",
+                                "duration_ms": 1, "exit_code": 77,
+                                "phases": [{"phase": "execution", "status": "BLOCKED", "duration_ms": 1}],
+                            },
+                            {
+                                "gate": "declared77", "kind": "scripts", "status": "BLOCKED",
+                                "duration_ms": 1, "exit_code": 77,
+                                "phases": [{"phase": "execution", "status": "BLOCKED", "duration_ms": 1}],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run = tch.build_run_from_test_affected(rpt, logs_dir=logs, recorded_at="2026-12-01T11:00:00Z")
+            by_stage = {p["stage"]: p["status"] for p in run["phases"] if p["name"] == "execution"}
+            self.assertEqual(by_stage["bare77"], "BLOCKED")
+            self.assertEqual(by_stage["declared77"], "NOT_RUN")
+            self.assertEqual(run["gate_counts"].get("BLOCKED"), 1)
+            self.assertEqual(run["gate_counts"].get("NOT_RUN"), 1)
+            verdict = run["delivery_verdict"]
+            self.assertEqual(verdict["result"], "BLOCKED")
+            self.assertEqual(verdict["mandatory_blocked"], ["bare77"])
+            self.assertEqual(verdict["mandatory_not_run"], ["declared77"])
+            self.assertFalse(verdict["accredited"])
+
+    def test_selective_script_gate_bare77_blocked_declared77_not_run(self):
+        # Real selective executor (scripts/test-affected.sh), generic gate
+        # branch: executed exit 77 splits exactly like full mode (HSP-505).
+        spec = importlib.util.spec_from_file_location(
+            "hsp505_affected_fixture", SCRIPT_PATH.parent / "test_test_affected.py"
+        )
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        cases = [
+            ("bare", "#!/usr/bin/env bash\nexit 77\n", "BLOCKED"),
+            ("declared", "#!/usr/bin/env bash\necho 'NOT_RUN: podman missing'\nexit 77\n", "NOT_RUN"),
+        ]
+        for label, probe, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                gate = {
+                    "gate": "probe", "kind": "scripts", "package": None,
+                    "command": "bash scripts/probe.sh", "reason": "fixture",
+                    "isolation": "isolated", "parallelizable": True,
+                    "shared_resources": [], "test_threads": None,
+                }
+                plan = {
+                    "gates": [gate], "compile_plan": [],
+                    "lanes": {"parallel_isolated": ["probe"], "serial_exclusive": []},
+                }
+                bin_dir, trace_dir = fixture._make_executor_repo(
+                    root, plan, "import sys\nsys.exit(0)\n", {"scripts/probe.sh": probe}
+                )
+                proc = fixture._run_affected_sh(root, bin_dir, trace_dir)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                report = json.loads(fixture._only_report(root).read_text())
+                self.assertEqual(report["result"], expected)
+                self.assertFalse(report["delivery_verdict"]["accredited"])
+                by_gate = {g["gate"]: g for g in report["gates"]}
+                self.assertEqual(by_gate["probe"]["status"], expected)
+                phases = {p["phase"]: p["status"] for p in by_gate["probe"]["phases"]}
+                self.assertEqual(phases["execution"], expected)
+
     def test_pipeline_and_hsp472_declare_the_visible_skip_classification(self):
         repo = Path(__file__).resolve().parent.parent
         pipeline = (repo / "pipeline.kts").read_text(encoding="utf-8")
@@ -2845,6 +3120,11 @@ class Aud1602OmissionPolicyTests(unittest.TestCase):
         self.assertIn("--show-output", pipeline)
         self.assertIn('command.startsWith("cargo test")', pipeline)
         self.assertIn("_finalize_failed_run", pipeline)
+        # HSP-505: the OCI preflight is measured, and the measured OCI shell
+        # returns the suite's captured code instead of ending in echo.
+        self.assertIn("e2e:oci-preflight", pipeline)
+        self.assertIn("code=\\$?", pipeline)
+        self.assertNotIn("echo \\$?", pipeline)
 
         it_source = (repo / "tests" / "hsp472_audit_outbox_it.rs").read_text(encoding="utf-8")
         self.assertIn("SKIPPED: set {GATE}=1", it_source)

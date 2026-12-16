@@ -911,6 +911,22 @@ log_declares_skip() {
     grep -Eq '^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)' "$1" 2>/dev/null
 }
 
+# Shared exit-77 policy for executed gates (HSP-505): the same split the
+# full-mode classifier applies. A declared skip (explicit marker in the
+# log) is NOT_RUN; a bare exit 77 means the environment prevented the
+# attempt and is BLOCKED. Both refuse accreditation for a mandatory gate,
+# but they keep different meanings in full and selective mode alike.
+# Sets STATUS77 and NOTE77 for the log given as $1.
+classify_exit77() {
+    if log_declares_skip "$1"; then
+        STATUS77="NOT_RUN"
+        NOTE77="$(grep -m1 -E '^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)' "$1"); log: $1"
+    else
+        STATUS77="BLOCKED"
+        NOTE77="BLOCKED: the gate exited 77 without declaring the skip; log: $1"
+    fi
+}
+
 # Evaluate target-scoped precondition of a cargo test gate using the planner's
 # declared target requirements. Never scans root tests/ for a non-root package
 # or pure --lib target, and checks HODEI_REQUIRE_IT=1 from the environment
@@ -1259,10 +1275,10 @@ run_gate() {
                 append_phase_file "${phase_file}" "${gate}" execution "${status}" \
                     "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
             elif [ "${exit_code}" -eq 77 ]; then
-                status="NOT_RUN"
-                note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
-                note="${note}; log: ${log}"
-                append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                classify_exit77 "${log}"
+                status="${STATUS77}"
+                note="${NOTE77}"
+                append_phase_file "${phase_file}" "${gate}" execution "${status}" \
                     "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
             elif budget_expired; then
                 status="NOT_RUN"
@@ -1321,10 +1337,10 @@ run_gate() {
                     append_phase_file "${phase_file}" "${gate}" execution "${status}" \
                         "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
                 elif [ "${exit_code}" -eq 77 ]; then
-                    status="NOT_RUN"
-                    note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
-                    note="${note}; log: ${log}"
-                    append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                    classify_exit77 "${log}"
+                    status="${STATUS77}"
+                    note="${NOTE77}"
+                    append_phase_file "${phase_file}" "${gate}" execution "${status}" \
                         "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
                 elif budget_expired; then
                     status="NOT_RUN"
@@ -1382,12 +1398,12 @@ run_gate() {
             note="log: ${log}"
             append_phase_file "${phase_file}" "${gate}" "${phase}" PASS "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
         elif [ "${exit_code}" -eq 77 ]; then
-            # Un gate que sale con 77 declara que no pudo verificar nada:
-            # NOT_RUN, nunca PASS (HSP-273).
-            status="NOT_RUN"
-            note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
-            note="${note}; log: ${log}"
-            append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+            # Exit 77 never accredits (HSP-273): declared skip is NOT_RUN,
+            # a bare 77 is BLOCKED, exactly as in full mode (HSP-505).
+            classify_exit77 "${log}"
+            status="${STATUS77}"
+            note="${NOTE77}"
+            append_phase_file "${phase_file}" "${gate}" "${phase}" "${status}" "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
         elif budget_expired; then
             status="NOT_RUN"
             note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${exit_code}; log: ${log}"
@@ -1407,9 +1423,9 @@ run_gate() {
             status="PASS"
             note="log: ${log}"
         elif [ "${exit_code}" -eq 77 ]; then
-            status="NOT_RUN"
-            note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
-            note="${note}; log: ${log}"
+            classify_exit77 "${log}"
+            status="${STATUS77}"
+            note="${NOTE77}"
         elif budget_expired; then
             status="NOT_RUN"
             note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${exit_code}; log: ${log}"
@@ -1421,7 +1437,7 @@ run_gate() {
 
     write_result_file "${result_file}" "${gate}" "${status}" "${duration}" "${exit_code}" "${note}"
     printf '  %-28s %-8s %s ms\n' "${gate}" "${status}" "${duration}"
-    if [ "${status}" = "NOT_RUN" ]; then
+    if [ "${status}" = "NOT_RUN" ] || [ "${status}" = "BLOCKED" ]; then
         echo "  ${note}" >&2
     fi
 

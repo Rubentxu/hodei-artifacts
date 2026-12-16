@@ -1460,16 +1460,35 @@ pipeline {
                     resource = "podman-runtime",
                     reason = "exclusive Podman image store, fuse-overlayfs, and host ports",
                 ) {
-                    sh("bash scripts/oci-e2e-preflight.sh")
+                    // The preflight is measured like every other gate: a
+                    // missing tool fails this phase and archives the final
+                    // verdict in this run root before the pipeline stops
+                    // (HSP-505), instead of dying outside any measurer.
+                    sh(measureCmd("e2e:oci-preflight", "setup", "bash scripts/oci-e2e-preflight.sh"))
                     sh(measureCmd("e2e:oci-conformance-build", "compile", "bash scripts/oci-conformance.sh"))
                     // The suite writes only under this run's evidence root.
+                    // The measured shell returns the suite's own exit code,
+                    // captured before the status file is written and never
+                    // the echo's, shows the log, and runs the delivery
+                    // checks inside the same measured process: a failing
+                    // suite or a missing/stale compatibility report is
+                    // recorded FAILED and finalized by the measurer in
+                    // this run root (HSP-505). The status file is kept as
+                    // evidence of the suite's real exit code. The report
+                    // checked is this run's: newer than the run start, so
+                    // a report of another run cannot pass the check.
                     sh(
                         "env CARGO_TARGET_DIR='$pipelineCargoDir' python3 scripts/test-cost-history.py measure --out-dir $pipelineReportsDir " +
                             "--stage 'e2e (real clients and conformance)' --phase execution " +
                             "--shell 'cargo test --workspace --test oci_e2e_contract -- --test-threads=1 --show-output " +
-                            "> \"\$HODEI_UAT_ROOT/oci-e2e.log\" 2>&1; echo \$? > \"\$HODEI_UAT_ROOT/oci-e2e.status\"'"
+                            "> \"\$HODEI_UAT_ROOT/oci-e2e.log\" 2>&1; code=\$?; " +
+                            "printf \"%s\\n\" \"\$code\" > \"\$HODEI_UAT_ROOT/oci-e2e.status\"; " +
+                            "cat \"\$HODEI_UAT_ROOT/oci-e2e.log\"; " +
+                            "if [ \"\$code\" -ne 0 ]; then echo \"the OCI E2E suite did not pass: the log is the oci-e2e.log of this run\" >&2; exit \"\$code\"; fi; " +
+                            "if [ ! -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" ] || [ ! \"\$HODEI_UAT_ROOT/oci-compatibility.md\" -nt \"\$HODEI_UAT_ROOT/started-at\" ]; then " +
+                            "echo \"the OCI compatibility report is missing or is not from this run: the suite did not write it\" >&2; exit 1; fi; " +
+                            "bash scripts/check-oci-compatibility.sh \"\$HODEI_UAT_ROOT/oci-compatibility.md\"; check_code=\$?; exit \"\$check_code\"'"
                     )
-                    sh("cat \"\$HODEI_UAT_ROOT/oci-e2e.log\"")
                     sh("cat \"\$HODEI_UAT_ROOT/oci-compatibility.md\" || true")
                     archiveArtifacts(
                         artifacts = "$uatRunRoot/oci-e2e.log",
@@ -1483,21 +1502,6 @@ pipeline {
                         artifacts = "$uatRunRoot/oci-conformance",
                         allowEmptyArchive = true,
                     )
-                    sh(
-                        "if [ \"\$(cat \"\$HODEI_UAT_ROOT/oci-e2e.status\")\" != \"0\" ]; then " +
-                            "echo 'the OCI E2E suite did not pass: the log is the oci-e2e.log of this run' >&2; " +
-                            "exit 1; fi"
-                    )
-                    // The report of this run is the one of the root of this
-                    // run, and it is newer than the start of the run: a
-                    // report of another run cannot pass this check.
-                    sh(
-                        "if [ ! -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" ] || " +
-                            "[ ! \"\$HODEI_UAT_ROOT/oci-compatibility.md\" -nt \"\$HODEI_UAT_ROOT/started-at\" ]; then " +
-                            "echo 'the OCI compatibility report is missing or is not from this run: the suite did not write it' >&2; " +
-                            "exit 1; fi"
-                    )
-                    sh("bash scripts/check-oci-compatibility.sh \"\$HODEI_UAT_ROOT/oci-compatibility.md\"")
                 }
             }
             }
