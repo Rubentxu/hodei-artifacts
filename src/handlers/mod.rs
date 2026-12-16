@@ -54,6 +54,7 @@ pub(crate) mod raw_group;
 pub mod reactions;
 pub mod repair;
 pub mod risk_assessments;
+pub mod runtime_observations;
 pub mod schemas;
 pub mod scrub;
 pub mod search;

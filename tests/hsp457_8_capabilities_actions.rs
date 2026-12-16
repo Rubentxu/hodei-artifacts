@@ -582,8 +582,8 @@ async fn every_operation_of_the_served_contract_is_announced_exactly_once() {
     let operations = the_contract_operations();
     assert_eq!(
         operations.len(),
-        82,
-        "the served contract carries 82 operations; the pin holds"
+        83,
+        "the served contract carries 83 operations; the pin holds"
     );
     assert_eq!(
         actions.len(),

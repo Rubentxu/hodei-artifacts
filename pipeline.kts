@@ -492,6 +492,14 @@ pipeline {
                                     // ajeno sin lectura de su tenant, y jamas
                                     // una exposicion inventada.
                                     "--test hsp457_5_risk_assessments",
+                                    // HSP-457.5 AC4: las observaciones runtime ya
+                                    // admitidas sobre el router real, en memoria:
+                                    // 401 anonimo antes que el selector, 400 sin
+                                    // selector valido y 503 sin el contexto de
+                                    // evidencia cableado (ajeno u propio, sin
+                                    // oraculo); la proyeccion completa vive en el
+                                    // modulo y en la IT contra Dgraph.
+                                    "--test hsp457_5_runtime_observations",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
@@ -683,6 +691,13 @@ pipeline {
                         // registro original, sobre el router real, Cedar real y
                         // Dgraph real.
                         "--test evidence_knowledge_vertical_dgraph_it",
+                        // HSP-457.5 AC4: la lectura de las observaciones runtime
+                        // admitidas (HSP-475) sobre Dgraph real en laboratorio
+                        // PROPIO: observado con digest/instante/TTL correctos,
+                        // expirada declarada expirada (nunca retirada), retirada
+                        // fuera de los vigentes, sin inventario nunca complete y
+                        // ajeno en vacio honesto, por el router real.
+                        "--test hsp457_5_runtime_observations_dgraph_it",
                         // La simulacion y el contrafactual: la pregunta de
                         // hipotesis tipadas sobre el mundo proyectado, el
                         // manifiesto de la UNA ejecucion, la union con la causa

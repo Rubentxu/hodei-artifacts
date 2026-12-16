@@ -12,8 +12,9 @@ deterministas. El build incrusta esos bytes y los entrega en
 `x-openapi-sha256`; Swagger consume ese mismo recurso. El gate contrasta
 exportación, snapshot y documento HTTP, byte a byte.
 
-El alcance actual es **82 operaciones anunciadas** (el registro efímero
-`GET|POST /api/v1/repositories` se retiró: 84 − 2 = 82; ese path responde
+El alcance actual es **83 operaciones anunciadas** (el registro efímero
+`GET|POST /api/v1/repositories` se retiró: 84 − 2 = 82; la lectura de
+observaciones runtime de HSP-457.5 sumó una: 82 + 1 = 83; ese path responde
 el 404 de una ruta inexistente y `/api/v1/catalog/repositories` queda
 intacto): el catálogo derivado está
 **completo para el plano JSON administrativo**, versión de contrato
@@ -26,9 +27,9 @@ no son operaciones JSON de este catálogo. El comparador de catálogo de rutas
 ambas direcciones: ninguna ruta servida sin anunciar ni sin exclusión
 escrita, y ninguna operación anunciada que el router no sirva.
 
-De las 82, una es el endpoint JSON-RPC 2.0 de las herramientas MCP (`POST /api/v1/mcp/tools`): un solo método HTTP que sirve `tools/list` y `tools/call`. `tools/list` deriva su catálogo del propio snapshot embebido —cada tool se llama exactamente como el `operationId` de la operación que ejecuta, con el esquema de entrada que el contrato declara y la anotación `readOnlyHint`— y `tools/call` no abre ningún camino nuevo: delega en el handler que la ruta plana ya corre, con la credencial de quien llama, de modo que la decisión de Cedar, los refusos y los errores son los de la casa. El catálogo de este corte es solo de lectura, investigación y simulación (la simulación responde `applied` siempre false); las anotaciones orientan, nunca autorizan. El oráculo (`tests/hsp457_8_mcp_tools.rs`) mantiene el emparejamiento en ambas direcciones sobre el router real.
+De las 83, una es el endpoint JSON-RPC 2.0 de las herramientas MCP (`POST /api/v1/mcp/tools`): un solo método HTTP que sirve `tools/list` y `tools/call`. `tools/list` deriva su catálogo del propio snapshot embebido —cada tool se llama exactamente como el `operationId` de la operación que ejecuta, con el esquema de entrada que el contrato declara y la anotación `readOnlyHint`— y `tools/call` no abre ningún camino nuevo: delega en el handler que la ruta plana ya corre, con la credencial de quien llama, de modo que la decisión de Cedar, los refusos y los errores son los de la casa. El catálogo de este corte es solo de lectura, investigación y simulación (la simulación responde `applied` siempre false); las anotaciones orientan, nunca autorizan. El oráculo (`tests/hsp457_8_mcp_tools.rs`) mantiene el emparejamiento en ambas direcciones sobre el router real.
 
-De las 82, dos son de la primera vertical de auditoría y fuentes: el historial
+De las 83, dos son de la primera vertical de auditoría y fuentes: el historial
 durable de la cuenta del solicitante (`GET /api/v1/audit/events`, cursor opaco
 de más nuevo a más viejo, estado de entrega real por entrada —`claimed` jamás
 se presenta como entregado—, cobertura y retención declaradas: el outbox no
@@ -39,7 +40,7 @@ desconocidos mientras ningún productor los estampe). Ambas leen el mismo
 handle que drena el trabajador de entrega y responden no disponible donde un
 deployment no cableó ninguno.
 
-De las 82, una es el uso de transferencias ya registrado (`GET
+De las 83, una es el uso de transferencias ya registrado (`GET
 /api/v1/observability/artifact-usage`): las ventanas horarias que la ruta Raw
 contó por cuenta, repositorio y digest y sus totales, leídas solo para el
 triple exacto del principal verificado —sin parámetro para nombrar otra
@@ -52,7 +53,7 @@ emitido por el servidor, nunca recepción ni instalación en el cliente;
 `authorized` va separado de `started`/`completed`/`failed`/`cancelled`:
 autorización de descarga no es entrega.
 
-De las 82, una es la valoración contextual de riesgo por lectura (`GET
+De las 83, una es la valoración contextual de riesgo por lectura (`GET
 /api/v1/risk/assessments`): el informe contextual separado de un sujeto de
 la cuenta del solicitante —la dependencia medida por el grafo de impacto,
 la alcanzabilidad de código y la exposición siempre `unknown` declaradas
@@ -63,7 +64,22 @@ desconocido honesto, sin oráculo de existencia. Es lectura: no toca
 ninguna decisión de política y la promoción sigue decidiendo con la
 traducción heredada.
 
-De las 82, dos son de la vertical de simulación y contrafactual: la pregunta
+De las 83, una es la lectura de las observaciones runtime ya admitidas
+(`GET /api/v1/runtime/observations?artifact_hrn=...`): las observaciones del
+inventario de despliegues (HSP-475) del artefacto del solicitante que siguen
+asertadas en el grafo proyectado —digest efectivo acreditado solo desde el
+`imageID` de un pod en ejecución, instantes de primera y última vista,
+despliegue, TTL con la expiración declarada como expirada y nunca como
+retirada (la expiración no retira la arista en esta versión), dueño y el
+productor con la verificación que el registro admitido nombra— con el alcance
+del inventario configurado (cluster, namespaces, TTL) y la cobertura
+declaradas: la respuesta vacía es siempre parcial, jamás un completo
+vacío —también con inventario configurado, con la ausencia desconocida
+declarada—, sin inventario configurado es parcial siempre, y el artefacto ajeno responde el mismo vacío honesto que el
+no observado, sin oráculo de existencia. Es solo lectura: no admite, no retira
+y no toca ni el colector ni el proyector.
+
+De las 83, dos son de la vertical de simulación y contrafactual: la pregunta
 de hipótesis tipadas (`POST /api/v1/simulations`, el servidor construye el
 fork, la política base, el reloj, el checkpoint y el alcance; la respuesta
 lleva el read_set de la UNA ejecución y `applied` siempre false) y la misma
@@ -73,7 +89,7 @@ sello compartido). La simulación nunca muta el mundo real, y la baseline de
 riesgo que ambas respuestas llevan sale de las mismas fuentes que la
 promoción, con desconocido honesto cuando algo no se midió.
 
-De las 82, tres son del corte de configuración y revisión: la lectura y la
+De las 83, tres son del corte de configuración y revisión: la lectura y la
 edición parcial y condicional de la configuración declarada de un
 repositorio de catálogo (`GET`/`PATCH
 /api/v1/catalog/repositories/{name}/configuration`, con la vista redactada:
@@ -84,7 +100,7 @@ completo para la inspección previa a la decisión). El `PUT` de revisión del
 espejo sigue excluido con el dialecto del registro: su decisión se liga al
 digest inspeccionado en el propio cuerpo.
 
-De las 82, cinco son de la vertical de planes de almacenamiento y
+De las 83, cinco son de la vertical de planes de almacenamiento y
 operaciones reanudables. El operador fija el plan de niveles (`POST
 /api/v1/storage/tiering/plans`: qué digest va a qué nivel, juzgado por el
 executor con los hechos citados, sin colocar nada; el destino nunca lo nombra
@@ -123,7 +139,7 @@ durable.
 ## Las acciones del descubrimiento
 
 La respuesta de `GET /api/v1/capabilities` lleva `actions[]`: una entrada por
-cada una de las 82 operaciones de este contrato, con el `operationId` exacto
+cada una de las 83 operaciones de este contrato, con el `operationId` exacto
 del documento (la lista se deriva del snapshot embebido, no de una tabla a
 mano), el `href` resuelto con el prefijo del runtime —el origen de la
 petición, la base pública declarada, o la ruta a secas cuando no hay nada
@@ -145,7 +161,7 @@ límite declarado que el servidor no aplica es rojo.
 
 ## Honestidad del transporte
 
-Tres garantías del cable acompañan a las 82 operaciones y no añaden
+Tres garantías del cable acompañan a las 83 operaciones y no añaden
 ninguna:
 
 - **`HEAD` no lleva cuerpo, tampoco en error.** Toda superficie de

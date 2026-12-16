@@ -2239,6 +2239,19 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
             "/observability/artifact-usage",
             get(crate::handlers::artifact_usage::get_artifact_usage),
         )
+        // The deployment observations admitted for one artifact of
+        // the verified caller's own account and still asserted in
+        // the projected graph: effective digest, instants,
+        // deployment, TTL with expiry declared (expiry is not
+        // withdrawal), and the producer the admitted evidence
+        // names. No parameter names another account, a foreign
+        // artifact reads the same honest empty as an unobserved
+        // one, and without a configured inventory the answer is
+        // partial, never a complete empty.
+        .route(
+            "/runtime/observations",
+            get(crate::handlers::runtime_observations::get_runtime_observations),
+        )
         // The contextual risk assessment of one subject of the verified
         // caller's own account: the separated report the impact graph
         // measured, published for reading only. It decides nothing —
