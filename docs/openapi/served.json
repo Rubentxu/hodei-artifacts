@@ -835,6 +835,202 @@
           }
         ]
       },
+      "AuditEventView": {
+        "description": "One stated event, with the state the outbox holds for it.",
+        "properties": {
+          "action": {
+            "description": "What was done.",
+            "type": "string"
+          },
+          "actor": {
+            "description": "Who acted: the actor the event states.",
+            "type": "string"
+          },
+          "attempts": {
+            "description": "How many deliveries were attempted and returned to the market.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "correlation_id": {
+            "description": "The correlation of the request that caused it.",
+            "type": "string"
+          },
+          "delivered_at": {
+            "description": "When the sink said it was delivered and the mark was written.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery_state": {
+            "description": "The delivery state the outbox holds: `pending`, `claimed` or\n`delivered`. `claimed` means a worker is carrying it; it is\nnever presented as delivered.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The digest of the content, when the operation dealt with content.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_id": {
+            "description": "The identifier of the event: its idempotency key.",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Why the last attempt did not deliver, when it did not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "occurred_at": {
+            "description": "When it occurred, RFC 3339.",
+            "type": "string"
+          },
+          "resource": {
+            "description": "On what it was done.",
+            "type": "string"
+          },
+          "result": {
+            "description": "How the operation ended: `allowed`, `denied`, `conflict` or `failed`.",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "The account the event belongs to: always the caller's own.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "actor",
+          "tenant",
+          "correlation_id",
+          "occurred_at",
+          "action",
+          "resource",
+          "digest",
+          "result",
+          "delivery_state",
+          "attempts",
+          "last_error",
+          "delivered_at"
+        ],
+        "type": "object"
+      },
+      "AuditEventsPage": {
+        "description": "One page of the caller's durable history.",
+        "properties": {
+          "coverage": {
+            "description": "What this page is: the durable outbox history. The diagnostic\nbest-effort trail of the HTTP surface is not in it and is never\npresented as history.",
+            "type": "string"
+          },
+          "events": {
+            "description": "The entries of the page, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/AuditEventView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "The continuation of the walk, when the history continues past\nthis page; `null` when it does not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retention": {
+            "description": "The retention the outbox applies: none. Entries are not purged;\nthe absence is declared, not an expiry invented.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor",
+          "coverage",
+          "retention"
+        ],
+        "type": "object"
+      },
+      "AuditSourceView": {
+        "description": "One source of the deployment's audit delivery, with the signals\nthat exist for it and `null` for the ones nobody stamps yet.",
+        "properties": {
+          "checkpoint": {
+            "description": "The last checkpoint of the source. No producer stamps one yet:\nalways `null`, unknown declared instead of a healthy mark.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heartbeat_at": {
+            "description": "The last heartbeat of the source. No producer stamps one yet:\nalways `null`, unknown declared instead of a healthy instant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lag_secs": {
+            "description": "The age in seconds of the oldest waiting event, from the real\nqueue. `null` when nothing waits: an empty queue has no lag,\nand a missing frontier is not a zero.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_attempts": {
+            "description": "The largest attempt count among the waiting events.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The name of the source.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "What the numbers count: the whole deployment's queue, said as\ncounts only — no entry and no payload of any account travels.",
+            "type": "string"
+          },
+          "status": {
+            "description": "`observed` when the queue answered; the heartbeat and the\ncheckpoint above stay `unknown` either way until a producer\nstamps them.",
+            "type": "string"
+          },
+          "waiting": {
+            "description": "How many events are waiting now, counted by the store.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "scope",
+          "heartbeat_at",
+          "checkpoint",
+          "lag_secs",
+          "waiting",
+          "max_attempts",
+          "status"
+        ],
+        "type": "object"
+      },
+      "AuditSourcesView": {
+        "description": "The state of the audit source, for the caller who operates.",
+        "properties": {
+          "sources": {
+            "description": "The sources there are to state, each with its real signals and\nits declared unknowns.",
+            "items": {
+              "$ref": "#/components/schemas/AuditSourceView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "type": "object"
+      },
       "AuthenticityDimension": {
         "description": "The authenticity dimension: of every edge the answer returns, does\nthe evidence that supports it hold.",
         "properties": {
@@ -9986,7 +10182,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 80 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 82 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -10154,6 +10350,98 @@
         "summary": "`POST /api/v1/advisories/accept`",
         "tags": [
           "advisories"
+        ]
+      }
+    },
+    "/api/v1/audit/events": {
+      "get": {
+        "description": "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página, sin repetir ni saltar entradas aunque muchas compartan el mismo instante: el grupo del instante del borde se lee entero antes de cortar, y un grupo mayor que la cota declarada de 10000 se rechaza en vez de caminarlo saltando filas. La retención declarada es ninguna: el outbox no purga.",
+        "operationId": "list_audit_events",
+        "parameters": [
+          {
+            "description": "How many entries at most. Default 50, capped at 100; zero is refused.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The opaque continuation of a previous page: bring back the\n`next_cursor` of the page before and the walk continues where\nit ended. A cursor that does not decode is refused, never\nsilently restarted from the top.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEventsPage"
+                }
+              }
+            },
+            "description": "La página del historial durable de la cuenta del solicitante, de más nuevo a más viejo, con el cursor siguiente cuando la historia continúa."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El límite pedido es cero o el cursor no decodifica como continuación de este historial; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El outbox durable no está cableado en este deployment o el almacén no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar el historial durable de auditoría de la cuenta del solicitante",
+        "tags": [
+          "audit"
         ]
       }
     },
@@ -13753,6 +14041,71 @@
         "summary": "`POST /api/v1/mirror-metadata/reset`",
         "tags": [
           "mirror-metadata"
+        ]
+      }
+    },
+    "/api/v1/observability/sources": {
+      "get": {
+        "description": "Requiere la superficie administrativa habilitada, una credencial Bearer verificada y el permiso Cedar de la ruta sobre su recurso administrativo. Lee la cola real del outbox durable: eventos en espera, edad del más viejo (el lag) y peor número de intentos, como conteos del deployment sin ninguna entrada. Heartbeat y checkpoint no tienen productor todavía: se declaran `null` (desconocido), nunca como señal sana. Sin eventos en espera el lag es `null` y el conteo es el cero real de la cola vacía.",
+        "operationId": "list_audit_sources",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditSourcesView"
+                }
+              }
+            },
+            "description": "La fuente de auditoría con su lag real desde la cola del outbox y heartbeat/checkpoint declarados desconocidos."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida: la puerta administrativa de la ruta la produce antes de que el handler decida nada; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La superficie administrativa está deshabilitada, no tiene autenticador/autorizador configurados, o el permiso Cedar de la ruta no fue concedido; texto plano de la puerta administrativa."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El outbox durable no está cableado en este deployment o el almacén no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar el estado de la fuente de auditoría",
+        "tags": [
+          "observability"
         ]
       }
     },
@@ -17704,6 +18057,14 @@
     {
       "description": "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada",
       "name": "reactions"
+    },
+    {
+      "description": "El historial durable de auditoría de la cuenta del solicitante: lo que el catálogo asentó en el outbox dentro de su transacción, con su estado de entrega real y su cursor; el rastro diagnóstico best-effort no es historial",
+      "name": "audit"
+    },
+    {
+      "description": "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa",
+      "name": "observability"
     }
   ]
 }

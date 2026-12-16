@@ -1745,6 +1745,15 @@ fn admin_v1_routes(app_state: AppState) -> Router {
             "/operations/{id}",
             get(crate::handlers::reactions::operations_show),
         )
+        // The state of the audit delivery source: counts of the whole
+        // deployment's queue, not of one account, so it shares the
+        // administrative surface of the metrics and the operation
+        // consultation above. The gate's route permission opens the
+        // read; the handler only reads the outbox it is handed.
+        .route(
+            "/observability/sources",
+            get(crate::handlers::audit_events::list_audit_sources),
+        )
         .route(
             "/schemas/register-iam",
             post(crate::handlers::schemas::register_iam_schema),
@@ -2217,6 +2226,16 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // refuses without saying what it holds is a mystery, not a
         // contract. Only the caller's own ledger is readable.
         .route("/account/usage", get(crate::handlers::quota::get_usage))
+        // The durable audit history of the verified caller's own
+        // account: it reads the outbox the delivery worker drains and
+        // answers unavailable — never an invented empty — where a
+        // deployment wired none. No parameter names another account.
+        // (The state of the audit delivery source is deployment-wide
+        // counts and lives on the administrative surface above.)
+        .route(
+            "/audit/events",
+            get(crate::handlers::audit_events::list_audit_events),
+        )
         // The Hodei view of a descriptor of the MCP registry (HSP-372):
         // the document, its digest and the verdict of the registry about
         // the packages it points at. The dialect of the contract lives in

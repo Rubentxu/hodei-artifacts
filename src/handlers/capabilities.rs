@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 80 operations the served contract announces. The Cedar
+/// The gates of the 82 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -945,6 +945,12 @@ static GATES: &[OperationGate] = &[
     gate("get_policy_studio_history", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, Some(200)),
     gate("list_mirror_descriptors", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
     gate("operations_show", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    // The audit source state is deployment-wide counts, not one account's
+    // own data, so it shares the administrative surface of the process
+    // metrics and the operation consultation: the router gate asks the
+    // switch, the credential and the AccessAdminApi decision on the
+    // route's resource before the handler runs.
+    gate("list_audit_sources", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
     gate(
         "save_policy_studio_revision",
         Surface::Admin,
@@ -1004,6 +1010,12 @@ static GATES: &[OperationGate] = &[
     // ones that ask Cedar name the action and the resource it decides on.
     gate("get_usage", Surface::Tenant, None, None, None, &[], None, None, None),
     gate("get_capabilities", Surface::Tenant, None, None, None, &[], None, None, None),
+    // The durable audit history: the handler asks for the credential and
+    // reads only the caller's own account, like the usage ledger above;
+    // no Cedar action is asked, and the page is capped at 100. (The audit
+    // source state is deployment-wide and lives on the administrative
+    // surface declared above.)
+    gate("list_audit_events", Surface::Tenant, None, None, None, &[], None, None, Some(100)),
     gate(
         "list_repositories",
         Surface::Tenant,

@@ -465,6 +465,12 @@ pipeline {
                                     // de la casa con la decision delegada al gate del
                                     // handler, y el protocolo JSON-RPC por sus codigos.
                                     "--test hsp457_8_mcp_tools",
+                                    // HSP-457.5 primer corte: el historial durable de
+                                    // auditoria y el estado de su fuente sobre el
+                                    // router real, en memoria: solo la cuenta del
+                                    // solicitante, claimed jamas entregado, cursor
+                                    // honesto y desconocidos declarados.
+                                    "--test hsp457_5_audit_events",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
@@ -692,6 +698,11 @@ pipeline {
                         // cuenta. Sin el guard del carril propio se salta a si misma
                         // de forma visible, como el resto del stack.
                         "--test hsp472_audit_outbox_it",
+                        // HSP-457.5 primer corte: la lectura del historial durable
+                        // sobre Dgraph real en laboratorio PROPIO: paginas por
+                        // cursor de una sola cuenta, estados reales (claimed no es
+                        // delivered) y la cola detras de la fuente de observabilidad.
+                        "--test hsp457_5_audit_events_dgraph_it",
                         "--test hsp314_surface_probe",
                         // HSP-314 F4 S3: catalogo y formatos sobre Dgraph real (la paridad
                         // con el motor embebido, retirado, es ya una asercion directa).
