@@ -867,6 +867,44 @@ impl FileBlobStore {
         Ok(self.root.join(name))
     }
 
+    /// Removes every manifest sidecar of a digest (HSP-510): the
+    /// legacy slot and all its hash-named tables -- standing,
+    /// superseded and never-anchored alike. This is the collector's
+    /// sweep, called only when the content itself is being reclaimed
+    /// (or is already gone), under the gate the reclaim already
+    /// holds: versions are kept while their blob lives, and die with
+    /// it -- there is no separate sweeper of live versions.
+    ///
+    /// Best effort, like the legacy removal it replaces: an isolated
+    /// failure is not a failure of the reclaim (the blob is gone, the
+    /// verdict stands; an orphan sidecar is fail-closed) and the
+    /// next pass -- the `Gone` route sweeps again -- retries.
+    /// A staging temp of an in-progress sidecar write is not a
+    /// manifest sidecar of the digest ([`is_a_manifest_sidecar_of`])
+    /// and is never touched here.
+    async fn remove_the_sidecars_of(&self, digest: &ContentDigest) {
+        let Ok(mut entries) = tokio::fs::read_dir(self.the_sidecar_dir()).await else {
+            return;
+        };
+        // The listing brings bare file names: collect them first,
+        // then rebuild the full sidecar name (`manifests/<name>`) --
+        // the predicate judges the full name, and `the_sidecar_path`
+        // validates it before any path is built from it.
+        let mut names = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        for name in names {
+            let full = format!("{SIDECAR_DIR}/{name}");
+            if !is_a_manifest_sidecar_of(&full, digest) {
+                continue;
+            }
+            if let Ok(path) = self.the_sidecar_path(&full) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
+
     /// The writes in progress that exist right now.
     ///
     /// Only those that are **of this store**: staging is a convention
@@ -980,6 +1018,30 @@ impl FileBlobStore {
 /// path removes it with the blob.
 pub fn the_manifest_sidecar_name(digest: &ContentDigest) -> String {
     format!("{SIDECAR_DIR}/{}", digest.value)
+}
+
+/// Whether a sidecar name is a manifest sidecar OF a digest (HSP-510):
+/// the legacy single-slot name ([`the_manifest_sidecar_name`]) or one
+/// immutable hash-named table of that content,
+/// `manifests/<digest>-<64 hex>` -- the manifest digest the name
+/// carries. One shared predicate for both collectors (file here, S3 in
+/// its lifecycle): exact names only, so a staging temp of the file
+/// store's atomic sidecar write (`<name>.<session>-tmp`), a longer
+/// look-alike, or another content's table is never swept as this
+/// digest's evidence.
+pub fn is_a_manifest_sidecar_of(name: &str, digest: &ContentDigest) -> bool {
+    if name == the_manifest_sidecar_name(digest) {
+        return true;
+    }
+    let Some(suffix) = name
+        .strip_prefix(SIDECAR_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.strip_prefix(&digest.value))
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    suffix.len() == 64 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Whether the name is a sidecar of this store (HSP-417).
@@ -2501,6 +2563,11 @@ impl BlobReclaim for FileBlobStore {
         let metadata = match tokio::fs::metadata(&path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Already gone (a previous pass reclaimed it, or it
+                // never landed): its sidecars are orphans now, so the
+                // sweep runs here too -- still under the gate -- and
+                // collects whatever an earlier pass left behind.
+                self.remove_the_sidecars_of(digest).await;
                 return Ok(Reclaimed::Gone);
             }
             Err(error) => return Err(BlobError::Unavailable(error.to_string())),
@@ -2523,21 +2590,26 @@ impl BlobReclaim for FileBlobStore {
                 {
                     let _ = directory.sync_all().await;
                 }
-                // The sidecar dies with its content (HSP-417): the
-                // collector's path is the lifecycle of the evidence. An
-                // isolated failure is NOT a failure of the reclaim -- the
-                // blob is gone, the verdict stands --: an orphan sidecar
-                // is fail-closed (evidence without content refuses, and
-                // content without evidence takes the strict route), and
-                // `remove_sidecar` stays available for reconciliation.
-                if let Ok(sidecar) = self.the_sidecar_path(&the_manifest_sidecar_name(digest)) {
-                    let _ = tokio::fs::remove_file(sidecar).await;
-                }
+                // Every sidecar dies with its content (HSP-417,
+                // HSP-510): the standing table, superseded reseals
+                // and the legacy slot are kept while the blob lives
+                // and collected here, under the gate already held.
+                // An isolated failure is NOT a failure of the reclaim
+                // -- the blob is gone, the verdict stands --: an
+                // orphan sidecar is fail-closed (evidence without
+                // content refuses, and content without evidence takes
+                // the strict route), `remove_sidecar` stays available
+                // for reconciliation, and the next (`Gone`) pass
+                // sweeps again.
+                self.remove_the_sidecars_of(digest).await;
                 Ok(Reclaimed::Deleted {
                     length: metadata.len(),
                 })
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Reclaimed::Gone),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.remove_the_sidecars_of(digest).await;
+                Ok(Reclaimed::Gone)
+            }
             Err(error) => Err(BlobError::Unavailable(error.to_string())),
         }
     }

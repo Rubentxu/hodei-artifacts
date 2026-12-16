@@ -34,10 +34,12 @@
 //! the store's own namespace ([`the_manifest_sidecar_name`], the
 //! `manifests/` prefix of the file root and of the bucket) --, so there
 //! is NO second database: the census never lists sidecars, the digest
-//! never deduplicates them, and the collector's path removes the
-//! legacy slot with its content (the hash-named tables a reseal
-//! supersedes are unreferenced orphans for the sweeper: see
-//! [`remove_the_manifest_table`]).
+//! never deduplicates them, and the collector's path removes every
+//! sidecar of a reclaimed blob with its content (HSP-510): the
+//! standing table, superseded reseals and never-anchored tables, and
+//! the legacy slot. Versions are kept while their blob lives -- there
+//! is no sweeper of live versions; removing an unreferenced table of
+//! a live blob is [`remove_the_manifest_table`]'s.
 //!
 //! # The two routes
 //!
@@ -111,22 +113,26 @@
 //!
 //! The publication of that pair -- table in the store, anchor in the
 //! authority -- is ordered so no failure and no interleaving can
-//! strand a healthy content (HSP-501): [`seal_registered`] writes the
-//! table under its immutable hash name ([`the_manifest_table_name`]),
-//! registers its digest as the commit point, and only then retires
-//! the pre-HSP-501 single-slot name. A reseal that fails before the
-//! registration leaves the previous anchor and its table untouched
-//! and readable; concurrent publications each write their own table
-//! object, so the standing anchor always names a table that is
-//! already there. Readers fetch the table the standing anchor
+//! strand a healthy content (HSP-501, HSP-510): [`seal_registered`]
+//! writes the table under its immutable hash name
+//! ([`the_manifest_table_name`]), registers its digest as the commit
+//! point, republishes the same table under the same name, and only
+//! then retires the pre-HSP-501 single-slot name. A reseal that fails
+//! before the registration leaves the previous anchor and its table
+//! untouched and readable; concurrent publications each write their
+//! own table object, so the standing anchor always names a table that
+//! is already there. Readers fetch the table the standing anchor
 //! derives, falling back to the legacy slot -- authenticated against
 //! the same anchor -- only for evidence sealed before this protocol,
 //! so already-registered versions stay readable with no migration.
 //! Tables no anchor references (a publication that never landed, a
-//! superseded reseal) are unreachable by construction and are
-//! collected by [`remove_the_manifest_table`] under the sweeper's
-//! grace period; the legacy slot still dies with its content on the
-//! collector's path.
+//! superseded reseal) are unreachable by construction; while their
+//! blob lives [`remove_the_manifest_table`] collects them under the
+//! sweeper's grace period, re-verifying the anchor after the removal
+//! and restoring the fetched bytes if the publication won the race --
+//! and when the blob itself is reclaimed, the real collector sweeps
+//! every sidecar of the digest with it, under the same gate, keeping
+//! the versions of live blobs untouched.
 //!
 //! The authenticated route is IMPLEMENTED AND DISCONNECTED: nothing in
 //! the serving path wires it, and no configuration turns it on. The
@@ -701,7 +707,15 @@ pub async fn seal(
 ///    immutable table behind -- unreachable, because readers only
 ///    ever fetch the name the standing anchor derives -- and the
 ///    previous version stays readable exactly as it was.
-/// 4. The retirement of the pre-HSP-501 single-slot name
+/// 4. The republication (HSP-510): the same table written again
+///    under the same immutable name, after the commit. A concurrent
+///    cleanup that asked before this registration landed may have
+///    removed the table in between -- it re-verifies the anchor
+///    after deleting and restores what it fetched if this
+///    publication won, but the republication is what closes the
+///    race from this side: whatever a cleanup removed between
+///    steps 2 and 4 is there again once the commit stands.
+/// 5. The retirement of the pre-HSP-501 single-slot name
 ///    ([`the_manifest_sidecar_name`]), which no publication writes
 ///    any more: removed only after the commit, so a failure before
 ///    it can never strand the standing anchor without its table.
@@ -710,7 +724,7 @@ pub async fn seal(
 /// anchor of different versions: whichever registration lands last
 /// is the anchor, and the table it names was written before it --
 /// under its own name, untouched by the other publication. A
-/// failure of step 4 is reported after the commit it follows; the
+/// failure of step 5 is reported after the commit it follows; the
 /// next publication of the same content retries the retirement.
 pub async fn seal_registered(
     store: &dyn BlobStore,
@@ -722,12 +736,8 @@ pub async fn seal_registered(
     let manifest = the_manifest_of_the_content(store, digest, expected_length, block_size).await?;
     let bytes = manifest.the_bytes();
     let manifest_digest = the_digest_of(&bytes);
-    store
-        .put_sidecar(
-            &the_manifest_table_name(digest, &manifest_digest),
-            &bytes,
-        )
-        .await?;
+    let table_name = the_manifest_table_name(digest, &manifest_digest);
+    store.put_sidecar(&table_name, &bytes).await?;
     authority
         .register_the_manifest(
             digest,
@@ -737,6 +747,11 @@ pub async fn seal_registered(
             },
         )
         .await?;
+    // The republication (HSP-510): the table under its immutable
+    // name, written again after the commit, so a concurrent cleanup
+    // that removed it while the registration was in flight cannot
+    // strand the standing anchor without its table.
+    store.put_sidecar(&table_name, &bytes).await?;
     store
         .remove_sidecar(&the_manifest_sidecar_name(digest))
         .await?;
@@ -744,48 +759,89 @@ pub async fn seal_registered(
 }
 
 /// Removes one manifest table that no standing anchor references
-/// (HSP-501 AC3): the cleanup endpoint for the orphans the publication
-/// protocol can leave -- a table whose registration never landed, and
-/// a table superseded by a later reseal of the same content.
+/// (HSP-501 AC3, hardened by HSP-510): the cleanup endpoint for the
+/// orphans the publication protocol can leave -- a table whose
+/// registration never landed, and a table superseded by a later
+/// reseal of the same content.
 ///
 /// The caller is the deployment's sweeper, but the rule lives HERE,
 /// not only in the sweeper's documentation: a table named by
 /// [`the_manifest_table_name`] is removable exactly when the
 /// authority's standing record for its content names a different
-/// manifest digest -- or no record at all -- and, for a content the
-/// collector has already reclaimed, when the content itself is
-/// gone. Immediately before the removal this function asks the
-/// authority for that standing record. If it names this very
-/// manifest digest, the table is NOT removed and the call refuses.
-/// If the authority cannot answer, the error propagates and nothing
-/// is removed either. Only an unreferenced table -- an orphan whose
-/// registration never landed, a superseded reseal, or a table of a
-/// content with no record -- is collected. Removing a superseded
-/// table can still race a reader still holding the previous anchor;
-/// that reader then finds no evidence and takes the conservative
-/// strict route, never bytes it did not authenticate -- so the
-/// sweeper additionally applies its grace period before collecting.
-/// The legacy single-slot name dies with its content on the
-/// collector's path, as before.
+/// manifest digest -- or no record at all. The removal is therefore
+/// ask, fetch, delete, ask again (HSP-510):
+///
+/// 1. Ask the authority for the standing record. If it names this
+///    very manifest digest, the table is NOT touched and the call
+///    refuses. If the authority cannot answer, the error propagates
+///    and nothing is removed.
+/// 2. Fetch the table's bytes, so they can be put back.
+/// 3. Delete the table.
+/// 4. Ask again. A publication concurrent with steps 1-3 may have
+///    registered this very table in between (its first ask saw the
+///    previous anchor, or none): if the standing record now names
+///    this manifest digest, the fetched bytes are restored under
+///    the same name and the call refuses -- the table the standing
+///    anchor needs is back where the anchor points. If the second
+///    ask cannot be answered, the fetched bytes are likewise
+///    restored before the error propagates: doubt never strands
+///    the anchor.
+///    The publication side closes the remaining interleaving: a
+///    registration that lands after step 4 is followed by
+///    [`seal_registered`]'s republication of the same immutable
+///    table, so the anchor it moves to still finds its table.
+///
+/// Only an unreferenced table -- an orphan whose registration never
+/// landed, a superseded reseal, or a table of a content with no
+/// record -- is collected. Removing a superseded table can still
+/// race a reader still holding the previous anchor; that reader
+/// then finds no evidence and takes the conservative strict route,
+/// never bytes it did not authenticate -- so the sweeper
+/// additionally applies its grace period before collecting. Every
+/// sidecar of a reclaimed blob -- this table included -- dies with
+/// its content on the collector's path.
 pub async fn remove_the_manifest_table(
     store: &dyn BlobStore,
     authority: &dyn ManifestAuthority,
     digest: &ContentDigest,
     manifest_digest: &ContentDigest,
 ) -> Result<(), IntegrityManifestError> {
+    let table_name = the_manifest_table_name(digest, manifest_digest);
+    // 1. Ask: a table the standing anchor names is never touched.
     let record = authority.the_manifest_record(digest).await?;
-    if let Some(record) = record {
-        if record.manifest_digest == *manifest_digest {
-            return Err(IntegrityManifestError::Authority(format!(
-                "the standing manifest record for {digest} names the table \
-                 {manifest_digest}; refusing to remove a referenced table"
-            )));
+    if let Some(record) = &record
+        && record.manifest_digest == *manifest_digest
+    {
+        return Err(IntegrityManifestError::Authority(format!(
+            "the standing manifest record for {digest} names the table \
+             {manifest_digest}; refusing to remove a referenced table"
+        )));
+    }
+    // 2. Fetch, so whatever step 4 finds can be put back.
+    let fetched = store.get_sidecar(&table_name).await?;
+    // 3. Delete.
+    store.remove_sidecar(&table_name).await?;
+    // 4. Ask again: a concurrent publication may have won the race.
+    match authority.the_manifest_record(digest).await {
+        Ok(Some(record)) if record.manifest_digest == *manifest_digest => {
+            if let Some(bytes) = &fetched {
+                store.put_sidecar(&table_name, bytes).await?;
+            }
+            Err(IntegrityManifestError::Authority(format!(
+                "the standing manifest record for {digest} now names the table \
+                 {manifest_digest}; the table was restored and the removal is refused"
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Without a second verdict the removal cannot stand:
+            // restore what was fetched, then propagate the error.
+            if let Some(bytes) = &fetched {
+                let _ = store.put_sidecar(&table_name, bytes).await;
+            }
+            Err(error)
         }
     }
-    store
-        .remove_sidecar(&the_manifest_table_name(digest, manifest_digest))
-        .await?;
-    Ok(())
 }
 
 /// What a verified manifest range hands out: ONLY the window, and the
