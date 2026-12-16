@@ -20,25 +20,34 @@
 //! declared all the same. Absence in this process is not proof that
 //! nothing happened anywhere.
 //!
-//! # Authorization within the account (HSP-498)
+//! # Authorization within the account (HSP-498, HSP-508)
 //!
 //! Tenant scoping is not the whole contract. In the least-privilege
 //! profile — a Cedar bundle wired — this read also requires a permit
-//! for the `ReadRepository` action on the synthetic repository
-//! resource `hrn:hodei:artifacts:global:{account}:repository/{repository}`
-//! (the registry this surface reads is keyed without a region, so
-//! the decided resource is the account-and-repository resource, not
-//! a catalog repository HRN), decided before the registry snapshot
-//! is taken, so two identities of the same account can receive
-//! different answers; a deny and an indeterminate evaluation both
+//! for the `ReadRepository` action on the catalog repository: the
+//! descriptor resolved for the caller's account supplies the decided
+//! resource — its real HRN, region included — together with its
+//! trusted `namespace` and `tags` scope, the same identity every
+//! other repository decision sees. The registry stays keyed without
+//! a region; only the authorization identity is the catalog one, so
+//! a grant by HRN and a policy by namespace/tags decide this read
+//! the same way they decide the rest of the catalog. The decision
+//! is taken before the registry snapshot, so two identities of the
+//! same account can receive different answers; a deny, an
+//! indeterminate evaluation, and a repository the catalog cannot
+//! resolve for this account (no trusted identity to permit on) all
 //! refuse with 403. Without a wired bundle the read keeps the
 //! tenant contract above — every verified identity of the account
 //! reads — which is the declared default of that profile, not a
-//! silent fallback (see `knowledge::authorize_observability_read`):
+//! silent fallback (see `knowledge::authorize_repository_usage_read`):
 //! wiring a bundle is the transition for existing deployments, and
-//! the permit above is the grant to add to it. This gate was never
-//! about leakage between accounts: the exact-triple read already
-//! prevents that, in both profiles.
+//! the permit above is the grant to add to it. Transition note
+//! (HSP-508): this read formerly decided on a synthetic region-less
+//! HRN (`...:global:{account}:repository/{repository}`); grants
+//! written against that identity no longer permit here — re-grant
+//! on the repository HRN or on its scope. This gate was never about
+//! leakage between accounts: the exact-triple read already prevents
+//! that, in both profiles.
 //!
 //! # What the counters are, and are not
 //!
@@ -67,10 +76,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use kernel::Hrn;
-
 use crate::app_state::AppState;
-use crate::handlers::knowledge::{ObservabilityReadAuthorization, authorize_observability_read};
+use crate::handlers::knowledge::{ObservabilityReadAuthorization, authorize_repository_usage_read};
 use crate::handlers::storage_tiering::parse_digest;
 use crate::handlers::{Authentication, error_body, the_context};
 use crate::tiering::{USAGE_MAX_WINDOWS, USAGE_RETENTION_SECS, USAGE_WINDOW_SECS, UsageWindow};
@@ -351,14 +358,14 @@ fn coverage_limitations() -> Vec<String> {
     path = "/api/v1/observability/artifact-usage",
     tag = "observability",
     summary = "Consultar el uso de transferencias registrado de un artefacto de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `repository` y `digest` son obligatorios: sin ellos, vacíos, o con un digest que no es `sha256:<64 hex>`, responde 400 con la forma de la casa. Lee el triple exacto (cuenta, repositorio, digest) del registro en proceso que solo alimenta la ruta Raw: ventanas horarias retenidas, de la más vieja a la más nueva, y sus totales sumados. `authorized` cuenta autorizaciones de descarga y va separado de `started`, `completed`, `failed` y `cancelled`: autorización de descarga no es entrega. `completed` significa que el servidor emitió el cuerpo entero, explícitamente nunca recepción ni instalación en el cliente. Cobertura honesta y parcial, declarada en la respuesta: un solo proceso (un reinicio lo olvida y cada réplica lleva el suyo), solo la ruta Raw, retención volátil de 24 horas, descarte silencioso del productor al llenar 10000 ventanas (limitación heredada del registro, no corregida aquí), y una transferencia que cruza el cambio de hora reparte sus contadores entre las ventanas que toca. Un HEAD suma `heads` y último acceso, nunca `started`. Sin observaciones para el triple exacto devuelve ventanas vacías y totales a cero, con la cobertura declarada: ausencia en este proceso, no prueba de que nada ocurrió en ningún sitio. Autorización dentro de la cuenta: con un bundle Cedar cableado (perfil de mínimo privilegio) exige además el permiso `ReadRepository` del servicio Artifacts sobre el recurso sintético de la cuenta `hrn:hodei:artifacts:global:{cuenta}:repository/{repository}` —el registro se lee sin región, así que el recurso decidido es ese, no el HRN de catálogo—, resuelto antes de tomar la instantánea del registro (denegación o decisión indeterminada: 403, y dos identidades de la misma cuenta pueden recibir respuestas distintas); sin bundle cableado rige el modo tenant (solo autenticación y alcance de cuenta: cualquier identidad verificada de la cuenta lee), que es el comportamiento por defecto declarado de ese perfil: cablear un bundle es la transición, y ese permiso es el grant que hay que añadir.",
+    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `repository` y `digest` son obligatorios: sin ellos, vacíos, o con un digest que no es `sha256:<64 hex>`, responde 400 con la forma de la casa. Lee el triple exacto (cuenta, repositorio, digest) del registro en proceso que solo alimenta la ruta Raw: ventanas horarias retenidas, de la más vieja a la más nueva, y sus totales sumados. `authorized` cuenta autorizaciones de descarga y va separado de `started`, `completed`, `failed` y `cancelled`: autorización de descarga no es entrega. `completed` significa que el servidor emitió el cuerpo entero, explícitamente nunca recepción ni instalación en el cliente. Cobertura honesta y parcial, declarada en la respuesta: un solo proceso (un reinicio lo olvida y cada réplica lleva el suyo), solo la ruta Raw, retención volátil de 24 horas, descarte silencioso del productor al llenar 10000 ventanas (limitación heredada del registro, no corregida aquí), y una transferencia que cruza el cambio de hora reparte sus contadores entre las ventanas que toca. Un HEAD suma `heads` y último acceso, nunca `started`. Sin observaciones para el triple exacto devuelve ventanas vacías y totales a cero, con la cobertura declarada: ausencia en este proceso, no prueba de que nada ocurrió en ningún sitio. Autorización dentro de la cuenta: con un bundle Cedar cableado (perfil de mínimo privilegio) exige además el permiso `ReadRepository` del servicio Artifacts sobre el repositorio de catálogo de la cuenta —su HRN real, con región, y sus atributos confiables `namespace` y `tags`—, resuelto desde el catálogo para la cuenta del solicitante antes de tomar la instantánea del registro (un repositorio que el catálogo no resuelve para esta cuenta se deniega: no hay identidad confiable sobre la que conceder; denegación o decisión indeterminada: 403, y dos identidades de la misma cuenta pueden recibir respuestas distintas); sin bundle cableado rige el modo tenant (solo autenticación y alcance de cuenta: cualquier identidad verificada de la cuenta lee), que es el comportamiento por defecto declarado de ese perfil: cablear un bundle es la transición, y ese permiso es el grant que hay que añadir sobre el HRN o el scope del repositorio (los grants sobre el antiguo recurso sintético global ya no conceden esta lectura).",
     security(("bearer_auth" = [])),
     params(ArtifactUsageQuery),
     responses(
         (status = 200, description = "Las ventanas horarias retenidas del triple exacto de la cuenta del solicitante y sus totales, con la cobertura y las limitaciones del registro declaradas; vacío honesto con cobertura cuando el triple no tiene observaciones en este proceso.", body = ArtifactUsageView, content_type = "application/json"),
         (status = 400, description = "Falta `repository` o `digest`, alguno viene vacío, o el digest no es `sha256:<64 hex>`; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
-        (status = 403, description = "Con bundle Cedar cableado, el permiso `ReadRepository` sobre el recurso sintético del repositorio en la cuenta no fue concedido (denegación o decisión indeterminada), resuelto antes de leer el registro; en modo tenant sin bundle esta respuesta no se produce; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 403, description = "Con bundle Cedar cableado, el permiso `ReadRepository` sobre el repositorio de catálogo no fue concedido (denegación, decisión indeterminada o repositorio no resoluble para la cuenta), resuelto antes de leer el registro; en modo tenant sin bundle esta respuesta no se produce; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El verificador de credenciales no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -374,26 +381,15 @@ pub async fn get_artifact_usage(
         .ok_or_else(|| {
             ArtifactUsageApiError::BadRequest("the repository is required".to_string())
         })?;
-    // Authorization within the account (HSP-498) is decided before
-    // the registry is read: in the least-privilege profile only a
-    // permit for `ReadRepository` on this account's synthetic
-    // repository resource reads; tenant mode keeps the contract
-    // above. A repository name the evaluator cannot model refuses
-    // the same way (fail closed), never a modeled-open read.
-    let usage_resource = Hrn::with_region(
-        "hodei".to_string(),
-        "artifacts".to_string(),
-        "global".to_string(),
-        context.account().as_str().to_string(),
-        "repository".to_string(),
-        repository.clone(),
-    );
-    if authorize_observability_read(
-        &state,
-        &context,
-        crate::actions::read_repository(),
-        &usage_resource,
-    ) == ObservabilityReadAuthorization::Refused
+    // Authorization within the account (HSP-498, HSP-508) is decided
+    // before the registry is read: in the least-privilege profile
+    // only a permit for `ReadRepository` on the catalog repository —
+    // its real HRN and trusted scope, resolved for this account —
+    // reads; tenant mode keeps the contract above. A repository the
+    // catalog cannot resolve for this account refuses the same way
+    // (fail closed): there is no trusted identity to permit on.
+    if authorize_repository_usage_read(&state, &context, &repository).await
+        == ObservabilityReadAuthorization::Refused
     {
         return Err(ArtifactUsageApiError::Forbidden);
     }
