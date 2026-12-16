@@ -52,6 +52,11 @@ COPY --chown=0:0 --chmod=0644 config/ /app/config/
 # build carries no address of an API: the service writes the address it
 # was given into the document that opens the console, at runtime.
 COPY --chown=0:0 --chmod=0644 web/ /app/web/
+# The --chmod above reaches the directories the copy creates: the assets
+# subdirectory ends up 0644, unreachable for the runtime user, and every
+# bundle file answers 404 (HSP-493.7). Directories get the traverse bit
+# back; regular files keep their mode.
+RUN chmod -R a+rX /app/web
 
 WORKDIR /app
 
