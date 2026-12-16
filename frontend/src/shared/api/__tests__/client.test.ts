@@ -56,6 +56,19 @@ const makeHttpError = (
     }
   );
 
+const sentRequestId = (
+  config: InternalAxiosRequestConfig
+): string | undefined => {
+  const headers = config.headers as unknown as
+    | { get?: (name: string) => unknown }
+    | undefined;
+  const value = headers?.get?.('x-request-id');
+  return typeof value === 'string' ? value : undefined;
+};
+
+const correlationOf = (error: unknown): string | undefined =>
+  (error as { correlationId?: string }).correlationId;
+
 describe('shared api client session isolation & error handling', () => {
   const redirectSpy = vi.fn<(path: string) => void>();
 
@@ -289,6 +302,7 @@ describe('shared api client session isolation & error handling', () => {
         status,
         code,
         message: 'Policy content cannot be empty',
+        correlationId: expect.any(String),
       });
       expect(redirectSpy).not.toHaveBeenCalled();
     }
@@ -389,6 +403,7 @@ describe('shared api client session isolation & error handling', () => {
       code: 'INVALID_POLICY',
       message: 'Current validation message',
       details,
+      correlationId: expect.any(String),
     });
   });
 
@@ -457,5 +472,145 @@ describe('shared api client session isolation & error handling', () => {
     expect(redirectSpy).not.toHaveBeenCalled();
     expect(window.location.pathname).not.toBe('/not-found');
     expect(window.location.pathname).not.toBe('/server-error');
+  });
+
+  it('stamps a fresh x-request-id on every request, distinct per request', async () => {
+    const sentIds: Array<string | undefined> = [];
+    const adapter = async (config: InternalAxiosRequestConfig) => {
+      sentIds.push(sentRequestId(config));
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { items: [] },
+      };
+    };
+
+    await apiService.get('/repositories', { adapter });
+    await apiService.get('/repositories', { adapter });
+
+    expect(sentIds).toHaveLength(2);
+    expect(sentIds[0]).toBeTypeOf('string');
+    expect(sentIds[0]?.trim()).not.toBe('');
+    expect(sentIds[1]).toBeTypeOf('string');
+    expect(sentIds[1]).not.toBe(sentIds[0]);
+  });
+
+  it('keeps a caller-supplied x-request-id untouched', async () => {
+    let sent: string | undefined;
+    await apiService.get('/repositories', {
+      headers: { 'x-request-id': 'caller-correlation-1' },
+      adapter: async config => {
+        sent = sentRequestId(config);
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+          data: { items: [] },
+        };
+      },
+    });
+
+    expect(sent).toBe('caller-correlation-1');
+  });
+
+  it('resolves correlationId to the sent id when body and header carry none', async () => {
+    let sent: string | undefined;
+    const error = await apiService
+      .get('/repositories', {
+        adapter: config => {
+          sent = sentRequestId(config);
+          return Promise.reject(
+            makeHttpError(config, 400, { message: 'Validation failed' })
+          );
+        },
+      })
+      .catch(error => error);
+
+    expect(sent).toBeTypeOf('string');
+    expect(sent?.trim()).not.toBe('');
+    expect(correlationOf(error)).toBe(sent);
+  });
+
+  it('prefers a non-empty body correlation_id over header and sent id', async () => {
+    const error = await apiService
+      .get('/repositories', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(
+              config,
+              400,
+              {
+                message: 'Validation failed',
+                correlation_id: 'body-correlation',
+              },
+              { 'x-request-id': 'header-correlation' }
+            )
+          ),
+      })
+      .catch(error => error);
+
+    expect(correlationOf(error)).toBe('body-correlation');
+  });
+
+  it('prefers the response header over the sent id when the body carries none', async () => {
+    const error = await apiService
+      .get('/repositories', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(
+              config,
+              400,
+              { message: 'Validation failed' },
+              { 'x-request-id': 'header-correlation' }
+            )
+          ),
+      })
+      .catch(error => error);
+
+    expect(correlationOf(error)).toBe('header-correlation');
+  });
+
+  it.each(['', '   '])(
+    'treats a blank body correlation_id %j as absent and falls back to the sent id',
+    async blank => {
+      let sent: string | undefined;
+      const error = await apiService
+        .get('/repositories', {
+          adapter: config => {
+            sent = sentRequestId(config);
+            return Promise.reject(
+              makeHttpError(config, 400, {
+                message: 'Validation failed',
+                correlation_id: blank,
+              })
+            );
+          },
+        })
+        .catch(error => error);
+
+      expect(sent).toBeTypeOf('string');
+      expect(correlationOf(error)).toBe(sent);
+    }
+  );
+
+  it('falls back to the response header when the body correlation_id is blank', async () => {
+    const error = await apiService
+      .get('/repositories', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(
+              config,
+              400,
+              { message: 'Validation failed', correlation_id: '   ' },
+              { 'x-request-id': 'header-correlation' }
+            )
+          ),
+      })
+      .catch(error => error);
+
+    expect(correlationOf(error)).toBe('header-correlation');
   });
 });
