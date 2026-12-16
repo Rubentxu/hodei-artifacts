@@ -71,6 +71,38 @@ pub struct JwksPolicy {
 struct Claims {
     sub: String,
     account: String,
+    exp: i64,
+}
+
+/// The verified expiration of a credential, for seams that must declare
+/// how long what was just verified stays valid.
+///
+/// Only an authenticator that verified the credential itself can answer:
+/// the expiration comes out of the same verified decode that accepted the
+/// credential, never out of an unverified reading of somebody else's
+/// token. An authenticator that cannot contribute one answers `None`,
+/// and the caller must refuse to invent a lifetime.
+pub trait CredentialExpiry: Send + Sync {
+    /// The verified expiration of this credential, if this authenticator
+    /// can contribute one.
+    fn verified_expiry(&self, credentials: &Credentials) -> Option<chrono::DateTime<chrono::Utc>>;
+}
+
+impl CredentialExpiry for JwtAuthenticator {
+    fn verified_expiry(
+        &self,
+        credentials: &Credentials,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let token = match credentials {
+            Credentials::Bearer(token) => token.as_str(),
+            _ => return None,
+        };
+        // The same verified decode `authenticate` runs: signature,
+        // issuer, audience and expiration have already been checked by
+        // the time the claims come back.
+        let claims = self.decode(token).ok()?;
+        chrono::DateTime::from_timestamp(claims.exp, 0)
+    }
 }
 
 enum JwtKey {
@@ -371,6 +403,40 @@ mod tests {
             auth.authenticate(&Credentials::bearer(&hs384)).await,
             Err(AuthenticationError::InvalidCredentials)
         ));
+    }
+
+    #[tokio::test]
+    async fn the_verified_expiry_is_the_exp_of_the_verified_decode() {
+        let auth = JwtAuthenticator::from_secret(
+            VALID_SECRET_32,
+            ISSUER.to_string(),
+            AUDIENCE.to_string(),
+        )
+        .expect("valid 32-byte secret");
+        let expires = chrono::Utc::now().timestamp() + 600;
+        let mut claims = sample_claims();
+        claims.exp = expires as usize;
+        let valid = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(VALID_SECRET_32.as_bytes()),
+        )
+        .expect("hs256 token");
+
+        let expiry = auth
+            .verified_expiry(&Credentials::bearer(&valid))
+            .expect("the verified expiry");
+        assert_eq!(expiry.timestamp(), expires);
+
+        // A forged token contributes no expiry: there is no unverified
+        // reading to fall back to.
+        let forged = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(b"a-different-secret-that-is-32-bytes!!"),
+        )
+        .expect("forged token");
+        assert!(auth.verified_expiry(&Credentials::bearer(&forged)).is_none());
     }
 
     #[tokio::test]

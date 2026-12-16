@@ -208,10 +208,7 @@ async fn app_with_search(
     .expect("bootstrap");
     let state = state
         .with_authorization(authorizer)
-        .with_repository_auth(
-            Arc::new(TestAuthenticator),
-            Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-        )
+        .with_authenticator(Arc::new(TestAuthenticator))
         .with_catalog(store.clone(), store.clone())
         .with_catalog_search(match searcher {
             Some(searcher) => searcher,
@@ -728,10 +725,7 @@ async fn missing_deployment_dependencies_are_refused_coherently_between_capabili
     .await
     .expect("bootstrap")
     .with_authorization(cedar())
-    .with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    )
+    .with_authenticator(Arc::new(TestAuthenticator))
     .with_catalog(store.clone(), store.clone())
     .with_catalog_search(store.clone())
     .without_proxy_plane()
@@ -916,10 +910,7 @@ async fn missing_rpm_snapshot_store_is_refused_coherently_between_capabilities_a
     .await
     .expect("bootstrap")
     .with_authorization(cedar())
-    .with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    )
+    .with_authenticator(Arc::new(TestAuthenticator))
     .with_catalog(store.clone(), store.clone())
     .with_catalog_search(store.clone())
     .without_rpm_snapshot_store();
@@ -1065,10 +1056,7 @@ async fn missing_signing_keys_are_refused_coherently_between_capabilities_and_cr
     .await
     .expect("bootstrap")
     .with_authorization(cedar())
-    .with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    )
+    .with_authenticator(Arc::new(TestAuthenticator))
     .with_catalog(store.clone(), store.clone())
     .with_catalog_search(store.clone())
     .with_trust_ledger(Arc::new(tmp.tenant().trust_store().await));
@@ -1238,10 +1226,7 @@ async fn with_signing_keys_the_terraform_mirror_is_offered_and_creatable() {
     .await
     .expect("bootstrap")
     .with_authorization(cedar())
-    .with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    )
+    .with_authenticator(Arc::new(TestAuthenticator))
     .with_catalog(store.clone(), store.clone())
     .with_catalog_search(store.clone())
     .with_trust_ledger(Arc::new(tmp.tenant().trust_store().await));

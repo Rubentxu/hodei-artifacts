@@ -15,10 +15,9 @@ use crate::audit::{AuditSink, TracingAuditSink};
 use crate::authorization::{AuthorizeResourceUseCase, AuthorizerPort};
 use crate::composition_root::CompositionRoot;
 use crate::evidence::{EmptyEvidenceReader, EvidenceReader};
-use crate::repository::{
-    DenyAllAuthenticator, InMemoryRepositoryStore, RepositoryReader, RepositoryWriter,
+use hodei_authz::{
+    AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
 };
-use hodei_authz::PrincipalAuthenticator;
 use hodei_catalog::{
     AptSnapshotStore, CatalogReader, CatalogSearch, CatalogWriter, RpmSnapshotStore,
 };
@@ -72,6 +71,22 @@ impl S3Observability for hodei_hub_s3::S3BlobStore {
 
     fn the_settlements(&self) -> hodei_hub_s3::PublicationSettlements {
         hodei_hub_s3::S3BlobStore::the_settlement_snapshot(self)
+    }
+}
+
+/// Fail-closed authenticator used until a real credential adapter is configured.
+///
+/// Every request without an injected authenticator is refused; it is never
+/// opened by `admin_api_enabled`.
+struct DenyAllAuthenticator;
+
+#[async_trait::async_trait]
+impl PrincipalAuthenticator for DenyAllAuthenticator {
+    async fn authenticate(
+        &self,
+        _credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        Err(AuthenticationError::InvalidCredentials)
     }
 }
 
@@ -145,8 +160,11 @@ pub struct AppState {
     pub(crate) authorization: Arc<dyn AuthorizerPort>,
     pub authorize_resource: Arc<AuthorizeResourceUseCase>,
     pub(crate) authenticator: Arc<dyn PrincipalAuthenticator>,
-    pub(crate) repository_reader: Arc<dyn RepositoryReader>,
-    pub(crate) repository_writer: Arc<dyn RepositoryWriter>,
+    /// The source of verified credential expirations, when the wired
+    /// authenticator can contribute one (the house JWT authenticator
+    /// does). Optional and fail-closed: a seam that must declare a
+    /// lifetime refuses instead of inventing one.
+    pub(crate) credential_expiry: Option<Arc<dyn crate::auth::CredentialExpiry>>,
     /// The reader of the accepted evidence.
     ///
     /// The trust capsule is assembled from the evidence that is there, and
@@ -479,8 +497,6 @@ impl AppState {
         >,
         authorization: Arc<dyn AuthorizerPort>,
         authenticator: Arc<dyn PrincipalAuthenticator>,
-        repository_reader: Arc<dyn RepositoryReader>,
-        repository_writer: Arc<dyn RepositoryWriter>,
         audit_sink: Arc<dyn AuditSink>,
         identity: Identity,
     ) -> Self {
@@ -505,8 +521,7 @@ impl AppState {
             authorization,
             authorize_resource,
             authenticator,
-            repository_reader,
-            repository_writer,
+            credential_expiry: None,
             evidence_reader: Arc::new(EmptyEvidenceReader),
             receipt_ingestor: None,
             knowledge: None,
@@ -589,10 +604,6 @@ impl AppState {
     pub fn from_composition_root(schema_version: String, root: CompositionRoot) -> Self {
         let authorization = root.authorization;
         let authenticate = Arc::new(DenyAllAuthenticator);
-        // Reader and writer share one store in the production wiring.
-        let repository_store = Arc::new(InMemoryRepositoryStore::empty());
-        let repository_reader: Arc<dyn RepositoryReader> = repository_store.clone();
-        let repository_writer: Arc<dyn RepositoryWriter> = repository_store;
         let audit_sink = Arc::new(TracingAuditSink);
         Self {
             schema_version,
@@ -614,8 +625,7 @@ impl AppState {
             authorize_resource: Arc::new(AuthorizeResourceUseCase::new(authorization.clone())),
             authorization,
             authenticator: authenticate,
-            repository_reader,
-            repository_writer,
+            credential_expiry: None,
             evidence_reader: Arc::new(EmptyEvidenceReader),
             receipt_ingestor: None,
             knowledge: None,
@@ -692,18 +702,6 @@ impl AppState {
         self.authorize_resource = Arc::new(AuthorizeResourceUseCase::new(authorization.clone()));
         self.authorization = authorization;
         self.admin_authorizer_configured = true;
-        self
-    }
-
-    /// Inject the credential verifier and repository reader for read/create.
-    pub fn with_repository_auth(
-        mut self,
-        authenticator: Arc<dyn PrincipalAuthenticator>,
-        repository_reader: Arc<dyn RepositoryReader>,
-    ) -> Self {
-        self.authenticator = authenticator;
-        self.repository_reader = repository_reader;
-        self.admin_authenticator_configured = true;
         self
     }
 
@@ -814,21 +812,6 @@ impl AppState {
         risk_facts: Arc<dyn hodei_risk_storage::subject_risk::RiskFactsReader>,
     ) -> Self {
         self.risk_facts = risk_facts;
-        self
-    }
-
-    pub fn with_repository_store<S>(mut self, store: Arc<S>) -> Self
-    where
-        S: RepositoryReader + RepositoryWriter + 'static,
-    {
-        self.repository_reader = store.clone();
-        self.repository_writer = store;
-        self
-    }
-
-    /// Inject the writer used by the create route.
-    pub fn with_repository_writer(mut self, repository_writer: Arc<dyn RepositoryWriter>) -> Self {
-        self.repository_writer = repository_writer;
         self
     }
 
@@ -1172,10 +1155,29 @@ impl AppState {
         self
     }
 
-    /// Replace only the credential verifier, keeping the shared default store.
+    /// Replace only the credential verifier.
+    ///
+    /// Replacing the verifier also drops any verified-expiry source wired
+    /// for the previous one: an expiration is only meaningful from the
+    /// authenticator that verified the credential, so it has to be wired
+    /// again explicitly with [`Self::with_credential_expiry`].
     pub fn with_authenticator(mut self, authenticator: Arc<dyn PrincipalAuthenticator>) -> Self {
         self.authenticator = authenticator;
+        self.credential_expiry = None;
         self.admin_authenticator_configured = true;
+        self
+    }
+
+    /// Wire the source of verified credential expirations.
+    ///
+    /// Call it with the very authenticator that [`Self::with_authenticator`]
+    /// installed, when that authenticator can contribute verified
+    /// expirations (the house JWT authenticator does).
+    pub fn with_credential_expiry(
+        mut self,
+        credential_expiry: Arc<dyn crate::auth::CredentialExpiry>,
+    ) -> Self {
+        self.credential_expiry = Some(credential_expiry);
         self
     }
 }

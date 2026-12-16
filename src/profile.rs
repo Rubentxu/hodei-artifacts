@@ -28,10 +28,10 @@
 //!   (HSP-314 P2), a tenant of the same graph. The bundle schema and the
 //!   IAM registry schema survive restarts and policies are validated
 //!   against it.
-//! - `/repositories` registry (`RepositoryReader/Writer` surface):
-//!   no implementation over Dgraph (in-memory registry). The
-//!   catalog repository (`/catalog/repositories`) is wired,
-//!   and it is the one the vertical modalities use.
+//! - The ephemeral `/repositories` registry is retired: its routes,
+//!   handler and in-memory store no longer exist. The catalog
+//!   repository (`/catalog/repositories`) is wired, and it is the one
+//!   the vertical modalities use.
 //! - Evidence, capsules and investigation over the graph: the stores
 //!   exist (`hodei-evidence-storage`, `src/bundles/capsule_dgraph.rs`)
 //!   but the service's read wrappers are generic over the embedded

@@ -463,13 +463,13 @@ async fn allowed_cors_origin_does_not_open_the_admin_surface() {
 }
 
 #[tokio::test]
-async fn repository_route_uses_its_own_auth_gate() {
+async fn catalog_repository_route_uses_its_own_auth_gate() {
     for admin_enabled in [false, true] {
         let (app, _tmp) = test_app_with(admin_enabled, Vec::new()).await;
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/repositories?hrn=hrn%3Ahodei%3Aartifacts%3Aeu%3Aacme%3Arepository%2Freleases")
+                    .uri("/api/v1/catalog/repositories")
                     .body(Body::empty())
                     .expect("request"),
             )

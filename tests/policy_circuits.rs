@@ -514,11 +514,13 @@ async fn persisted_iam_policy_does_not_change_the_static_gate() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(decision["decision"], json!(true));
 
-    // ...but it is not the authority for the repository gate.
+    // ...but it is not the authority for the tenant gate, which still
+    // answers from its static bundle alone: the capsule read stays
+    // closed.
     let (status, _) = call(
         &app,
         "GET",
-        "/api/v1/repositories?hrn=hrn%3Ahodei%3Aartifacts%3Aeu%3Aacme%3Arepository%2Freleases",
+        "/api/v1/capsules?hrn=hrn%3Ahodei%3Aartifacts%3Aeu%3Aacme%3Aartifact%2Fweb-1.0.0",
         None,
     )
     .await;

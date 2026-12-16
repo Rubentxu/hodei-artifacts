@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 84 operations the served contract announces. The Cedar
+/// The gates of the 82 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -1094,30 +1094,6 @@ static GATES: &[OperationGate] = &[
         &[],
         None,
         None,
-        None,
-    ),
-    gate(
-        "get_repository",
-        Surface::Tenant,
-        Some(crate::actions::read_repository),
-        Some("the repository Hrn named in the query"),
-        None,
-        &[],
-        Some(
-            "without the hrn query parameter the read lists the repositories of the caller's own account",
-        ),
-        None,
-        None,
-    ),
-    gate(
-        "create_repository",
-        Surface::Tenant,
-        Some(crate::actions::create_repository),
-        Some("the proposed repository Hrn"),
-        None,
-        &[],
-        None,
-        Some(1024 * 1024),
         None,
     ),
     gate(

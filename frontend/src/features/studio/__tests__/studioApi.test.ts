@@ -10,13 +10,13 @@ const BASE = '/api/v1/policy-studio';
 
 // The Rust round-trip test asserts these exact serialized TrustDecision bytes.
 const approvalPayload = decisionSource.match(
-  /let payload = r#"(\{"outcome":"REQUIREAPPROVAL"[^\n]+)"#;/
+  /let payload = r#"(\{"outcome":"REQUIRE_APPROVAL"[^\n]+)"#;/
 )?.[1];
 if (!approvalPayload)
   throw new Error('The serialized approval golden is missing');
 const approvalDecision = JSON.parse(approvalPayload);
 
-// answer_body serializes SimulatedEffect and EffectChange without renaming Outcome.
+// answer_body serializes SimulatedEffect and EffectChange with the canonical Outcome spelling.
 const responseWith = (outcome: string) => ({
   candidate: { policy: newDraft('approval'), revision: null },
   active_version: '1',
@@ -60,10 +60,10 @@ const responseWith = (outcome: string) => ({
 });
 
 describe('simulateDraft HTTP boundary', () => {
-  it.each(['REQUIREAPPROVAL', 'REQUIRE_APPROVAL'])(
-    'normalizes %s only in typed Outcome fields',
+  it.each(['REQUIRE_APPROVAL'])(
+    'passes %s through only in typed Outcome fields',
     async outcome => {
-      expect(approvalDecision.outcome).toBe('REQUIREAPPROVAL');
+      expect(approvalDecision.outcome).toBe('REQUIRE_APPROVAL');
       const wire = responseWith(outcome);
       let body: unknown;
       server.use(

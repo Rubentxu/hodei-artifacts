@@ -216,10 +216,7 @@ async fn app_with_content_routes(
     // are handles on the same namespace, to seed it.
     let state = state
         .with_authorization(authorizer)
-        .with_repository_auth(
-            Arc::new(TestAuthenticator),
-            Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-        )
+        .with_authenticator(Arc::new(TestAuthenticator))
         .with_catalog(store.clone(), store.clone());
 
     (build_router(state, &config), store, trust, tmp)

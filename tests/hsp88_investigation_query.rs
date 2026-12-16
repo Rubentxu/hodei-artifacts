@@ -169,10 +169,7 @@ mod retained_graph_http {
             let root = CompositionRoot::production(schemas, iam);
             let state = AppState::from_composition_root("retained-test".into(), root)
                 .with_authorization(authorizer)
-                .with_repository_auth(
-                    Arc::new(TestAuthenticator),
-                    Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-                );
+                .with_authenticator(Arc::new(TestAuthenticator));
             let mut config = AppConfig::default();
             config.security.admin_api_enabled = false;
             config.security.investigation_api_enabled = true;
@@ -603,10 +600,7 @@ async fn app_with(
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(authorizer).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(authorizer).with_authenticator(Arc::new(TestAuthenticator));
     let state = match investigation {
         Some(investigation) => state.with_investigation(investigation),
         None => state,
@@ -782,10 +776,7 @@ async fn citation_documents_preserve_membership_live_support_revisions_and_cas_p
         )
         .unwrap(),
     )));
-    let state = state.with_authorization(authorizer).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(authorizer).with_authenticator(Arc::new(TestAuthenticator));
     let stores = stores_of(&directory).await;
     let blobs = Arc::new(ObservedBlobStore {
         inner: stores.blobs.clone(),
@@ -1721,10 +1712,7 @@ async fn el_informe_cita_la_evidencia_y_declara_la_cobertura() {
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(cedar()).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(cedar()).with_authenticator(Arc::new(TestAuthenticator));
 
     // The world of the investigation: the stores of the graph profile over
     // the Dgraph namespace of the deployment and its content store.
@@ -1860,10 +1848,7 @@ async fn lo_que_no_cabe_en_el_presupuesto_se_declara_omitido() {
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(cedar()).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(cedar()).with_authenticator(Arc::new(TestAuthenticator));
 
     // The world of the investigation: the stores of the graph profile over
     // the Dgraph namespace of the deployment and its content store.
@@ -1939,10 +1924,7 @@ async fn sin_modelo_la_pregunta_se_declara_sin_responder() {
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(cedar()).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(cedar()).with_authenticator(Arc::new(TestAuthenticator));
 
     // The world of the investigation: the stores of the graph profile over
     // the Dgraph namespace of the deployment and its content store.

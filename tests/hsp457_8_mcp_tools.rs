@@ -659,7 +659,6 @@ fn the_bound_catalog() -> Vec<(&'static str, &'static str)> {
     vec![
         ("get_capabilities", "read"),
         ("list_repositories", "read"),
-        ("get_repository", "read"),
         ("get_capsule", "read"),
         ("search_catalog", "read"),
         ("evidence_detail", "investigation"),
@@ -1520,9 +1519,9 @@ fn the_contract_declares_the_tools_operation() {
                 .count()
         })
         .sum::<usize>();
-    assert_eq!(count, 84, "the served surface is at the pin this cut set");
+    assert_eq!(count, 82, "the served surface is at the pin this cut set");
     let description = document["info"]["description"].as_str().unwrap();
-    assert!(description.contains("the 84 operations"));
+    assert!(description.contains("the 82 operations"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,7 +1621,6 @@ async fn the_mount_gate_closes_the_investigation_tools_when_the_surface_is_not_m
         vec![
             "get_capabilities",
             "list_repositories",
-            "get_repository",
             "get_capsule",
             "search_catalog",
         ],
@@ -1760,8 +1758,6 @@ async fn the_mount_gate_open_lets_the_investigation_tools_run() {
 #[tokio::test]
 async fn every_tool_matches_its_plain_route() {
     let (app, catalog, _dir) = the_router(permit_reads_only());
-    let repo_hrn =
-        hodei_catalog::repository_hrn("hodei", "artifacts", "eu", ACCOUNT, "releases").to_string();
     let freshness = json!({
         "subject": THE_ARTIFACT,
         "read_set": { "generations": [], "stamps": [] },
@@ -1783,13 +1779,6 @@ async fn every_tool_matches_its_plain_route() {
             json!({}),
             "GET",
             "/api/v1/catalog/repositories".to_string(),
-            None,
-        ),
-        (
-            "get_repository",
-            json!({ "hrn": repo_hrn }),
-            "GET",
-            format!("/api/v1/repositories?hrn={repo_hrn}"),
             None,
         ),
         (

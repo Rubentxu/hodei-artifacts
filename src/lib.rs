@@ -58,7 +58,6 @@ pub mod raw;
 pub mod reactor_dgraph;
 pub mod readiness;
 pub mod recovery;
-pub mod repository;
 pub mod resolution;
 pub mod risk_facts;
 pub mod router;

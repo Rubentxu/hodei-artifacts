@@ -32,9 +32,11 @@ pub enum Outcome {
     Warn,
     /// The promotion needs somebody's approval.
     ///
-    /// Accept the separated input spelling without changing the existing
-    /// `REQUIREAPPROVAL` serialization of decisions and stored payloads.
-    #[serde(alias = "REQUIRE_APPROVAL")]
+    /// The canonical spelling on the wire is `REQUIRE_APPROVAL`. The
+    /// joined spelling stays accepted on input only, because decision
+    /// payloads persisted before this rename carry it and are read back
+    /// through this same derivation.
+    #[serde(rename = "REQUIRE_APPROVAL", alias = "REQUIREAPPROVAL")]
     RequireApproval,
     /// The promotion could not be decided.
     ///
@@ -324,30 +326,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approval_alias_parses_without_changing_canonical_outcome() {
-        for spelling in ["REQUIREAPPROVAL", "REQUIRE_APPROVAL"] {
+    fn approval_spellings_parse_to_one_outcome_that_serializes_canonically() {
+        for spelling in ["REQUIRE_APPROVAL", "REQUIREAPPROVAL"] {
             let outcome: Outcome = serde_json::from_value(serde_json::json!(spelling)).unwrap();
             assert_eq!(outcome, Outcome::RequireApproval);
             assert!(!outcome.advances());
             assert_eq!(outcome.as_str(), "REQUIRE_APPROVAL");
             assert_eq!(
                 serde_json::to_string(&outcome).unwrap(),
-                "\"REQUIREAPPROVAL\""
+                "\"REQUIRE_APPROVAL\"",
+                "the joined spelling is input-only: {spelling}"
             );
         }
     }
 
     #[test]
-    fn approval_payload_roundtrips_with_unchanged_wire_bytes() {
-        let payload = r#"{"outcome":"REQUIREAPPROVAL","reasons":[],"requirements":[],"context_version":"v1","policy_id":"approval","policy_version":"1","schema_version":"1","capsule_hash":null,"evidence_ids":[],"risk_version":7,"decided_at":"2026-12-11T00:00:00Z"}"#;
+    fn approval_payload_serializes_with_the_canonical_spelling() {
+        let payload = r#"{"outcome":"REQUIRE_APPROVAL","reasons":[],"requirements":[],"context_version":"v1","policy_id":"approval","policy_version":"1","schema_version":"1","capsule_hash":null,"evidence_ids":[],"risk_version":7,"decided_at":"2026-12-11T00:00:00Z"}"#;
         let original: TrustDecision = serde_json::from_str(payload).unwrap();
         assert_eq!(serde_json::to_string(&original).unwrap(), payload);
         assert!(!original.advances());
-        let alternative = payload.replace("\"REQUIREAPPROVAL\"", "\"REQUIRE_APPROVAL\"");
-        let from_alias: TrustDecision = serde_json::from_str(&alternative).unwrap();
-        assert_eq!(from_alias, original);
-        assert_eq!(serde_json::to_string(&from_alias).unwrap(), payload);
-        assert_eq!(from_alias.outcome.as_str(), "REQUIRE_APPROVAL");
+        // A payload persisted with the joined spelling still reads, and
+        // comes back out in the canonical one.
+        let stored = payload.replace("\"REQUIRE_APPROVAL\"", "\"REQUIREAPPROVAL\"");
+        let from_stored: TrustDecision = serde_json::from_str(&stored).unwrap();
+        assert_eq!(from_stored, original);
+        assert_eq!(serde_json::to_string(&from_stored).unwrap(), payload);
+        assert_eq!(from_stored.outcome.as_str(), "REQUIRE_APPROVAL");
     }
 
     #[test]

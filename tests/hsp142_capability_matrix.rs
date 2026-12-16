@@ -175,10 +175,7 @@ async fn app_with_evidence(
     .expect("bootstrap");
     let state = state
         .with_authorization(authorizer)
-        .with_repository_auth(
-            Arc::new(TestAuthenticator),
-            Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-        )
+        .with_authenticator(Arc::new(TestAuthenticator))
         .with_catalog(store.clone(), store.clone())
         .with_catalog_search(store.clone())
         .with_trust_ledger(Arc::new(tmp.tenant().trust_store().await));

@@ -55,14 +55,33 @@ pub const SERVICE_NAME: &str = "hodei";
 /// that ignores the `realm` the registry announces finds it anyway.
 pub const TOKEN_PATH: &str = "/token";
 
-/// How long we tell the client to use the token before asking for
-/// another.
+/// The `expires_in` declared to the client.
 ///
-/// It is a **cache hint**, not an expiry: the returned token is the
-/// platform credential, and its expiry is whatever it has. What the
-/// client is told is how often it is advisable to renew it, and
-/// renewing it means going back to this endpoint with the same credentials.
-const REFRESH_SECONDS: i64 = 300;
+/// It is **derived from the verified expiration** of the credential this
+/// endpoint just accepted: what the client is told is how long what it
+/// received actually stays valid, and renewing it means going back to
+/// this endpoint with the same credentials. When the wired authenticator
+/// cannot contribute a verified expiration, this endpoint answers `503`
+/// instead of inventing a lifetime.
+fn the_expires_in(
+    source: Option<&dyn crate::auth::CredentialExpiry>,
+    password: &str,
+) -> Result<i64, OciFailure> {
+    let expiry = source
+        .and_then(|source| source.verified_expiry(&hodei_authz::Credentials::bearer(password)))
+        .ok_or_else(|| {
+            OciFailure::unavailable(
+                "the verified expiration of this credential is not available",
+            )
+        })?;
+    let remaining = expiry.signed_duration_since(chrono::Utc::now()).num_seconds();
+    if remaining <= 0 {
+        return Err(OciFailure::unavailable(
+            "the verified expiration of this credential is not available",
+        ));
+    }
+    Ok(remaining)
+}
 
 /// The token endpoint.
 ///
@@ -92,9 +111,14 @@ pub async fn token(
         return Err(OciFailure::unauthorized().with_challenge(the_realm(&origin)));
     }
 
+    let expires_in = the_expires_in(
+        state.credential_expiry.as_deref(),
+        &credentials.password,
+    )?;
+
     let body = serde_json::json!({
         "token": credentials.password,
-        "expires_in": REFRESH_SECONDS,
+        "expires_in": expires_in,
         "issued_at": chrono::Utc::now().to_rfc3339(),
         // The scope the client asks for, and the scope it has. The
         // registry does not trim it: what decides what the client can do
@@ -163,6 +187,74 @@ pub fn the_realm(origin: &TheOrigin) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
+
+    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+    #[derive(Serialize)]
+    struct TestClaims {
+        sub: String,
+        account: String,
+        exp: i64,
+        iss: String,
+        aud: String,
+    }
+
+    fn known_token(expires_in_seconds: i64) -> String {
+        let claims = TestClaims {
+            sub: "hrn:hodei:iam::acme:User/alice".to_string(),
+            account: "acme".to_string(),
+            exp: chrono::Utc::now().timestamp() + expires_in_seconds,
+            iss: "https://issuer.example".to_string(),
+            aud: "hodei-artifacts".to_string(),
+        };
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(SECRET),
+        )
+        .expect("a signed token")
+    }
+
+    fn jwt_expiry_source() -> crate::auth::JwtAuthenticator {
+        crate::auth::JwtAuthenticator::from_secret(
+            SECRET,
+            "https://issuer.example".to_string(),
+            "hodei-artifacts".to_string(),
+        )
+        .expect("a valid secret")
+    }
+
+    /// The declared lifetime is the verified remaining lifetime, not a
+    /// fixed guess: a token with ten minutes left declares about ten
+    /// minutes, and a token with an hour left declares about an hour.
+    #[test]
+    fn expires_in_derives_from_the_verified_expiration() {
+        let source = jwt_expiry_source();
+        for expected in [600, 3600] {
+            let declared = the_expires_in(Some(&source), &known_token(expected))
+                .expect("the verified remaining lifetime");
+            assert!(
+                declared > 0 && (expected - declared).abs() <= 5,
+                "declared {declared} for a token with {expected}s left"
+            );
+            assert_ne!(declared, 300, "the declared lifetime is not a fixed guess");
+        }
+    }
+
+    /// Without a verified-expiry source the exchange refuses honestly
+    /// with `503`, and a forged token gets the same refusal: no lifetime
+    /// is ever invented.
+    #[test]
+    fn without_verified_expiration_the_exchange_is_503() {
+        let failure = the_expires_in(None, "whatever").expect_err("no source, no lifetime");
+        assert_eq!(failure.the_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let source = jwt_expiry_source();
+        let failure = the_expires_in(Some(&source), "not-a-real-token")
+            .expect_err("a forged token contributes no expiration");
+        assert_eq!(failure.the_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     /// The challenge says where the token endpoint is and which service
     /// it is about.

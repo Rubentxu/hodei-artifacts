@@ -39,7 +39,6 @@ use utoipa::OpenApi;
         (name = "schemas", description = "Cedar schema management"),
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
-        (name = "repositories", description = "Account-scoped repository registry reads and creation"),
         (name = "catalog-repositories", description = "Account-scoped catalog repository discovery and the declared configuration of one of them"),
         (name = "mcp-mirror-review", description = "La cola administrativa de revisión del espejo MCP: los descriptores pendientes y su detalle completo para la inspección previa a la decisión"),
         (name = "mcp-tools", description = "El endpoint JSON-RPC 2.0 de las herramientas MCP: tools/list deriva el catálogo de lectura, investigación y simulación del contrato servido, y tools/call ejecuta la operación delegada con la credencial de quien llama; las anotaciones orientan y la autorización la decide el gate del handler al que se delega"),
@@ -101,9 +100,6 @@ use utoipa::OpenApi;
         crate::handlers::simulation::simulate,
         crate::handlers::simulation::counterfactual,
         crate::handlers::capsules::get_capsule,
-        crate::handlers::repositories::get_repository,
-        crate::handlers::repositories::create_repository,
-
         // Garbage collection of the store of content
         crate::handlers::gc::plan,
         crate::handlers::gc::sweep,
@@ -389,9 +385,6 @@ use utoipa::OpenApi;
             crate::handlers::capabilities::ActionSchemas,
             crate::handlers::capabilities::ActionLimits,
 
-            crate::handlers::repositories::RepositoryListView,
-            crate::handlers::repositories::CreateRepositoryRequest,
-            crate::repository::RepositoryView,
 
             // Schema management schemas
             crate::handlers::schemas::BuildSchemaRequest,

@@ -298,10 +298,7 @@ async fn app(serves_cursor: bool) -> (axum::Router, Arc<FakeSearcher>, Workdir) 
     let searcher = Arc::new(FakeSearcher::new(serves_cursor));
     let state = state
         .with_authorization(Arc::new(AllowAll))
-        .with_repository_auth(
-            Arc::new(TestAuthenticator),
-            Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-        )
+        .with_authenticator(Arc::new(TestAuthenticator))
         .with_catalog_search(searcher.clone());
 
     (build_router(state, &config), searcher, tmp)

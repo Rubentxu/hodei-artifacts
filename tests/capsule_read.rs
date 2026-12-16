@@ -193,10 +193,7 @@ async fn app_with_evidence(
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(authorizer).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(authorizer).with_authenticator(Arc::new(TestAuthenticator));
     let state = state.with_evidence_store(reader);
     (build_router(state, &config), tmp)
 }

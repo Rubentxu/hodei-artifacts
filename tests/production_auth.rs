@@ -217,24 +217,30 @@ async fn jwt_and_cedar_bootstrap_serves_authenticated_crud_and_admin() {
     let (created_status, created) = request(
         &app,
         "POST",
-        "/api/v1/repositories",
+        "/api/v1/catalog/repositories",
         Some(&alice),
-        Some(json!({"name": "releases", "region": "eu"})),
+        Some(json!({"name": "releases", "format": "raw", "mode": "hosted"})),
     )
     .await;
     assert_eq!(created_status, StatusCode::CREATED, "body: {created:?}");
-    let hrn = created["hrn"].as_str().expect("hrn");
+    assert_eq!(created["name"], "releases");
 
     let (read_status, read) = request(
         &app,
         "GET",
-        &format!("/api/v1/repositories?hrn={hrn}"),
+        "/api/v1/catalog/repositories",
         Some(&alice),
         None,
     )
     .await;
     assert_eq!(read_status, StatusCode::OK);
-    assert_eq!(read["name"], "releases");
+    let listed = read["repositories"]
+        .as_array()
+        .expect("the catalog listing");
+    assert!(
+        listed.iter().any(|repository| repository["name"] == "releases"),
+        "the created repository is listed: {read:?}"
+    );
 
     let (admin_status, _) = request(&app, "GET", "/api/v1/schemas/load", Some(&alice), None).await;
     assert_eq!(admin_status, StatusCode::OK);

@@ -582,8 +582,8 @@ async fn every_operation_of_the_served_contract_is_announced_exactly_once() {
     let operations = the_contract_operations();
     assert_eq!(
         operations.len(),
-        84,
-        "the served contract carries 84 operations; the pin holds"
+        82,
+        "the served contract carries 82 operations; the pin holds"
     );
     assert_eq!(
         actions.len(),
@@ -1168,21 +1168,6 @@ async fn the_cedar_citations_are_the_actions_the_handlers_ask() {
             allowed_contains: Some("releases"),
             allowed_status: None,
             denied_status: StatusCode::OK,
-        },
-        Probe {
-            operation_id: "get_repository",
-            cedar_action: "ReadRepository",
-            resource_type: "Artifacts::Repository",
-            resource_hrn: releases,
-            method: "GET",
-            path: format!("/api/v1/repositories?hrn={releases}"),
-            body: None,
-            allowed_contains: None,
-            // Past Cedar the read reaches the registry, which the probe's
-            // deployment does not wire: the absence is what the pass looks
-            // like here, and it is still not the Cedar refusal.
-            allowed_status: Some(StatusCode::NOT_FOUND),
-            denied_status: StatusCode::FORBIDDEN,
         },
         Probe {
             operation_id: "get_capsule",
