@@ -47,14 +47,19 @@ image:
   # Sin etiqueta: con digest declarado, el chart renderiza
   # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
   tag: ""
-  # Digest del manifiesto publicado en GHCR para el tag `0.7.0`,
-  # resuelto el 2026-12-16 del registro (flujo token+manifest con
-  # curl; corroborado con skopeo y con el Digest local de podman).
+  # Digest del manifiesto publicado en GHCR para el tag
+  # `0.7.0-main-f931461` (imagen construida en HSP-493.7 desde
+  # origin/main fbc4a88 mas el arreglo de modos de f931461: incluye
+  # el serving honesto de HSP-493.6 —404 en assets ausentes y aviso
+  # visible de la consola—, sirve el contrato 1.0.0 y deja
+  # atravesable el directorio de assets), resuelto el 2026-12-16
+  # del registro (flujo token+manifest con curl; corroborado con
+  # skopeo inspect).
   # Es el digest del manifiesto OCI que el registro reproduce, no el
   # `oci.digest` local de podman inspect (ver «La imagen que instala
   # este chart» en README.md). Fijarlo es la recomendación del chart:
   # la etiqueta sola puede volver a apuntar a otros bytes.
-  digest: sha256:149d060d86f9110e6fa68c7e046d5df57bd1d3eecb016be9bc22d186494a25ba
+  digest: sha256:0af19b811400c72debad7e332f78682e73d04611208719b8de4e8ad27b48459b
   pullPolicy: IfNotPresent
 
 # El paquete en GHCR es privado (verificado al resolver el digest):
