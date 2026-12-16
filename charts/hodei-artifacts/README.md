@@ -46,10 +46,45 @@ esquema `https`.
   (UID/GID y `fsGroup` 10001, el de la imagen), con `readOnlyRootFilesystem`,
   sin capacidades y con `seccomp` `RuntimeDefault`. Las sondas son
   `/health/live` (arranque y vida) y `/health/ready` (disponibilidad, que
-  depende del Alpha y de S3).
+  depende del Alpha y de S3). El presupuesto por defecto incluye límite de
+  CPU (`resources.limits.cpu: "1"`, HSP-493.2) y, con más de una réplica,
+  una anti-afinidad de pod **preferida** entre nodos (nunca obligatoria:
+  un clúster de un nodo sigue agendando); si declaras tu propia
+  `podAntiAffinity` en `affinity`, el chart la respeta tal cual y no añade
+  ninguna (precedencia documentada en `values.yaml`).
 - **Dgraph** (opcional, `dgraph.enabled`): Zero/Alpha como StatefulSets con PVC
   `RWO` y ACL con el secreto HMAC de un Secret existente. Overlay:
-  `values-graph.yaml`.
+  `values-graph.yaml`. Desde HSP-493.2 los claims se conservan por defecto
+  (`Retain` en `dgraph.{alpha,zero}.persistence.retention`, la política
+  `persistentVolumeClaimRetentionPolicy` de cada StatefulSet, igual que en
+  Garage), Zero y Alpha declaran límites de CPU/memoria y sonda de vida
+  (`/health` además de la readiness existente) y corren con
+  `readOnlyRootFilesystem` (las escrituras declaradas van al PVC y a un
+  `emptyDir` en `/tmp`); sin probar en vivo todavía (DPL-04).
+- **NetworkPolicy** (opcional, `networkPolicy.enabled: false` por defecto,
+  HSP-493.2): al activarla se renderiza una política `default-deny` por
+  componente presente (API, Dgraph si está habilitado, Garage si está
+  gestionado) con los allows mínimos del cableado real (puerto de la API,
+  Alpha gRPC, Garage S3/admin, mallas internas y DNS). **Necesita un CNI
+  que haga cumplir NetworkPolicy** (Calico, Cilium…); sin él, las políticas
+  son inertes. Los extremos externos declarados abren solo su puerto
+  declarado, y `networkPolicy.additional{Ingress,Egress}` es la vía para
+  lo no derivable (p. ej. los endpoints por defecto de AWS).
+- **Observabilidad** (opcional, HSP-493.2): `service.annotations` se
+  renderiza en el Service cuando se declara (por defecto, nada cambia).
+  No hay `ServiceMonitor`: el único endpoint de métricas,
+  `/api/v1/metrics`, devuelve un snapshot JSON (`Snapshot` en
+  `src/handlers/metrics.rs`) tras autenticación administrativa (JWT
+  Bearer más permiso Cedar), no el formato de exposición de Prometheus,
+  así que un scrape estándar fallaría al parsear. Todavía no existe un
+  endpoint Prometheus scrapeable; el monitor volverá cuando exista.
+- **Schema de values** (`values.schema.json`, HSP-493.2): `helm lint`,
+  `template` e `install` validan tipos, rangos y enums de los values, con
+  `additionalProperties: false` en el árbol que el chart posee: una errata
+  (`ingress.enable`, `replicaCountt`), un puerto fuera de rango, un periodo
+  de gracia negativo o un `pullPolicy` inválido fallan con diagnóstico en
+  vez de renderizar en silencio. Lo semántico que exige varios values a la
+  vez sigue fallando en las plantillas, con su motivo.
 - **Garage** (opcional, `garage.enabled`): un StatefulSet con **dos
   `volumeClaimTemplates` RWO separados** por réplica (`meta`, pensado para SSD
   de baja latencia, y `data`, para capacidad), topología declarada

@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hodei Artifacts chart values (HSP-493.2)",
+  "description": "Structural validation of values: types, ranges and enums of the declared tree, with additionalProperties:false at every level the chart owns so a typo (ingress.enable, replicaCountt) fails the render instead of being silently ignored. Semantic contracts that need several values at once stay in the templates' fail() checks. Free-form Kubernetes structures rendered verbatim (podSecurityContext, securityContext, affinity, tolerations, extraEnv, extraVolumes, extraVolumeMounts, annotation maps) intentionally keep open objects.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "profile": {"type": "string", "enum": ["graph"]},
+    "nameOverride": {"type": "string"},
+    "fullnameOverride": {"type": "string"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string"},
+        "digest": {"type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$"},
+        "pullPolicy": {"type": "string", "enum": ["Always", "Never", "IfNotPresent"]}
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"name": {"type": "string"}}
+      }
+    },
+    "replicaCount": {"type": "integer", "minimum": 1},
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "strategy": {"type": "string", "enum": ["", "Recreate", "RollingUpdate"]},
+        "rollingUpdate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxUnavailable": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "string", "pattern": "^[0-9]+%$"}]},
+            "maxSurge": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "string", "pattern": "^[0-9]+%$"}]}
+          }
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "server": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}}
+        },
+        "logging": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "level": {"type": "string", "enum": ["trace", "debug", "info", "warn", "error"]},
+            "format": {"type": "string"}
+          }
+        },
+        "publicBaseUrl": {"type": "string"},
+        "trustedProxies": {"type": "array", "items": {"type": "string"}},
+        "corsAllowedOrigins": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "console": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "root": {"type": "string"},
+        "apiBaseUrl": {"type": "string"}
+      }
+    },
+    "graph": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {"type": "string"},
+        "namespace": {"type": "integer", "minimum": 0},
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "caConfigMap": {"type": "string"},
+            "caCertPath": {"type": "string"},
+            "serverName": {"type": "string"}
+          }
+        },
+        "credentials": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "userid": {"type": "string"},
+            "existingSecret": {"type": "string"},
+            "passwordKey": {"type": "string"}
+          }
+        }
+      }
+    },
+    "storageBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"type": "string", "enum": ["garage", "s3External", "filesystem"]},
+        "profile": {"type": "string", "enum": ["nano", "lean", "balanced", "external"]},
+        "contentFamily": {"type": "string", "enum": ["", "aws", "garage", "rustfs", "seaweedfs", "ceph", "localstack", "unknown"]},
+        "credentialMode": {"type": "string", "enum": ["secretRef", "workloadIdentity"]},
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"declared": {"type": "string"}}
+        },
+        "retention": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"days": {"type": "integer", "minimum": 0}}
+        },
+        "redundancy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "storeReplicas": {"type": "integer", "minimum": 1},
+            "underlyingReplicated": {"type": "boolean"}
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"expected": {"type": "array", "items": {"type": "string"}}}
+        },
+        "filesystem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingClaim": {"type": "string"},
+            "casPath": {"type": "string"}
+          }
+        }
+      }
+    },
+    "contentHotCache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "size": {"type": "string"},
+        "maxBytes": {"type": "string", "pattern": "^[0-9]+$"},
+        "maxEntries": {"type": "string", "pattern": "^[0-9]+$"},
+        "entryLeaseSecs": {"type": "integer", "minimum": 0}
+      }
+    },
+    "verifiedSpool": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string"},
+        "size": {"type": "string"},
+        "maxBytes": {"type": "string", "pattern": "^[0-9]+$"}
+      }
+    },
+    "s3": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bucket": {"type": "string"},
+        "endpoint": {"type": "string"},
+        "region": {"type": "string"},
+        "tls": {"type": "boolean"},
+        "existingSecret": {"type": "string"},
+        "accessKeyIdKey": {"type": "string"},
+        "secretAccessKeyKey": {"type": "string"},
+        "caConfigMap": {"type": "string"}
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {"type": "string"},
+        "jwtSecretKey": {"type": "string"},
+        "metadataSignerKey": {"type": "string"}
+      }
+    },
+    "signing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {"type": "string"},
+        "ttlSecs": {"type": "integer", "minimum": 0},
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {"type": "string"},
+              "secretKey": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "extraEnv": {"type": "array", "items": {"type": "object"}},
+    "extraVolumes": {"type": "array", "items": {"type": "object"}},
+    "extraVolumeMounts": {"type": "array", "items": {"type": "object"}},
+    "podSecurityContext": {"type": "object"},
+    "securityContext": {"type": "object"},
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {"type": "boolean"},
+        "name": {"type": "string"},
+        "annotations": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"]},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "annotations": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "className": {"type": "string"},
+        "annotations": {"type": "object", "additionalProperties": {"type": "string"}},
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "host": {"type": "string"},
+              "path": {"type": "string"},
+              "pathType": {"type": "string", "enum": ["Exact", "Prefix", "ImplementationSpecific"]}
+            }
+          }
+        },
+        "tls": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": {"type": "object", "additionalProperties": {"type": ["string", "number"]}},
+        "limits": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "startup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string"},
+            "failureThreshold": {"type": "integer", "minimum": 1},
+            "periodSeconds": {"type": "integer", "minimum": 1},
+            "timeoutSeconds": {"type": "integer", "minimum": 1},
+            "initialDelaySeconds": {"type": "integer", "minimum": 0}
+          }
+        },
+        "liveness": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string"},
+            "failureThreshold": {"type": "integer", "minimum": 1},
+            "periodSeconds": {"type": "integer", "minimum": 1},
+            "timeoutSeconds": {"type": "integer", "minimum": 1},
+            "initialDelaySeconds": {"type": "integer", "minimum": 0}
+          }
+        },
+        "readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string"},
+            "failureThreshold": {"type": "integer", "minimum": 1},
+            "periodSeconds": {"type": "integer", "minimum": 1},
+            "timeoutSeconds": {"type": "integer", "minimum": 1},
+            "initialDelaySeconds": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
+    "podAnnotations": {"type": "object", "additionalProperties": {"type": "string"}},
+    "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+    "tolerations": {"type": "array", "items": {"type": "object"}},
+    "affinity": {"type": "object"},
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "additionalIngress": {"type": "array", "items": {"type": "object"}},
+        "additionalEgress": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "garage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "tag": {"type": "string"},
+            "digest": {"type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$"},
+            "pullPolicy": {"type": "string", "enum": ["Always", "Never", "IfNotPresent"]}
+          }
+        },
+        "replicas": {"type": "integer", "minimum": 1},
+        "replicationFactor": {"type": "integer", "minimum": 1},
+        "zone": {"type": "string"},
+        "capacity": {"type": "string"},
+        "existingSecret": {"type": "string"},
+        "rpcSecretKey": {"type": "string"},
+        "adminTokenKey": {"type": "string"},
+        "antiAffinity": {"type": "boolean"},
+        "topologySpread": {"type": "boolean"},
+        "pdb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "minAvailable": {"type": "integer", "minimum": 0}
+          }
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "blockSize": {"type": "string"},
+            "compressionLevel": {"anyOf": [{"type": "integer", "minimum": -99, "maximum": 22}, {"const": "none"}]},
+            "metadataFsync": {"type": "boolean"},
+            "dataFsync": {"type": "boolean"},
+            "lmdbMapSize": {"type": "string"},
+            "blockRamBufferMax": {"type": "string"},
+            "snapshotInterval": {"type": "string"}
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "meta": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "storageClass": {"type": "string"},
+                "size": {"type": "string"},
+                "accessModes": {"type": "array", "items": {"type": "string", "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]}},
+                "retention": {"type": "string", "enum": ["Retain", "Delete"]}
+              }
+            },
+            "data": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "storageClass": {"type": "string"},
+                "size": {"type": "string"},
+                "accessModes": {"type": "array", "items": {"type": "string", "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]}},
+                "retention": {"type": "string", "enum": ["Retain", "Delete"]}
+              }
+            }
+          }
+        },
+        "podSecurityContext": {"type": "object"},
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {"type": "object", "additionalProperties": {"type": ["string", "number"]}},
+            "limits": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+          }
+        },
+        "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+        "tolerations": {"type": "array", "items": {"type": "object"}},
+        "affinity": {"type": "object"},
+        "bootstrap": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "repository": {"type": "string", "minLength": 1},
+                "tag": {"type": "string"},
+                "digest": {"type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$"},
+                "pullPolicy": {"type": "string", "enum": ["Always", "Never", "IfNotPresent"]}
+              }
+            },
+            "memberWaitSeconds": {"type": "integer", "minimum": 0},
+            "apiWaitSeconds": {"type": "integer", "minimum": 0},
+            "convergeWaitSeconds": {"type": "integer", "minimum": 0},
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {"type": "object", "additionalProperties": {"type": ["string", "number"]}},
+                "limits": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+              }
+            },
+            "keyName": {"type": "string"}
+          }
+        }
+      }
+    },
+    "dgraph": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {"type": "string", "minLength": 1},
+            "tag": {"type": "string"},
+            "digest": {"type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$"},
+            "pullPolicy": {"type": "string", "enum": ["Always", "Never", "IfNotPresent"]}
+          }
+        },
+        "alpha": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "replicas": {"type": "integer", "minimum": 1},
+            "persistence": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "storageClass": {"type": "string"},
+                "size": {"type": "string"},
+                "accessModes": {"type": "array", "items": {"type": "string", "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]}},
+                "retention": {"type": "string", "enum": ["Retain", "Delete"]}
+              }
+            },
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {"type": "object", "additionalProperties": {"type": ["string", "number"]}},
+                "limits": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+              }
+            }
+          }
+        },
+        "zero": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "persistence": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "storageClass": {"type": "string"},
+                "size": {"type": "string"},
+                "accessModes": {"type": "array", "items": {"type": "string", "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]}},
+                "retention": {"type": "string", "enum": ["Retain", "Delete"]}
+              }
+            },
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {"type": "object", "additionalProperties": {"type": ["string", "number"]}},
+                "limits": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+              }
+            }
+          }
+        },
+        "aclSecret": {"type": "string"},
+        "aclSecretKey": {"type": "string"},
+        "securityWhitelist": {"type": "string"},
+        "podSecurityContext": {"type": "object"}
+      }
+    }
+  }
+}

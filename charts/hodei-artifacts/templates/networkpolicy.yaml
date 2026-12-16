@@ -1,0 +1,270 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /* Default-deny NetworkPolicies per chart component (HSP-493.2),
+opt-in via networkPolicy.enabled. REQUIRES a CNI that enforces
+NetworkPolicy (see values.yaml). Allows are derived from the chart's own
+wiring: the API port is config.server.port; the Alpha gRPC port 9080 is
+the dgraph.yaml Service `grpc` port; Zero 5080 / Alpha-internal 7080 are
+the dgraph.yaml `grpc-zero`/`grpc-int` ports; Garage 3900/3901/3903 are
+the garage.yaml Service ports (s3/rpc/admin). A disabled component
+renders no policy and no allow to it; a declared external endpoint
+(graph.endpoint, s3.endpoint) opens only its port. The S3 endpoint is
+peeled like the product identity does (src/config.rs,
+the_stable_identity_of_s3): scheme and path/query are dropped before
+the port is read, a bare host takes the channel default port
+(443 with TLS, 80 without), and an authority with no parseable port
+fails the render instead of silently rendering no egress. */}}
+{{- $binding := include "hodei.storage.binding" . | fromJson }}
+{{- $externalGraphPort := "" }}
+{{- if and (not .Values.dgraph.enabled) (regexMatch "^[A-Za-z0-9.-]+:[0-9]+$" (toString .Values.graph.endpoint)) }}
+{{- $externalGraphPort = regexFind "[0-9]+$" (toString .Values.graph.endpoint) }}
+{{- end }}
+{{- $externalS3Port := "" }}
+{{- $s3Endpoint := trim (toString .Values.s3.endpoint) }}
+{{- if and (eq $binding.provider "s3External") (ne $s3Endpoint "") }}
+{{- /* Peel scheme and path/query/fragment like the product identity:
+lowercase first (the scheme is spelled in any case), drop an
+http/https scheme, then keep only the authority before any /, ? or #. */}}
+{{- $s3Authority := regexReplaceAll "[/?#].*$" (regexReplaceAll "^https?://" (lower $s3Endpoint) "") "" }}
+{{- if regexMatch "^[A-Za-z0-9.-]+:[0-9]+$" $s3Authority }}
+{{- $externalS3Port = regexFind "[0-9]+$" $s3Authority }}
+{{- else if regexMatch "^[A-Za-z0-9.-]+$" $s3Authority }}
+{{- $externalS3Port = ternary "443" "80" .Values.s3.tls }}
+{{- else }}
+{{- fail (printf "s3.endpoint %q does not yield a host[:port] authority after removing its scheme and path (got %q): declare the S3 endpoint as host or host:port (an http(s) scheme and a path are accepted and peeled) so the NetworkPolicy egress port can be derived; a declared endpoint never renders without its egress allow" $s3Endpoint $s3Authority) }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hodei.fullname" . }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hodei.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # The ingress controller's namespace is the operator's topology, not
+    # derivable here: the base rule below opens the API port to any
+    # source. additionalIngress only ADDS allows (NetworkPolicy rules
+    # are a union across rules and policies, never a restriction), so it
+    # cannot pin or narrow that origin. Restricting who may reach the
+    # API port requires removing or replacing this base allow (a patched
+    # rendered policy today) or enforcing the source allowlist upstream,
+    # at the Ingress/load-balancer layer. Everything else stays denied.
+    - ports:
+        - {port: {{ .Values.config.server.port }}, protocol: TCP}
+    {{- with .Values.networkPolicy.additionalIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    {{- if .Values.dgraph.enabled }}
+    # API -> in-cluster Alpha gRPC (dgraph.yaml Service port 9080).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: dgraph-alpha
+      ports:
+        - {port: 9080, protocol: TCP}
+    {{- else if $externalGraphPort }}
+    # API -> declared external Alpha endpoint, only its declared port.
+    - to:
+        - ipBlock: {cidr: 0.0.0.0/0}
+      ports:
+        - {port: {{ $externalGraphPort }}, protocol: TCP}
+    {{- end }}
+    {{- if .Values.garage.enabled }}
+    # API (and its garage-bootstrap init container) -> Garage S3 (3900)
+    # and admin (3903) ports of the garage.yaml Service.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: garage
+      ports:
+        - {port: 3900, protocol: TCP}
+        - {port: 3903, protocol: TCP}
+    {{- end }}
+    {{- if $externalS3Port }}
+    # API -> declared external S3 endpoint, only its port (443/80 by
+    # s3.tls when the endpoint declares none).
+    - to:
+        - ipBlock: {cidr: 0.0.0.0/0}
+      ports:
+        - {port: {{ $externalS3Port }}, protocol: TCP}
+    {{- end }}
+    # DNS to kube-system (in-cluster names and external resolution).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    {{- with .Values.networkPolicy.additionalEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if .Values.dgraph.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hodei.dgraph.fullname" . }}-zero
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dgraph-zero
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: dgraph-zero
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Alpha -> Zero gRPC (5080): the Alpha leases tablets from Zero.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: dgraph-alpha
+      ports:
+        - {port: 5080, protocol: TCP}
+  egress:
+    # Zero -> Alpha mesh (5080 replies/membership, 7080 internal gRPC).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: dgraph-alpha
+      ports:
+        - {port: 5080, protocol: TCP}
+        - {port: 7080, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hodei.dgraph.fullname" . }}-alpha
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dgraph-alpha
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: dgraph-alpha
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # API -> Alpha gRPC (9080).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: api
+      ports:
+        - {port: 9080, protocol: TCP}
+    # Cluster mesh -> Alpha internal gRPC (7080).
+    - from:
+        - podSelector:
+            matchExpressions:
+              - {key: app.kubernetes.io/instance, operator: In, values: [{{ .Release.Name }}]}
+              - {key: app.kubernetes.io/component, operator: In, values: [dgraph-zero, dgraph-alpha]}
+      ports:
+        - {port: 7080, protocol: TCP}
+  egress:
+    # Alpha -> Zero gRPC (5080).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: dgraph-zero
+      ports:
+        - {port: 5080, protocol: TCP}
+    # Alpha <-> Alpha internal mesh (7080).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: dgraph-alpha
+      ports:
+        - {port: 7080, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- end }}
+{{- if .Values.garage.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hodei.garage.fullname" . }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: garage
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: garage
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # API -> Garage S3 (3900) and admin (3903, the bootstrap init
+    # container in the API pod).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: api
+      ports:
+        - {port: 3900, protocol: TCP}
+        - {port: 3903, protocol: TCP}
+    # Garage <-> Garage RPC mesh (3901).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: garage
+      ports:
+        - {port: 3901, protocol: TCP}
+  egress:
+    # Garage <-> Garage RPC mesh (3901).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: garage
+      ports:
+        - {port: 3901, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- end }}
+{{- end }}
