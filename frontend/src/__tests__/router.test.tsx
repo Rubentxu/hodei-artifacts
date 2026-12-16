@@ -125,6 +125,17 @@ describe('Canonical product routing & legacy aliases', () => {
     );
     browseView.unmount();
 
+    // The retired legacy workspace address lands on the catalog browser:
+    // no surface presents an upload as accepted without a server.
+    const artifactsView = renderRoute('/artifacts');
+    expect(
+      await screen.findByTestId('catalog-browse-page')
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('current-pathname')).toHaveTextContent(
+      '/console/browse'
+    );
+    artifactsView.unmount();
+
     const usersView = renderRoute('/users');
     expect(
       await screen.findByRole('heading', { name: 'User Management' })

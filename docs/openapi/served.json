@@ -10865,7 +10865,7 @@
       "url": "https://opensource.org/licenses/MIT"
     },
     "title": "Hodei Artifacts API",
-    "version": "0.1.0-preview.1"
+    "version": "1.0.0"
   },
   "openapi": "3.1.0",
   "paths": {

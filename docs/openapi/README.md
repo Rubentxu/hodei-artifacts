@@ -18,7 +18,7 @@ observaciones runtime de HSP-457.5 sumó una: 82 + 1 = 83; ese path responde
 el 404 de una ruta inexistente y `/api/v1/catalog/repositories` queda
 intacto): el catálogo derivado está
 **completo para el plano JSON administrativo**, versión de contrato
-`0.1.0-preview.1` sobre OpenAPI 3.1.0, separado de la versión del binario.
+estable `1.0.0` sobre OpenAPI 3.1.0, separado de la versión del binario.
 Cada ruta que el router sirve queda anunciada o excluida con justificación
 permanente; lo que queda fuera se excluye por su propia naturaleza, no por
 trabajo pendiente: los bytes de contenido crudos y los dialectos de protocolo

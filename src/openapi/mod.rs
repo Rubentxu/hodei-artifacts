@@ -557,7 +557,7 @@ impl utoipa::Modify for MetricsSecurity {
 }
 
 /// Version of the served contract, independent of the binary and dialect.
-pub const CONTRACT_VERSION: &str = "0.1.0-preview.1";
+pub const CONTRACT_VERSION: &str = "1.0.0";
 
 /// Stable URL retained for existing documentation consumers.
 pub const DOCUMENT_URL: &str = "/api-docs/openapi.json";
