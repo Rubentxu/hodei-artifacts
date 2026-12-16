@@ -1479,7 +1479,12 @@ impl HotBlobCache {
         let mut hasher = Sha256::new();
         while offset < size {
             let length = (size - offset).min(crate::blob::READ_CHUNK_BYTES as u64);
-            let Ok(bytes) = content.the_interval(offset, length).await else {
+            // The owner-preserving interval: the Bytes written below
+            // carries its own reservation into the blocking write, so
+            // the promoted copy stays covered until the write lands --
+            // the `Vec` of `the_interval` dropped that permit while
+            // its bytes were still being written.
+            let Ok(bytes) = content.the_interval_bytes(offset, length).await else {
                 return;
             };
             hasher.update(&bytes);

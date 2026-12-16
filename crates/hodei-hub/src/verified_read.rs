@@ -68,9 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hodei_evidence::ContentDigest;
 use sha2::Digest as _;
 
-use crate::blob::{
-    BlobError, BlobReadSession, BlobStore, READ_CHUNK_BYTES, READ_CHUNK_CEILING_BYTES, ReadRequest,
-};
+use crate::blob::{BlobError, BlobReadSession, BlobStore, READ_CHUNK_CEILING_BYTES, ReadRequest};
 
 /// How many bytes one serving chunk of a verified spool carries at most.
 pub const SPOOL_CHUNK_BYTES: u64 = 64 * 1024;
@@ -417,11 +415,14 @@ async fn reserve_buffer(
     }
 }
 
-/// Runs a read operation under a lease the operation's output names:
-/// the owned task waits for the operation and drops its output BEFORE
-/// its lease, so cancelling the caller cannot return the permit while
-/// the blocking work -- and the allocation it produced -- is still
-/// alive. Ungated fixture reads keep their path.
+/// Runs a NON-CANCELLABLE operation under a lease the operation's
+/// output names: the owned task waits for the operation and drops its
+/// output BEFORE its lease, so cancelling the caller cannot return the
+/// permit while the blocking work -- and the allocation it produced --
+/// is still alive. Blocking workers only: a cancellable asynchronous
+/// wait (an origin's `next_chunk`) is awaited directly by the caller,
+/// so cancelling it returns the session and its reservations at once.
+/// Ungated fixture reads keep their path.
 async fn with_buffer_lease<T: Send + 'static>(
     lease: Option<VerifiedLeaseHandle>,
     operation: impl std::future::Future<Output = T> + Send + 'static,
@@ -455,7 +456,6 @@ impl AsRef<[u8]> for ReservedSpoolChunk {
 }
 
 /// What a verified read hands out: **only verified content**.
-#[derive(Debug)]
 pub enum VerifiedContent {
     /// The small route: the bytes the bounded verifying read hashed to
     /// the digest, held in the buffer whose length the read reserved.
@@ -464,12 +464,29 @@ pub enum VerifiedContent {
         bytes: Vec<u8>,
         /// The buffer reservation; dies with the bytes.
         lease: Box<dyn VerifiedLease>,
+        /// The gate an owner-preserving interval draws its own
+        /// reservation from; `None` is the unbounded fixture mode.
+        gate: Option<Arc<dyn VerifiedReadGate>>,
     },
     /// The large route: the artifact, whole, hashed to its digest while
     /// it streamed once into a private spool file, and served from that
     /// file -- every serving read proves it against the identity of the
     /// descriptor the verification wrote.
     OnSpool(VerifiedSpool),
+}
+
+impl fmt::Debug for VerifiedContent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory { bytes, lease, gate } => formatter
+                .debug_struct("InMemory")
+                .field("bytes_len", &bytes.len())
+                .field("lease", lease)
+                .field("gated", &gate.is_some())
+                .finish_non_exhaustive(),
+            Self::OnSpool(spool) => formatter.debug_tuple("OnSpool").field(spool).finish(),
+        }
+    }
 }
 
 impl VerifiedContent {
@@ -512,6 +529,49 @@ impl VerifiedContent {
                 .the_interval(offset, length)
                 .await
                 .map(|bytes| bytes.to_vec()),
+        }
+    }
+
+    /// The bytes of an interval as a `Bytes` that carries its own
+    /// reservation: the same owner-and-permit type a spool serving
+    /// hands out, reused so a retained interval -- a promotion into
+    /// the cache, a frame outside the serving -- stays covered by a
+    /// reservation of exactly its length until its last owner dies.
+    /// Unlike [`VerifiedContent::the_interval`], no copy drops the
+    /// permit while the bytes live on.
+    pub async fn the_interval_bytes(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Result<bytes::Bytes, VerifiedReadError> {
+        if length == 0 {
+            return Ok(bytes::Bytes::new());
+        }
+        let total = self.the_length();
+        if offset + length > total {
+            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+                expected: length,
+                found: total.saturating_sub(offset),
+            }));
+        }
+        match self {
+            Self::InMemory { bytes, gate, .. } => {
+                let start = usize::try_from(offset).map_err(|_| {
+                    VerifiedReadError::Store(BlobError::LengthMismatch {
+                        expected: length,
+                        found: total,
+                    })
+                })?;
+                // The copy is reserved for exactly its length before
+                // it exists, and the reservation travels inside the
+                // returned Bytes.
+                let frame_lease = reserve_buffer(gate.as_ref(), length).await?;
+                Ok(bytes::Bytes::from_owner(ReservedSpoolChunk {
+                    bytes: bytes[start..start + length as usize].to_vec(),
+                    _lease: frame_lease,
+                }))
+            }
+            Self::OnSpool(spool) => spool.the_interval(offset, length).await,
         }
     }
 }
@@ -984,6 +1044,7 @@ pub async fn the_buffered_content(
     Ok(VerifiedContent::InMemory {
         bytes,
         lease: Box::new(OwnedLease(reservation.into_lease())),
+        gate: route.gate.clone(),
     })
 }
 
@@ -1022,21 +1083,23 @@ pub async fn the_spooled_content(
     // write is done.
     let guarded = reservation.the_share();
     // The transport chunk in flight during the verification: reserved
-    // before the first chunk is asked for, held while a chunk or its
-    // blocking write is alive -- cancellation of the caller does not
-    // return it early -- and released at the handover, where the
-    // serving reserves each of its own allocations.
-    let transport_lease = reserve_buffer(route.gate.as_ref(), READ_CHUNK_BYTES as u64).await?;
+    // at the transport ceiling before the first chunk is asked for, so
+    // every chunk the reader may legally accept -- up to
+    // `READ_CHUNK_CEILING_BYTES`, whatever the source's own chunking --
+    // is covered while it lives. The wait for a chunk stays in the
+    // caller: it is a cancellable asynchronous wait, so cancelling the
+    // read returns the session and this reservation at once. Only the
+    // blocking spool write below is detached, and it keeps the
+    // reservation until its bytes are on the disk. The reservation is
+    // released at the handover, where the serving reserves each of its
+    // own allocations.
+    let transport_lease =
+        reserve_buffer(route.gate.as_ref(), READ_CHUNK_CEILING_BYTES as u64).await?;
     let mut guard = SpoolGuard::create(&route.spool_dir).await?;
     let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
     loop {
-        let (returned, result) = with_buffer_lease(transport_lease.clone(), async move {
-            let result = session.next_chunk().await;
-            (session, result)
-        })
-        .await?;
-        session = returned;
+        let result = session.next_chunk().await;
         match result {
             Ok(Some(chunk)) => {
                 if chunk.len() > READ_CHUNK_CEILING_BYTES {
@@ -1436,7 +1499,7 @@ impl SpoolGuard {
     }
 
     /// Appends one chunk to the spool. The write is bounded -- one
-    /// transport chunk of at most [`SPOOL_CHUNK_BYTES`] -- and runs on
+    /// transport chunk of at most [`READ_CHUNK_CEILING_BYTES`] -- and runs on
     /// the blocking pool: the executor never waits on the disk. The
     /// descriptor travels with the guard, the write ends in the page
     /// cache of the local disk with an explicit flush, and the
@@ -2261,10 +2324,11 @@ mod tests {
         let declared = content.len() as u64;
         let digest = store.put(&content).await.expect("stored");
         let used = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        // Room for the spool, the verification chunk and ONE frame.
+        // Room for the spool, the verification transport reservation
+        // (the transport ceiling, HSP-506) and ONE frame.
         let gate = Arc::new(ByteGate {
             used: Arc::clone(&used),
-            ceiling: Some(declared + SPOOL_CHUNK_BYTES),
+            ceiling: Some(declared + READ_CHUNK_CEILING_BYTES as u64 + SPOOL_CHUNK_BYTES),
         });
         let spool = TempDir::new().expect("the spool directory");
         let reader = VerifiedReader::strict(
@@ -2286,15 +2350,19 @@ mod tests {
             .await
             .expect("the one frame the room holds");
         assert_eq!(used.load(Ordering::SeqCst), declared + SPOOL_CHUNK_BYTES);
+        // HSP-506: the room is counted in bytes against the ceiling --
+        // the transport reservation (the ceiling) is what verification
+        // peaks at, so a further interval of the ceiling plus one byte
+        // is past the room while the first frame lives.
         let refused = serving
-            .the_interval(SPOOL_CHUNK_BYTES, SPOOL_CHUNK_BYTES)
+            .the_interval(0, READ_CHUNK_CEILING_BYTES as u64 + 1)
             .await;
         assert_eq!(
             refused.err(),
             Some(VerifiedReadError::SpoolSaturated {
                 retry_after_secs: Some(1)
             }),
-            "the second retained frame is the explicit saturation"
+            "a frame past the room is the explicit saturation"
         );
         assert_eq!(
             used.load(Ordering::SeqCst),
@@ -2307,11 +2375,11 @@ mod tests {
             "the retained frame is intact"
         );
         drop(frame_one);
-        let frame_two = serving
-            .the_interval(SPOOL_CHUNK_BYTES, SPOOL_CHUNK_BYTES)
+        let whole = serving
+            .the_interval(0, declared)
             .await
             .expect("the room frees when its owner dies");
-        assert_eq!(frame_two.len() as u64, SPOOL_CHUNK_BYTES);
+        assert_eq!(whole.len() as u64, declared);
     }
 
     /// HSP-496: cancelling the caller does not return the permit of
@@ -2367,5 +2435,297 @@ mod tests {
             0,
             "when the last owner disappears, the permit comes back"
         );
+    }
+
+    // ── HSP-506 ledger: entry, promotion and cancellation ─────────────
+
+    /// HSP-506 ledger gate: buffer and spool reservations counted in
+    /// bytes, separately, so the transport coverage at entry is visible.
+    struct LedgerGate {
+        buffer_used: Arc<std::sync::atomic::AtomicU64>,
+        spool_used: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[derive(Debug)]
+    struct LedgerLease {
+        bytes: u64,
+        used: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl VerifiedLease for LedgerLease {}
+
+    impl Drop for LedgerLease {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+
+    impl LedgerGate {
+        fn the_lease(
+            used: &Arc<std::sync::atomic::AtomicU64>,
+            bytes: u64,
+        ) -> Box<dyn VerifiedLease> {
+            used.fetch_add(bytes, Ordering::SeqCst);
+            Box::new(LedgerLease {
+                bytes,
+                used: Arc::clone(used),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VerifiedReadGate for LedgerGate {
+        async fn acquire_buffer(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            Ok(Self::the_lease(&self.buffer_used, bytes))
+        }
+
+        async fn acquire_spool(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            Ok(Self::the_lease(&self.spool_used, bytes))
+        }
+    }
+
+    /// A session delivering preset chunks; on the first chunk it
+    /// snapshots the gate's live buffer bytes, the coverage at entry.
+    struct ChunkSession {
+        info: crate::blob::ReadSessionInfo,
+        chunks: std::collections::VecDeque<bytes::Bytes>,
+        emitted: u64,
+        buffer_used: Arc<std::sync::atomic::AtomicU64>,
+        snapshot: Arc<std::sync::atomic::AtomicU64>,
+        snapped: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobReadSession for ChunkSession {
+        fn the_info(&self) -> &crate::blob::ReadSessionInfo {
+            &self.info
+        }
+
+        async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+            if !self.snapped {
+                self.snapped = true;
+                self.snapshot
+                    .store(self.buffer_used.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Ok(None);
+            };
+            self.emitted += chunk.len() as u64;
+            Ok(Some(chunk))
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.emitted
+        }
+
+        async fn close(&mut self) -> Result<(), BlobError> {
+            self.chunks.clear();
+            Ok(())
+        }
+    }
+
+    /// HSP-506 (a): a legal chunk larger than the typical chunk is
+    /// covered by the transport reservation before it is accepted.
+    #[tokio::test]
+    async fn a_large_transport_chunk_is_covered_before_it_is_accepted() {
+        let content = vec![7u8; 300_000];
+        let digest = ContentDigest::of_bytes(&content);
+        let buffer_used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let spool_used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let snapshot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gate: Arc<dyn VerifiedReadGate> = Arc::new(LedgerGate {
+            buffer_used: Arc::clone(&buffer_used),
+            spool_used: Arc::clone(&spool_used),
+        });
+        let spool_dir = TempDir::new().expect("the spool directory");
+        let route = VerifiedRoute {
+            gate: Some(gate),
+            spool_dir: spool_dir.path().to_path_buf(),
+            small_limit: THE_SMALL_BYTES,
+            ceiling: None,
+        };
+        let declared = content.len() as u64;
+        let reservation = TheReservation::of_the_spool(declared, &route)
+            .await
+            .expect("the spool reservation");
+        let session = ChunkSession {
+            info: crate::blob::ReadSessionInfo {
+                digest: digest.clone(),
+                total_length: declared,
+                offset: 0,
+                length: declared,
+            },
+            chunks: std::collections::VecDeque::from([bytes::Bytes::from(content.clone())]),
+            emitted: 0,
+            buffer_used: Arc::clone(&buffer_used),
+            snapshot: Arc::clone(&snapshot),
+            snapped: false,
+        };
+        let verified =
+            the_spooled_content(Box::new(session), &digest, declared, &route, reservation)
+                .await
+                .expect("the verified spool");
+        assert_eq!(verified.the_length(), declared);
+        assert!(
+            snapshot.load(Ordering::SeqCst) >= declared,
+            "at entry the buffer reservation ({}) must cover the \
+             transport chunk ({declared})",
+            snapshot.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            buffer_used.load(Ordering::SeqCst),
+            0,
+            "the transport reservation died at the handover"
+        );
+        drop(verified);
+        the_spool_dir_is_clean(spool_dir.path());
+    }
+
+    /// A session whose first chunk never arrives; its drop is recorded.
+    struct StallSession {
+        info: crate::blob::ReadSessionInfo,
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for StallSession {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobReadSession for StallSession {
+        fn the_info(&self) -> &crate::blob::ReadSessionInfo {
+            &self.info
+        }
+
+        async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            unreachable!("the stalled origin never answers")
+        }
+
+        fn bytes_read(&self) -> u64 {
+            0
+        }
+
+        async fn close(&mut self) -> Result<(), BlobError> {
+            Ok(())
+        }
+    }
+
+    /// HSP-506 (d): cancelling the wait for a chunk returns the session
+    /// and every reservation; no detached work outlives the caller.
+    #[tokio::test]
+    async fn cancelling_the_origin_wait_returns_session_and_reservation() {
+        let content = vec![9u8; 200_000];
+        let digest = ContentDigest::of_bytes(&content);
+        let buffer_used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let spool_used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate: Arc<dyn VerifiedReadGate> = Arc::new(LedgerGate {
+            buffer_used: Arc::clone(&buffer_used),
+            spool_used: Arc::clone(&spool_used),
+        });
+        let spool_dir = TempDir::new().expect("the spool directory");
+        let route = VerifiedRoute {
+            gate: Some(gate),
+            spool_dir: spool_dir.path().to_path_buf(),
+            small_limit: THE_SMALL_BYTES,
+            ceiling: None,
+        };
+        let declared = content.len() as u64;
+        let reservation = TheReservation::of_the_spool(declared, &route)
+            .await
+            .expect("the spool reservation");
+        let session = StallSession {
+            info: crate::blob::ReadSessionInfo {
+                digest: digest.clone(),
+                total_length: declared,
+                offset: 0,
+                length: declared,
+            },
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+        };
+        let task = tokio::spawn(async move {
+            the_spooled_content(Box::new(session), &digest, declared, &route, reservation).await
+        });
+        let mut waited = 0;
+        while entered.load(Ordering::SeqCst) == 0 && waited < 500 {
+            tokio::task::yield_now().await;
+            waited += 1;
+        }
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            1,
+            "the origin wait is running"
+        );
+        task.abort();
+        let mut waited = 0;
+        while !dropped.load(Ordering::SeqCst) && waited < 500 {
+            tokio::task::yield_now().await;
+            waited += 1;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancelling the origin wait returns its session"
+        );
+        assert_eq!(
+            buffer_used.load(Ordering::SeqCst),
+            0,
+            "the transport reservation came back with the cancelled wait"
+        );
+        assert_eq!(
+            spool_used.load(Ordering::SeqCst),
+            0,
+            "the spool reservation came back with the cancelled wait"
+        );
+        the_spool_dir_is_clean(spool_dir.path());
+    }
+
+    /// HSP-506 (b): a retained interval handed out as `Bytes` keeps
+    /// its reservation -- the owner-and-permit type of a spool frame,
+    /// reused by a promotion into the cache -- until its last owner
+    /// dies. The `Vec` of `the_interval` dropped that permit while
+    /// the copy lived (ledger before: 131195 reserved against the
+    /// retained copy; after: the copy's bytes are counted).
+    #[tokio::test]
+    async fn a_retained_interval_stays_covered_by_its_reservation() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let declared = content.len() as u64;
+        let digest = store.put(&content).await.expect("stored");
+        let used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gate = Arc::new(ByteGate {
+            used: Arc::clone(&used),
+            ceiling: None,
+        });
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let verified = reader
+            .the_whole(&digest, Some(declared))
+            .await
+            .expect("the verified spool");
+        let retained = verified
+            .the_interval_bytes(0, SPOOL_CHUNK_BYTES)
+            .await
+            .expect("the retained interval");
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared + SPOOL_CHUNK_BYTES,
+            "the retained interval bytes are covered while they live"
+        );
+        drop(retained);
+        drop(verified);
+        assert_eq!(used.load(Ordering::SeqCst), 0);
     }
 }

@@ -2890,13 +2890,36 @@ async fn composed_cold_and_warm_reads_preserve_one_proof_and_lease() {
             );
             assert_eq!(fixture.destination.the_served(), fixture.size);
             assert_eq!(fixture.origin.the_gets(), 0);
-            assert_eq!(budget.the_peak(), 1);
+            // HSP-506: expectations in bytes, not lease counts. The
+            // returned content owns exactly one live reservation
+            // naming the content bytes; the transport reservation
+            // (spool route) died at the handover and every promotion
+            // slice died with its write.
             assert_eq!(budget.the_live(), 1, "the returned content owns the lease");
-            assert_eq!(budget.the_spools() + budget.the_buffers(), attempt);
-            assert_eq!(
-                budget.the_spooled_bytes() + budget.the_buffered_bytes(),
-                fixture.size * attempt
-            );
+            if small_limit >= fixture.size {
+                assert_eq!(budget.the_buffer_live_bytes(), fixture.size);
+                assert_eq!(budget.the_spool_live_bytes(), 0);
+                assert_eq!(budget.the_spools(), 0);
+                assert_eq!(budget.the_spooled_bytes(), 0);
+                assert_eq!(
+                    budget.the_peak_buffer_live_bytes(),
+                    fixture.size + hodei_hub::blob::READ_CHUNK_BYTES as u64,
+                    "the buffered lease plus one covered promotion slice"
+                );
+            } else {
+                assert_eq!(
+                    budget.the_buffer_live_bytes(),
+                    0,
+                    "the transport reservation died at the handover"
+                );
+                assert_eq!(budget.the_spool_live_bytes(), fixture.size);
+                assert_eq!(budget.the_spooled_bytes(), fixture.size * attempt);
+                assert_eq!(
+                    budget.the_peak_buffer_live_bytes(),
+                    hodei_hub::blob::READ_CHUNK_CEILING_BYTES as u64,
+                    "transport reserved at the ceiling during verification"
+                );
+            }
             drop(content);
             assert_eq!(budget.the_live(), 0);
         }
@@ -3091,7 +3114,16 @@ async fn composed_cold_corruption_is_never_admitted_and_returns_the_lease() {
         Err(VerifiedReadError::Store(BlobError::Corrupted { .. }))
     ));
     assert_eq!(budget.the_live(), 0);
-    assert_eq!(budget.the_peak(), 1);
+    // HSP-506, in bytes: the spool reservation and the transport
+    // reservation (one ceiling) coexisted during verification, and
+    // both came back with the refusal.
+    assert_eq!(budget.the_peak(), 2);
+    assert_eq!(
+        budget.the_peak_buffer_live_bytes(),
+        hodei_hub::blob::READ_CHUNK_CEILING_BYTES as u64
+    );
+    assert_eq!(budget.the_buffer_live_bytes(), 0);
+    assert_eq!(budget.the_spool_live_bytes(), 0);
     assert_eq!(fixture.cache.the_entries(), (0, 0));
     assert!(fixture.cache.the_cache_is_clean());
 }
@@ -3415,6 +3447,13 @@ struct TheBudget {
     buffered_bytes: AtomicU64,
     /// The bytes the disk lent.
     spooled_bytes: AtomicU64,
+    /// The RAM bytes alive right now (HSP-506: lease expectations are
+    /// quantities in bytes, not counts of leases).
+    buffer_live_bytes: AtomicU64,
+    /// The disk bytes alive right now.
+    spool_live_bytes: AtomicU64,
+    /// The most RAM bytes alive at once.
+    peak_buffer_live_bytes: AtomicU64,
 }
 
 impl TheBudget {
@@ -3440,6 +3479,18 @@ impl TheBudget {
 
     fn the_spooled_bytes(&self) -> u64 {
         self.spooled_bytes.load(Ordering::SeqCst)
+    }
+
+    fn the_buffer_live_bytes(&self) -> u64 {
+        self.buffer_live_bytes.load(Ordering::SeqCst)
+    }
+
+    fn the_spool_live_bytes(&self) -> u64 {
+        self.spool_live_bytes.load(Ordering::SeqCst)
+    }
+
+    fn the_peak_buffer_live_bytes(&self) -> u64 {
+        self.peak_buffer_live_bytes.load(Ordering::SeqCst)
     }
 }
 
@@ -3483,11 +3534,22 @@ impl TheCountingGate {
 #[derive(Debug)]
 struct TheCountingLease {
     budget: Arc<TheBudget>,
+    bytes: u64,
+    buffer: bool,
 }
 
 impl Drop for TheCountingLease {
     fn drop(&mut self) {
         self.budget.live.fetch_sub(1, Ordering::SeqCst);
+        if self.buffer {
+            self.budget
+                .buffer_live_bytes
+                .fetch_sub(self.bytes, Ordering::SeqCst);
+        } else {
+            self.budget
+                .spool_live_bytes
+                .fetch_sub(self.bytes, Ordering::SeqCst);
+        }
     }
 }
 
@@ -3507,8 +3569,27 @@ impl hodei_hub::verified_read::VerifiedReadGate for TheCountingGate {
         self.budget
             .buffered_bytes
             .fetch_add(bytes, Ordering::SeqCst);
+        let live = self
+            .budget
+            .buffer_live_bytes
+            .fetch_add(bytes, Ordering::SeqCst)
+            + bytes;
+        let mut peak = self.budget.peak_buffer_live_bytes.load(Ordering::SeqCst);
+        while live > peak {
+            match self.budget.peak_buffer_live_bytes.compare_exchange(
+                peak,
+                live,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(seen) => peak = seen,
+            }
+        }
         Ok(Box::new(TheCountingLease {
             budget: Arc::clone(&self.budget),
+            bytes,
+            buffer: true,
         }))
     }
 
@@ -3522,20 +3603,27 @@ impl hodei_hub::verified_read::VerifiedReadGate for TheCountingGate {
         self.the_reservation();
         self.budget.spools.fetch_add(1, Ordering::SeqCst);
         self.budget.spooled_bytes.fetch_add(bytes, Ordering::SeqCst);
+        self.budget
+            .spool_live_bytes
+            .fetch_add(bytes, Ordering::SeqCst);
         Ok(Box::new(TheCountingLease {
             budget: Arc::clone(&self.budget),
+            bytes,
+            buffer: false,
         }))
     }
 }
 
-// A migrated content above the old ceiling is served with ONE reservation,
-// and the RAM pool is never touched: the content is staged on the disk, so
-// the memory a read holds does not grow with the size of the content.
+// A migrated content above the old ceiling is served with ONE spool
+// reservation naming the content bytes, plus one transport reservation
+// naming the transport ceiling during verification only (HSP-506): the
+// content is staged on the disk, so the memory a read holds does not
+// grow with the size of the content.
 //
-// The counters are the evidence: one reservation, alive alone, and the
-// bytes it names are exactly the ones the content weighs. A read that
-// staged the content twice -- once to prove it and once more to serve it
-// -- would draw two reservations and would name the bytes twice.
+// The counters are the evidence, in bytes: the spool reservation names
+// exactly the bytes the content weighs, once. A read that staged the
+// content twice -- once to prove it and once more to serve it -- would
+// name the content bytes twice.
 #[tokio::test]
 async fn a_migrated_read_draws_one_reservation_and_never_the_ram_pool() {
     let digest = the_virtual_digest(THE_MIGRATED_SIZE);
@@ -3567,20 +3655,43 @@ async fn a_migrated_read_draws_one_reservation_and_never_the_ram_pool() {
         1,
         "the content was staged once: the verification and the serving share the same pass"
     );
+    // HSP-506, in bytes: the spool reservation (disk) names the
+    // content once; the transport reservation names the transport
+    // ceiling once, only during verification, and dies at the
+    // handover. The RAM pool never holds the content itself.
     assert_eq!(
         budget.the_buffers(),
+        1,
+        "one transport reservation during verification"
+    );
+    assert_eq!(
+        budget.the_buffered_bytes(),
+        hodei_hub::blob::READ_CHUNK_CEILING_BYTES as u64,
+        "the transport reservation names the ceiling, in bytes"
+    );
+    assert_eq!(
+        budget.the_buffer_live_bytes(),
         0,
-        "the RAM pool was never touched: the content does not fit in it and never had to"
+        "the transport reservation died at the handover"
+    );
+    assert_eq!(
+        budget.the_peak_buffer_live_bytes(),
+        hodei_hub::blob::READ_CHUNK_CEILING_BYTES as u64
     );
     assert_eq!(
         budget.the_peak(),
-        1,
-        "one reservation at a time: the read never holds two copies of the same content"
+        2,
+        "spool and transport reservations coexisted only during verification"
     );
     assert_eq!(
         budget.the_spooled_bytes(),
         THE_MIGRATED_SIZE,
         "the reservation names the bytes of the content, once"
+    );
+    assert_eq!(
+        budget.the_spool_live_bytes(),
+        THE_MIGRATED_SIZE,
+        "the spool reservation lives with the verified content"
     );
     assert_eq!(
         budget.the_live(),
@@ -3703,11 +3814,17 @@ async fn a_cancelled_read_gives_the_budget_back_and_asks_nobody_else() {
     })
     .await
     .expect("the budget of the cancelled read came back");
+    // HSP-506, in bytes: at the stall the spool reservation and the
+    // transport reservation (one ceiling) coexisted, and both came
+    // back with the cancellation asserted above.
+    assert_eq!(budget.the_peak(), 2);
     assert_eq!(
-        budget.the_peak(),
-        1,
-        "the cancelled read held one reservation and never two"
+        budget.the_buffered_bytes(),
+        hodei_hub::blob::READ_CHUNK_CEILING_BYTES as u64,
+        "the transport reservation named the ceiling, in bytes"
     );
+    assert_eq!(budget.the_buffer_live_bytes(), 0);
+    assert_eq!(budget.the_spool_live_bytes(), 0);
 }
 
 // A source that declares ANOTHER length is a verdict about the content,
