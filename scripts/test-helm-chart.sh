@@ -15,8 +15,11 @@ done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 chart="$root/charts/hodei-artifacts"
 fail=0
+check_total=0
+check_passed=0
 check() { # description, condition result
-  if [ "$2" = ok ]; then echo "ok   - $1"; else echo "FAIL - $1" >&2; fail=1; fi
+  check_total=$((check_total + 1))
+  if [ "$2" = ok ]; then echo "ok   - $1"; check_passed=$((check_passed + 1)); else echo "FAIL - $1" >&2; fail=1; fi
 }
 yes() { if "$@" >/dev/null 2>&1; then echo ok; else echo no; fi; }
 
@@ -104,6 +107,43 @@ done
 check "graph: declared endpoint reaches the API" "$([ "$(envval "$base" HODEI_GRAPH__ENDPOINT)" = alpha.example.invalid:9080 ] && echo ok || echo no)"
 check "graph+dgraph: the API points at the in-cluster Alpha" "$([ "$(envval "$ext" HODEI_GRAPH__ENDPOINT)" = t-hodei-artifacts-dgraph-alpha:9080 ] && echo ok || echo no)"
 check "graph: replicas >= 2 by default" "$([ "$(q "$base" "$dep | .spec.replicas")" -ge 2 ] && echo ok || echo no)"
+
+# --- Production client values (HSP-493.3 / DPL-03): values-production.yaml ---
+# One self-contained client file: graph profile with in-cluster Dgraph
+# plus managed balanced Garage (2 replicas, rf 2), ingress TLS by
+# operator Secret. It must pass the strict schema (helm lint/template
+# validate values.schema.json), render clean with no Secret object,
+# carry the pinned registry digest (read from the file itself, never
+# assumed here) and the declared host/TLS/publicBaseUrl.
+prod_file="$chart/values-production.yaml"
+helm lint "$chart" -f "$prod_file" >/dev/null 2>&1 && check "production: helm lint passes the schema" ok || check "production: helm lint passes the schema" no
+prod=$(helm template t "$chart" -f "$prod_file" 2>/dev/null) && check "production: helm template renders clean" ok || check "production: helm template renders clean" no
+prod_digest=$(yq -r '.image.digest // ""' "$prod_file")
+prod_repo=$(yq -r '.image.repository // ""' "$prod_file")
+check "production: the digest is a sha256 pin" "$([ "${#prod_digest}" = 71 ] && [ "${prod_digest#sha256:}" != "$prod_digest" ] && echo ok || echo no)"
+check "production: the API image renders as repository@digest" "$([ "$(q "$prod" "$dep | .spec.template.spec.containers[0].image")" = "$prod_repo@$prod_digest" ] && echo ok || echo no)"
+check "production: no Secret object is rendered" "$([ -z "$(q "$prod" 'select(.kind=="Secret") | .kind')" ] && echo ok || echo no)"
+check "production: API replicas 2" "$([ "$(q "$prod" "$dep | .spec.replicas")" = 2 ] && echo ok || echo no)"
+check "production: publicBaseUrl reaches the API" "$([ "$(envval "$prod" HODEI_PUBLIC_URL__PUBLIC_BASE_URL)" = https://artifacts.example.com ] && echo ok || echo no)"
+ing='select(.kind=="Ingress")'
+check "production: ingress host artifacts.example.com" "$([ "$(q "$prod" "$ing | .spec.rules[0].host")" = artifacts.example.com ] && echo ok || echo no)"
+check "production: ingress TLS secretName artifacts-tls" "$([ "$(q "$prod" "$ing | .spec.tls[0].secretName")" = artifacts-tls ] && echo ok || echo no)"
+check "production: ingress TLS covers the declared host" "$([ "$(q "$prod" "$ing | .spec.tls[0].hosts[0]")" = artifacts.example.com ] && echo ok || echo no)"
+check "production: no ingressClassName with empty className" "$([ -z "$(q "$prod" "$ing | .spec.ingressClassName // \"\"")" ] && echo ok || echo no)"
+check "production: imagePullSecret hodei-image-pull rendered" "$([ "$(q "$prod" "$dep | .spec.template.spec.imagePullSecrets[0].name")" = hodei-image-pull ] && echo ok || echo no)"
+check "production: ACL password from hodei-dgraph-credentials" "$([ "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_GRAPH__CREDENTIALS__PASSWORD\") | .valueFrom.secretKeyRef.name")" = hodei-dgraph-credentials ] && echo ok || echo no)"
+check "production: graph TLS disabled against the in-cluster Alpha" "$([ "$(envval "$prod" HODEI_GRAPH__TLS__ENABLED)" = false ] && [ -z "$(q "$prod" "$dep | .spec.template.spec.volumes[]? | select(.name==\"dgraph-ca\") | .name")" ] && echo ok || echo no)"
+prod_alpha='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha")'
+check "production: in-cluster Dgraph Alpha StatefulSet renders" "$([ -n "$(q "$prod" "$prod_alpha | .metadata.name")" ] && echo ok || echo no)"
+check "production: Dgraph claims keep Retain" "$([ "$(q "$prod" "$prod_alpha | [.spec.persistentVolumeClaimRetentionPolicy.whenDeleted, .spec.persistentVolumeClaimRetentionPolicy.whenScaled] | unique | join(\",\")")" = Retain ] && echo ok || echo no)"
+check "production: ACL secret volume hodei-dgraph-acl" "$([ "$(q "$prod" "$prod_alpha | .spec.template.spec.volumes[] | select(.name==\"acl\") | .secret.secretName")" = hodei-dgraph-acl ] && echo ok || echo no)"
+prod_garage='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-garage")'
+check "production: Garage balanced with 2 replicas" "$([ "$(q "$prod" "$prod_garage | .spec.replicas")" = 2 ] && echo ok || echo no)"
+check "production: Garage replication_factor 2" "$(grep -q 'replication_factor = 2' <<<"$prod" && echo ok || echo no)"
+check "production: Garage claims keep Retain" "$([ "$(q "$prod" "$prod_garage | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && echo ok || echo no)"
+check "production: Garage PDB at the write quorum 2" "$([ "$(q "$prod" 'select(.kind=="PodDisruptionBudget") | .spec.minAvailable')" = 2 ] && echo ok || echo no)"
+check "production: Garage engine secret hodei-garage" "$([ "$(q "$prod" "$prod_garage | .spec.template.spec.containers[0].env[] | select(.name==\"GARAGE_RPC_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-garage ] && echo ok || echo no)"
+check "production: S3 credentials from hodei-s3, never inline" "$([ "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"AWS_ACCESS_KEY_ID\") | .valueFrom.secretKeyRef.name")" = hodei-s3 ] && [ -z "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"AWS_ACCESS_KEY_ID\") | .value // \"\"")" ] && echo ok || echo no)"
 
 sts='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-garage")'
 check "garage: two volumeClaimTemplates (meta, data)" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].metadata.name] | join(\",\")")" = meta,data ] && echo ok || echo no)"
@@ -660,4 +700,5 @@ server.serve_forever()
   check "bootstrap: $response_type 200 at $endpoint request $occurrence fails within $stage deadline" "$([ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$elapsed" -le 4 ] && [ "$(grep -cx "$endpoint" "$work/proxy-log" || true)" -ge "$occurrence" ] && grep -q "stage '$stage'" "$work/out" && ! grep -qx "$forbidden" "$work/proxy-log" && ! grep -q 'bootstrap complete' "$work/out" && echo ok || echo no)"
 done
 
+echo "checks: $check_passed passed, $((check_total - check_passed)) failed, $check_total total"
 exit "$fail"

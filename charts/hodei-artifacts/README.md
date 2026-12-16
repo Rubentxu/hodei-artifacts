@@ -8,6 +8,15 @@ metadatos y los bytes viven en S3. Las variables siguen
 [`docs/community/configuration.md`](../../docs/community/configuration.md).
 Si algo de aquí discrepa del código, manda el código.
 
+**Para instalar en un clúster de cliente, paso a paso y con un solo
+fichero de valores, sigue
+[Instalación en un cliente](#instalación-en-un-cliente)** (con su
+apéndice para el laboratorio de un nodo, listo para DPL-04). El resto
+de este documento describe el contrato de render del chart; la
+sección nueva no lo sustituye: lo vuelve instalable. Sigue sin
+haberse desplegado en vivo (DPL-04): el procedimiento está probado
+en render (`scripts/test-helm-chart.sh`), no en un clúster real.
+
 ## Estado honesto
 
 - Los perfiles `standalone` y `rocksdb-garage` **se retiraron**: la imagen ya no
@@ -356,6 +365,700 @@ imagen local segun `podman inspect`, y **no** es el mismo: fijar la
 instalacion con eluo haria fallar el `pull`. Con `image.tag` vacio el chart
 usa `.Chart.AppVersion`, de modo que la version del chart y la de la API son
 la misma mientras no se declaren aparte.
+
+## Instalación en un cliente
+
+Esta sección es el procedimiento único de instalación en un clúster
+de cliente, con el fichero autocontenido
+[`values-production.yaml`](values-production.yaml) (HSP-493.3/DPL-03):
+un solo `-f`, sin overlays. Todo lo afirmado sobre nombres de
+Secretos, claves y cableado sale de las plantillas del chart
+(`templates/deployment.yaml`, `templates/dgraph.yaml`,
+`templates/garage.yaml`, `templates/garage-bootstrap.yaml`,
+`templates/ingress.yaml` y `templates/_storage.tpl`); si algo
+discrepa, manda la plantilla. El alcance es deliberadamente el
+mismo que el del chart: **el despliegue en vivo es DPL-04 y aún no
+se ha ejecutado**; aquí se documenta y se prueba el render, no se
+declara instalado nada.
+
+### Qué instala `values-production.yaml`
+
+| Pieza | Declaración | Por qué |
+| --- | --- | --- |
+| API | `replicaCount: 2`, imagen fijada por digest, sin estado | Rollout `RollingUpdate` bajo autoridad S3; anti-afinidad preferida entre nodos, nunca obligatoria |
+| Autoridad de metadatos | Dgraph Zero/Alpha del propio chart (`dgraph.enabled: true`), Alpha único | Instalación completa sin Dgraph externo; el chart no declara cableado para más de un Alpha, así que **ningún render anuncia HA de todo el producto** |
+| Autoridad de bytes | Garage gestionado `balanced`: 2 réplicas, `replicationFactor` 2, PDB con el quórum de escritura | Nivel redundante validado por el render; autocontenido, sin S3 externo. Con 2 réplicas el PDB deriva `minAvailable: 2` |
+| TLS entrante | Ingress con `secretName: artifacts-tls` creado por el operador | El servicio sirve HTTP en claro y no termina TLS; lo termina el Ingress |
+| Persistencia | Claims `Retain` en Dgraph (Zero y Alpha) y en Garage (meta y data) | Borrar el release no borra los datos por defecto (HSP-493.2) |
+| `storageClassName` | Vacío en todo: la clase por defecto del clúster | Su `reclaimPolicy` decide el destino final de los PV; leer el aviso de desinstalación |
+
+Los recursos (requests/límites), las sondas y los contextos de
+seguridad son los defaults del chart (`values.yaml`): este fichero
+solo declara imagen, URL pública, Ingress, topología y referencias
+a secretos. La `NetworkPolicy` queda apagada, como en el chart:
+exige un CNI que la haga cumplir y no se ha probado en vivo
+todavía; activarla a ciegas en producción sería añadir un modo de
+fallo no ensayado (ver «Troubleshooting»).
+
+### Prerequisitos
+
+- **Kubernetes ≥ 1.27** (es el `kubeVersion` de `Chart.yaml`).
+- **Helm** (que entienda `helm lint`/`template` con el
+  `values.schema.json` del chart) y **kubectl** con acceso al
+  namespace destino (`NS=hodei-artifacts` en los comandos).
+- **Un controlador de Ingress** que implemente `networking.k8s.io/v1`
+  (nginx, Traefik, el del proveedor…). Sin él no hay ruta ni TLS:
+  el chart renderiza el objeto `Ingress`, no el controlador.
+- **Un CSI con volúmenes `ReadWriteOnce`** y una `StorageClass` por
+  defecto (o fijada a mano en los valores) que los aprovisione:
+  Garage pide dos claims RWO por réplica y Dgraph uno por rol.
+- **DNS público o corporativo que resuelva el host** elegido hacia
+  la dirección del Ingress/balanceador. El placeholder
+  `artifacts.example.com` **no resuelve** (comprobado): hay que
+  sustituirlo por el host real en el Ingress y en
+  `config.publicBaseUrl`.
+- **openssl** en la máquina del operador, para generar los valores
+  de laboratorio y, si aplica, el certificado autofirmado.
+- **Una credencial de pull de GHCR** para la imagen de la API: el
+  paquete `ghcr.io/rubentxu/hodei-artifacts-api` es privado
+  (verificado al resolver el digest en 2026-12-16), así que sin
+  `imagePullSecret` los pods de la API caen en `ErrImagePull`. Las
+  imágenes de Dgraph, Garage y el reconciliador (`curlimages/curl`)
+  son públicas y llevan digest fijado en el chart.
+
+Antes de tocar el clúster, el render debe salir limpio
+(`scripts/test-helm-chart.sh` lo garantiza en CI local):
+
+```bash
+helm lint charts/hodei-artifacts -f charts/hodei-artifacts/values-production.yaml
+helm template hodei charts/hodei-artifacts -n hodei-artifacts \
+  -f charts/hodei-artifacts/values-production.yaml >/dev/null && echo render-ok
+```
+
+### Secretos y CA: qué crea el operador y con qué claves
+
+El chart **nunca renderiza un `Secret`**: solo referencia objetos
+existentes, y `values-production.yaml` declara exactamente estos
+nombres (los mismos que crean los comandos siguientes; no hay
+segundo nombre válido en ningún sitio):
+
+| Secret (en el namespace) | Tipo | Claves exactas | Quién la consume |
+| --- | --- | --- | --- |
+| `hodei-image-pull` | `kubernetes.io/dockerconfigjson` | (config de registro) | `imagePullSecrets` de la API (GHCR privado) |
+| `hodei-dgraph-credentials` | `Opaque` | `password` | Login ACL de la API contra el Alpha (`graph.credentials.passwordKey`) |
+| `hodei-dgraph-acl` | `Opaque` | `hmac-secret` | Secreto HMAC de la ACL del Alpha, montado en `/dgraph/secrets/` (`dgraph.aclSecretKey`) |
+| `hodei-s3` | `Opaque` | `access-key-id`, `secret-access-key` | La API contra Garage y el reconciliador que importa el par (`s3.accessKeyIdKey`/`secretAccessKeyKey`) |
+| `hodei-garage` | `Opaque` | `rpc-secret`, `admin-token` | El motor de Garage y el reconciliador (`garage.rpcSecretKey`/`adminTokenKey`) |
+| `hodei-runtime` | `Opaque` | `auth-jwt-secret`, `metadata-signer-armor` | Secreto JWT y firmante de metadatos, ambos `optional: true` |
+| `artifacts-tls` | `kubernetes.io/tls` | `tls.crt`, `tls.key` | El Ingress (`ingress.tls[].secretName`) |
+
+**CA de Dgraph: en esta topología no se crea ninguna.** Con
+`dgraph.enabled: true` el chart no configura TLS en su Alpha
+(`templates/dgraph.yaml` no declara certificados ni flags TLS) y
+`values-production.yaml` pone `graph.tls.enabled: false`, así que
+el volumen `dgraph-ca` ni siquiera se renderiza. La CA solo entra
+si se apunta a un Alpha **externo** con TLS
+(`graph.tls.caConfigMap` con la clave `ca.crt`, como documenta el
+apartado «TLS hacia Dgraph» más abajo): no es el caso de cliente
+de este fichero y no hay que crear ese ConfigMap para instalarlo.
+
+Generación para laboratorio (valores fuertes y desechables; en
+producción, los mismos comandos con valores custodiados en el
+gestor de secretos del operador — nunca en el repo):
+
+```bash
+export NS=hodei-artifacts
+kubectl create namespace "$NS"
+
+# 1) Pull de la imagen privada en GHCR (un PAT con read:packages).
+#    Con gh ya autenticado en esta máquina, su token sirve:
+kubectl create secret docker-registry hodei-image-pull -n "$NS" \
+  --docker-server=ghcr.io \
+  --docker-username="<usuario-ghcr>" \
+  --docker-email="<email-del-operador>" \
+  --docker-password="$(gh auth token)"
+
+# 2) Par de claves S3/Garage que la API usará. El identificador de
+#    Garage exige el formato GK + 24 hexadecimales; el reconciliador
+#    lo importa tal cual en el primer arranque y Garage no admite
+#    recrear un id ya usado ni cambiar su secreto a posteriori.
+kubectl create secret generic hodei-s3 -n "$NS" \
+  --from-literal=access-key-id="GK$(openssl rand -hex 12)" \
+  --from-literal=secret-access-key="$(openssl rand -hex 32)"
+
+# 3) Motor de Garage: secreto RPC interno y token de admin.
+kubectl create secret generic hodei-garage -n "$NS" \
+  --from-literal=rpc-secret="$(openssl rand -hex 32)" \
+  --from-literal=admin-token="$(openssl rand -base64 32)"
+
+# 4) ACL de Dgraph: HMAC del Alpha (>= 32 bytes) y contraseña de la
+#    cuenta de servicio (userid `groot` por defecto en el chart).
+#    Esta contraseña debe ser la vigente de esa cuenta en el Alpha:
+#    el chart no crea cuentas; el flujo de cuentas ACL está en
+#    deploy/dgraph/README.md y su prueba en vivo llega con DPL-04.
+kubectl create secret generic hodei-dgraph-acl -n "$NS" \
+  --from-literal=hmac-secret="$(openssl rand -hex 32)"
+GROOT_PW="$(openssl rand -base64 32)"
+kubectl create secret generic hodei-dgraph-credentials -n "$NS" \
+  --from-literal=password="$GROOT_PW"
+unset GROOT_PW   # guardar ese valor solo donde decida el operador
+
+# 5) Runtime opcional (optional: true en la plantilla, ver el
+#    troubleshooting): el secreto JWT se genera aquí; la armadura
+#    del firmante es una clave OpenPGP exportada por el operador
+#    (docs/community/operations.md, sección 2), nunca un random.
+kubectl create secret generic hodei-runtime -n "$NS" \
+  --from-literal=auth-jwt-secret="$(openssl rand -hex 32)" \
+  --from-literal=metadata-signer-armor="$(cat /ruta/al/firmante.asc)"
+```
+
+Certificado TLS del Ingress (lo crea el operador; el chart solo
+declara `secretName: artifacts-tls`):
+
+```bash
+# Con un certificado ya emitido (ACME manual, CA corporativa…):
+kubectl create secret tls artifacts-tls -n "$NS" \
+  --cert=/ruta/a/tls.crt --key=/ruta/a/tls.key
+```
+
+Alternativa **cert-manager** (documentada, **no activada** en
+`values-production.yaml`): con cert-manager instalado en el
+clúster, basta anotar el Ingress y dejar que poble el mismo
+Secret; no se crea a mano ni antes ni después:
+
+```yaml
+# Fragmento alternativo sobre los valores de producción:
+ingress:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod  # o tu ClusterIssuer
+  # tls sigue declarando secretName: artifacts-tls; cert-manager lo rellena.
+```
+
+**Prohibido cometer secretos**: ni estos valores generados, ni el
+PAT de GHCR, ni el certificado con su clave, ni una exportación de
+`kubectl get secret -o yaml`. Los únicos artefactos versionables
+son referencias por nombre, como las que ya lleva
+`values-production.yaml`. Si un valor de laboratorio se escribió en
+un fichero temporal, se borra al terminar (p. ej. `shred -u`);
+los comandos de arriba no escriben los secretos en disco.
+
+### Instalación paso a paso
+
+1. **Copia los valores y sustituye los placeholders en tu copia**
+   (nunca edites el fichero del repo con el host real si luego lo
+   vas a versionar en otro sitio con secretos cerca; las
+   sustituciones aquí son solo el host y el rango de pods):
+
+   ```bash
+   cp charts/hodei-artifacts/values-production.yaml /ruta/operador/values.yaml
+   # Sustituir artifacts.example.com (ingress.hosts y config.publicBaseUrl)
+   # y el rango de dgraph.securityWhitelist por el real del clúster.
+   ```
+
+   El rango de pods se deriva del clúster, no se adivina: el
+   guardian ACL solo acepta logins desde esas IPs/CIDRs y un rango
+   que no cubra al pod de la API hace fallar su login sin causa
+   visible. Parte de los CIDR por nodo y únelos con `;` si hay
+   varios (el formato lo valida la plantilla):
+
+   ```bash
+   kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}'; echo
+   # Ejemplo de declaración: securityWhitelist: 10.244.0.0/16;10.245.0.0/16
+   ```
+
+2. **Crea los Secretos** de la sección anterior en el namespace
+   (incluido `artifacts-tls`). Si falta uno obligatorio, el pod no
+   arranca: Kubernetes no crea referencias colgantes en silencio.
+
+3. **Revisa el render final** contra tu copia (diff humano antes
+   de aplicar; ningún valor secreto puede aparecer):
+
+   ```bash
+   helm template hodei charts/hodei-artifacts -n "$NS" \
+     -f /ruta/operador/values.yaml > /tmp/hodei-render.yaml
+   grep -c 'kind: Secret' /tmp/hodei-render.yaml   # esperado: 0
+   ```
+
+4. **Instala**:
+
+   ```bash
+   helm install hodei charts/hodei-artifacts -n "$NS" \
+     -f /ruta/operador/values.yaml --wait --timeout 20m
+   ```
+
+   El `--timeout` holgado no es decoración: el reconciliador de
+   Garage es un init container que espera a que los 2 miembros
+   estén conectados antes de declarar el layout (espera por
+   defecto de 600 s), y `helm --wait` espera a que el pod de la
+   API esté Ready, que no puede ocurrir hasta que el bucket y la
+   clave existen. La primera instalación tarda lo que tarden el
+   aprovisionamiento de volúmenes, Dgraph y ese layout.
+
+### Verificación tras la instalación
+
+```bash
+# Rollouts completos (API, y los StatefulSets de Dgraph y Garage):
+kubectl rollout status deploy/hodei-hodei-artifacts -n "$NS" --timeout=300s
+kubectl rollout status statefulset/hodei-hodei-artifacts-garage -n "$NS" --timeout=300s
+kubectl rollout status statefulset/hodei-hodei-artifacts-dgraph-alpha -n "$NS" --timeout=300s
+kubectl get pods,pvc,ingress -n "$NS"   # claims Bound, ADDRESS en el Ingress
+```
+
+Los nombres llevan el release (`hodei` en los ejemplos): con otro
+nombre de release, derívalos con `helm list -n "$NS"` y
+`kubectl get deploy,sts -n "$NS"`. Después, por la ruta pública:
+
+```bash
+export HOST=artifacts.example.com   # tu host real, ya sustituido
+curl -fsS "https://$HOST/health/ready"        # readiness real (Alpha + S3)
+curl -fsS "https://$HOST/health"              # {"status":"healthy",...}
+curl -fsSI "https://$HOST/"                   # la consola web, mismo origen
+curl -fsS "https://$HOST/api-docs/openapi.json" \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
+# esperado: 1.0.0  (la versión del contrato que sirve la imagen fijada)
+
+kubectl logs -n "$NS" deploy/hodei-hodei-artifacts -c api --tail=100
+```
+
+Si el Ingress aún no tiene IP pública o `ADDRESS` sale vacío, eso
+es del controlador/balanceador, no del chart: ver
+«Troubleshooting». El ConfigMap `<release>-storage-binding` lleva
+la proyección declarada (proveedor, perfil, redundancia,
+retenciones) sin valores secretos: es la primera comprobación
+humana de que lo instalado es lo declarado.
+
+### Actualización y rollback
+
+Antes de actualizar, **copia** (sección siguiente): sin copia
+previa no hay red de seguridad, y `docs/community/operations.md`
+§5.2 es explícito en que no existe un procedimiento de rollback
+de datos probado. Dicho eso, el procedimiento con Helm es:
+
+```bash
+# 1) Resolver el digest nuevo del registro (nunca fijar a ojo) y
+#    editar SOLO image.digest en tu copia de valores. Ejemplo con
+#    la sesión gh del operador (token+manifiesto vía curl):
+REG_TOKEN=$(curl -sS -u "Rubentxu:$(gh auth token)" \
+  "https://ghcr.io/token?service=ghcr.io&scope=repository:rubentxu/hodei-artifacts-api:pull" \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
+curl -sS -I -H "Authorization: Bearer $REG_TOKEN" \
+  -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+  "https://ghcr.io/v2/rubentxu/hodei-artifacts-api/manifests/<tag-nueva>" \
+  | grep -i '^docker-content-digest:'
+
+# 2) Actualizar con el mismo fichero (ya con el digest nuevo):
+helm upgrade hodei charts/hodei-artifacts -n "$NS" \
+  -f /ruta/operador/values.yaml --wait --timeout 20m
+
+# 3) Si algo va mal, volver a la revisión anterior de Helm:
+helm rollback hodei -n "$NS" --wait --timeout 20m
+```
+
+Qué se conserva en una actualización: los claims (Garage meta/data
+y Dgraph Zero/Alpha) no se recrean; el reconciliador de Garage es
+aditivo e idempotente (no reescribe roles ya asignados y reaplica
+el permiso de la clave), así que un rollback tampoco pelea con el
+layout convergido. El rollout de la API en esta topología es
+`RollingUpdate`; el aviso de `Recreate` aplica **solo** al perfil
+`filesystem`/Nano (un escritor sobre el claim CAS, ver el apartado
+«Perfil Nano»): cada upgrade suyo tiene una interrupción breve a
+cambio de no abrir nunca dos escritores.
+
+Límites que no hay que disfrazar de procedimiento: `helm rollback`
+restaura la **declaración** anterior (incluido el digest fijado en
+esa revisión), no deshace escrituras. No existe matriz de
+compatibilidad API↔Dgraph/Garage declarada ni probada entre
+versiones: `operations.md` §5.2 afirma que una copia solo se
+restaura sobre una instalación limpia y que no cabe asumir que el
+binario anterior abra los datos del nuevo. Si la versión nueva ya
+escribió metadatos, el camino honesto no es «subir y bajar»: es
+restaurar la copia previa (abajo) sobre una instalación limpia.
+
+### Desinstalación y destino de los datos
+
+```bash
+helm uninstall hodei -n "$NS"
+kubectl get pvc,pv -n "$NS"   # qué sobrevive, antes de tocar nada
+```
+
+Al desinstalar, Helm borra lo que el chart creó (API, Dgraph,
+Garage, Ingress, ConfigMaps del chart, PDB). **No borra**:
+
+- **Los claims de Dgraph y Garage**: su política declarada es
+  `Retain` (`whenDeleted`/`whenScaled`), así que los PVC de
+  `meta`, `data`, `alpha-data` y `zero-data` sobreviven a la
+  desinstalación con los datos dentro.
+- **Los Secretos del operador** (`hodei-s3`, `hodei-garage`,
+  `hodei-dgraph-*`, `hodei-runtime`, `hodei-image-pull`,
+  `artifacts-tls`): el chart nunca los creó y Helm no los toca.
+  Se borran a mano cuando se decida (`kubectl delete secret …`).
+
+El destino final lo dicta la **`reclaimPolicy` de la
+StorageClass**, no el chart: con `Retain`, borrar el PVC deja el PV
+`Released` con los datos intactos a la espera de limpieza manual;
+con `Delete`, el PV y los datos desaparecen con el PVC. Antes de
+desinstalar, mira cuál es la tuya:
+
+```bash
+kubectl get storageclass
+kubectl get pv   # columna RECLAIM POLICY, por PV aprovisionado
+```
+
+Para limpiar los datos **a propósito** (y solo entonces), lista
+los claims, confirma uno a uno que son de esta instalación y
+bórralos; con PV `Retain`, limpia después también el PV o su
+volumen en el CSI:
+
+```bash
+kubectl get pvc -n "$NS"
+kubectl delete pvc -n "$NS" <claim-meta> <claim-data> <claim-alpha> <claim-zero>
+kubectl get pv   # los Released con Retain se retiran a mano (delete pv / volumen CSI)
+```
+
+### Copia de seguridad y restauración: responsabilidad del operador
+
+El producto no trae herramienta de copia en este perfil
+(`operations.md` §4: la herramienta histórica operaba sobre el
+motor retirado; **no hay copia en caliente programada, ni
+restauración parcial, ni API HTTP de copia** — por HTTP solo
+existe el `scrub` administrativo). La copia es la conjunción de
+dos superficies que el operador ejecuta con lo que Dgraph y
+Garage ya exponen:
+
+1. **Metadatos (Dgraph)**: `backup(destination: dir)` por la
+   GraphQL de administración (`POST /admin`) desde el líder del
+   grupo, con la sesión del guardian — las operaciones de admin
+   están restringidas a la whitelist declarada, así que se
+   ejecuta desde la red de pods (aquí `kubectl exec` al pod del
+   Alpha entra en ese rango). El flujo está probado en Compose
+   (`deploy/dgraph/README.md`, HSP-177); en este chart hay un
+   matiz verificado en la plantilla: el Alpha **no monta volumen
+   de backup** y su rootfs es de solo lectura, así que el destino
+   práctico es el `emptyDir` de `/tmp` del pod, copiado fuera con
+   `kubectl cp` antes de que el pod se recree.
+2. **Bytes (bucket de Garage)**: copia por la API S3 del propio
+   Garage (p. ej. `aws s3 sync` o `rclone` contra el Service
+   expuesto con `kubectl port-forward`), con el par de claves de
+   `hodei-s3` en manos del operador. Alternativa equivalente:
+   snapshot CSI coordinado de los dos PVC de cada réplica
+   (meta+data en el mismo instante). Los snapshots LMDB internos
+   de Garage (cada 6 h) **no son una copia**: protegen el motor,
+   no sustituyen a esta copia ni a la de Dgraph
+   (`operations.md` §8.2).
+
+```bash
+# --- Copia de Dgraph (ejemplo; nombres con el release hodei) ---
+# Desde un pod efímero del namespace (su IP de pod queda dentro de
+# la whitelist ACL) se hace login del guardian (POST /login con
+# userid/password; la respuesta trae data.accessJWT) y la mutación
+# de backup con la cabecera X-Dgraph-AccessToken. La contraseña se
+# lee del Secret a una variable local y no se imprime:
+ALPHA_SVC=hodei-hodei-artifacts-dgraph-alpha
+GROOT_PW=$(kubectl get secret hodei-dgraph-credentials -n "$NS" \
+  -o jsonpath='{.data.password}' | base64 -d)
+kubectl run hodei-op -n "$NS" --rm -i --restart=Never \
+  --image=curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69 \
+  --env="GROOT_PW=$GROOT_PW" --env="ALPHA_SVC=$ALPHA_SVC" -- sh -c '
+    TOKEN=$(curl -sS -X POST "http://$ALPHA_SVC:8080/login" \
+      -H "Content-Type: application/json" \
+      -d "{\"userid\":\"groot\",\"password\":\"$GROOT_PW\"}" \
+      | sed -n "s/.*\"accessJWT\":\"\\([^\"]*\\)\".*/\\1/p")
+    curl -sS -X POST "http://$ALPHA_SVC:8080/admin" \
+      -H "Content-Type: application/json" \
+      -H "X-Dgraph-AccessToken: $TOKEN" \
+      -d "{\"query\":\"mutation { backup(input: {destination: \\\"/tmp/hodei-backup\\\"}) { response { message code } } }\"}"
+  '
+unset GROOT_PW
+# Copiar el resultado fuera del pod antes de que se recree el Alpha:
+kubectl cp -n "$NS" hodei-hodei-artifacts-dgraph-alpha-0:/tmp/hodei-backup /ruta/de-la-copia/dgraph/
+```
+
+La mutación en sí es la documentada en `deploy/dgraph/README.md`:
+
+```graphql
+mutation { backup(input: {destination: "/tmp/hodei-backup"}) { response { message code } } }
+```
+
+y la recuperación, fuera de línea contra un clúster **nuevo**:
+`dgraph restore -p <parent> -l <dir>` escribe `p<grupo>` bajo el
+directorio destino, y un Alpha fresco apunta `--postings` ahí
+directo; si el Zero nuevo no era alcanzable por el proceso de
+restauración (p. ej. TLS), los timestamps se asignan a mano con
+`GET /assign?num=<restoreVersion>&what=timestamps` en el Zero.
+Límite conocido y declarado en `deploy/dgraph/README.md`: el
+restore quedó probado funcionalmente contra un clúster nuevo de
+un solo Alpha (RF1, que es lo que este chart instala); arrancar
+un grupo RF3 nuevo desde postings restaurados con WAL vacíos se
+atasca en `hasPeer` — ese escenario **no** está probado y no se
+promete aquí.
+
+```bash
+# --- Copia del bucket (desde fuera del clúster, vía port-forward) ---
+kubectl port-forward -n "$NS" svc/hodei-hodei-artifacts-garage 3900:3900 &
+AWS_ACCESS_KEY_ID=<de hodei-s3> AWS_SECRET_ACCESS_KEY=<de hodei-s3> \
+  aws --endpoint-url http://127.0.0.1:3900 \
+  s3 sync s3://hodei-content/ /ruta/de-la-copia/garage/
+kill %1
+```
+
+Límites honestos de esta copia:
+
+- **No hay atomicidad entre Dgraph y el bucket**: son dos copias
+  secuenciales; una escritura entre ambas puede quedar con
+  metadatos sin bytes (o al revés). La ventana se cierra parando
+  las escrituras (ventana de mantenimiento: escala la API a 0
+  durante la copia) y se comprueba tras restaurar con el `scrub`
+  (`GET /api/v1/scrub`, ruta administrativa).
+- **Sin PITR**: no hay point-in-time recovery garantizado; la
+  granularidad es la de tu copia completa. Copia en caliente
+  incremental y programada: no disponibles (`operations.md` §4.3).
+- **La restauración es sobre instalación limpia** y no mezcla con
+  datos existentes (`operations.md` §5.2): se instala el chart,
+  se restaura Dgraph en el Alpha nuevo, se sincroniza el bucket
+  de vuelta con la API parada y se arranca.
+- **Cifrado en reposo = del PV/clúster** (StorageClass) y de la
+  copia = del operador (rotación, retención y cifrado los decide
+  el operador, §4.3). La copia **no incluye** configuración ni
+  Secretos: `hodei-s3`, `hodei-garage`, `hodei-dgraph-acl` y
+  `artifacts-tls` se custodian aparte, cifrados.
+- **Ensaya la restauración**: una copia no ensayada es una
+  hipótesis. El laboratorio de un nodo (apéndice siguiente) sirve
+  para practicar el procedimiento completo antes de necesitarlo.
+
+### Troubleshooting de arranque
+
+Cada caso: síntoma, diagnóstico con comando, salida esperada y
+acción. Los nombres llevan el release de los ejemplos (`hodei`).
+
+**Alpha inalcanzable** (la API no llega a Ready o reinicia; en logs,
+errores de conexión a `…-dgraph-alpha:9080`).
+
+- Diagnóstico: `kubectl get pods -n "$NS"` (¿el Alpha está
+  `Running`/`Ready`?), `kubectl logs -n "$NS" sts/hodei-hodei-artifacts-dgraph-alpha --tail=100`,
+  y desde la red de pods:
+  `kubectl run hodei-op -n "$NS" --rm -i --restart=Never --image=curlimages/curl:8.11.1 -- sh -c 'getent hosts hodei-hodei-artifacts-dgraph-alpha; curl -sS http://hodei-hodei-artifacts-dgraph-alpha:8080/health'`.
+  Esperado con todo sano: el Service resuelve y `/health`
+  responde en el Alpha.
+- Acción: si el Alpha no está Ready, manda su log (ACL, WAL o
+  volumen); si el Alpha está Ready pero la API no se conecta,
+  sospecha de la whitelist: la IP del pod de la API debe estar en
+  `dgraph.securityWhitelist` (login del guardian rechazado sin
+  causa visible). Corrige el rango en tu copia de valores y
+  `helm upgrade`; el login se reintenta al reiniciar el pod.
+
+**S3/Garage responde 403** (errores de credenciales en la API o el
+init container `garage-bootstrap` falla en la etapa
+`bucket/key bootstrap`).
+
+- Diagnóstico: `kubectl logs -n "$NS" deploy/hodei-hodei-artifacts -c garage-bootstrap --tail=100`;
+  la etapa nombra el paso (`GetKeyInfo`, `ImportKey`,
+  `AllowBucketKey`…). Confirma que `hodei-s3` existe con las dos
+  claves: `kubectl get secret hodei-s3 -n "$NS" -o jsonpath='{.data}' | python3 -c "import json,sys; print(sorted(json.load(sys.stdin)))"`
+  (imprime solo nombres de clave, nunca valores).
+- Acción: el par se importa **una vez** en el primer arranque y
+  Garage no admite recrear un id ya usado ni cambiar su secreto:
+  si cambiaste `secret-access-key` en el Secret, el cluster sigue
+  esperando el secreto original. La corrección es volver al par
+  importado (o, en laboratorio, desinstalar limpio con sus claims
+  y empezar de cero). Si el id no cumple `GK`+24 hex, el `ImportKey`
+  lo rechaza con su propio motivo en el log de la etapa.
+
+**Errores TLS/X509**.
+
+- Ingress: `openssl s_client -connect "$HOST:443" -servername "$HOST" </dev/null 2>/dev/null | grep -E 'subject=|issuer='`.
+  Esperado: `subject` con el host declarado y una cadena que la
+  máquina del operador valida sin `-k`/`--insecure`. Si el
+  certificado es de otro nombre o autofirmado no reconocido,
+  renueva `artifacts-tls` con el correcto (o usa cert-manager).
+- Hacia Dgraph: en esta topología no debe ocurrir (TLS apagado
+  contra el Alpha interno). Si ves en logs de la API un
+  `the TLS material at '…' could not be read` o un PEM inválido,
+  es que `graph.tls.enabled` quedó activo sin su CA: vuelve a
+  `values-production.yaml` o declara el ConfigMap con la clave
+  `ca.crt` del apartado «TLS hacia Dgraph» si el Alpha es externo.
+
+**Ingress sin ruta ni certificado** (`kubectl get ingress -n "$NS"`
+con `ADDRESS` vacío, o `curl` da 404/timeout en el host).
+
+- Diagnóstico: `kubectl describe ingress -n "$NS"` (clase,
+  backend y eventos del controlador),
+  `kubectl get endpoints -n "$NS"` (el Service de la API debe
+  tener endpoints), y forzando la ruta sin depender de DNS:
+  `curl -vk --resolve "$HOST:443:<IP-del-ingress>" "https://$HOST/health/ready"`.
+  Esperado: con la IP correcta, responde la API (aunque el
+  certificado pueda ser el del laboratorio). Con DNS ya propagado,
+  deja de hacer falta `--resolve`.
+- Acción: clase equivocada o ausente → declara
+  `ingress.className` con el nombre real de tu controlador en tu
+  copia de valores; sin endpoints → la API no está Ready (mira
+  Alpha/S3 arriba); certificado del controlador por defecto →
+  falta poblar `artifacts-tls` (o cert-manager sin emitir: revisa
+  sus eventos en el namespace).
+
+**Secreto opcional JWT/firmante ausente (silencio conocido)**.
+
+- Síntoma: todo arranca, pero las superficies que exigen JWT o
+  firma de metadatos fallan/cierran sin error de arranque. La
+  plantilla declara ambas referencias con `optional: true`: si
+  falta la clave, el pod arranca igual y la variable simplemente
+  no llega.
+- Diagnóstico sin imprimir valores:
+  `kubectl exec -n "$NS" deploy/hodei-hodei-artifacts -c api -- printenv | cut -d= -f1 | grep -E 'AUTH_JWT|SIGNER'`
+  (esperado: los dos nombres presentes) y
+  `kubectl get secret hodei-runtime -n "$NS" -o jsonpath='{.data}'` con
+  el mismo truco de nombres de clave del caso 403.
+- Acción: completa `hodei-runtime` con `auth-jwt-secret` y
+  `metadata-signer-armor` (armadura OpenPGP real, no un random) y
+  reinicia los pods (`kubectl rollout restart deploy/…`): las
+  variables de entorno solo se inyectan al crear el contenedor.
+
+**Multi-Attach / `FailedAttachVolume` en claims RWO** (pod en
+`ContainerCreating` tras perder un nodo, con eventos de
+multi-attach o de volumen ya montado en otro nodo).
+
+- Diagnóstico: `kubectl describe pod -n "$NS" <pod>` → eventos
+  `FailedAttachVolume`/`Multi-Attach error`. Esperado tras
+  recuperar el nodo o retirar el pod viejo: el evento desaparece
+  y el volumen se monta en el nuevo pod.
+- Acción: RWO fija el volumen a **un** nodo, no excluye
+  escritores por sí solo; termina por completo el pod viejo
+  (y su `Terminating` persistente con el procedimiento de tu CSI)
+  antes de forzar el remontaje en otro nodo. Nunca escales el
+  StatefulSet para «saltar» el attach: dos montajes del mismo
+  claim RWO son la corrupción que se quiere evitar.
+
+**`ErrImagePull`/`ImagePullBackOff` de la API** (Garage/Dgraph sí
+arrancan: sus imágenes son públicas).
+
+- Diagnóstico: `kubectl describe pod -n "$NS" <pod-api>` →
+  evento de pull contra `ghcr.io`. Esperado: sin error cuando
+  `hodei-image-pull` existe en el namespace y su token tiene
+  `read:packages` (el paquete es privado).
+- Acción: recrea el Secret (sección de secretos) y borra el pod
+  (`kubectl delete pod …`): el kubelet no reintenta un pull
+  fallido hasta el backoff siguiente, y recrearlo aplica al
+  momento.
+
+### Apéndice: laboratorio `hodei-lab` (un nodo, microk8s) para DPL-04
+
+Desviaciones **exactas** respecto a `values-production.yaml` para
+probar la instalación en un único nodo microk8s, sin tocar el
+fichero de producción. Todo lo demás (los siete Secretos, el
+digest, Dgraph en el clúster, la retención `Retain`) se queda
+igual.
+
+**1. Garage `lean` en lugar de `balanced`.** Con réplicas > 1 el
+chart renderiza bajo `balanced` una anti-afinidad de pod
+**obligatoria** sobre `kubernetes.io/hostname` y una dispersión
+`DoNotSchedule` (`templates/garage.yaml`): en un solo nodo los dos
+pods de Garage no agendan nunca y quedan `Pending` en conjunto.
+El perfil `lean` es exactamente la topología de laboratorio:
+1 réplica, `replicationFactor` 1, sin anti-afinidad, sin
+dispersión y sin PDB — y no anuncia HA.
+
+**2. StorageClass del nodo.** Microk8s aprovisiona por defecto
+con su clase `hostpath` (verifícala, no la supongas): se fija
+explícitamente en los cuatro roles para no depender de cuál
+marque el clúster como default. La retención sigue `Retain`
+(los PV de hostpath viven en disco local del nodo; al borrar un
+claim, su PV `Released` conserva los datos hasta limpiarlos, igual
+que en producción).
+
+**3. Host resoluble desde esta máquina.** El mecanismo verificado
+en esta máquina el 2026-12-16 —sin desplegar nada— es **nip.io**
+sobre loopback: `getent hosts artifacts.127-0-0-1.nip.io`
+respondió `127.0.0.1` con rc=0 (y `socket.gethostbyname_ex` lo
+corroboró), mientras que el placeholder `artifacts.example.com`
+no resuelve (rc=2). No requiere editar `/etc/hosts` ni servidor
+DNS local; sí requiere que la máquina resuelva DNS público, como
+aquí. Esto prueba la **resolución**, no el encaminado del Ingress
+de microk8s hasta el pod: eso lo prueba DPL-04 en vivo. En este
+momento `microk8s` ni siquiera está instalado en esta máquina
+(`microk8s: orden no encontrada`, sin contexto kubeconfig): el
+apéndice es la receta lista para el nodo de laboratorio, no una
+instalación ejecutada.
+
+**4. Resto igual a producción, a propósito**: API con 2 réplicas
+(su anti-afinidad es preferida: agenda en un nodo), Dgraph del
+chart con 1 Alpha, y `dgraph.securityWhitelist` con el CIDR de
+pods real de microk8s (derivado en el paso 2, no el placeholder).
+
+Comandos listos para DPL-04:
+
+```bash
+export NS=hodei-artifacts
+export HOST_LAB=artifacts.127-0-0-1.nip.io
+
+# 0) El nodo: addons y kubeconfig habitual de microk8s.
+microk8s enable dns ingress hostpath-storage
+microk8s config > ~/.kube/config
+
+# 1) Derivar clase por defecto y CIDR de pods reales del nodo:
+SC=$(kubectl get sc -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}')
+PODCIDR=$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}')
+echo "SC=$SC PODCIDR=$PODCIDR"   # en microk8s la SC suele llamarse microk8s-hostpath
+
+# 2) Secretos: los mismos seis de la sección de producción
+#    (hodei-image-pull, hodei-s3, hodei-garage, hodei-dgraph-acl,
+#    hodei-dgraph-credentials, hodei-runtime) con openssl, más el
+#    séptimo, el TLS autofirmado del laboratorio para el host nip.io:
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout /tmp/hodei-lab.key -out /tmp/hodei-lab.crt -days 365 \
+  -subj "/CN=$HOST_LAB" -addext "subjectAltName=DNS:$HOST_LAB"
+kubectl create secret tls artifacts-tls -n "$NS" \
+  --cert=/tmp/hodei-lab.crt --key=/tmp/hodei-lab.key
+rm -f /tmp/hodei-lab.key /tmp/hodei-lab.crt
+
+# 3) Fichero de laboratorio: heredoc con las desviaciones exactas.
+cat > /tmp/values-lab.yaml <<EOF
+storageBinding:
+  profile: lean
+  redundancy:
+    storeReplicas: 1
+garage:
+  replicas: 1
+  replicationFactor: 1
+  persistence:
+    meta: {storageClass: "$SC"}
+    data: {storageClass: "$SC"}
+dgraph:
+  securityWhitelist: "$PODCIDR"
+  alpha:
+    persistence: {storageClass: "$SC"}
+  zero:
+    persistence: {storageClass: "$SC"}
+config:
+  publicBaseUrl: "https://$HOST_LAB"
+ingress:
+  hosts:
+    - host: "$HOST_LAB"
+      path: /
+      pathType: Prefix
+  tls:
+    - hosts: ["$HOST_LAB"]
+      secretName: artifacts-tls
+EOF
+
+# 4) Render, instalación y humo del laboratorio:
+helm lint charts/hodei-artifacts \
+  -f charts/hodei-artifacts/values-production.yaml -f /tmp/values-lab.yaml
+helm install hodei charts/hodei-artifacts -n "$NS" --create-namespace \
+  -f charts/hodei-artifacts/values-production.yaml -f /tmp/values-lab.yaml \
+  --wait --timeout 20m
+kubectl rollout status deploy/hodei-hodei-artifacts -n "$NS" --timeout=300s
+curl -kfsS "https://$HOST_LAB/health/ready"   # -k: certificado autofirmado de laboratorio
+curl -kfsS "https://$HOST_LAB/api-docs/openapi.json" \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
+# esperado: 1.0.0
+```
+
+Notas del laboratorio: el aviso del navegador con el certificado
+autofirmado es esperado (es de laboratorio; en producción manda
+el certificado del operador o cert-manager). `hostpath-storage`
+deja los datos en el disco del nodo: el laboratorio vale para
+ensayar instalación, copia/restauración y troubleshooting, no
+para ensayar fallos de nodo ni HA, que un solo nodo no puede
+ofrecer.
 
 ## Verificación
 

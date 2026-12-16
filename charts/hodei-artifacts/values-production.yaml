@@ -1,0 +1,226 @@
+# Valores de referencia de cliente para producción (HSP-493.3 / DPL-03).
+#
+# Un solo fichero `-f` instala la plataforma completa en un clúster de
+# cliente, sin overlays adicionales: la API en el perfil de grafo, Dgraph
+# Zero/Alpha dentro del clúster y Garage gestionado como autoridad de
+# bytes. Todo secreto se referencia por nombre (`existingSecret` y
+# equivalentes); ningún valor secreto vive en este fichero. Los nombres
+# de Secret/ConfigMap y sus claves son exactamente los que crea la
+# sección «Instalación en un cliente» de README.md: no divergen.
+#
+# Topología elegida y por qué:
+# - Dgraph en el clúster (`dgraph.enabled`), como en values-graph.yaml:
+#   el chart instala Zero (1 réplica) y Alpha (1 réplica). El Alpha es
+#   único — el chart no declara el cableado `--replicas` para más de
+#   uno — así que la redundancia de Garage NO anuncia alta
+#   disponibilidad de todo el producto (NOTES del chart).
+# - Garage gestionado `balanced` con 2 réplicas y factor de
+#   replicación 2: el nivel redundante que el chart valida (rf >= 2,
+#   anti-afinidad obligatoria y PDB con el quórum de escritura, aquí
+#   minAvailable 2). La instalación queda autocontenida: no exige un
+#   S3 externo (perfil `external` de values-graph.yaml). Quien ya
+#   opere un S3 externo debe usar ese perfil en su lugar, no este.
+# - Ingress activo con TLS por secreto del operador (`artifacts-tls`).
+#   El servicio no termina TLS (sirve HTTP en claro): lo termina el
+#   Ingress o el balanceador.
+#
+# Desviaciones respecto a los defaults de values.yaml: solo imagen
+# fijada por digest, `config.publicBaseUrl`, Ingress, topología
+# Dgraph/Garage en el clúster y referencias a secretos. Recursos,
+# sondas y contextos de seguridad quedan en los defaults del chart.
+#
+# PLACEHOLDERS a sustituir antes de instalar (ver el runbook):
+# - `artifacts.example.com` (host del Ingress y `publicBaseUrl`).
+# - El rango de pods en `dgraph.securityWhitelist`.
+# - `storageClassName` vacío = la StorageClass por defecto del
+#   clúster; su `reclaimPolicy` decide el destino de los PV al
+#   borrar los claims (ver el aviso de desinstalación en el runbook).
+
+profile: graph
+
+# Dos réplicas de API sin estado, con anti-afinidad preferida entre
+# nodos (el chart nunca la exige: un solo nodo sigue agendando).
+replicaCount: 2
+
+image:
+  repository: ghcr.io/rubentxu/hodei-artifacts-api
+  # Sin etiqueta: con digest declarado, el chart renderiza
+  # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
+  tag: ""
+  # Digest del manifiesto publicado en GHCR para el tag `0.7.0`,
+  # resuelto el 2026-12-16 del registro (flujo token+manifest con
+  # curl; corroborado con skopeo y con el Digest local de podman).
+  # Es el digest del manifiesto OCI que el registro reproduce, no el
+  # `oci.digest` local de podman inspect (ver «La imagen que instala
+  # este chart» en README.md). Fijarlo es la recomendación del chart:
+  # la etiqueta sola puede volver a apuntar a otros bytes.
+  digest: sha256:149d060d86f9110e6fa68c7e046d5df57bd1d3eecb016be9bc22d186494a25ba
+  pullPolicy: IfNotPresent
+
+# El paquete en GHCR es privado (verificado al resolver el digest):
+# el clúster necesita credenciales de pull para la imagen de la API.
+# El runbook manda crear este Secret (`kubernetes.io/dockerconfigjson`)
+# en el namespace de la instalación. Solo aplica a los pods de la API;
+# las imágenes de Dgraph, Garage y el reconciliador son públicas.
+imagePullSecrets:
+  - name: hodei-image-pull
+
+config:
+  # URL pública que el producto anuncia a los clientes. PLACEHOLDER:
+  # sustituir por el host real, en https, sin barra final.
+  publicBaseUrl: https://artifacts.example.com
+
+# La API llega al Alpha del propio chart (`hodei.graph.endpoint`
+# deriva `<release>-dgraph-alpha:9080` cuando `dgraph.enabled`), así
+# que no se declara `graph.endpoint`.
+graph:
+  tls:
+    # El Alpha del chart no configura TLS (dgraph.yaml no declara
+    # certificados ni flags TLS): viaja en claro dentro de la red del
+    # clúster y no se monta ninguna CA. Activar TLS aquí sin declarar
+    # `caConfigMap` con la clave `ca.crt` haría fallar el render, y
+    # hacerlo contra el Alpha interno no puede funcionar.
+    enabled: false
+    caCertPath: ""
+    serverName: ""
+  credentials:
+    # Secret existente con la contraseña ACL de la cuenta de servicio
+    # y la clave `password` (el runbook lo crea). Nunca en claro.
+    existingSecret: hodei-dgraph-credentials
+    passwordKey: password
+
+# Contrato StorageBinding: una única autoridad de bytes, Garage.
+storageBinding:
+  provider: garage
+  profile: balanced
+  # La familia la deriva el chart (`garage` bajo provider garage).
+  contentFamily: garage
+  credentialMode: secretRef
+  # Debe coincidir con `garage.capacity`.
+  capacity:
+    declared: 50G
+  # 0 = sin política de ciclo de vida por días declarada. La
+  # retención física de los claims es otra cosa y ya viene `Retain`
+  # (abajo): no confundirlas ni rebajarla.
+  retention:
+    days: 0
+  redundancy:
+    # Debe coincidir con `garage.replicationFactor`.
+    storeReplicas: 2
+    # DECLARAR VERDAD aquí si la StorageClass bajo los PVC de Garage
+    # ya replica: rf 2 sobre una clase replicante multiplica las
+    # escrituras sin multiplicar la durabilidad real (el render lo
+    # avisa como doble replicación). Por defecto se declara que no.
+    underlyingReplicated: false
+
+# Credenciales S3 de la API contra el Garage del clúster (el
+# reconciliador también importa este par de claves desde aquí).
+# Claves: `access-key-id` y `secret-access-key` (defaults del chart).
+s3:
+  # Se deriva del Service de Garage del chart; no se declara endpoint.
+  endpoint: ""
+  region: ""
+  # HTTP en claro dentro de la red del clúster, como en los fixtures
+  # de Garage gestionado.
+  tls: false
+  existingSecret: hodei-s3
+  accessKeyIdKey: access-key-id
+  secretAccessKeyKey: secret-access-key
+
+# Secret opcional de runtime: `auth-jwt-secret` pasa a
+# HODEI_SECURITY__AUTH_JWT_SECRET y `metadata-signer-armor` a
+# HODEI_METADATA_SIGNER_ARMOR, ambas con `optional: true` en la
+# plantilla. Si una clave falta, el pod arranca en silencio sin esa
+# superficie (ver «Troubleshooting» en el runbook): crear el Secret
+# con las dos claves es parte de la instalación.
+secrets:
+  existingSecret: hodei-runtime
+
+# Ingress con TLS terminado por el controlador. `className` vacío =
+# la clase por defecto del clúster (o sin clase si no hay ninguna):
+# declarar aquí el nombre real (`nginx`, `traefik`, …) si el clúster
+# tiene varias. El Secret `artifacts-tls` lo crea el operador (un
+# certificado para el host; cert-manager como alternativa documentada
+# en el runbook, no activada por defecto).
+ingress:
+  enabled: true
+  className: ""
+  hosts:
+    - host: artifacts.example.com
+      path: /
+      pathType: Prefix
+  tls:
+    - hosts:
+        - artifacts.example.com
+      secretName: artifacts-tls
+
+# Dgraph Zero/Alpha del chart. Los claims se conservan al borrar el
+# StatefulSet (`Retain`, HSP-493.2): no rebajar a `Delete` sin una
+# decisión expresa de pérdida de datos. `storageClass` vacío usa la
+# clase por defecto del clúster, cuya `reclaimPolicy` gobernará el
+# destino final de los PV.
+dgraph:
+  enabled: true
+  # Secret existente con el secreto HMAC de la ACL, clave `hmac-secret`.
+  aclSecret: hodei-dgraph-acl
+  aclSecretKey: hmac-secret
+  # PLACEHOLDER: rango de IPs/CIDRs de los pods del clúster desde los
+  # que el guardian ACL acepta el login de la API. Debe cubrir la red
+  # de pods real (el runbook trae el comando para derivarlo); un rango
+  # que no cubra al pod hace fallar su login sin causa visible.
+  securityWhitelist: 10.244.0.0/16
+  alpha:
+    replicas: 1
+    persistence:
+      storageClass: ""
+      size: 50Gi
+      accessModes: [ReadWriteOnce]
+      retention: Retain
+  zero:
+    persistence:
+      storageClass: ""
+      size: 10Gi
+      accessModes: [ReadWriteOnce]
+      retention: Retain
+
+# Garage gestionado del chart (topología balanced, HSP-408).
+garage:
+  enabled: true
+  # Secret existente del motor de Garage (no el de la API):
+  # claves `rpc-secret` y `admin-token`.
+  existingSecret: hodei-garage
+  rpcSecretKey: rpc-secret
+  adminTokenKey: admin-token
+  replicas: 2
+  replicationFactor: 2
+  # Debe coincidir con `storageBinding.capacity.declared`: es la
+  # capacidad anunciada al layout, no el tamaño de los PVC.
+  capacity: 50G
+  # Bajo `balanced` el render exige ambas en true (si no, falla):
+  # anti-afinidad obligatoria por hostname y dispersión de topología.
+  antiAffinity: true
+  topologySpread: true
+  pdb:
+    enabled: true
+    # 0 = el chart deriva el quórum de escritura (rf/2 + 1 = 2).
+    minAvailable: 0
+  # Dos volúmenes RWO por réplica (meta y data). `Retain` en ambos:
+  # los dos roles deben coincidir o el render falla.
+  persistence:
+    meta:
+      storageClass: ""
+      size: 5Gi
+      accessModes: [ReadWriteOnce]
+      retention: Retain
+    data:
+      storageClass: ""
+      size: 100Gi
+      accessModes: [ReadWriteOnce]
+      retention: Retain
+
+# NetworkPolicy queda apagada (default del chart): exige un CNI que
+# la haga cumplir (Calico, Cilium…) y su cableado mínimo no se ha
+# probado en vivo todavía. Activar `networkPolicy.enabled: true`
+# solo con ese CNI presente, y ensayarlo (ver el runbook).
+networkPolicy:
+  enabled: false
