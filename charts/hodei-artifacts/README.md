@@ -276,8 +276,19 @@ kubectl create secret generic hodei-dgraph-credentials \
 El identificador de clave de Garage debe cumplir su formato (`GK` más 24
 caracteres hexadecimales). Las credenciales de S3 llegan a la API como
 `AWS_ACCESS_KEY_ID` y `AWS_SECRET_ACCESS_KEY` (cadena estándar del SDK).
-`secrets.existingSecret` aporta, opcionalmente, `HODEI_SECURITY__AUTH_JWT_SECRET`
-y `HODEI_METADATA_SIGNER_ARMOR`.
+`secrets.existingSecret` aporta, opcionalmente, `HODEI_METADATA_SIGNER_ARMOR`
+y —solo con el bundle de autenticación declarado— `HODEI_SECURITY__AUTH_JWT_SECRET`
+junto a `HODEI_SECURITY__AUTH_ISSUER`, `HODEI_SECURITY__AUTH_AUDIENCE`,
+`HODEI_SECURITY__AUTHORIZATION_POLICY_PATH` y
+`HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH` (values `security.*`, los
+cuatro o ninguno; una declaración parcial falla el render). El secreto
+JWT suelto, sin el bundle, hacía rechazar el arranque al validador de
+configuración del producto — ningún pod arrancaba —, así que la
+plantilla solo lo renderiza dentro de un bundle completo (verificado
+en vivo en DPL-04). Los ficheros de política y esquema en las rutas
+declaradas los monta el operador con
+`extraVolumes`/`extraVolumeMounts`; el chart no renderiza su
+contenido.
 
 ## TLS hacia Dgraph
 
@@ -461,7 +472,7 @@ segundo nombre válido en ningún sitio):
 | `hodei-dgraph-acl` | `Opaque` | `hmac-secret` | Secreto HMAC de la ACL del Alpha, montado en `/dgraph/secrets/` (`dgraph.aclSecretKey`) |
 | `hodei-s3` | `Opaque` | `access-key-id`, `secret-access-key` | La API contra Garage y el reconciliador que importa el par (`s3.accessKeyIdKey`/`secretAccessKeyKey`) |
 | `hodei-garage` | `Opaque` | `rpc-secret`, `admin-token` | El motor de Garage y el reconciliador (`garage.rpcSecretKey`/`adminTokenKey`) |
-| `hodei-runtime` | `Opaque` | `auth-jwt-secret`, `metadata-signer-armor` | Secreto JWT y firmante de metadatos, ambos `optional: true` |
+| `hodei-runtime` | `Opaque` | `auth-jwt-secret`, `metadata-signer-armor` | Firmante de metadatos (`optional: true`, siempre consumido si está); secreto JWT solo si se declara el bundle `security` completo (ver siguiente nota) |
 | `artifacts-tls` | `kubernetes.io/tls` | `tls.crt`, `tls.key` | El Ingress (`ingress.tls[].secretName`) |
 
 **CA de Dgraph: en esta topología no se crea ninguna, porque el
@@ -521,9 +532,13 @@ kubectl create secret generic hodei-dgraph-acl -n "$NS" \
 kubectl create secret generic hodei-dgraph-credentials -n "$NS" \
   --from-literal=password="password"   # defecto de Dgraph: solo bootstrap, rotar tras instalar
 
-# 5) Runtime opcional (optional: true en la plantilla, ver el
-#    troubleshooting): el secreto JWT se genera aquí; la armadura
-#    del firmante es una clave OpenPGP exportada por el operador
+# 5) Runtime opcional (claves optional: true en la plantilla, ver el
+#    troubleshooting): el secreto JWT se genera aquí, pero la
+#    plantilla solo lo consume si declaras el bundle `security`
+#    completo (los cuatro values; ver «Secretos») — en este perfil,
+#    sin bundle, la clave queda inerte y NO debe inyectarse sola
+#    (el arranque lo rechazaría); la armadura del firmante es una
+#    clave OpenPGP exportada por el operador
 #    (docs/community/operations.md, sección 2), nunca un random.
 kubectl create secret generic hodei-runtime -n "$NS" \
   --from-literal=auth-jwt-secret="$(openssl rand -hex 32)" \
@@ -582,6 +597,13 @@ los comandos de arriba no escriben los secretos en disco.
    ```bash
    kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}'; echo
    # Ejemplo de declaración: securityWhitelist: 10.244.0.0/16;10.245.0.0/16
+   # Ojo: en nodos con Calico como CNI (microk8s con el addon calico)
+   # spec.podCIDR viene VACÍO — verificado en vivo en hodei-lab
+   # (DPL-04), donde los pods viven en 10.1.32.x — y la red de pods
+   # es el CIDR del IPPool de Calico:
+   kubectl get ippools.crd.projectcalico.org \
+     -o jsonpath='{.items[0].spec.cidr}'; echo
+   # declarado como securityWhitelist: 10.1.0.0/16 en ese laboratorio.
    ```
 
 2. **Crea los Secretos** de la sección anterior en el namespace
@@ -979,18 +1001,28 @@ con `ADDRESS` vacío, o `curl` da 404/timeout en el host).
 
 - Síntoma: todo arranca, pero las superficies que exigen JWT o
   firma de metadatos fallan/cierran sin error de arranque. La
-  plantilla declara ambas referencias con `optional: true`: si
-  falta la clave, el pod arranca igual y la variable simplemente
-  no llega.
+  plantilla declara la referencia del firmante con
+  `optional: true`: si falta la clave, el pod arranca igual y la
+  variable simplemente no llega. La del JWT ni siquiera se
+  renderiza sin el bundle `security` completo (los cuatro values):
+  un secreto JWT suelto hacía rechazar el arranque al validador
+  del producto, así que la plantilla lo retiene hasta que el
+  bundle se declara entero (falla del render si es parcial).
 - Diagnóstico sin imprimir valores:
   `kubectl exec -n "$NS" deploy/hodei-hodei-artifacts -c api -- printenv | cut -d= -f1 | grep -E 'AUTH_JWT|SIGNER'`
-  (esperado: los dos nombres presentes) y
+  (esperado: `HODEI_METADATA_SIGNER_ARMOR` presente siempre que
+  la clave exista; `HODEI_SECURITY__AUTH_JWT_SECRET` solo con el
+  bundle declarado) y
   `kubectl get secret hodei-runtime -n "$NS" -o jsonpath='{.data}'` con
   el mismo truco de nombres de clave del caso 403.
-- Acción: completa `hodei-runtime` con `auth-jwt-secret` y
-  `metadata-signer-armor` (armadura OpenPGP real, no un random) y
-  reinicia los pods (`kubectl rollout restart deploy/…`): las
-  variables de entorno solo se inyectan al crear el contenedor.
+- Acción: completa `hodei-runtime` con `metadata-signer-armor`
+  (armadura OpenPGP real de clave secreta sin passphrase, no un
+  random: un contenido inválido aborta el arranque) y reinicia
+  los pods (`kubectl rollout restart deploy/…`): las variables
+  de entorno solo se inyectan al crear el contenedor. Para la
+  superficie JWT, además, declara el bundle `security` completo
+  en tus valores y monta los ficheros de política y esquema en
+  las rutas declaradas (`extraVolumes`/`extraVolumeMounts`).
 
 **Multi-Attach / `FailedAttachVolume` en claims RWO** (pod en
 `ContainerCreating` tras perder un nodo, con eventos de
@@ -1076,6 +1108,9 @@ microk8s config > ~/.kube/config
 # 1) Derivar clase por defecto y CIDR de pods reales del nodo:
 SC=$(kubectl get sc -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}')
 PODCIDR=$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}')
+# Con Calico como CNI spec.podCIDR viene vacío (verificado en
+# hodei-lab en DPL-04): la red de pods es el CIDR del IPPool.
+[ -z "$PODCIDR" ] && PODCIDR=$(kubectl get ippools.crd.projectcalico.org default-ipv4-ippool -o jsonpath='{.spec.cidr}')
 echo "SC=$SC PODCIDR=$PODCIDR"   # en microk8s la SC suele llamarse microk8s-hostpath
 
 # 2) Secretos: los mismos seis de la sección de producción
@@ -1133,6 +1168,21 @@ curl -kfsS "https://$HOST_LAB/health/ready"   # -k: certificado autofirmado de l
 curl -kfsS "https://$HOST_LAB/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
 # esperado: 1.0.0
+```
+
+Si el Ingress sale sin `ADDRESS` (el `Service` del controlador es
+`LoadBalancer` sin IP externa — el caso de `hodei-lab`, verificado
+en DPL-04) y el operador no está en el propio nodo, el humo por el
+puerto 443 no alcanza: hazlo por el NodePort `websecure` del
+controlador, forzando la resolución del host a la IP del nodo. Es
+la misma ruta de Ingress (mismo host, mismo SNI, mismo certificado
+del Secret); solo cambia el puerto de entrada:
+
+```bash
+NP=$(kubectl get svc -n traefik traefik \
+  -o jsonpath='{.spec.ports[?(@.name=="websecure")].nodePort}')
+NODEIP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+curl -kfsS --resolve "$HOST_LAB:$NP:$NODEIP" "https://$HOST_LAB:$NP/health/ready"
 ```
 
 Notas del laboratorio: el aviso del navegador con el certificado

@@ -224,10 +224,34 @@ s3:
   caConfigMap: ""
 
 # Existing Secret with optional runtime secrets. Each key is optional.
+# The signer key is consumed whenever present. The JWT secret key is
+# consumed ONLY when the full production-auth bundle below is declared:
+# the product refuses to boot with a lone JWT secret (its config
+# validator requires issuer, audience and authorization policy/schema
+# paths together with exactly one of JWT secret or JWKS path), so
+# injecting it unconditionally crashed every pod of a chart install
+# that followed the runbook (verified live in DPL-04).
 secrets:
   existingSecret: ""
-  jwtSecretKey: auth-jwt-secret          # -> HODEI_SECURITY__AUTH_JWT_SECRET
+  jwtSecretKey: auth-jwt-secret          # -> HODEI_SECURITY__AUTH_JWT_SECRET (bundle-gated, see security below)
   metadataSignerKey: metadata-signer-armor # -> HODEI_METADATA_SIGNER_ARMOR
+
+# Production-auth bundle (all four or none; a partial declaration
+# fails the render). Declaring it renders HODEI_SECURITY__AUTH_ISSUER,
+# HODEI_SECURITY__AUTH_AUDIENCE, HODEI_SECURITY__AUTHORIZATION_POLICY_PATH
+# and HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH plus the JWT secret
+# from secrets.existingSecret, and requires that Secret. The policy
+# and schema FILES at those paths are the operator's: mount them with
+# extraVolumes/extraVolumeMounts (the chart renders no content for
+# them). Undeclared (the default), nothing renders and the API runs
+# without production auth: the administrative surface stays closed
+# unless the image configuration enables it AND an authenticator is
+# configured (see the runbook).
+security:
+  authIssuer: ""
+  authAudience: ""
+  authorizationPolicyPath: ""
+  authorizationSchemaPath: ""
 
 # Signing keys of the Terraform mirror archive URLs. The secrets live in an
 # existing Secret (never inline): each entry names the key id and the key of the

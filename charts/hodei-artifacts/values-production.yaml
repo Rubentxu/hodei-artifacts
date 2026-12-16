@@ -127,12 +127,19 @@ s3:
   accessKeyIdKey: access-key-id
   secretAccessKeyKey: secret-access-key
 
-# Secret opcional de runtime: `auth-jwt-secret` pasa a
-# HODEI_SECURITY__AUTH_JWT_SECRET y `metadata-signer-armor` a
-# HODEI_METADATA_SIGNER_ARMOR, ambas con `optional: true` en la
-# plantilla. Si una clave falta, el pod arranca en silencio sin esa
-# superficie (ver «Troubleshooting» en el runbook): crear el Secret
-# con las dos claves es parte de la instalación.
+# Secret opcional de runtime: `metadata-signer-armor` pasa a
+# HODEI_METADATA_SIGNER_ARMOR con `optional: true` en la plantilla.
+# La clave `auth-jwt-secret` SOLO se consume si se declara el bundle
+# completo de autenticación de producción (`security.authIssuer`,
+# `security.authAudience`, `security.authorizationPolicyPath` y
+# `security.authorizationSchemaPath`, todos o ninguno): este perfil
+# no lo declara — la superficie administrativa queda cerrada por la
+# configuración de la imagen (`admin_api_enabled = false`) — y el
+# validador del producto rechaza arrancar con un secreto JWT suelto
+# sin el resto del bundle (verificado en vivo en DPL-04: el chart lo
+# renderizaba incondicionalmente y ningún pod de la API arrancaba).
+# El Secret se crea igualmente con las dos claves según el runbook;
+# la del JWT queda inerte hasta declarar el bundle.
 secrets:
   existingSecret: hodei-runtime
 

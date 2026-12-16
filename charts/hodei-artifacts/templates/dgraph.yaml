@@ -93,7 +93,11 @@ spec:
           command: ["sh", "-c"]
           # Telemetry is disabled, as in deploy/dgraph/compose.yaml.
           args:
-            - exec dgraph zero --my=$(hostname).{{ $name }}-zero.{{ .Release.Namespace }}.svc:5080 --wal=/dgraph-data/zero --telemetry "reports=false"
+            # $(cat /etc/hostname), not $(hostname): the hostname binary
+            # cannot load in this image under the pod security context
+            # (glibc relocation mprotect denied, verified live in
+            # DPL-04), which left --my with an empty host.
+            - exec dgraph zero --my=$(cat /etc/hostname).{{ $name }}-zero.{{ .Release.Namespace }}.svc:5080 --wal=/dgraph-data/zero --telemetry "reports=false"
           # readOnlyRootFilesystem (HSP-493.2): every write the command
           # above declares lands on a volume — the Zero WAL under
           # /dgraph-data (zero-data PVC) and scratch under /tmp (tmp
@@ -175,21 +179,26 @@ spec:
           args:
             - >-
               exec dgraph alpha
-              --my=$(hostname).{{ $name }}-alpha.{{ .Release.Namespace }}.svc:7080
+              --my=$(cat /etc/hostname).{{ $name }}-alpha.{{ .Release.Namespace }}.svc:7080
               --zero={{ $name }}-zero-0.{{ $name }}-zero.{{ .Release.Namespace }}.svc:5080
               --postings=/dgraph-data/p --wal=/dgraph-data/w
               --acl "secret-file=/dgraph/secrets/{{ $d.aclSecretKey }}; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256"
               --security "whitelist={{ $d.securityWhitelist }}"
+              --tmp=/tmp/dgraph-tmp
               --telemetry "reports=false"
           # readOnlyRootFilesystem (HSP-493.2): every write the command
           # above declares lands on a volume — postings and WAL under
           # /dgraph-data (alpha-data PVC), scratch under /tmp (tmp
-          # emptyDir below, pod lifetime); the ACL secret mounts
-          # read-only. This chart mounts no backup/export volume
-          # (backups are the operator's, out of scope here): an export
-          # to the image default path now fails closed instead of
-          # writing the ephemeral container layer. Not yet exercised
-          # live (DPL-04).
+          # emptyDir below, pod lifetime) via the declared --tmp (the
+          # image default "t" is relative to the workdir and crashed
+          # the Alpha on the read-only rootfs, verified live in
+          # DPL-04); the ACL secret mounts read-only. $(cat
+          # /etc/hostname), not $(hostname): the hostname binary
+          # cannot load in this image under the pod security context
+          # (see the Zero above). This chart mounts no backup/export
+          # volume (backups are the operator's, out of scope here): an
+          # export to the image default path now fails closed instead
+          # of writing the ephemeral container layer.
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
