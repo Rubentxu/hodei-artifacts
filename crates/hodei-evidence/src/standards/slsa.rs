@@ -394,7 +394,12 @@ fn all_requirements() -> [SlsaRequirement; 8] {
 /// `isolated_platform` was carried by `HermeticBuild` and there was
 /// no separate isolation finding to cite. Any other version is cited
 /// against the current matrix.
-fn requirements_for_version(assessor_version: &str) -> Vec<SlsaRequirement> {
+///
+/// This is public so a consumer of a recorded assessment -- the
+/// passport reader, which must present a historical evaluation under
+/// its own version's matrix apart from a current re-evaluation -- can
+/// name the requirements that version actually carried.
+pub fn requirements_for_version(assessor_version: &str) -> Vec<SlsaRequirement> {
     match assessor_version {
         PREVIOUS_ASSESSMENT_VERSION | LEGACY_ASSESSMENT_VERSION => all_requirements()
             .into_iter()

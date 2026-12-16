@@ -48,6 +48,33 @@
 //! is false until the reader ships an explicit online freshness policy.
 //! Unknown is not "not revoked".
 //!
+//! # Historical records and current re-evaluation are separate verdicts
+//!
+//! A passport written by an earlier assessor version is read under
+//! **that version's matrix**, and presented apart from the evaluation
+//! the reader just re-ran under the current assessor: `recorded` is the
+//! historical evaluation, labelled with the version that produced it,
+//! and `recomputed` is the current one. The two are never collapsed
+//! into one verdict, and a historical conclusion is never approved as
+//! current merely because it was recorded. A record written by the
+//! current assessor still faces the strict gate -- its findings must
+//! match the material exactly -- because nothing about its
+//! representation has changed. A historical record faces its own
+//! contract instead: its result string must be what its own findings
+//! assert under its own matrix, and on every requirement its matrix
+//! carried, the substance of its verdict (met, not met, or not
+//! evaluated) must still agree with the material. The wording of a
+//! verdict is representation, and representation changes between
+//! assessor versions -- the current matrix, for instance, separates
+//! `isolated_platform` from hermetic completeness, where the previous
+//! one read the latter as the former -- so a truthful L1/L2 record
+//! stays readable across that change. What never carries over is the
+//! conclusion: an old L3 whose matrix had no isolation finding is
+//! presented as a historical L3 next to a current evaluation that
+//! asserts no L3, and only the current evaluation accredits today.
+//! Signature, root, revocation and tamper controls are untouched by
+//! this separation and run exactly as before.
+//!
 //! # Reproducible identity (AC4)
 //!
 //! The identity of the passport is the digest of its OCI image manifest.
@@ -79,6 +106,7 @@ use hodei_evidence::domain::standards::Sbom;
 use hodei_evidence::domain::standards::attestation::{
     AttestationVerification, DsseEnvelope, IN_TOTO_STATEMENT_TYPE, SignatureFailure,
 };
+use hodei_evidence::standards::slsa::requirements_for_version;
 use hodei_evidence::standards::{
     ExpectedIdentity, FreshnessNow, RequirementStatus, RootRevision, SLSA_ASSESSMENT_VERSION,
     SlsaAssessment, SlsaBuildLevel, SlsaExpectations, SlsaFinding, SlsaRequirement,
@@ -135,8 +163,10 @@ pub enum PassportProblemCode {
     /// was written under.
     PolicyMismatch,
     /// The VSA's verdicts do not match what the material in the layout
-    /// verifies to, now, under the reader's own roots. This is the
-    /// anti-auto-affirmation gate.
+    /// verifies to, now, under the reader's own roots -- exactly, for a
+    /// record the current assessor wrote, and on the substance of every
+    /// shared requirement under its own matrix, for a historical one.
+    /// This is the anti-auto-affirmation gate.
     VerdictMismatch,
     /// The provenance's signing key is revoked under the reader's roots
     /// at the reading moment: the bytes were said, the trust is gone.
@@ -594,6 +624,57 @@ fn assessment_from_findings(
     })
 }
 
+/// The substance of a verdict, apart from its wording: whether the
+/// requirement held, was refused, or could not be evaluated. Wording --
+/// the reason or gap text -- is representation, and representation is
+/// exactly what changes between assessor versions; the substance is
+/// what the material proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Met,
+    NotMet,
+    NotEvaluated,
+}
+
+impl StatusKind {
+    fn of(status: &RequirementStatus) -> Self {
+        match status {
+            RequirementStatus::Met => Self::Met,
+            RequirementStatus::NotMet { .. } => Self::NotMet,
+            RequirementStatus::NotEvaluated { .. } => Self::NotEvaluated,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Met => "met",
+            Self::NotMet => "not_met",
+            Self::NotEvaluated => "not_evaluated",
+        }
+    }
+}
+
+/// The substance the assessment carries for one requirement: `None`
+/// when it carries no verdict for it, the shared substance when every
+/// carried verdict agrees, or the first refusal when they contradict
+/// each other -- a duplicated verdict never launders a refusal, the
+/// same rule the ladder itself applies.
+fn carried_kind(assessment: &SlsaAssessment, requirement: SlsaRequirement) -> Option<StatusKind> {
+    let mut kinds = assessment
+        .findings
+        .iter()
+        .filter(|finding| finding.requirement == requirement)
+        .map(|finding| StatusKind::of(&finding.status));
+    let first = kinds.next()?;
+    Some(kinds.fold(first, |acc, kind| {
+        if acc == StatusKind::Met && kind != StatusKind::Met {
+            kind
+        } else {
+            acc
+        }
+    }))
+}
+
 /// The statement payload of an envelope, decoded from its base64:
 /// the provenance layer's bytes come from the envelope itself, never
 /// from a caller's side-channel copy.
@@ -729,11 +810,19 @@ pub struct PassportReading {
     pub trust_state: TrustState,
     /// The VSA as the layout holds it.
     pub vsa: PassportVsa,
-    /// The verdicts the VSA recorded.
+    /// The verdicts the VSA recorded, read under the assessor version
+    /// the VSA names. For a passport the current assessor wrote, this
+    /// is the current evaluation; for a historical passport it is the
+    /// historical evaluation under its own matrix -- conserved and
+    /// labelled, never rewritten and never, by itself, a current
+    /// accreditation.
     pub recorded: SlsaAssessment,
     /// The verdicts the reader just re-derived from the material under
-    /// its own roots. The reading succeeded only because they match,
-    /// requirement by requirement.
+    /// its own roots with the **current** assessor. This is the only
+    /// evaluation that accredits today. For a current-version record
+    /// the reading succeeded only because it matches `recorded`
+    /// exactly; for a historical record it is presented apart from
+    /// `recorded`, and the two may assert different levels.
     pub recomputed: SlsaAssessment,
     /// Whether the provenance signature holds under the reader's roots.
     pub cryptographic_holds: bool,
@@ -757,6 +846,29 @@ impl PassportReading {
     /// `UnknownOffline` is not a green light.
     pub fn proves_current(&self) -> bool {
         self.cryptographic_holds && self.freshness == FreshnessNow::Fresh
+    }
+
+    /// Whether the recorded evaluation was produced by the assessor
+    /// version this build ships. `false` marks a historical record:
+    /// readable under its own version's matrix, presented apart from
+    /// the current re-evaluation, and never a current accreditation
+    /// by itself.
+    pub fn recorded_is_current(&self) -> bool {
+        self.recorded.evaluator_is_current()
+    }
+
+    /// The level the recorded evaluation asserts **under its own
+    /// assessor version's matrix** -- for a historical record, the
+    /// level it asserted when it was written, conserved as such.
+    pub fn historical_level(&self) -> Option<SlsaBuildLevel> {
+        self.recorded.asserted_level()
+    }
+
+    /// The level the current re-evaluation asserts under the current
+    /// matrix and the reader's own roots. Only this level accredits
+    /// today; a historical level above it carries nothing over.
+    pub fn current_level(&self) -> Option<SlsaBuildLevel> {
+        self.recomputed.asserted_level()
     }
 }
 
@@ -1115,10 +1227,12 @@ pub fn export_passport(
 
 /// Import and read a passport **in isolation**: no service, no network,
 /// the reader's own pinned roots. Every declared blob is verified; the
-/// VSA is compared requirement by requirement against a fresh
-/// evaluation of the material in the layout; the record's own digests
-/// (policy, envelope) are re-checked against the bytes; freshness is
-/// reported honestly.
+/// VSA is compared against a fresh evaluation of the material in the
+/// layout -- exactly, if the current assessor wrote it, and on the
+/// substance of every shared requirement under its own matrix, if it
+/// is a historical record, which is then presented apart from the
+/// current evaluation; the record's own digests (policy, envelope) are
+/// re-checked against the bytes; freshness is reported honestly.
 ///
 /// What it proves: the bytes still verify the way the record says they
 /// verified then, under roots the reader itself trusts.
@@ -1487,40 +1601,127 @@ pub fn verify_passport_pinned(
     )?;
 
     // The anti-auto-affirmation gate: the record must say what the
-    // bytes prove now. A requirement-by-requirement comparison over the
-    // ladder's own model, plus the VSA's own result string.
-    if verification_result(&recomputed) != vsa.predicate.verification_result {
-        return Err(PassportProblem::new(
-            PassportProblemCode::VerdictMismatch,
-            format!(
-                "the VSA says {}, the material verifies as {}",
-                vsa.predicate.verification_result,
-                verification_result(&recomputed)
-            ),
-        )
-        .into());
-    }
-    if recorded.findings != recomputed.findings {
+    // bytes prove now -- under the contract of the version that
+    // recorded it. A record the current assessor wrote faces the
+    // strict gate: its result string and every finding, wording
+    // included, must match the material exactly, because nothing
+    // about its representation has changed.
+    if recorded.evaluator_is_current() {
+        if verification_result(&recomputed) != vsa.predicate.verification_result {
+            return Err(PassportProblem::new(
+                PassportProblemCode::VerdictMismatch,
+                format!(
+                    "the VSA says {}, the material verifies as {}",
+                    vsa.predicate.verification_result,
+                    verification_result(&recomputed)
+                ),
+            )
+            .into());
+        }
+        if recorded.findings != recomputed.findings {
+            let mut diff = Vec::new();
+            for finding in &recomputed.findings {
+                let prior = recorded
+                    .findings
+                    .iter()
+                    .find(|other| other.requirement == finding.requirement);
+                if prior != Some(finding) {
+                    diff.push(format!(
+                        "{}: recorded {:?}, material says {:?}",
+                        requirement_name(finding.requirement),
+                        prior.map(|f| &f.status),
+                        finding.status
+                    ));
+                }
+            }
+            return Err(PassportProblem::new(
+                PassportProblemCode::VerdictMismatch,
+                format!(
+                    "the VSA's verdicts do not match the material: {}",
+                    diff.join("; ")
+                ),
+            )
+            .into());
+        }
+    } else if recorded.ladder_recognized() {
+        // A historical record: read under its own version's matrix,
+        // apart from the current re-evaluation above, which stays the
+        // only verdict that accredits today. Two things must hold.
+        // First, the record is honest under its own contract: the
+        // result string is what its own findings assert under its own
+        // matrix. Second, on every requirement that matrix carried,
+        // the substance of its verdict still agrees with the material
+        // under the reader's roots -- met stays met, a refusal stays
+        // a refusal, a gap stays a gap. The wording is not compared:
+        // gap and reason texts are representation, and representation
+        // changed between versions (the current matrix carries an
+        // `isolated_platform` finding the previous one folded into
+        // hermetic completeness), so exact text equality would reject
+        // truthful history for a change of words. A requirement the
+        // historical matrix never carried -- `isolated_platform`
+        // under 2.0.0 -- is not compared and carries nothing over:
+        // the current evaluation judges it now, and an old L3 without
+        // isolation evidence re-evaluates to whatever the current
+        // matrix reaches, never automatically to L3.
+        let shared = requirements_for_version(&recorded.assessor_version);
+        if verification_result(&recorded) != vsa.predicate.verification_result {
+            return Err(PassportProblem::new(
+                PassportProblemCode::VerdictMismatch,
+                format!(
+                    "the historical VSA (assessor {}) says {}, its own findings assert {} under its own matrix",
+                    recorded.assessor_version,
+                    vsa.predicate.verification_result,
+                    verification_result(&recorded)
+                ),
+            )
+            .into());
+        }
         let mut diff = Vec::new();
-        for finding in &recomputed.findings {
-            let prior = recorded
-                .findings
-                .iter()
-                .find(|other| other.requirement == finding.requirement);
-            if prior != Some(finding) {
+        for finding in &recorded.findings {
+            if !shared.contains(&finding.requirement) {
                 diff.push(format!(
-                    "{}: recorded {:?}, material says {:?}",
+                    "{}: recorded under assessor {}, whose matrix never carried it",
                     requirement_name(finding.requirement),
-                    prior.map(|f| &f.status),
-                    finding.status
+                    recorded.assessor_version
                 ));
             }
         }
+        for requirement in &shared {
+            let recorded_kind = carried_kind(&recorded, *requirement);
+            let current_kind = carried_kind(&recomputed, *requirement);
+            if recorded_kind != current_kind {
+                diff.push(format!(
+                    "{}: recorded {:?} (assessor {}), material says {:?} (assessor {})",
+                    requirement_name(*requirement),
+                    recorded_kind.map(|kind| kind.name()),
+                    recorded.assessor_version,
+                    current_kind.map(|kind| kind.name()),
+                    recomputed.assessor_version
+                ));
+            }
+        }
+        if !diff.is_empty() {
+            return Err(PassportProblem::new(
+                PassportProblemCode::VerdictMismatch,
+                format!(
+                    "the historical VSA's verdicts do not match the material on the requirements its assessor {} carried: {}",
+                    recorded.assessor_version,
+                    diff.join("; ")
+                ),
+            )
+            .into());
+        }
+    } else {
+        // An assessor version this build has no matrix for: the
+        // record is conserved in the layout, but no contract exists
+        // under which its conclusions could be read, and the current
+        // evaluation cannot be substituted for its own. Refused as a
+        // verdict mismatch, never silently re-graded.
         return Err(PassportProblem::new(
             PassportProblemCode::VerdictMismatch,
             format!(
-                "the VSA's verdicts do not match the material: {}",
-                diff.join("; ")
+                "the VSA records assessor {}, which this build does not know: its conclusions cannot be read under any known matrix",
+                recorded.assessor_version
             ),
         )
         .into());
@@ -1752,4 +1953,636 @@ pub fn read_sbom(layout: &Path) -> Result<Sbom, BundleError> {
     read_cyclonedx_17(&text).map_err(|error| {
         BundleError::Unsound(format!("the SBOM cannot be read as CycloneDX 1.7: {error}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use hodei_catalog::{ProvenanceReceipt, ReceiptOutcome};
+    use hodei_evidence::ContentDigest;
+    use hodei_evidence::standards::VerificationKey;
+
+    use super::super::manifest::{AssetEntry, BlobEntry, FORMAT, Origin};
+    use super::*;
+
+    const BUILDER: &str = "https://hodei.dev/builder/hsp509-builder@v1";
+    const ISSUER: &str = "registry.example";
+    const KEY_ID: &str = "hsp509-root-alpha-v1";
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("a timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn vsa_finding(requirement: &str, status: &str, detail: &str) -> VsaFinding {
+        match status {
+            "met" => VsaFinding {
+                requirement: requirement.to_string(),
+                status: status.to_string(),
+                reason: None,
+                gap: None,
+            },
+            "not_met" => VsaFinding {
+                requirement: requirement.to_string(),
+                status: status.to_string(),
+                reason: Some(detail.to_string()),
+                gap: None,
+            },
+            _ => VsaFinding {
+                requirement: requirement.to_string(),
+                status: status.to_string(),
+                reason: None,
+                gap: Some(detail.to_string()),
+            },
+        }
+    }
+
+    /// What a built historical passport leaves behind for its reader:
+    /// the layout plus everything the reader must bring -- its own
+    /// roots, its own copy of the policy, the pinned signer.
+    struct HistoricalFixture {
+        _dir: tempfile::TempDir,
+        layout: PathBuf,
+        signer: MetadataSigner,
+        roots: TrustRoots,
+        revision: RootRevision,
+        policy: PassportPolicy,
+        asset_digest: String,
+    }
+
+    /// Builds a complete passport offline -- no service, no catalog --
+    /// whose VSA records the given findings under assessor 2.0.0: the
+    /// seven-requirement matrix that read hermetic completeness as the
+    /// isolated platform and carried no isolation finding of its own.
+    /// The policy layer is written as a 2.0.0-era document, without the
+    /// isolation field that only arrived with assessor 3.0.0. The
+    /// provenance is really signed, the manifest really signed, and
+    /// every blob really digests where the manifest says it does: the
+    /// only historical thing here is the evaluation.
+    fn historical_passport(
+        findings: Vec<VsaFinding>,
+        result: &str,
+        level: SlsaBuildLevel,
+        builder_identity_proven: bool,
+        hermetic_declared_complete: bool,
+    ) -> HistoricalFixture {
+        use ring::signature::KeyPair as _;
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let layout = dir.path().join("passport");
+        std::fs::create_dir_all(layout.join(LAYOUT_BLOBS)).expect("the layout directory");
+
+        let signer = MetadataSigner::generate("HSP-509 fixture <passport@example.local>")
+            .expect("a signer key");
+        let at_now = at("2026-03-04T12:00:00Z");
+
+        // The signing root: a throwaway P-256 key that never leaves the
+        // test process except as a public point.
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &rng,
+        )
+        .expect("a throwaway key");
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            pkcs8.as_ref(),
+            &rng,
+        )
+        .expect("the key reads back");
+        let point = pair.public_key().as_ref().to_vec();
+        let revision = RootRevision {
+            lineage: "alpha".to_string(),
+            revision: 1,
+            key: VerificationKey {
+                key_id: KEY_ID.to_string(),
+                point: point.clone(),
+            },
+            issuer: Some(ISSUER.to_string()),
+            activated_at: at("2026-01-01T00:00:00Z"),
+            retired_at: None,
+            revoked_at: None,
+        };
+        let mut roots = TrustRoots::new();
+        roots.activate(revision.clone(), "fixture", "the root the fixture ships");
+
+        // The capsule the passport is about: its digest is the subject
+        // every document binds to.
+        let capsule_bytes: &[u8] = br#"{"schemaVersion":2,"fixture":"hsp509 capsule image"}"#;
+        let capsule_digest = digest_of(capsule_bytes);
+        write_layout_blob(&layout, MANIFEST_MEDIA_TYPE, capsule_bytes).expect("the capsule blob");
+
+        // The bundle the passport carries: one resolved asset.
+        let asset_bytes: &[u8] = b"tool a";
+        let asset_digest_obj = ContentDigest::of_bytes(asset_bytes);
+        let asset_digest = asset_digest_obj.to_string();
+        let manifest = BundleManifest {
+            format: FORMAT,
+            exported_at: at("2026-03-04T11:00:00Z"),
+            origin: Origin {
+                account: "acme".to_string(),
+                repository: "mirror".to_string(),
+                upstream_id: "central".to_string(),
+                config_version: 6,
+            },
+            assets: vec![AssetEntry {
+                asset_path: "tools/a.bin".to_string(),
+                package: "tool-a".to_string(),
+                version: "1.0.0".to_string(),
+                digest: asset_digest.clone(),
+                size_bytes: asset_bytes.len() as u64,
+                receipt: ProvenanceReceipt {
+                    id: "receipt-hsp509-1".to_string(),
+                    account: "acme".to_string(),
+                    repository: "mirror".to_string(),
+                    asset_path: "tools/a.bin".to_string(),
+                    upstream_id: "central".to_string(),
+                    source_url: "https://repo.example.org/raw/tools/a.bin".to_string(),
+                    config_version: 6,
+                    digest: asset_digest_obj,
+                    size_bytes: asset_bytes.len() as u64,
+                    checksum: hodei_catalog::ChecksumEvidence::ComputedOnly,
+                    status: 200,
+                    redirects: 0,
+                    etag: None,
+                    last_modified: None,
+                    outcome: ReceiptOutcome::Fetched,
+                    actor: "hrn:hodei:iam:acme:User/carol".to_string(),
+                    correlation_id: "corr-hsp509-1".to_string(),
+                    fetched_at: at("2026-03-04T10:30:00Z"),
+                },
+                decision: None,
+            }],
+            blobs: vec![BlobEntry {
+                digest: asset_digest.clone(),
+                length: asset_bytes.len() as u64,
+            }],
+            withheld: Vec::new(),
+        };
+        manifest.check_importable().expect("the fixture bundle imports");
+        let release_bytes = serde_json::to_vec_pretty(&manifest).expect("the release serializes");
+        let trust_bytes =
+            serde_json::to_vec_pretty(&TrustState::of(&manifest)).expect("the trust serializes");
+
+        // The provenance: a real DSSE envelope over a statement that
+        // names the capsule, the trusted builder and no dependencies.
+        let statement = json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{
+                "name": "capsule",
+                "digest": { "sha256": hex_of(&capsule_digest) },
+            }],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "buildType": BUILDER,
+                    "resolvedDependencies": [],
+                },
+                "runDetails": {
+                    "builder": { "id": BUILDER },
+                    "metadata": {
+                        "invocationId": "hsp509-invocation-01",
+                        "startedOn": "2026-03-04T10:00:00Z",
+                        "finishedOn": "2026-03-04T10:12:00Z",
+                    },
+                },
+            },
+        });
+        let statement_payload = serde_json::to_vec(&statement).expect("the statement serializes");
+        let pae_bytes =
+            hodei_evidence::standards::dsse::pae("application/vnd.in-toto+json", &statement_payload);
+        let signature = pair.sign(&rng, &pae_bytes).expect("the root signs the PAE");
+        let envelope_json = json!({
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": BASE64.encode(&statement_payload),
+            "signatures": [{"keyid": KEY_ID, "sig": BASE64.encode(signature.as_ref())}],
+        })
+        .to_string();
+        let envelope_bytes = canonical_envelope_bytes(&envelope_json).expect("the envelope canon");
+        let statement_bytes =
+            statement_from_envelope(&String::from_utf8(envelope_bytes.clone()).expect("utf8"))
+                .expect("the statement layer");
+        let bundle_doc = sigstore_bundle_json(
+            &SignedDocument {
+                envelope_json: envelope_json.clone(),
+                key_id: KEY_ID.to_string(),
+                public_point: point.clone(),
+            },
+            &envelope_bytes,
+        )
+        .expect("the bundle document");
+
+        // The policy layer, as a 2.0.0-era document wrote it: no
+        // isolation field, so it reads back as not established.
+        let policy_bytes = serde_json::to_vec_pretty(&json!({
+            "uri": "https://policies.example/hsp509/trust-passport",
+            "version": "1",
+            "trusted_builders": [BUILDER],
+            "pinned_issuer": ISSUER,
+            "builder_identity_proven": builder_identity_proven,
+            "hermetic_declared_complete": hermetic_declared_complete,
+        }))
+        .expect("the policy serializes");
+        let policy: PassportPolicy =
+            serde_json::from_slice(&policy_bytes).expect("the policy reads back");
+
+        let roots_doc = serde_json::to_vec_pretty(&PassportTrustRoots {
+            revisions: vec![revision_of(&revision)],
+        })
+        .expect("the roots document serializes");
+
+        // The VSA, recording the historical evaluation verbatim.
+        let vsa = PassportVsa {
+            statement_type: IN_TOTO_STATEMENT_TYPE.to_string(),
+            subject: vec![PassportSubject {
+                name: "acme/mirror:capsule".to_string(),
+                digest: BTreeMap::from([(
+                    "sha256".to_string(),
+                    hex_of(&capsule_digest).to_string(),
+                )]),
+            }],
+            predicate_type: VSA_PREDICATE_TYPE.to_string(),
+            predicate: VsaPredicate {
+                verifier: VsaVerifier {
+                    id: "https://hodei.dev/verifier/hodei-artifacts".to_string(),
+                    version: BTreeMap::from([(
+                        "hodei-artifacts".to_string(),
+                        format!("trust-passport/{PASSPORT_VERSION}"),
+                    )]),
+                },
+                time_verified: at_now.to_rfc3339(),
+                resource_uri: format!("oci://acme/mirror@{capsule_digest}"),
+                policy: VsaResource {
+                    uri: "https://policies.example/hsp509/trust-passport#1".to_string(),
+                    digest: BTreeMap::from([(
+                        "sha256".to_string(),
+                        hex_of(&digest_of(&policy_bytes)).to_string(),
+                    )]),
+                },
+                input_attestations: vec![
+                    VsaResource {
+                        uri: "provenance.bundle.json".to_string(),
+                        digest: BTreeMap::from([(
+                            "sha256".to_string(),
+                            hex_of(&digest_of(&envelope_bytes)).to_string(),
+                        )]),
+                    },
+                    VsaResource {
+                        uri: "provenance.json".to_string(),
+                        digest: BTreeMap::from([(
+                            "sha256".to_string(),
+                            hex_of(&digest_of(&statement_bytes)).to_string(),
+                        )]),
+                    },
+                ],
+                verification_result: result.to_string(),
+                verified_levels: verified_levels(Some(level)),
+                dependency_levels: BTreeMap::new(),
+                slsa_version: "1.2".to_string(),
+                hodei_findings: findings,
+                hodei_assessor_version: "2.0.0".to_string(),
+                hodei_chain_version: TRUST_CHAIN_VERSION.to_string(),
+                hodei_root_lineage: Some("alpha".to_string()),
+                hodei_root_revision: Some(1),
+                hodei_offline_limits: VsaOfflineLimits {
+                    no_transparency_log: true,
+                    revocation_freshness: "unknown-offline-today".to_string(),
+                    issuer_kind: "hodei-own-verification".to_string(),
+                },
+            },
+        };
+        let vsa_bytes = serde_json::to_vec_pretty(&vsa).expect("the VSA serializes");
+
+        // The layout: every document a layer, the manifest over them.
+        let config = write_layout_blob(&layout, CONFIG_MEDIA_TYPE, b"{}").expect("the config blob");
+        let mut layers = Vec::new();
+        let mut push = |media_type: &str, title: &str, bytes: &[u8]| {
+            let mut desc =
+                write_layout_blob(&layout, media_type, bytes).expect("a layer blob is written");
+            desc.annotations
+                .insert("org.opencontainers.image.title".to_string(), title.to_string());
+            layers.push(desc);
+        };
+        push("application/vnd.hodei.bundle-blob.v1", "tool a", asset_bytes);
+        push(RELEASE_MEDIA_TYPE, "release.json", &release_bytes);
+        push(TRUST_MEDIA_TYPE, "capsule.json", &trust_bytes);
+        push(
+            PROVENANCE_STATEMENT_MEDIA_TYPE,
+            "provenance.json",
+            &statement_bytes,
+        );
+        push(
+            SIGSTORE_BUNDLE_MEDIA_TYPE,
+            "provenance.bundle.json",
+            bundle_doc.as_bytes(),
+        );
+        push(POLICY_MEDIA_TYPE, "policy.json", &policy_bytes);
+        push(TRUST_ROOTS_MEDIA_TYPE, "trust-roots.json", &roots_doc);
+        push(
+            SBOM_MEDIA_TYPE,
+            "sbom.cdx.json",
+            sbom_json(&manifest, &capsule_digest).as_bytes(),
+        );
+        push(VSA_MEDIA_TYPE, "vsa.json", &vsa_bytes);
+
+        let mut annotations = annotation(&[(
+            "hodei.passport",
+            &format!("hodei.trust-passport/{PASSPORT_VERSION}"),
+        )]);
+        annotations.insert("hodei.passport.subject".to_string(), capsule_digest.clone());
+        annotations.insert(
+            "hodei.passport.bundle".to_string(),
+            digest_of(&release_bytes),
+        );
+        annotations.insert(
+            "hodei.passport.vsa".to_string(),
+            digest_of(&vsa_bytes),
+        );
+        annotations.insert("hodei.passport.assessment".to_string(), result.to_string());
+        annotations.insert(
+            "hodei.passport.signatures".to_string(),
+            "detached-openpgp-referrer-excluded-from-identity".to_string(),
+        );
+        annotations.insert(
+            "hodei.passport.timestamps".to_string(),
+            "input-declared-in-layers; no clock in manifest".to_string(),
+        );
+        let image = ImageManifest {
+            schema_version: 2,
+            media_type: MANIFEST_MEDIA_TYPE.to_string(),
+            artifact_type: PASSPORT_ARTIFACT_TYPE.to_string(),
+            config,
+            layers,
+            subject: Some(Descriptor {
+                media_type: MANIFEST_MEDIA_TYPE.to_string(),
+                digest: capsule_digest.clone(),
+                size: capsule_bytes.len() as u64,
+                annotations: BTreeMap::new(),
+            }),
+            annotations,
+        };
+        let image_bytes = serde_json::to_vec_pretty(&image).expect("the manifest serializes");
+        let image_digest = digest_of(&image_bytes);
+        std::fs::write(layout.join(layout_blob_path(&image_digest)), &image_bytes)
+            .expect("the manifest blob is written");
+
+        // The detached OpenPGP signature referrer, over those bytes.
+        let detached = signer.sign_detached(&image_bytes).expect("the manifest signs");
+        let signature_json = serde_json::to_vec_pretty(&json!({
+            "format": "openpgp-detached",
+            "signer": signer.fingerprint_hex(),
+            "signature": String::from_utf8_lossy(&detached),
+        }))
+        .expect("the signature document serializes");
+        let signature_layer =
+            write_layout_blob(&layout, SIGNATURE_MEDIA_TYPE, &signature_json).expect("sig blob");
+        let signature_image = ImageManifest {
+            schema_version: 2,
+            media_type: MANIFEST_MEDIA_TYPE.to_string(),
+            artifact_type: PASSPORT_SIGNATURE_ARTIFACT_TYPE.to_string(),
+            config: descriptor(CONFIG_MEDIA_TYPE, b"{}"),
+            layers: vec![signature_layer],
+            subject: Some(Descriptor {
+                media_type: MANIFEST_MEDIA_TYPE.to_string(),
+                digest: image_digest.clone(),
+                size: image_bytes.len() as u64,
+                annotations: BTreeMap::new(),
+            }),
+            annotations: BTreeMap::new(),
+        };
+        let signature_bytes =
+            serde_json::to_vec_pretty(&signature_image).expect("the signature image serializes");
+        let signature_digest = digest_of(&signature_bytes);
+        std::fs::write(
+            layout.join(layout_blob_path(&signature_digest)),
+            &signature_bytes,
+        )
+        .expect("the signature blob is written");
+
+        let index = LayoutIndex {
+            schema_version: 2,
+            media_type: INDEX_MEDIA_TYPE.to_string(),
+            manifests: vec![
+                Descriptor {
+                    media_type: MANIFEST_MEDIA_TYPE.to_string(),
+                    digest: image_digest,
+                    size: image_bytes.len() as u64,
+                    annotations: annotation(&[("org.opencontainers.image.ref.name", "latest")]),
+                },
+                Descriptor {
+                    media_type: MANIFEST_MEDIA_TYPE.to_string(),
+                    digest: signature_digest,
+                    size: signature_bytes.len() as u64,
+                    annotations: annotation(&[(
+                        "org.opencontainers.image.ref.name",
+                        "latest.sig",
+                    )]),
+                },
+            ],
+        };
+        std::fs::write(
+            layout.join(INDEX_FILE),
+            serde_json::to_vec_pretty(&index).expect("the index serializes"),
+        )
+        .expect("the index is written");
+        std::fs::write(
+            layout.join(LAYOUT_FILE),
+            serde_json::to_vec_pretty(&LayoutHeader {
+                image_layout_version: LAYOUT_VERSION.to_string(),
+            })
+            .expect("the header serializes"),
+        )
+        .expect("the header is written");
+
+        HistoricalFixture {
+            _dir: dir,
+            layout,
+            signer,
+            roots,
+            revision,
+            policy,
+            asset_digest,
+        }
+    }
+
+    fn read_fixture(
+        fixture: &HistoricalFixture,
+        roots: &TrustRoots,
+        signer: &MetadataSigner,
+    ) -> Result<PassportReading, BundleError> {
+        verify_passport_offline(
+            &fixture.layout,
+            signer,
+            &ReaderExpectations {
+                roots,
+                policy: &fixture.policy,
+                issuer: Some(ISSUER.to_string()),
+                online_freshness: None,
+            },
+            at("2026-03-04T12:00:00Z"),
+        )
+    }
+
+    /// AC1: a truthful historical L2 passport -- seven findings under
+    /// assessor 2.0.0, two of them gaps in that version's own wording --
+    /// stays readable now, presented as a historical evaluation apart
+    /// from the current eight-finding re-evaluation. Before the
+    /// separation this reading was refused with a verdict mismatch
+    /// purely because the matrices differ. The signature, root and
+    /// revocation controls still bite, and altered content is still
+    /// refused as tampered.
+    #[test]
+    fn a_historical_l2_passport_stays_readable_apart_from_the_current_evaluation() {
+        let fixture = historical_passport(
+            vec![
+                vsa_finding("provenance_available", "met", ""),
+                vsa_finding("provenance_signed", "met", ""),
+                vsa_finding("subject_verified", "met", ""),
+                vsa_finding("builder_trusted", "met", ""),
+                vsa_finding("issuer_pinned", "met", ""),
+                vsa_finding(
+                    "non_falsifiable",
+                    "not_evaluated",
+                    "assessor 2.0.0 wording: unforgeable provenance was not established",
+                ),
+                vsa_finding(
+                    "hermetic_build",
+                    "not_evaluated",
+                    "assessor 2.0.0 wording: the build was not established as isolated",
+                ),
+            ],
+            "SLSA_BUILD_LEVEL_2",
+            SlsaBuildLevel::L2,
+            false,
+            false,
+        );
+
+        let reading = read_fixture(&fixture, &fixture.roots, &fixture.signer)
+            .expect("a truthful historical L2 passport reads");
+
+        // The historical evaluation, under its own version and matrix.
+        assert_eq!(reading.recorded.assessor_version, "2.0.0");
+        assert_eq!(reading.recorded.findings.len(), 7);
+        assert!(!reading.recorded_is_current());
+        assert_eq!(reading.historical_level(), Some(SlsaBuildLevel::L2));
+        assert_eq!(
+            reading.vsa.predicate.verification_result,
+            "SLSA_BUILD_LEVEL_2",
+            "the recorded evidence is conserved verbatim, never rewritten"
+        );
+        // The current re-evaluation, apart from it: eight findings
+        // under the current assessor, reaching the same level here.
+        assert_eq!(reading.recomputed.assessor_version, SLSA_ASSESSMENT_VERSION);
+        assert_eq!(reading.recomputed.findings.len(), 8);
+        assert_eq!(reading.current_level(), Some(SlsaBuildLevel::L2));
+        assert!(reading.cryptographic_holds);
+        assert_eq!(reading.root, Some(("alpha".to_string(), 1)));
+
+        // A signer the reader does not pin is still refused.
+        let other = MetadataSigner::generate("Other <other@example.local>").expect("a key");
+        let error = read_fixture(&fixture, &fixture.roots, &other)
+            .expect_err("an unpinned signer does not read");
+        assert_eq!(
+            problem_code_of(&error),
+            Some(PassportProblemCode::SignatureInvalid),
+            "{error}"
+        );
+
+        // A root revoked under the reader's roots is still refused.
+        let mut revoked_revision = fixture.revision.clone();
+        revoked_revision.revoked_at = Some(at("2026-02-01T00:00:00Z"));
+        let mut revoked_roots = TrustRoots::new();
+        revoked_roots.activate(revoked_revision, "fixture", "revoked for the test");
+        let error = read_fixture(&fixture, &revoked_roots, &fixture.signer)
+            .expect_err("a revoked root does not read");
+        assert_eq!(
+            problem_code_of(&error),
+            Some(PassportProblemCode::SignerRevoked),
+            "{error}"
+        );
+
+        // Altered content is still tampering, digest and all.
+        let asset_hex = hex_of(&fixture.asset_digest).to_string();
+        std::fs::write(
+            fixture.layout.join(LAYOUT_BLOBS).join(&asset_hex),
+            b"evil!!",
+        )
+        .expect("the blob is writable");
+        let error = read_fixture(&fixture, &fixture.roots, &fixture.signer)
+            .expect_err("altered content does not read");
+        assert_eq!(
+            problem_code_of(&error),
+            Some(PassportProblemCode::TamperedBlob),
+            "{error}"
+        );
+    }
+
+    /// AC2: a historical L3 recorded under 2.0.0 -- where hermetic
+    /// completeness was read as the isolated platform -- is conserved
+    /// as that era's claim, but the current re-evaluation finds no
+    /// isolation establishment and accredits only L2. The old L3 is
+    /// presented next to the current verdict, never converted into a
+    /// current L3 accreditation.
+    #[test]
+    fn a_historical_l3_without_isolation_is_not_a_current_l3() {
+        let fixture = historical_passport(
+            vec![
+                vsa_finding("provenance_available", "met", ""),
+                vsa_finding("provenance_signed", "met", ""),
+                vsa_finding("subject_verified", "met", ""),
+                vsa_finding("builder_trusted", "met", ""),
+                vsa_finding("issuer_pinned", "met", ""),
+                vsa_finding("non_falsifiable", "met", ""),
+                vsa_finding("hermetic_build", "met", ""),
+            ],
+            "SLSA_BUILD_LEVEL_3",
+            SlsaBuildLevel::L3,
+            true,
+            true,
+        );
+
+        let reading = read_fixture(&fixture, &fixture.roots, &fixture.signer)
+            .expect("the historical record itself stays readable");
+
+        // Under its own 2.0.0 matrix the record asserted L3 then.
+        assert_eq!(reading.recorded.assessor_version, "2.0.0");
+        assert!(!reading.recorded_is_current());
+        assert_eq!(reading.historical_level(), Some(SlsaBuildLevel::L3));
+        assert_eq!(
+            reading.vsa.predicate.verification_result,
+            "SLSA_BUILD_LEVEL_3",
+            "the historical claim is conserved, not rewritten"
+        );
+
+        // Under the current matrix there is no isolation evidence:
+        // the current evaluation accredits L2 and never L3.
+        assert_eq!(reading.recomputed.assessor_version, SLSA_ASSESSMENT_VERSION);
+        assert_eq!(
+            reading.current_level(),
+            Some(SlsaBuildLevel::L2),
+            "the old L3 does not carry over as a current accreditation"
+        );
+        assert!(!reading.recomputed.may_assert(SlsaBuildLevel::L3));
+        let isolated = reading
+            .recomputed
+            .findings
+            .iter()
+            .find(|finding| finding.requirement == SlsaRequirement::IsolatedPlatform)
+            .expect("the current matrix carries an isolation finding");
+        assert!(
+            matches!(
+                isolated.status,
+                RequirementStatus::NotEvaluated { .. }
+            ),
+            "isolation was never established: {:?}",
+            isolated.status
+        );
+        assert!(
+            isolated
+                .status
+                .gap()
+                .is_some_and(|gap| gap.contains("isolated_platform")),
+            "the current gap names the missing isolation evidence: {:?}",
+            isolated.status
+        );
+    }
 }
