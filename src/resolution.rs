@@ -1662,9 +1662,12 @@ pub(crate) async fn write_content(
 /// registers it in the authority.
 ///
 /// The evidence is written only after the seal's verdicts -- the full
-/// SHA-256 and the length -- and the registration is the last word: a
-/// seal that cannot be registered leaves the content with no evidence,
-/// and its reads take the strict route.
+/// SHA-256 and the length -- and the registration is the last word
+/// (HSP-501): the table is published under its immutable hash name
+/// before the anchor that names it, so a seal that cannot be
+/// registered leaves a first publication with no evidence -- its
+/// reads take the strict route -- and a reseal leaves the previous
+/// evidence standing and readable.
 ///
 /// A failure here never unpublishes anything: the content is
 /// published, and the strict route is the conservative answer for a
@@ -1705,8 +1708,9 @@ async fn seal_the_evidence(
                 digest = %digest.value,
                 length,
                 %error,
-                "the per-fragment evidence of the published content could not be sealed: the \
-                 content keeps the strict route for its reads"
+                "the per-fragment evidence of the published content could not be sealed: \
+                 any previous evidence keeps serving its reads, and content without \
+                 evidence keeps the strict route"
             );
         }
     }
