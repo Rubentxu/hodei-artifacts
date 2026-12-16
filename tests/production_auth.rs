@@ -238,7 +238,9 @@ async fn jwt_and_cedar_bootstrap_serves_authenticated_crud_and_admin() {
         .as_array()
         .expect("the catalog listing");
     assert!(
-        listed.iter().any(|repository| repository["name"] == "releases"),
+        listed
+            .iter()
+            .any(|repository| repository["name"] == "releases"),
         "the created repository is listed: {read:?}"
     );
 

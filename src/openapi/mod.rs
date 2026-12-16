@@ -677,7 +677,7 @@ mod tests {
             ("/health", "get"),
             ("/health/live", "get"),
             ("/health/ready", "get"),
-            ("/api/v1/repositories", "get"),
+            ("/api/v1/catalog/repositories", "get"),
             ("/api/v1/schemas/build", "post"),
             ("/api/v1/schemas/load", "get"),
             ("/api/v1/schemas/register-iam", "post"),

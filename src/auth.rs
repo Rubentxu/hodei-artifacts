@@ -89,10 +89,7 @@ pub trait CredentialExpiry: Send + Sync {
 }
 
 impl CredentialExpiry for JwtAuthenticator {
-    fn verified_expiry(
-        &self,
-        credentials: &Credentials,
-    ) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn verified_expiry(&self, credentials: &Credentials) -> Option<chrono::DateTime<chrono::Utc>> {
         let token = match credentials {
             Credentials::Bearer(token) => token.as_str(),
             _ => return None,
@@ -436,7 +433,10 @@ mod tests {
             &EncodingKey::from_secret(b"a-different-secret-that-is-32-bytes!!"),
         )
         .expect("forged token");
-        assert!(auth.verified_expiry(&Credentials::bearer(&forged)).is_none());
+        assert!(
+            auth.verified_expiry(&Credentials::bearer(&forged))
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -70,11 +70,11 @@ fn the_expires_in(
     let expiry = source
         .and_then(|source| source.verified_expiry(&hodei_authz::Credentials::bearer(password)))
         .ok_or_else(|| {
-            OciFailure::unavailable(
-                "the verified expiration of this credential is not available",
-            )
+            OciFailure::unavailable("the verified expiration of this credential is not available")
         })?;
-    let remaining = expiry.signed_duration_since(chrono::Utc::now()).num_seconds();
+    let remaining = expiry
+        .signed_duration_since(chrono::Utc::now())
+        .num_seconds();
     if remaining <= 0 {
         return Err(OciFailure::unavailable(
             "the verified expiration of this credential is not available",
@@ -111,10 +111,7 @@ pub async fn token(
         return Err(OciFailure::unauthorized().with_challenge(the_realm(&origin)));
     }
 
-    let expires_in = the_expires_in(
-        state.credential_expiry.as_deref(),
-        &credentials.password,
-    )?;
+    let expires_in = the_expires_in(state.credential_expiry.as_deref(), &credentials.password)?;
 
     let body = serde_json::json!({
         "token": credentials.password,
@@ -248,12 +245,18 @@ mod tests {
     #[test]
     fn without_verified_expiration_the_exchange_is_503() {
         let failure = the_expires_in(None, "whatever").expect_err("no source, no lifetime");
-        assert_eq!(failure.the_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            failure.the_status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
 
         let source = jwt_expiry_source();
         let failure = the_expires_in(Some(&source), "not-a-real-token")
             .expect_err("a forged token contributes no expiration");
-        assert_eq!(failure.the_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            failure.the_status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     /// The challenge says where the token endpoint is and which service

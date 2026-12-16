@@ -107,13 +107,13 @@ export interface paths {
         };
         /**
          * List readable catalog repositories
-         * @description Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. This catalog listing is distinct from the ephemeral repository registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.
+         * @description Requires a verified Bearer principal. Lists repositories of its account permitted by Cedar ReadRepository. Denied repositories are omitted; an empty policy set returns 200 with an empty list. An indeterminate authorization decision fails the whole request with 500. Error bodies contain JSON text served as plain text, not application/json.
          */
         get: operations["list_repositories"];
         put?: never;
         /**
          * Create a catalog repository
-         * @description Requires a verified Bearer principal and Cedar CreateRepository on the proposed repository. The account and audit actor come from the verified context. Declaring tags, admission or freeze settings also requires ManageRepositoryTags, ManageRepositoryAdmission or ManageRepositoryFreeze respectively; CreateRepository does not imply these permissions. The body is manually decoded as JSON after authentication, independently of Content-Type; unknown fields are ignored. Names are trimmed before validation. Format/modality combinations, region and settings are validated at runtime using the existing rules; discover supported combinations and deployment availability through GET /api/v1/capabilities. This operation is distinct from the ephemeral registry at /api/v1/repositories. Error bodies contain JSON text served as plain text, not application/json.
+         * @description Requires a verified Bearer principal and Cedar CreateRepository on the proposed repository. The account and audit actor come from the verified context. Declaring tags, admission or freeze settings also requires ManageRepositoryTags, ManageRepositoryAdmission or ManageRepositoryFreeze respectively; CreateRepository does not imply these permissions. The body is manually decoded as JSON after authentication, independently of Content-Type; unknown fields are ignored. Names are trimmed before validation. Format/modality combinations, region and settings are validated at runtime using the existing rules; discover supported combinations and deployment availability through GET /api/v1/capabilities. Error bodies contain JSON text served as plain text, not application/json.
          */
         post: operations["create_catalog_repository"];
         delete?: never;
@@ -141,7 +141,7 @@ export interface paths {
         head?: never;
         /**
          * Editar parcialmente la configuración declarada de un repositorio
-         * @description Requiere Bearer verificado y permiso Cedar ManageRepositoryConfiguration sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403); cada campo que el cuerpo nombra pide además su acción de gestión: ManageRepositoryTags para tags, ManageRepositoryAdmission para admission (con el proveedor comprobado contra la lista de egreso al declararlo) y ManageRepositoryFreeze para freeze. El cuerpo admite exactamente cuatro campos: tags, admission, freeze y expected_version; un campo omitido se conserva tal cual está, incluidos los ajustes que este corte no nombra, y un cuerpo que nombre cualquier otro campo es un 400. Un campo presente dice tres cosas: valor lo declara, null lo retira y la omisión no lo toca. Las declaraciones se validan con las mismas reglas que las sirven: una declaración ilegible no escribe nada y responde 400. La escritura es condicional: con expected_version en el cuerpo o If-Match en el encabezado, solo aterriza mientras la configuración guardada lleva la versión que el editor leyó; desfasada responde 412, no escribe nada y nombra la versión guardada. El nombre de los repositorios del registro efímero de /api/v1/repositories no se acepta aquí: este corte no crea aliases.
+         * @description Requiere Bearer verificado y permiso Cedar ManageRepositoryConfiguration sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403); cada campo que el cuerpo nombra pide además su acción de gestión: ManageRepositoryTags para tags, ManageRepositoryAdmission para admission (con el proveedor comprobado contra la lista de egreso al declararlo) y ManageRepositoryFreeze para freeze. El cuerpo admite exactamente cuatro campos: tags, admission, freeze y expected_version; un campo omitido se conserva tal cual está, incluidos los ajustes que este corte no nombra, y un cuerpo que nombre cualquier otro campo es un 400. Un campo presente dice tres cosas: valor lo declara, null lo retira y la omisión no lo toca. Las declaraciones se validan con las mismas reglas que las sirven: una declaración ilegible no escribe nada y responde 400. La escritura es condicional: con expected_version en el cuerpo o If-Match en el encabezado, solo aterriza mientras la configuración guardada lleva la versión que el editor leyó; desfasada responde 412, no escribe nada y nombra la versión guardada.
          */
         patch: operations["patch_catalog_repository_configuration"];
         trace?: never;
@@ -1337,33 +1337,6 @@ export interface paths {
         put?: never;
         /** `POST /api/v1/repair` */
         post: operations["repair"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/repositories": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * `GET /api/v1/repositories`
-         * @description The list of the repositories of the verified account, or the repository that
-         *     the query names. A bearer credential and a Cedar decision are required.
-         */
-        get: operations["get_repository"];
-        put?: never;
-        /**
-         * Creates a repository in the verified principal's account after a Cedar permit.
-         * @description Authentication precedes reading the body, which is limited to 1 MiB and parsed
-         *     as JSON regardless of Content-Type. This registry does not promise durable
-         *     persistence. Failures contain JSON error and message fields as plain text.
-         */
-        post: operations["create_repository"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3101,24 +3074,6 @@ export interface components {
              */
             settings?: unknown;
         };
-        /** @description Repository creation input parsed after authentication. Unknown fields are rejected. */
-        CreateRepositoryRequest: {
-            /**
-             * @description Optional description, at most 1024 UTF-8 bytes, not Unicode characters.
-             *     Missing and null values both mean no description.
-             */
-            description?: string | null;
-            /**
-             * @description Trimmed before validation: 1 to 128 ASCII letters, digits, hyphens,
-             *     underscores or dots; the names `.` and `..` are rejected.
-             */
-            name: string;
-            /**
-             * @description Missing or null selects `global`. Otherwise 1 to 64 lowercase ASCII
-             *     letters, digits or hyphens; unlike the name, this value is not trimmed.
-             */
-            region?: string | null;
-        };
         /** @description The answer of a creation. */
         CreateResponse: {
             /** @description How many paths it names. */
@@ -3137,11 +3092,11 @@ export interface components {
         DecisionChange: {
             /**
              * @description What would be decided now. One of `ALLOW`, `WARN`,
-             *     `REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.
+             *     `REQUIRE_APPROVAL`, `DENY` or `INDETERMINATE`.
              */
             after: components["schemas"]["HrnSchema"];
             /**
-             * @description What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,
+             * @description What was decided before. One of `ALLOW`, `WARN`, `REQUIRE_APPROVAL`,
              *     `DENY` or `INDETERMINATE`.
              */
             before: components["schemas"]["HrnSchema"];
@@ -5782,22 +5737,6 @@ export interface components {
             /** @description The repositories the principal may read. */
             repositories: components["schemas"]["RepositorySummary"][];
         };
-        /**
-         * @description The list of the repositories of the account.
-         *
-         *     The shape is the one the contract declares: how many there are, the
-         *     page, and the page itself.
-         */
-        RepositoryListView: {
-            /** @description The page that was asked for. */
-            items: components["schemas"]["RepositoryView"][];
-            /** @description The size of the page. */
-            limit: number;
-            /** @description Where the page starts. */
-            offset: number;
-            /** @description How many repositories the principal may read. */
-            total: number;
-        };
         /** @description What the console sees of a repository. */
         RepositorySummary: {
             /** @description The channel it is served on. */
@@ -5807,13 +5746,6 @@ export interface components {
             /** @description How it behaves. */
             mode: string;
             /** @description The name of the repository inside the account. */
-            name: string;
-        };
-        /** @description A repository read model. It never contains storage credentials. */
-        RepositoryView: {
-            account: string;
-            description?: string | null;
-            hrn: string;
             name: string;
         };
         /** @description The body of `POST /api/v1/mirror-metadata/reset`. */
@@ -11469,178 +11401,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RepairErrorBody"];
-                };
-            };
-        };
-    };
-    get_repository: {
-        parameters: {
-            query?: {
-                /**
-                 * @description Canonical repository HRN parsed by the shared HRN type. When present,
-                 *     selects one repository and ignores pagination values. Duplicate recognized
-                 *     parameters are rejected; unknown parameters are ignored.
-                 */
-                hrn?: string;
-                limit?: number;
-                /**
-                 * @description Number of permitted repositories to skip for list reads only. Ignored
-                 *     when hrn is present, even if not numeric. Duplicate values are rejected.
-                 */
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Account-scoped page after Cedar filtering, or one repository when hrn is present. The registry does not imply durable persistence. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepositoryListView"] | components["schemas"]["RepositoryView"];
-                };
-            };
-            /** @description Invalid query, duplicate recognized parameter, malformed HRN, or invalid list pagination. The plain-text body contains JSON error and message fields. */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Missing or invalid credential; authentication precedes query validation. The plain-text body contains JSON error and message fields. */
-            401: {
-                headers: {
-                    /** @description Bearer */
-                    "WWW-Authenticate"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Cedar denies a direct repository read. Denied list entries are instead excluded from both the page and total. The plain-text body contains JSON error and message fields. */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Missing, foreign-account, or non-repository HRN. Missing and foreign repositories have indistinguishable responses. The plain-text body contains JSON error and message fields. */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Corrupt registry row or indeterminate authorization, never an empty successful list. The plain-text body contains JSON error and message fields. */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Authentication or repository reader unavailable. The plain-text body contains JSON error and message fields. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-        };
-    };
-    create_repository: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** @description JSON repository input, parsed independently of Content-Type after authentication. Unknown fields are rejected; the body is limited to 1 MiB. */
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateRepositoryRequest"];
-            };
-        };
-        responses: {
-            /** @description Repository created in the verified account after a Cedar permit. The registry does not imply durable persistence. */
-            201: {
-                headers: {
-                    /** @description Request correlation identifier */
-                    "x-request-id"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepositoryView"];
-                };
-            };
-            /** @description Unreadable or oversized body, malformed JSON, unknown fields, invalid input shape, name, description or region. The plain-text body contains JSON error and message fields. */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Missing or invalid credential; authentication precedes body reading and validation. The plain-text body contains JSON error and message fields. */
-            401: {
-                headers: {
-                    /** @description Bearer */
-                    "WWW-Authenticate"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Cedar denies repository creation. The plain-text body contains JSON error and message fields. */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description The repository writer reports that the repository already exists. The plain-text body contains JSON error and message fields. */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Invalid or indeterminate authorization, writer invariant violation, or response-header construction failure. The plain-text body contains JSON error and message fields. */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
-            /** @description Authentication or repository writer unavailable. The plain-text body contains JSON error and message fields. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
                 };
             };
         };

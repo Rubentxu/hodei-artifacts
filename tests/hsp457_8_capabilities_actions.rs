@@ -1104,8 +1104,8 @@ async fn the_declared_body_bounds_are_the_ones_the_wire_enforces() {
     // body and declares none.
     assert_eq!(
         probed,
-        47,
-        "the probe swept every declared bound of the contract"
+        46,
+        "the probe swept every declared bound of the contract (47 - 1: the retired registry creation declared the last of them)"
     );
 }
 

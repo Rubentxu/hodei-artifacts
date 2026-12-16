@@ -15,9 +15,7 @@ use crate::audit::{AuditSink, TracingAuditSink};
 use crate::authorization::{AuthorizeResourceUseCase, AuthorizerPort};
 use crate::composition_root::CompositionRoot;
 use crate::evidence::{EmptyEvidenceReader, EvidenceReader};
-use hodei_authz::{
-    AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
-};
+use hodei_authz::{AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims};
 use hodei_catalog::{
     AptSnapshotStore, CatalogReader, CatalogSearch, CatalogWriter, RpmSnapshotStore,
 };
