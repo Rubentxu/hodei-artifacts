@@ -69,7 +69,10 @@ PHASE_ALIASES = {
     "exec": "execution",
     "test": "execution",
 }
-VALID_STATUSES = ("PASSED", "FAILED", "NOT_RUN")
+VALID_STATUSES = ("PASSED", "FAILED", "NOT_RUN", "BLOCKED")
+# Test-count buckets keep their original triple: BLOCKED is a phase/guarantee
+# status (attempted, environment prevented execution), not a test outcome.
+COUNT_STATUSES = ("PASSED", "FAILED", "NOT_RUN")
 # The unit `test_counts` is expressed in. Mixing units in one run made the
 # counters meaningless, so each source states its own and never mixes them.
 VALID_COUNT_UNITS = ("tests", "stages", "replicas")
@@ -227,6 +230,8 @@ def _normalize_status(raw_status: str) -> str:
         return "PASSED"
     if upper in ("FAIL", "FAILED", "ERROR"):
         return "FAILED"
+    if upper == "BLOCKED":
+        return "BLOCKED"
     if upper in ("NOT_RUN", "SKIP", "SKIPPED", "IGNORED"):
         return "NOT_RUN"
     return "NOT_RUN"
@@ -547,7 +552,7 @@ def build_run_from_test_affected(
             if status == "PASSED" and log_passed == 0 and log_failed == 0 and log_not_run > 0:
                 status = "NOT_RUN"
 
-        gate_counts[status] += 1
+        gate_counts[status] = gate_counts.get(status, 0) + 1
         gate_mandatory = bool(gate.get("mandatory", True))
         gate_guarantees.append(
             {
@@ -904,8 +909,14 @@ def measure_command(
     not_run_count = ignored + explicit_skips
 
     if exit_code == 77:
-        status = "NOT_RUN"
-        not_run_count = max(1, not_run_count)
+        # Exit 77 with a declared skip (skip status file or a skip marker in
+        # the output) is a deliberate NOT_RUN. A bare exit 77 means the
+        # command was attempted and the environment prevented it: BLOCKED.
+        if skip_from_file or explicit_skips > 0:
+            status = "NOT_RUN"
+            not_run_count = max(1, not_run_count)
+        else:
+            status = "BLOCKED"
     elif exit_code != 0:
         status = "FAILED"
     elif skip_from_file or ((ignored > 0 or explicit_skips > 0) and passed == 0 and failed == 0):
@@ -926,6 +937,10 @@ def measure_command(
             effective_exit = 0
         elif strict_delivery and verdict["exit_code"] != 0:
             effective_exit = exit_code if exit_code != 0 else verdict["exit_code"]
+    elif status == "BLOCKED" and not mandatory:
+        # An optional guarantee blocked by the environment is a recorded
+        # omission, not a pipeline failure. A mandatory one keeps exit 77.
+        effective_exit = 0
 
     phase_entry = _make_phase(
         name=_normalize_phase(phase),
@@ -1002,7 +1017,7 @@ def build_run_from_pipeline_args(
             phases.append(phase_obj)
             item_counts = item.get("counts")
             if isinstance(item_counts, dict):
-                for key in VALID_STATUSES:
+                for key in COUNT_STATUSES:
                     observed_tests[key] += max(0, int(item_counts.get(key) or 0))
             if phase_obj["status"] == "FAILED":
                 failures.append(
@@ -1130,7 +1145,7 @@ def validate_run(run: dict[str, Any]) -> list[str]:
     if not isinstance(counts, dict):
         errors.append("missing test_counts")
     else:
-        for key in VALID_STATUSES:
+        for key in COUNT_STATUSES:
             if not isinstance(counts.get(key), int) or counts[key] < 0:
                 errors.append(f"invalid test_counts.{key}")
 
@@ -1652,6 +1667,12 @@ def _print_verdict_diagnostics(verdict: dict[str, Any]) -> None:
             + ", ".join(verdict["mandatory_not_run"]),
             file=sys.stderr,
         )
+    if verdict.get("mandatory_blocked"):
+        print(
+            "delivery_verdict: mandatory BLOCKED guarantees refuse accreditation: "
+            + ", ".join(verdict["mandatory_blocked"]),
+            file=sys.stderr,
+        )
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -1676,8 +1697,8 @@ def cmd_record(args: argparse.Namespace) -> int:
             if stamp_path is not None and stamp is not None:
                 # The stamp belongs to this run: finalize it so the next run starts clean.
                 stamp_path.unlink(missing_ok=True)
-            if recorded_phases:
-                phases_path.unlink(missing_ok=True)
+            # The phases file stays as run evidence for the report stage to
+            # archive; pipeline-start removes it when the next run starts.
     except ConfinementError as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2
@@ -1725,6 +1746,8 @@ def cmd_enforce_verdict(args: argparse.Namespace) -> int:
         print("missing delivery_verdict object", file=sys.stderr)
         return 1
     _print_verdict_diagnostics(verdict)
+    if verdict.get("mandatory_blocked") or verdict.get("result") == "BLOCKED":
+        return 1
     return int(verdict.get("exit_code", 0 if verdict.get("accredited") else 1))
 
 
@@ -1769,9 +1792,10 @@ def cmd_measure(args: argparse.Namespace) -> int:
         strict_delivery=strict_delivery,
     )
     _append_recorded_phase(phases_path, record)
-    if strict_delivery and record.get("status") == "NOT_RUN" and mandatory:
+    record_status = record.get("status")
+    if strict_delivery and record_status in ("NOT_RUN", "BLOCKED") and mandatory:
         print(
-            f"NOT_RUN: mandatory guarantee '{args.stage}' did not execute and refuses delivery accreditation",
+            f"{record_status}: mandatory guarantee '{args.stage}' did not execute and refuses delivery accreditation",
             file=sys.stderr,
         )
         return exit_code if exit_code != 0 else 1
@@ -2016,7 +2040,7 @@ def main() -> int:
     rec.add_argument("--enforce-verdict", action="store_true", help="exit non-zero when delivery verdict refuses accreditation")
     rec.add_argument("--stage", default="pipeline")
     rec.add_argument("--phase", default="execution", choices=(*VALID_PHASES, "build"))
-    rec.add_argument("--status", default="PASSED", help="PASSED, FAILED, NOT_RUN or auto (stage reached)")
+    rec.add_argument("--status", default="PASSED", help="PASSED, FAILED, NOT_RUN, BLOCKED or auto (stage reached)")
     rec.add_argument("--suite", default="")
     rec.add_argument("--commit", default="")
     rec.add_argument("--branch", default="")
@@ -2060,8 +2084,8 @@ def main() -> int:
     meas.add_argument("--phase", required=True, choices=(*VALID_PHASES, "build"))
     meas.add_argument("--skip-status-file", default="")
     meas.add_argument("--optional", action="store_true", help="mark this guarantee optional so NOT_RUN does not block delivery")
-    meas.add_argument("--strict-verdict", action="store_true", help="exit non-zero when a mandatory guarantee resolves to NOT_RUN")
-    meas.add_argument("--allow-not-run-exit", action="store_true", help="exit 0 when child exits 77 (still recorded as NOT_RUN)")
+    meas.add_argument("--strict-verdict", action="store_true", help="exit non-zero when a mandatory guarantee resolves to NOT_RUN or BLOCKED")
+    meas.add_argument("--allow-not-run-exit", action="store_true", help="exit 0 when child exits 77 (still recorded as NOT_RUN or BLOCKED)")
     meas.add_argument("--shell", default="", help="shell command string executed via bash -c")
     meas.add_argument("cmd", nargs=argparse.REMAINDER)
     meas.set_defaults(handler=cmd_measure)

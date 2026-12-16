@@ -23,7 +23,7 @@ distinto, y por eso tambien se prueban.
 
 Códigos de salida:
   0  el plan se ha escrito, o el informe dice PASS
-  1  el informe dice FAIL o NOT_RUN
+  1  el informe dice FAIL, NOT_RUN o BLOCKED
   2  el plan no se se ha podido calcular; el shell lo trata como fallo
 
 `main()` PROPAGA el codigo del subcomando (`sys.exit`): descartarlo hacia que
@@ -367,12 +367,14 @@ def classify_suite_resources(suite_name):
 
 
 def normalize_guarantee_status(raw_status):
-    """Normalize gate or stage status values into PASS, FAIL, or NOT_RUN."""
+    """Normalize gate or stage status values into PASS, FAIL, BLOCKED, or NOT_RUN."""
     upper = str(raw_status or "").strip().upper()
     if upper in ("PASS", "PASSED", "OK", "SUCCESS", "RECEIPT"):
         return "PASS"
     if upper in ("FAIL", "FAILED", "ERROR"):
         return "FAIL"
+    if upper == "BLOCKED":
+        return "BLOCKED"
     return "NOT_RUN"
 
 
@@ -389,11 +391,19 @@ def evaluate_delivery_verdict(
     optional guarantees (mandatory=False) that are NOT_RUN are recorded as
     legitimate omissions and do not block unrelated guarantees. Any explicit
     failure always yields FAIL and exit code 1 (except in plan mode).
+
+    BLOCKED means the command was attempted and the environment prevented it
+    (e.g. a bare exit 77 with no declared skip). A mandatory BLOCKED yields
+    result BLOCKED, never PASS, and exit code 1 in run mode even without
+    strict delivery: an environment block is not a delivery. An optional
+    BLOCKED is recorded and does not block unrelated guarantees.
     """
     passed = []
     failed = []
     mandatory_not_run = []
     optional_not_run = []
+    mandatory_blocked = []
+    optional_blocked = []
 
     for item in guarantees:
         name = str(item.get("name") or item.get("gate") or item.get("stage") or "unknown")
@@ -403,6 +413,11 @@ def evaluate_delivery_verdict(
             failed.append(name)
         elif status == "PASS":
             passed.append(name)
+        elif status == "BLOCKED":
+            if mandatory:
+                mandatory_blocked.append(name)
+            else:
+                optional_blocked.append(name)
         elif mandatory:
             mandatory_not_run.append(name)
         else:
@@ -410,6 +425,9 @@ def evaluate_delivery_verdict(
 
     if failed or extra_failed:
         result = "FAIL"
+        accredited = False
+    elif mandatory_blocked:
+        result = "BLOCKED"
         accredited = False
     elif mandatory_not_run:
         result = "NOT_RUN"
@@ -425,6 +443,8 @@ def evaluate_delivery_verdict(
         exit_code = 0
     elif result == "FAIL":
         exit_code = 1
+    elif result == "BLOCKED":
+        exit_code = 1
     elif result == "NOT_RUN" and mandatory_not_run:
         exit_code = 1 if strict_delivery else 0
     else:
@@ -438,6 +458,8 @@ def evaluate_delivery_verdict(
         "failed": failed,
         "mandatory_not_run": mandatory_not_run,
         "optional_not_run": optional_not_run,
+        "mandatory_blocked": mandatory_blocked,
+        "optional_blocked": optional_blocked,
         "exit_code": exit_code,
     }
 
@@ -3703,6 +3725,9 @@ def cmd_report(args):
         return 0
     if result == "FAIL":
         print("  hay gates que han fallado: lo afectado NO esta en verde", file=sys.stderr)
+        return verdict["exit_code"]
+    if result == "BLOCKED":
+        print("  hay gates bloqueados por el entorno: lo afectado NO esta acreditado", file=sys.stderr)
         return verdict["exit_code"]
     if not gates:
         print("  no habia gates que correr: no se ha ejecutado ninguna prueba", file=sys.stderr)

@@ -534,7 +534,7 @@ printf 'fixture passed\\n'
             self.assertFalse((frontend / '.hodei-home').exists())
             self.assertFalse((frontend / '.hodei-browsers').exists())
 
-    def test_frontend_pipeline_gate_records_not_run_if_overlay_fails(self):
+    def test_frontend_pipeline_gate_records_blocked_if_overlay_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'frontend').mkdir()
@@ -551,7 +551,9 @@ printf 'fixture passed\\n'
             self.assertEqual(proc.returncode, 77, proc.stderr)
             self.assertIn('NOT_RUN: frontend overlay', proc.stderr)
             phases = [json.loads(line) for line in (reports / '.pipeline-phases.jsonl').read_text().splitlines()]
-            self.assertEqual(phases[0]['status'], 'NOT_RUN')
+            # The overlay was attempted and the environment refused it
+            # (synthetic exit 77, no declared skip): BLOCKED, not NOT_RUN.
+            self.assertEqual(phases[0]['status'], 'BLOCKED')
             self.assertFalse((root / 'npm-called').exists())
 
     def test_console_real_overlay_keeps_concurrent_builds_and_exports_separate(self):
@@ -1916,7 +1918,9 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
             self.assertIsInstance(by_stage["validate:compile-tests"]["max_rss_kib"], int)
             self.assertGreater(by_stage["validate:compile-tests"]["max_rss_kib"], 0)
             self.assertIsInstance(by_stage["validate:compile-tests"]["cpu_user_ms"], int)
-            self.assertFalse((reports / ".pipeline-phases.jsonl").exists())
+            # The phases file stays as run evidence for the report stage to
+            # archive; pipeline-start removes it at the next run start.
+            self.assertTrue((reports / ".pipeline-phases.jsonl").exists())
 
             # Summary subcommand outputs p50/p95 and CPU/RSS per phase.
             summary_proc = self._cli(["summary", "--out-dir", str(reports)], root)
@@ -2248,6 +2252,39 @@ class UnifiedDeliveryVerdictTests(unittest.TestCase):
                 {"mode": "plan"},
                 ("NOT_RUN", False, 0),
             ),
+            (
+                "mandatory BLOCKED refuses accreditation as BLOCKED",
+                [
+                    {"name": "unit", "status": "PASS", "mandatory": True},
+                    {"name": "external-lab", "status": "BLOCKED", "mandatory": True},
+                ],
+                {},
+                ("BLOCKED", False, 1),
+            ),
+            (
+                "mandatory BLOCKED exits 1 even without strict delivery",
+                [{"name": "external-lab", "status": "BLOCKED", "mandatory": True}],
+                {"strict_delivery": False},
+                ("BLOCKED", False, 1),
+            ),
+            (
+                "optional BLOCKED does not block a passing mandatory guarantee",
+                [
+                    {"name": "unit", "status": "PASS", "mandatory": True},
+                    {"name": "optional-lab", "status": "BLOCKED", "mandatory": False},
+                ],
+                {},
+                ("PASS", True, 0),
+            ),
+            (
+                "explicit failure takes precedence over BLOCKED",
+                [
+                    {"name": "broken", "status": "FAIL", "mandatory": True},
+                    {"name": "external-lab", "status": "BLOCKED", "mandatory": True},
+                ],
+                {},
+                ("FAIL", False, 1),
+            ),
         ]
 
         for label, guarantees, kwargs, (exp_result, exp_accredited, exp_code) in cases:
@@ -2258,6 +2295,100 @@ class UnifiedDeliveryVerdictTests(unittest.TestCase):
                 self.assertEqual(full_verdict["result"], exp_result, label)
                 self.assertEqual(full_verdict["accredited"], exp_accredited, label)
                 self.assertEqual(full_verdict["exit_code"], exp_code, label)
+
+    def test_bare_exit77_is_blocked_and_mandatory_blocked_refuses_accreditation(self):
+        # A bare exit 77 (no skip status file, no skip marker in the output)
+        # means the environment prevented the attempt: BLOCKED, never NOT_RUN
+        # and never a pass. Without this mapping the status collapses to
+        # NOT_RUN and this test goes red.
+        effective_exit, record = tch.measure_command(
+            [sys.executable, "-c", "import sys; sys.exit(77)"],
+            stage="env-blocked-lab",
+            phase="execution",
+            stream_output=False,
+            mandatory=True,
+        )
+        self.assertEqual(record["status"], "BLOCKED")
+        self.assertEqual(effective_exit, 77)
+        verdict = record["delivery_verdict"]
+        self.assertEqual(verdict["result"], "BLOCKED")
+        self.assertFalse(verdict["accredited"])
+        self.assertEqual(verdict["exit_code"], 1)
+        self.assertEqual(verdict["mandatory_blocked"], ["env-blocked-lab"])
+        self.assertEqual(verdict["mandatory_not_run"], [])
+
+    def test_bare_exit77_on_optional_guarantee_is_recorded_without_failing(self):
+        effective_exit, record = tch.measure_command(
+            [sys.executable, "-c", "import sys; sys.exit(77)"],
+            stage="optional-lab",
+            phase="execution",
+            stream_output=False,
+            mandatory=False,
+        )
+        self.assertEqual(record["status"], "BLOCKED")
+        self.assertEqual(effective_exit, 0)
+        verdict = record["delivery_verdict"]
+        self.assertEqual(verdict["optional_blocked"], ["optional-lab"])
+        self.assertEqual(verdict["mandatory_blocked"], [])
+
+    def test_exit77_with_declared_skip_stays_not_run(self):
+        # A suite that declares its skip through the skip status file (or a
+        # skip marker in its output, covered by the measure integration test)
+        # is a deliberate NOT_RUN, not an environment BLOCKED.
+        with tempfile.TemporaryDirectory() as tmp:
+            skip_file = Path(tmp) / "skip-status.txt"
+            skip_file.write_text("NOT_RUN: lab unavailable by configuration\n", encoding="utf-8")
+            effective_exit, record = tch.measure_command(
+                [sys.executable, "-c", "import sys; sys.exit(77)"],
+                stage="declared-skip-lab",
+                phase="execution",
+                skip_status_file=skip_file,
+                stream_output=False,
+                mandatory=True,
+            )
+        self.assertEqual(record["status"], "NOT_RUN")
+        self.assertEqual(effective_exit, 77)
+        self.assertEqual(record["delivery_verdict"]["mandatory_not_run"], ["declared-skip-lab"])
+        self.assertEqual(record["delivery_verdict"]["mandatory_blocked"], [])
+
+    def test_blocked_survives_status_normalization(self):
+        planner = self._load_planner()
+        self.assertEqual(tch._normalize_status("BLOCKED"), "BLOCKED")
+        self.assertEqual(tch._normalize_status("blocked"), "BLOCKED")
+        self.assertEqual(planner.normalize_guarantee_status("BLOCKED"), "BLOCKED")
+        phase = tch._make_phase("execution", "blocked-stage", 1, "BLOCKED")
+        self.assertEqual(phase["status"], "BLOCKED")
+
+    def test_enforce_verdict_fails_on_mandatory_blocked_even_with_zero_exit_code(self):
+        # enforce-verdict is the conservative gate: a mandatory BLOCKED must
+        # fail even if a stored verdict file claims exit_code 0.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "target" / "reports"
+            reports.mkdir(parents=True)
+            verdict_path = reports / "delivery-verdict.json"
+            verdict_path.write_text(
+                json.dumps(
+                    {
+                        "result": "BLOCKED",
+                        "accredited": False,
+                        "strict_delivery": True,
+                        "passed": [],
+                        "failed": [],
+                        "mandatory_not_run": [],
+                        "optional_not_run": [],
+                        "mandatory_blocked": ["env-blocked-lab"],
+                        "optional_blocked": [],
+                        "exit_code": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            enf = self._cli(
+                ["enforce-verdict", "--out-dir", str(reports), "--input", str(verdict_path)],
+                root,
+            )
+            self.assertEqual(enf.returncode, 1, enf.stdout + enf.stderr)
 
     def test_full_mode_mandatory_not_run_refuses_accreditation_and_optional_does_not_block(self):
         # 1) Mandatory stage skipped via skip-status-file (child exits 0):
@@ -2487,6 +2618,11 @@ class UnifiedDeliveryVerdictTests(unittest.TestCase):
         report_stage = text[text.index('stage("report (test cost history)")'):]
         self.assertIn("--verdict-out $pipelineReportsDir/delivery-verdict.json", report_stage)
         self.assertIn("enforce-verdict", report_stage)
+        # The verdict and the per-phase log are archived next to index.html
+        # and tolerate absence (allowEmptyArchive = true).
+        self.assertIn('artifacts = "$pipelineReportsDir/delivery-verdict.json"', report_stage)
+        self.assertIn('artifacts = "$pipelineReportsDir/.pipeline-phases.jsonl"', report_stage)
+        self.assertIn("allowEmptyArchive = true", report_stage)
 
 
 if __name__ == "__main__":
