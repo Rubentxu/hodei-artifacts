@@ -25,10 +25,3 @@ export {
   useSearchService,
   SEARCH_QUERY_KEYS,
 } from './search';
-
-// Legacy hooks (for backward compatibility during migration)
-export {
-  useRepositories,
-  useRepository,
-  useRepositoryFilters,
-} from './repositories/index';
