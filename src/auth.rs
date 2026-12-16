@@ -2,8 +2,8 @@
 //!
 //! Supports an HS256 shared secret (at least 32 bytes) or a local JWKS with
 //! explicit asymmetric algorithms (`RS256/384/512`, `ES256/384`, `PS256/384/512`).
-//! Tokens must pass header/algorithm policy, signature, issuer, audience and
-//! expiration checks. The subject must be a canonical HRN whose account matches
+//! Tokens must pass header/algorithm policy, signature, issuer, audience,
+//! expiration and — when present — not-before (`nbf`) checks. The subject must be a canonical HRN whose account matches
 //! the token's account claim; `verify_principal` repeats that cross-check before
 //! producing a verified principal.
 
@@ -21,6 +21,18 @@ use serde::Deserialize;
 
 /// Minimum byte length required for HS256 shared secrets (256 bits, RFC 7518 §3.2).
 pub const MIN_HS256_SECRET_BYTES: usize = 32;
+
+/// Clock-skew tolerance, in seconds, applied to the `exp` and `nbf` checks.
+///
+/// 60 seconds preserves the tolerance this verifier already applied to
+/// `exp` implicitly (the `jsonwebtoken` default), so making it explicit
+/// changes no existing accept/reject outcome for signature, expiration,
+/// issuer or audience. The same window absorbs ordinary issuer/verifier
+/// clock skew (NTP steps, VM drift) for `nbf` without meaningfully
+/// widening validity: a token may be accepted at most this long before
+/// its declared `nbf`, and `nbf` remains optional — tokens without it
+/// are still accepted, exactly as before.
+const CLOCK_LEEWAY_SECS: u64 = 60;
 
 /// Configuration errors returned when constructing a [`JwtAuthenticator`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +84,10 @@ struct Claims {
     sub: String,
     account: String,
     exp: i64,
+    /// Optional not-before instant. Absent stays valid (current contract);
+    /// present must be respected within [`CLOCK_LEEWAY_SECS`].
+    #[serde(default)]
+    nbf: Option<i64>,
 }
 
 /// The verified expiration of a credential, for seams that must declare
@@ -175,6 +191,14 @@ impl JwtAuthenticator {
     }
 
     fn decode(&self, token: &str) -> Result<Claims, AuthenticationError> {
+        self.decode_at(token, chrono::Utc::now().timestamp())
+    }
+
+    /// Decode and verify `token` as of `now` (Unix seconds). Production
+    /// code reaches this through [`Self::decode`] with the current time;
+    /// tests inject a fixed `now` so `nbf` boundary cases are
+    /// deterministic and never race the wall clock.
+    fn decode_at(&self, token: &str, now: i64) -> Result<Claims, AuthenticationError> {
         let header = decode_header(token).map_err(|_| AuthenticationError::InvalidCredentials)?;
         let (key, algorithm) = match &self.key {
             JwtKey::Secret(secret) => {
@@ -247,20 +271,46 @@ impl JwtAuthenticator {
         let mut validation = Validation::new(algorithm);
         validation.set_issuer(&[self.issuer.as_str()]);
         validation.set_audience(&[self.audience.as_str()]);
+        // `nbf` is intentionally NOT added to `required_spec_claims`:
+        // tokens without `nbf` remain valid, as before. When present,
+        // its not-before instant must be respected (see the manual
+        // re-check below for why the library flag alone is not enough
+        // to test the boundary deterministically).
         validation.required_spec_claims = ["exp", "iss", "aud", "sub"]
             .into_iter()
             .map(str::to_string)
             .collect();
+        validation.validate_nbf = true;
+        validation.leeway = CLOCK_LEEWAY_SECS;
 
-        decode::<Claims>(token, &key, &validation)
+        let claims = decode::<Claims>(token, &key, &validation)
             .map(|data| data.claims)
             .map_err(|error| match error.kind() {
                 jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthenticationError::Expired,
                 jsonwebtoken::errors::ErrorKind::InvalidAudience => {
                     AuthenticationError::WrongAudience
                 }
+                // Not yet valid: `AuthenticationError` has no dedicated
+                // variant for this case.
+                jsonwebtoken::errors::ErrorKind::ImmatureSignature => {
+                    AuthenticationError::InvalidCredentials
+                }
                 _ => AuthenticationError::InvalidCredentials,
-            })
+            })?;
+
+        // The library reads the wall clock internally and offers no way
+        // to inject `now`, so its `nbf` boundary cannot be exercised
+        // deterministically. Re-apply the same rule against the caller's
+        // `now` (reject iff `nbf > now + leeway`, mirroring the library);
+        // production passes the current time via `decode`. Absent `nbf`
+        // skips the check, preserving the current contract.
+        if let Some(nbf) = claims.nbf
+            && nbf > now.saturating_add(CLOCK_LEEWAY_SECS as i64)
+        {
+            return Err(AuthenticationError::InvalidCredentials);
+        }
+
+        Ok(claims)
     }
 }
 
@@ -312,6 +362,8 @@ mod tests {
         exp: usize,
         iss: String,
         aud: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nbf: Option<usize>,
     }
 
     fn sample_claims() -> TestClaims {
@@ -321,7 +373,22 @@ mod tests {
             exp: 4_000_000_000,
             iss: ISSUER.to_string(),
             aud: AUDIENCE.to_string(),
+            nbf: None,
         }
+    }
+
+    fn test_auth() -> JwtAuthenticator {
+        JwtAuthenticator::from_secret(VALID_SECRET_32, ISSUER.to_string(), AUDIENCE.to_string())
+            .expect("valid 32-byte secret")
+    }
+
+    fn sign_hs256(claims: &TestClaims) -> String {
+        encode(
+            &Header::new(Algorithm::HS256),
+            claims,
+            &EncodingKey::from_secret(VALID_SECRET_32.as_bytes()),
+        )
+        .expect("hs256 token")
     }
 
     fn sign_rs256(kid: Option<&str>) -> String {
@@ -607,5 +674,79 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// Fixed instant injected into `decode_at` so `nbf` boundary cases
+    /// never depend on the wall clock. `exp` in `sample_claims` stays far
+    /// in the future, so the library expiration check is unaffected.
+    const FIXED_NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn nbf_in_the_past_and_absent_nbf_are_accepted_at_fixed_now() {
+        let auth = test_auth();
+
+        let mut past = sample_claims();
+        past.nbf = Some((FIXED_NOW - 3600) as usize);
+        assert!(auth.decode_at(&sign_hs256(&past), FIXED_NOW).is_ok());
+
+        // Absent `nbf` stays valid: it is not a required claim.
+        assert!(auth
+            .decode_at(&sign_hs256(&sample_claims()), FIXED_NOW)
+            .is_ok());
+    }
+
+    #[test]
+    fn nbf_beyond_leeway_is_rejected_at_fixed_now() {
+        let auth = test_auth();
+
+        let mut future = sample_claims();
+        future.nbf = Some((FIXED_NOW + 3600) as usize);
+        assert!(matches!(
+            auth.decode_at(&sign_hs256(&future), FIXED_NOW),
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+
+        // The first second outside the tolerance is already too early.
+        let mut just_outside = sample_claims();
+        just_outside.nbf = Some((FIXED_NOW + CLOCK_LEEWAY_SECS as i64 + 1) as usize);
+        assert!(matches!(
+            auth.decode_at(&sign_hs256(&just_outside), FIXED_NOW),
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+    }
+
+    #[test]
+    fn nbf_at_leeway_boundary_is_accepted_at_fixed_now() {
+        let auth = test_auth();
+
+        // Exactly `now + leeway` is still within tolerance: the rule
+        // rejects only when `nbf > now + leeway`.
+        let mut boundary = sample_claims();
+        boundary.nbf = Some((FIXED_NOW + CLOCK_LEEWAY_SECS as i64) as usize);
+        assert!(auth.decode_at(&sign_hs256(&boundary), FIXED_NOW).is_ok());
+    }
+
+    #[tokio::test]
+    async fn authenticate_rejects_future_nbf_and_accepts_past_nbf() {
+        // Production path (wall clock) with wide margins, so the outcome
+        // cannot flip while the test runs; the exact boundary is pinned
+        // by the fixed-`now` tests above.
+        let auth = test_auth();
+        let now = chrono::Utc::now().timestamp();
+
+        let mut future = sample_claims();
+        future.nbf = Some((now + 3600) as usize);
+        assert!(matches!(
+            auth.authenticate(&Credentials::bearer(&sign_hs256(&future)))
+                .await,
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+
+        let mut past = sample_claims();
+        past.nbf = Some((now - 3600) as usize);
+        assert!(auth
+            .authenticate(&Credentials::bearer(&sign_hs256(&past)))
+            .await
+            .is_ok());
     }
 }
