@@ -271,6 +271,9 @@ serviceAccount:
 service:
   type: ClusterIP
   port: 3000
+  # Rendered on the Service metadata when non-empty (HSP-493.2). The
+  # default empty map renders nothing: the default Service is unchanged.
+  annotations: {}
 
 ingress:
   enabled: false
@@ -282,9 +285,14 @@ ingress:
       pathType: Prefix
   tls: []
 
+# The CPU limit (HSP-493.2) caps one API pod at a whole core: the request
+# (100m) is the scheduling floor, while verified reads hash and spool in
+# bursts that may borrow up to the ceiling without starving the node. One
+# core matches the Garage budget below and keeps every pod of this chart
+# bounded in both dimensions.
 resources:
   requests: {cpu: 100m, memory: 256Mi}
-  limits: {memory: 1Gi}
+  limits: {cpu: "1", memory: 1Gi}
 
 # Probes use the distinct contracts of HSP-237.
 probes:
@@ -296,7 +304,48 @@ terminationGracePeriodSeconds: 30
 podAnnotations: {}
 nodeSelector: {}
 tolerations: []
+# Pod affinity of the API. Precedence (HSP-493.2): when replicaCount > 1
+# and this affinity declares NO podAntiAffinity, the chart adds a PREFERRED
+# (soft, weight 100) anti-affinity on kubernetes.io/hostname so replicas
+# spread across nodes when they can — never required, so a single-node
+# cluster still schedules every replica. Any affinity parts declared here
+# (nodeAffinity, podAffinity, ...) are preserved either way. Declare your
+# own podAntiAffinity to take over completely: the chart then renders this
+# affinity verbatim and adds nothing. With replicaCount 1 nothing is added.
 affinity: {}
+
+# NetworkPolicy opt-in (HSP-493.2), OFF by default. Enabling it renders one
+# default-deny (Ingress+Egress) NetworkPolicy per chart component present
+# (API, in-cluster Dgraph Zero/Alpha, managed Garage) plus the minimal
+# allows the chart's own wiring needs: ingress to the API port, API to the
+# Alpha gRPC port (in-cluster by pod selector, or the declared external
+# graph.endpoint port), API to Garage S3/admin ports, the Dgraph/Garage
+# internal meshes, external S3 egress when s3.endpoint is declared, and
+# DNS (port 53) to kube-system. A component that is disabled renders no
+# policy and no allow to it. REQUIRES a CNI plugin that enforces
+# NetworkPolicy (e.g. Calico or Cilium): on a cluster without one these
+# objects are inert. Endpoints the chart cannot derive (the AWS default
+# endpoints under workloadIdentity, an ingress controller in a known
+# namespace you want to pin) belong in additionalIngress/additionalEgress
+# below, rendered verbatim on the API policy.
+networkPolicy:
+  enabled: false
+  additionalIngress: []
+  additionalEgress: []
+
+# ServiceMonitor opt-in (HSP-493.2), OFF by default. Enabling it renders a
+# monitoring.coreos.com/v1 ServiceMonitor for the API Service; it needs
+# the prometheus-operator CRDs in the cluster. The declared path is the
+# product's metrics endpoint (/api/v1/metrics, src/handlers/metrics.rs),
+# which sits behind the admin API gate (Bearer JWT plus Cedar permit):
+# a scrape therefore needs operator-side credentials that this chart does
+# not carry — the monitor only declares what to scrape and where.
+serviceMonitor:
+  enabled: false
+  path: /api/v1/metrics
+  interval: 30s
+  scrapeTimeout: ""
+  labels: {}
 
 # The stateless API renders NO PodDisruptionBudget (HSP-407): the only PDB
 # of this chart belongs to the Garage StatefulSet, under garage.pdb below.
@@ -423,15 +472,29 @@ dgraph:
     digest: sha256:f7459f391921c94db78f8205de9b4624210e2396c6b4ef5736838a906a38becb
     pullPolicy: IfNotPresent
   # Zero is a single replica; Alpha needs --replicas wiring beyond one.
+  # retention declares the persistentVolumeClaimRetentionPolicy of each
+  # StatefulSet (HSP-493.2, values-driven as Garage): Retain keeps the
+  # claims when the StatefulSet is deleted or scaled down, Delete releases
+  # them. Retain by default — losing the metadata claims on uninstall was
+  # the undeclared behaviour before this declaration existed. Each role is
+  # its own StatefulSet here, so no cross-role agreement is needed.
   alpha:
     replicas: 1
-    persistence: {storageClass: "", size: 50Gi, accessModes: [ReadWriteOnce]}
+    persistence: {storageClass: "", size: 50Gi, accessModes: [ReadWriteOnce], retention: Retain}
     resources:
       requests: {cpu: 250m, memory: 1Gi}
+      # Ceiling above the request floor (HSP-493.2): Alpha compacts and
+      # indexes in bursts, so the limit allows 4x the requested CPU and
+      # 2x the requested memory before the kubelet throttles — a runaway
+      # Alpha is bounded instead of starving its node.
+      limits: {cpu: "1", memory: 2Gi}
   zero:
-    persistence: {storageClass: "", size: 10Gi, accessModes: [ReadWriteOnce]}
+    persistence: {storageClass: "", size: 10Gi, accessModes: [ReadWriteOnce], retention: Retain}
     resources:
       requests: {cpu: 100m, memory: 256Mi}
+      # Zero only leases and watches membership: 5x the requested CPU and
+      # 2x the requested memory bound it without touching steady state.
+      limits: {cpu: 500m, memory: 512Mi}
   # Existing Secret with the ACL HMAC secret (key below, >= 32 bytes).
   aclSecret: ""
   aclSecretKey: hmac-secret

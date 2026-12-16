@@ -437,7 +437,18 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- /* Preferred anti-affinity by default (HSP-493.2; precedence in
+      values.yaml): with replicaCount > 1 and no operator-declared
+      podAntiAffinity, replicas spread softly across nodes — weight 100,
+      never required, so a single-node cluster still schedules. An
+      operator podAntiAffinity takes over completely and renders verbatim
+      below; any other affinity parts are preserved either way. */}}
+      {{- $apiAffinity := .Values.affinity | default dict }}
+      {{- if and (gt (int .Values.replicaCount) 1) (not (get $apiAffinity "podAntiAffinity")) }}
+      {{- $preferredTerm := dict "labelSelector" (dict "matchLabels" (include "hodei.selectorLabels" . | fromYaml)) "topologyKey" "kubernetes.io/hostname" }}
+      {{- $apiAffinity = merge (dict "podAntiAffinity" (dict "preferredDuringSchedulingIgnoredDuringExecution" (list (dict "weight" 100 "podAffinityTerm" $preferredTerm)))) $apiAffinity }}
+      {{- end }}
+      {{- with $apiAffinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}

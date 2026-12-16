@@ -275,6 +275,91 @@ check "signing: still no Secret rendered" "$([ -z "$(q "$sig" 'select(.kind=="Se
 sig2=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set signing.existingSecret=hodei-signing --set 'signing.keys[0].id=b' --set 'signing.keys[0].secretKey=kb' --set 'signing.keys[1].id=a' --set 'signing.keys[1].secretKey=ka')
 check "signing: a ring of two keys keeps the order (index 0 signs)" "$([ "$(q "$sig2" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SIGNING__KEYS__1__ID\") | .value")" = a ] && echo ok || echo no)"
 
+# --- Productive hardening (HSP-493.2): values schema, PDB absence, Dgraph
+# retention/limits/liveness/rootfs, API CPU limit and preferred
+# anti-affinity, NetworkPolicy opt-in, Service annotations, ServiceMonitor ---
+# The schema owns structure (typos, ranges, enums): the typos that used to
+# render silently must now fail naming the offending key.
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCountt=3 2>&1 >/dev/null); then
+  check "schema: typo replicaCountt fails naming the key" no
+else
+  check "schema: typo replicaCountt fails naming the key" "$(grep -q "replicaCountt" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set ingress.enable=true 2>&1 >/dev/null); then
+  check "schema: typo ingress.enable fails naming the key" no
+else
+  check "schema: typo ingress.enable fails naming the key" "$(grep -q "additional properties 'enable'" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set config.server.port=70000 2>&1 >/dev/null); then
+  check "schema: a port outside 1-65535 fails naming the path" no
+else
+  check "schema: a port outside 1-65535 fails naming the path" "$(grep -q "/config/server/port" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set terminationGracePeriodSeconds=-1 2>&1 >/dev/null); then
+  check "schema: a negative grace period fails naming the key" no
+else
+  check "schema: a negative grace period fails naming the key" "$(grep -q "terminationGracePeriodSeconds" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set image.pullPolicy=Bogus 2>&1 >/dev/null); then
+  check "schema: an unknown pullPolicy fails naming the key" no
+else
+  check "schema: an unknown pullPolicy fails naming the key" "$(grep -q "pullPolicy" <<<"$err" && echo ok || echo no)"
+fi
+check "schema: a valid pullPolicy still renders" "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set image.pullPolicy=Always)"
+# Two invalid fixtures are now schema-owned (enum/range) instead of
+# template-owned; the diagnosis must name their schema paths.
+if err=$(helm template t "$chart" -f "$chart/fixtures/invalid-retention-negative.yaml" --set graph.tls.caConfigMap=hodei-dgraph-ca 2>&1 >/dev/null); then
+  check "schema: negative retention fixture fails naming retention/days" no
+else
+  check "schema: negative retention fixture fails naming retention/days" "$(grep -q "storageBinding/retention/days" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" -f "$chart/fixtures/invalid-content-family.yaml" --set graph.tls.caConfigMap=hodei-dgraph-ca 2>&1 >/dev/null); then
+  check "schema: unknown content family fixture fails naming contentFamily" no
+else
+  check "schema: unknown content family fixture fails naming contentFamily" "$(grep -q "storageBinding/contentFamily" <<<"$err" && echo ok || echo no)"
+fi
+check "pdb: templates/pdb.yaml no longer exists (the empty file is removed; HSP-407 stands)" "$([ ! -e "$chart/templates/pdb.yaml" ] && echo ok || echo no)"
+check "pdb: the API render carries no PodDisruptionBudget" "$([ -z "$(q "$base" 'select(.kind=="PodDisruptionBudget") | .kind')" ] && echo ok || echo no)"
+dzs='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-zero")'
+das='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha")'
+check "dgraph: Zero claims retained by default (whenDeleted/whenScaled Retain)" "$([ "$(q "$ext" "$dzs | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && [ "$(q "$ext" "$dzs | .spec.persistentVolumeClaimRetentionPolicy.whenScaled")" = Retain ] && echo ok || echo no)"
+check "dgraph: Alpha claims retained by default (whenDeleted/whenScaled Retain)" "$([ "$(q "$ext" "$das | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && [ "$(q "$ext" "$das | .spec.persistentVolumeClaimRetentionPolicy.whenScaled")" = Retain ] && echo ok || echo no)"
+check "dgraph: retention Delete renders when declared" "$([ "$(q "$(helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.alpha.persistence.retention=Delete)" "$das | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Delete ] && echo ok || echo no)"
+if err=$(helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.zero.persistence.retention=Keep 2>&1 >/dev/null); then
+  check "dgraph: an unknown retention fails naming the key" no
+else
+  check "dgraph: an unknown retention fails naming the key" "$(grep -q "dgraph/zero/persistence/retention" <<<"$err" && echo ok || echo no)"
+fi
+check "dgraph: Alpha limits declared (cpu 1, memory 2Gi over the 250m/1Gi requests)" "$([ "$(q "$ext" "$das | .spec.template.spec.containers[0].resources.limits.cpu")" = 1 ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].resources.limits.memory")" = 2Gi ] && echo ok || echo no)"
+check "dgraph: Zero limits declared (cpu 500m, memory 512Mi over the 100m/256Mi requests)" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].resources.limits.cpu")" = 500m ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].resources.limits.memory")" = 512Mi ] && echo ok || echo no)"
+check "dgraph: Alpha liveness /health on http, readiness /probe/graphql untouched" "$([ "$(q "$ext" "$das | .spec.template.spec.containers[0].livenessProbe.httpGet.path")" = /health ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].livenessProbe.httpGet.port")" = http ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].readinessProbe.httpGet.path")" = /probe/graphql ] && echo ok || echo no)"
+check "dgraph: Zero liveness /health on http-zero" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].livenessProbe.httpGet.path")" = /health ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].livenessProbe.httpGet.port")" = http-zero ] && echo ok || echo no)"
+check "dgraph: Zero and Alpha run readOnlyRootFilesystem with a /tmp emptyDir" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")" = true ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")" = true ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"tmp\") | .mountPath")" = /tmp ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"tmp\") | .mountPath")" = /tmp ] && echo ok || echo no)"
+check "api: CPU limit declared by default (cpu 1, memory 1Gi kept)" "$([ "$(q "$base" "$dep | .spec.template.spec.containers[0].resources.limits.cpu")" = 1 ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].resources.limits.memory")" = 1Gi ] && echo ok || echo no)"
+check "api: preferred anti-affinity on hostname when replicas > 1 (never required)" "$([ "$(q "$base" "$dep | .spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm.topologyKey")" = kubernetes.io/hostname ] && [ "$(q "$base" "$dep | .spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight")" = 100 ] && [ "$(q "$base" "$dep | .spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution")" = null ] && echo ok || echo no)"
+oneshot=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCount=1)
+check "api: no anti-affinity added with one replica" "$([ "$(q "$oneshot" "$dep | .spec.template.spec.affinity")" = null ] && echo ok || echo no)"
+opsaff_file=$(mktemp)
+printf '%s\n' 'affinity:' '  podAntiAffinity:' '    requiredDuringSchedulingIgnoredDuringExecution:' '      - labelSelector:' '          matchLabels:' '            app.kubernetes.io/component: api' '        topologyKey: kubernetes.io/hostname' > "$opsaff_file"
+opsaff=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 -f "$opsaff_file")
+rm -f "$opsaff_file"
+check "api: an operator podAntiAffinity takes over (required renders, no preferred added)" "$([ "$(q "$opsaff" "$dep | .spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey")" = kubernetes.io/hostname ] && [ "$(q "$opsaff" "$dep | .spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution")" = null ] && echo ok || echo no)"
+npsel='select(.kind=="NetworkPolicy")'
+check "networkpolicy: absent by default (API and in-cluster Dgraph renders)" "$([ -z "$(q "$base" "$npsel | .kind")" ] && [ -z "$(q "$ext" "$npsel | .kind")" ] && echo ok || echo no)"
+npbase=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set networkPolicy.enabled=true)
+check "networkpolicy: enabling renders default-deny on the API pods with the declared external Alpha port and DNS" "$([ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.policyTypes[0]')" = Ingress ] && [ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.policyTypes[1]')" = Egress ] && grep -q "port: 9080" <<<"$(q "$npbase" "$npsel")" && grep -q "port: 53" <<<"$(q "$npbase" "$npsel")" && echo ok || echo no)"
+npd=$(helm template t "$chart" -f "$chart/values-graph.yaml" --set networkPolicy.enabled=true)
+check "networkpolicy: with in-cluster Dgraph, Zero and Alpha policies render and API egress selects the Alpha pods" "$([ -n "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-zero") | .kind')" ] && [ -n "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .kind')" ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[0].to[0].podSelector.matchLabels."app.kubernetes.io/component"')" = dgraph-alpha ] && echo ok || echo no)"
+check "networkpolicy: no Garage policy when Garage is not managed" "$([ -z "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && echo ok || echo no)"
+npg=$(helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set networkPolicy.enabled=true)
+check "networkpolicy: managed Garage renders its policy with S3/admin/RPC ports" "$([ -n "$(q "$npg" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && grep -q "port: 3903" <<<"$(q "$npg" "$npsel")" && grep -q "port: 3901" <<<"$(q "$npg" "$npsel")" && echo ok || echo no)"
+check "service: no annotations by default (the Service is unchanged)" "$([ "$(q "$base" 'select(.kind=="Service" and .metadata.name=="t-hodei-artifacts") | .metadata.annotations')" = null ] && echo ok || echo no)"
+svcann=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set 'service.annotations.example\.com/team=sec')
+check "service: declared annotations render on the Service" "$([ "$(q "$svcann" 'select(.kind=="Service" and .metadata.name=="t-hodei-artifacts") | .metadata.annotations."example.com/team"')" = sec ] && echo ok || echo no)"
+check "servicemonitor: absent by default" "$([ -z "$(q "$base" 'select(.kind=="ServiceMonitor") | .kind')" ] && echo ok || echo no)"
+smon=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true)
+check "servicemonitor: opt-in renders the standard shape over the API Service" "$([ "$(q "$smon" 'select(.kind=="ServiceMonitor") | .spec.endpoints[0].port')" = http ] && [ "$(q "$smon" 'select(.kind=="ServiceMonitor") | .spec.endpoints[0].path')" = /api/v1/metrics ] && [ "$(q "$smon" 'select(.kind=="ServiceMonitor") | .spec.selector.matchLabels."app.kubernetes.io/component"')" = api ] && echo ok || echo no)"
+
 # --- helm package is reproducible only with SOURCE_DATE_EPOCH (HSP-269) ---
 # Without it the archive embeds the mtime of every file, so two checkouts differ.
 work=$(mktemp -d)

@@ -10,6 +10,16 @@
 {{- if not (regexMatch "^([0-9a-fA-F.:]+(/[0-9]{1,3})?)(;[0-9a-fA-F.:]+(/[0-9]{1,3})?)*$" (toString $d.securityWhitelist)) }}
 {{- fail (printf "dgraph.securityWhitelist must be a semicolon separated list of IPs or CIDRs (got %q)" (toString $d.securityWhitelist)) }}
 {{- end }}
+{{- /* Claim retention per StatefulSet (HSP-493.2), values-driven as Garage:
+each role is its own StatefulSet here, so no cross-role agreement is
+needed — but the enum is refused at render with the same fail() pattern
+as garage.persistence.*.retention (garage.yaml). */}}
+{{- range $role := list "alpha" "zero" }}
+{{- $retention := (index $d $role).persistence.retention }}
+{{- if not (regexMatch "^(Retain|Delete)$" (toString $retention)) }}
+{{- fail (printf "dgraph.%s.persistence.retention must be Retain or Delete (got %q): the fate of the %s claims on delete and scale-down is a declared decision" $role (toString $retention) $role) }}
+{{- end }}
+{{- end }}
 {{- $image := ternary (printf "%s@%s" $d.image.repository $d.image.digest) (printf "%s:%s" $d.image.repository $d.image.tag) (ne $d.image.digest "") }}
 apiVersion: v1
 kind: Service
@@ -56,6 +66,11 @@ metadata:
 spec:
   serviceName: {{ $name }}-zero
   replicas: 1
+  # The claims survive the deletion and the scale-down of the StatefulSet
+  # unless the declared retention says Delete (HSP-493.2, as Garage).
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ $d.zero.persistence.retention }}
+    whenScaled: {{ $d.zero.persistence.retention }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
@@ -79,8 +94,13 @@ spec:
           # Telemetry is disabled, as in deploy/dgraph/compose.yaml.
           args:
             - exec dgraph zero --my=$(hostname).{{ $name }}-zero.{{ .Release.Namespace }}.svc:5080 --wal=/dgraph-data/zero --telemetry "reports=false"
+          # readOnlyRootFilesystem (HSP-493.2): every write the command
+          # above declares lands on a volume — the Zero WAL under
+          # /dgraph-data (zero-data PVC) and scratch under /tmp (tmp
+          # emptyDir below, pod lifetime). Nothing else writes the rootfs.
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
           ports:
@@ -89,10 +109,21 @@ spec:
           readinessProbe:
             httpGet: {path: /health, port: http-zero}
             periodSeconds: 10
+          # The Zero HTTP port already sustains /health for readiness, so
+          # liveness probes the same contract instead of only trusting
+          # the socket (HSP-493.2).
+          livenessProbe:
+            httpGet: {path: /health, port: http-zero}
+            periodSeconds: 10
+            failureThreshold: 3
           resources:
             {{- toYaml $d.zero.resources | nindent 12 }}
           volumeMounts:
             - {name: zero-data, mountPath: /dgraph-data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: zero-data
@@ -116,6 +147,11 @@ metadata:
 spec:
   serviceName: {{ $name }}-alpha
   replicas: {{ $d.alpha.replicas }}
+  # The claims survive the deletion and the scale-down of the StatefulSet
+  # unless the declared retention says Delete (HSP-493.2, as Garage).
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ $d.alpha.persistence.retention }}
+    whenScaled: {{ $d.alpha.persistence.retention }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
@@ -145,8 +181,18 @@ spec:
               --acl "secret-file=/dgraph/secrets/{{ $d.aclSecretKey }}; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256"
               --security "whitelist={{ $d.securityWhitelist }}"
               --telemetry "reports=false"
+          # readOnlyRootFilesystem (HSP-493.2): every write the command
+          # above declares lands on a volume — postings and WAL under
+          # /dgraph-data (alpha-data PVC), scratch under /tmp (tmp
+          # emptyDir below, pod lifetime); the ACL secret mounts
+          # read-only. This chart mounts no backup/export volume
+          # (backups are the operator's, out of scope here): an export
+          # to the image default path now fails closed instead of
+          # writing the ephemeral container layer. Not yet exercised
+          # live (DPL-04).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
           ports:
@@ -156,12 +202,23 @@ spec:
           readinessProbe:
             httpGet: {path: /probe/graphql, port: http}
             periodSeconds: 10
+          # Liveness on the Alpha HTTP port's /health (HSP-493.2): the
+          # process answering HTTP at all is the liveness contract;
+          # /probe/graphql stays the readiness contract because it also
+          # proves tablet serving.
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
           resources:
             {{- toYaml $d.alpha.resources | nindent 12 }}
           volumeMounts:
             - {name: alpha-data, mountPath: /dgraph-data}
             - {name: acl, mountPath: /dgraph/secrets, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: acl
           secret:
             secretName: {{ $d.aclSecret }}
