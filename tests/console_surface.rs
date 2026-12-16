@@ -264,6 +264,50 @@ async fn an_application_route_with_dots_that_are_not_an_asset_extension_is_the_d
 }
 
 #[tokio::test]
+async fn a_package_route_that_names_an_asset_like_file_is_the_document() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let console = a_console(directory.path());
+
+    // HSP-493.6 (goldfish A1): the wildcard route
+    // /console/packages/:repository/* generates links whose rest names
+    // repository content (dist/app.js, style.css, img/logo.png). On
+    // reload or share, that link reaches the fallback with an asset
+    // extension and is still a route of the application: no such file
+    // exists under the console root, so the document answers it.
+    for path in [
+        "/console/packages/acme/dist/app.js",
+        "/console/packages/acme/style.css",
+        "/console/packages/acme/img/logo.png",
+    ] {
+        let (status, body, headers) = ask(&console, path).await;
+        assert_eq!(status, StatusCode::OK, "the package route {path}");
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8"),
+            "the package route {path}"
+        );
+        assert!(body.contains("__HODEI_CONSOLE_CONFIG__"), "{path}: {body}");
+    }
+
+    // The exemption does not widen to the assets directory or to the
+    // rest of the roots: a missing build asset still is a 404.
+    for path in ["/assets/index.js", "/vite.svg"] {
+        let (status, body, _) = ask(&console, path).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the missing asset {path} is not the document"
+        );
+        assert!(
+            !body.contains("__HODEI_CONSOLE_CONFIG__"),
+            "the missing asset {path} was answered with the document"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_served_document_shows_a_visible_notice_if_the_application_never_mounts() {
     let directory = tempfile::tempdir().expect("a directory");
     let console = a_console(directory.path());
@@ -279,6 +323,12 @@ async fn the_served_document_shows_a_visible_notice_if_the_application_never_mou
     assert!(body.contains("Reintentar"), "{body}");
     assert!(body.contains("<noscript"), "{body}");
     assert!(body.contains("childElementCount"), "{body}");
+    // Shown at 8 s is not shown forever (goldfish A2): after showing
+    // it, the script watches #root and hides the notice again as soon
+    // as the late application populates it.
+    assert!(body.contains("MutationObserver"), "{body}");
+    assert!(body.contains("setInterval"), "{body}");
+    assert!(body.contains("hidden=true"), "{body}");
 }
 
 #[tokio::test]

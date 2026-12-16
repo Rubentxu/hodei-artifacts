@@ -19,15 +19,7 @@
         <p>Activa JavaScript en el navegador y recarga la página para usar la consola.</p>
       </div>
     </noscript>
-    <script>
-      window.setTimeout(function () {
-        var root = document.getElementById('root');
-        var notice = document.getElementById('hodei-boot-fallback');
-        if (root && root.childElementCount === 0 && notice) {
-          notice.hidden = false;
-        }
-      }, 8000);
-    </script>
+    <script>window.setTimeout(function(){var notice=document.getElementById('hodei-boot-fallback');var root=document.getElementById('root');if(!notice||!root||root.childElementCount!==0){return;}notice.hidden=false;var timer=null;var observer=null;var settle=function(){var current=document.getElementById('root');if(current&&current!==root){root=current;if(observer){observer.observe(root,{childList:true});}}if(root.childElementCount>0){notice.hidden=true;if(observer){observer.disconnect();}if(timer){window.clearInterval(timer);}return true;}return false;};if(settle()){return;}if(window.MutationObserver){observer=new MutationObserver(settle);observer.observe(root,{childList:true});}timer=window.setInterval(settle,250);},8000);</script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

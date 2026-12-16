@@ -21,7 +21,8 @@
 //!    asks for JavaScript and receives HTML refuses it by type and shows
 //!    a blank page that nothing explains. And if the application never
 //!    mounts, the document itself says so and offers a retry, instead of
-//!    leaving that blank page in silence.
+//!    leaving that blank page in silence; if it mounts late, the same
+//!    watch hides the notice again.
 //!
 //! Nothing that is written into the document is a secret: the browser
 //! reads the address of the API it has to reach and the version of the
@@ -107,6 +108,19 @@ const ASSET_EXTENSIONS: &[&str] = &[
 /// holds no file is a missing asset whatever its extension.
 const ASSETS_PREFIX: &str = "/assets/";
 
+/// The prefix of the package wildcard route of the application.
+///
+/// The route `/console/packages/:repository/*` names content that lives
+/// inside a repository, and that content may end like a file of the
+/// build (`dist/app.js`, `img/logo.png`, `style.css`): the link is built
+/// with `encodeURIComponent` per segment, which does not escape `.`, so
+/// the deep link reaches the fallback carrying an asset extension. It
+/// is a route of the application, not an asset, and the document
+/// answers it. The exemption only decides the missing-file case: a
+/// file that is there is still served first, and a path that walks out
+/// of the console directory is still refused before either.
+const PACKAGES_PREFIX: &str = "/console/packages/";
+
 /// The identifier of the notice shown when the application never mounts.
 const BOOT_FALLBACK_ID: &str = "hodei-boot-fallback";
 
@@ -114,9 +128,11 @@ const BOOT_FALLBACK_ID: &str = "hodei-boot-fallback";
 ///
 /// The notice stays hidden while the application mounts; the script
 /// shows it when, after a grace period, the root the application
-/// renders into is still empty. A `noscript` twin says the same when
-/// there is no script at all. Neither claims success the application
-/// did not earn.
+/// renders into is still empty, and hides it again as soon as that
+/// root gains content, so an application that mounts late is not
+/// branded as failed over the working console. A `noscript` twin says
+/// the same when there is no script at all. Neither claims success the
+/// application did not earn.
 const BOOT_FALLBACK: &str = concat!(
     "<div id=\"hodei-boot-fallback\" hidden role=\"alert\" style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:1rem 1.25rem;border:1px solid #b91c1c;border-radius:.5rem\">",
     "<h1>La consola no se pudo cargar</h1>",
@@ -127,7 +143,7 @@ const BOOT_FALLBACK: &str = concat!(
     "<h1>La consola necesita JavaScript</h1>",
     "<p>Activa JavaScript en el navegador y recarga la página para usar la consola.</p>",
     "</div></noscript>",
-    "<script>window.setTimeout(function(){var root=document.getElementById('root');var notice=document.getElementById('hodei-boot-fallback');if(root&&root.childElementCount===0&&notice){notice.hidden=false;}},8000);</script>",
+    "<script>window.setTimeout(function(){var notice=document.getElementById('hodei-boot-fallback');var root=document.getElementById('root');if(!notice||!root||root.childElementCount!==0){return;}notice.hidden=false;var timer=null;var observer=null;var settle=function(){var current=document.getElementById('root');if(current&&current!==root){root=current;if(observer){observer.observe(root,{childList:true});}}if(root.childElementCount>0){notice.hidden=true;if(observer){observer.disconnect();}if(timer){window.clearInterval(timer);}return true;}return false;};if(settle()){return;}if(window.MutationObserver){observer=new MutationObserver(settle);observer.observe(root,{childList:true});}timer=window.setInterval(settle,250);},8000);</script>",
 );
 
 /// The cache of the document that opens the console.
@@ -494,9 +510,14 @@ pub fn is_reserved_path(path: &str) -> bool {
 /// Every path under the assets directory does, whatever its extension;
 /// elsewhere the last segment decides, by the extensions the build
 /// names. The comparison ignores case, as the type of a file does.
+/// The package wildcard route is the one exception: under it, the
+/// extension names content of a repository, not a file of the build.
 fn is_an_asset_path(relative: &str) -> bool {
     if relative.starts_with(ASSETS_PREFIX) {
         return true;
+    }
+    if is_a_package_route(relative) {
+        return false;
     }
     let last_segment = relative.rsplit('/').next().unwrap_or_default();
     match last_segment.rsplit_once('.') {
@@ -505,6 +526,23 @@ fn is_an_asset_path(relative: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether a path is the package wildcard route with its wildcard.
+///
+/// The route is `/console/packages/:repository/*`: after the prefix,
+/// a repository segment and a non-empty rest must both be there. A
+/// path that only carries the prefix names no package content, and
+/// the extension guard still decides it.
+fn is_a_package_route(relative: &str) -> bool {
+    let Some(rest) = relative.strip_prefix(PACKAGES_PREFIX) else {
+        return false;
+    };
+    let mut segments = rest.splitn(2, '/');
+    let (Some(repository), Some(asset)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    !repository.is_empty() && !asset.is_empty()
 }
 
 /// The document with the boot notice written before the end of its body.
@@ -775,6 +813,17 @@ mod tests {
         assert!(!is_an_asset_path(
             "/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz"
         ));
+        // The wildcard rest names repository content, so an asset
+        // extension there is a route, not a file of the build.
+        assert!(!is_an_asset_path("/console/packages/acme/dist/app.js"));
+        assert!(!is_an_asset_path("/console/packages/acme/style.css"));
+        assert!(!is_an_asset_path("/console/packages/acme/img/logo.png"));
+        assert!(!is_an_asset_path(
+            "/console/packages/@scope/pkg/dist/app.js"
+        ));
+        // Without a wildcard rest there is no package route to exempt.
+        assert!(is_an_asset_path("/console/packages/app.js"));
+        assert!(is_an_asset_path("/assets/index.js"));
     }
 
     #[test]
@@ -785,6 +834,11 @@ mod tests {
         let body_end = document.find("</body>").expect("the body ends");
         assert!(notice < body_end, "{document}");
         assert_eq!(with_boot_fallback(&document), document);
+        // Shown late is not shown forever: the watch re-hides the
+        // notice as soon as the root gains content.
+        assert!(document.contains("MutationObserver"), "{document}");
+        assert!(document.contains("setInterval"), "{document}");
+        assert!(document.contains("hidden=true"), "{document}");
     }
 
     #[test]
