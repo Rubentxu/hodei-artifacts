@@ -748,23 +748,40 @@ pub async fn seal_registered(
 /// protocol can leave -- a table whose registration never landed, and
 /// a table superseded by a later reseal of the same content.
 ///
-/// The caller is the deployment's sweeper, and its rule is the
-/// protocol's own: a table named by [`the_manifest_table_name`] is
-/// removable exactly when the authority's standing record for its
-/// content names a different manifest digest -- or no record at all
-/// -- and, for a content the collector has already reclaimed, when
-/// the content itself is gone. Removing a superseded table can race
-/// a reader still holding the previous anchor; that reader then
-/// finds no evidence and takes the conservative strict route, never
-/// bytes it did not authenticate -- so the sweeper additionally
-/// applies its grace period before collecting. The legacy
-/// single-slot name dies with its content on the collector's path,
-/// as before.
+/// The caller is the deployment's sweeper, but the rule lives HERE,
+/// not only in the sweeper's documentation: a table named by
+/// [`the_manifest_table_name`] is removable exactly when the
+/// authority's standing record for its content names a different
+/// manifest digest -- or no record at all -- and, for a content the
+/// collector has already reclaimed, when the content itself is
+/// gone. Immediately before the removal this function asks the
+/// authority for that standing record. If it names this very
+/// manifest digest, the table is NOT removed and the call refuses.
+/// If the authority cannot answer, the error propagates and nothing
+/// is removed either. Only an unreferenced table -- an orphan whose
+/// registration never landed, a superseded reseal, or a table of a
+/// content with no record -- is collected. Removing a superseded
+/// table can still race a reader still holding the previous anchor;
+/// that reader then finds no evidence and takes the conservative
+/// strict route, never bytes it did not authenticate -- so the
+/// sweeper additionally applies its grace period before collecting.
+/// The legacy single-slot name dies with its content on the
+/// collector's path, as before.
 pub async fn remove_the_manifest_table(
     store: &dyn BlobStore,
+    authority: &dyn ManifestAuthority,
     digest: &ContentDigest,
     manifest_digest: &ContentDigest,
 ) -> Result<(), IntegrityManifestError> {
+    let record = authority.the_manifest_record(digest).await?;
+    if let Some(record) = record {
+        if record.manifest_digest == *manifest_digest {
+            return Err(IntegrityManifestError::Authority(format!(
+                "the standing manifest record for {digest} names the table \
+                 {manifest_digest}; refusing to remove a referenced table"
+            )));
+        }
+    }
     store
         .remove_sidecar(&the_manifest_table_name(digest, manifest_digest))
         .await?;
@@ -3154,6 +3171,32 @@ mod hsp501_publication_tests {
         }
     }
 
+    /// An authority that cannot answer the standing record: the
+    /// cleanup must refuse the removal rather than guess.
+    struct AnUnavailableAuthority;
+
+    #[async_trait::async_trait]
+    impl ManifestAuthority for AnUnavailableAuthority {
+        async fn the_manifest_record(
+            &self,
+            _digest: &ContentDigest,
+        ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry is unreachable".to_owned(),
+            ))
+        }
+
+        async fn register_the_manifest(
+            &self,
+            _digest: &ContentDigest,
+            _record: ManifestRecord,
+        ) -> Result<(), IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry is unreachable".to_owned(),
+            ))
+        }
+    }
+
     /// HSP-501 AC1: an incompatible reseal that fails before publishing
     /// its reference leaves the previous version readable. The previous
     /// seal registers version 1; the reseal seals a different block
@@ -3463,7 +3506,7 @@ mod hsp501_publication_tests {
                 .is_some(),
             "the failed publication left its table behind, unreferenced"
         );
-        remove_the_manifest_table(&store, &digest, &orphan_digest)
+        remove_the_manifest_table(&store, &authority, &digest, &orphan_digest)
             .await
             .expect("the orphan is collected");
         assert!(
@@ -3480,7 +3523,7 @@ mod hsp501_publication_tests {
         seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V2)
             .await
             .expect("the reseal is registered");
-        remove_the_manifest_table(&store, &digest, &v1_digest)
+        remove_the_manifest_table(&store, &authority, &digest, &v1_digest)
             .await
             .expect("the superseded table is collected");
         let window = the_authenticated_verified_range(
@@ -3494,6 +3537,69 @@ mod hsp501_publication_tests {
         .await
         .expect("the current version serves after the cleanup");
         assert_eq!(window.bytes, content[..100]);
+    }
+
+    /// HSP-501 AC3 (cleanup guard): the table the standing anchor
+    /// names is not removable -- the cleanup refuses it, leaves it
+    /// intact, and the authenticated read keeps serving from it.
+    #[tokio::test]
+    async fn hsp501_the_standing_table_is_not_removable_and_still_serves() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the seal is registered");
+        let standing_digest = authority
+            .the_manifest_record(&digest)
+            .await
+            .expect("the authority answers")
+            .expect("the registration stands")
+            .manifest_digest;
+
+        let answer = remove_the_manifest_table(&store, &authority, &digest, &standing_digest).await;
+        assert!(
+            answer.is_err(),
+            "the standing table is not removable: {answer:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&the_manifest_table_name(&digest, &standing_digest))
+                .await
+                .expect("the store answers")
+                .is_some(),
+            "the standing table is intact after the refused removal"
+        );
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the standing version still serves after the refused removal");
+        assert_eq!(window.bytes, content[..100]);
+
+        // An authority that cannot answer refuses the removal too:
+        // the error propagates and the table is still there.
+        let answer =
+            remove_the_manifest_table(&store, &AnUnavailableAuthority, &digest, &standing_digest)
+                .await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Authority(_))),
+            "an unreachable authority refuses the removal: {answer:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&the_manifest_table_name(&digest, &standing_digest))
+                .await
+                .expect("the store answers")
+                .is_some(),
+            "the standing table is intact after the unanswered removal"
+        );
     }
 
     /// HSP-501 AC2/AC3 (the legacy slot beside an anchored table): a
