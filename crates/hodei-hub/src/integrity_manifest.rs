@@ -3190,8 +3190,11 @@ mod hsp430_manifest_authority_tests {
 #[cfg(test)]
 mod hsp501_publication_tests {
     use super::*;
-    use crate::blob::{BlobReadSession, InMemoryBlobStore};
+    use crate::blob::{BlobReadSession, FileBlobStore, InMemoryBlobStore};
+    use crate::reclaim::Reclaimed;
     use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
 
     const BLOCK_V1: u64 = 4096;
     const BLOCK_V2: u64 = 8192;
@@ -3742,5 +3745,420 @@ mod hsp501_publication_tests {
             matches!(answer, Err(IntegrityManifestError::Unauthenticated { .. })),
             "garbage in the legacy slot is a refusal, never a serve: {answer:?}"
         );
+    }
+
+    // ───────────────────── HSP-510: the real collector ─────────────────────
+
+    /// An authority double that holds a registration in flight: it
+    /// signals that the publication reached the register step (the
+    /// table already written) and parks there until the test
+    /// releases it. Reads delegate immediately, exactly like the
+    /// inner authority -- only the commit point is gated.
+    struct GatedAuthority {
+        inner: InMemoryManifestAuthority,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl GatedAuthority {
+        fn new(inner: InMemoryManifestAuthority) -> Self {
+            Self {
+                inner,
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ManifestAuthority for GatedAuthority {
+        async fn the_manifest_record(
+            &self,
+            digest: &ContentDigest,
+        ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+            self.inner.the_manifest_record(digest).await
+        }
+
+        async fn register_the_manifest(
+            &self,
+            digest: &ContentDigest,
+            record: ManifestRecord,
+        ) -> Result<(), IntegrityManifestError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.register_the_manifest(digest, record).await
+        }
+    }
+
+    /// HSP-510 AC1: the REAL collector (`delete_if_older_than` on the
+    /// file store) removes every sidecar of the reclaimed blob --
+    /// the standing hash table, a superseded reseal's table and the
+    /// legacy slot -- while a live blob keeps its blob, its table
+    /// and its authenticated read. Versions live as long as their
+    /// blob does; a second pass over the dead digest is `Gone`.
+    #[tokio::test]
+    async fn hsp510_the_real_collector_removes_every_sidecar_of_the_reclaimed_blob() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+
+        // The blob the collector will take: legacy slot, superseded
+        // hash table and standing hash table all present at once.
+        let content = the_content();
+        let dead = store.put(&content).await.expect("the content is stored");
+        seal_registered(&store, &authority, &dead, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the first seal is registered");
+        let superseded = authority
+            .the_manifest_record(&dead)
+            .await
+            .expect("the authority answers")
+            .expect("the first registration stands")
+            .manifest_digest;
+        seal_registered(&store, &authority, &dead, content.len() as u64, BLOCK_V2)
+            .await
+            .expect("the reseal is registered");
+        let standing = authority
+            .the_manifest_record(&dead)
+            .await
+            .expect("the authority answers")
+            .expect("the reseal stands")
+            .manifest_digest;
+        // A pre-HSP-501 writer still around: the legacy slot holds
+        // evidence again, as an old deployment would leave it.
+        seal(&store, &dead, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the legacy seal");
+        let dead_sidecars = [
+            the_manifest_sidecar_name(&dead),
+            the_manifest_table_name(&dead, &superseded),
+            the_manifest_table_name(&dead, &standing),
+        ];
+        for name in &dead_sidecars {
+            assert!(
+                store
+                    .get_sidecar(name)
+                    .await
+                    .expect("the sidecar reads")
+                    .is_some(),
+                "every sidecar is there before the collection: {name}"
+            );
+        }
+
+        // A live blob beside it, sealed and registered the same way.
+        let live_content = vec![0x5au8; CONTENT_LEN];
+        let live = store
+            .put(&live_content)
+            .await
+            .expect("the live content is stored");
+        seal_registered(
+            &store,
+            &authority,
+            &live,
+            live_content.len() as u64,
+            BLOCK_V1,
+        )
+        .await
+        .expect("the live seal is registered");
+        let live_digest = authority
+            .the_manifest_record(&live)
+            .await
+            .expect("the authority answers")
+            .expect("the live registration stands")
+            .manifest_digest;
+        let live_table = the_manifest_table_name(&live, &live_digest);
+
+        // The real collector takes the dead blob -- and only it.
+        let outcome = store
+            .reclaimer()
+            .expect("the file store is reclaimable")
+            .delete_if_older_than(&dead, Duration::ZERO)
+            .await
+            .expect("the reclaim works");
+        assert!(
+            matches!(outcome, Reclaimed::Deleted { .. }),
+            "the dead blob is reclaimed: {outcome:?}"
+        );
+        assert!(
+            !store.exists(&dead).await.expect("the store answers"),
+            "the dead blob is gone"
+        );
+        for name in &dead_sidecars {
+            assert!(
+                store
+                    .get_sidecar(name)
+                    .await
+                    .expect("the sidecar reads")
+                    .is_none(),
+                "the sidecar died with its content: {name}"
+            );
+        }
+        let second = store
+            .reclaimer()
+            .expect("the file store is reclaimable")
+            .delete_if_older_than(&dead, Duration::ZERO)
+            .await
+            .expect("the second reclaim works");
+        assert_eq!(second, Reclaimed::Gone, "a second pass finds it gone");
+
+        // The live blob is untouched: content, table and read.
+        assert!(
+            store.exists(&live).await.expect("the store answers"),
+            "the live blob stays"
+        );
+        assert!(
+            store
+                .get_sidecar(&live_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the live table stays"
+        );
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &live,
+            Some(live_content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the live content still serves after the collection");
+        assert_eq!(window.bytes, live_content[..100]);
+    }
+
+    /// HSP-510 AC2: a cleanup concurrent with a publication held at
+    /// the register step removes the in-flight table (its asks still
+    /// see the previous anchor), and the publication's
+    /// republication puts it back: the standing anchor serves its
+    /// table, and a later cleanup of that same table is refused.
+    /// No lock and no new trait -- the re-verified ask plus the
+    /// republication close the race from both sides.
+    #[tokio::test]
+    async fn hsp510_a_concurrent_cleanup_cannot_remove_the_table_being_published() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the first seal is registered");
+
+        // The table the in-flight publication is about to anchor.
+        let v2 = the_manifest_of_the_content(&store, &digest, content.len() as u64, BLOCK_V2)
+            .await
+            .expect("the new table is computable");
+        let v2_digest = the_digest_of(&v2.the_bytes());
+        let v2_table = the_manifest_table_name(&digest, &v2_digest);
+
+        let gated = Arc::new(GatedAuthority::new(authority.clone()));
+        let publishing = {
+            let store = store.clone();
+            let gated = Arc::clone(&gated);
+            let digest = digest.clone();
+            tokio::spawn(async move {
+                seal_registered(&store, &*gated, &digest, CONTENT_LEN as u64, BLOCK_V2).await
+            })
+        };
+        // The publication wrote its table and is held before the
+        // registration lands: the anchor still names version 1.
+        gated.entered.notified().await;
+        assert!(
+            store
+                .get_sidecar(&v2_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the in-flight table is written"
+        );
+
+        // The concurrent cleanup: both its asks see the previous
+        // anchor, so it collects the table it fetched and deleted.
+        remove_the_manifest_table(&store, &authority, &digest, &v2_digest)
+            .await
+            .expect("the cleanup collects before the anchor moves");
+        assert!(
+            store
+                .get_sidecar(&v2_table)
+                .await
+                .expect("the sidecar reads")
+                .is_none(),
+            "the cleanup removed the in-flight table"
+        );
+
+        // The barrier lifts: the registration lands and the
+        // republication writes the table again under its name.
+        gated.release.notify_one();
+        let published = publishing.await.expect("the publication completes");
+        assert!(
+            published.is_ok(),
+            "the publication completes after the cleanup: {published:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&v2_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the republication restored the table the cleanup removed"
+        );
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the standing anchor serves its table");
+        assert_eq!(window.bytes, content[..100]);
+
+        // A cleanup of the now-standing table is refused, and the
+        // table stays where the anchor points.
+        let refusal = remove_the_manifest_table(&store, &authority, &digest, &v2_digest).await;
+        assert!(
+            matches!(refusal, Err(IntegrityManifestError::Authority(_))),
+            "the standing table is not removable: {refusal:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&v2_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the standing table is intact after the refused removal"
+        );
+    }
+
+    /// HSP-510 AC1+AC2 under the collector's gate: reclaiming a
+    /// dead blob while a live blob's publication is in flight (its
+    /// table written, its registration held) sweeps only the dead
+    /// digest's sidecars; the in-flight table is intact, and once
+    /// the barrier lifts the live authenticated read serves.
+    #[tokio::test]
+    async fn hsp510_collecting_a_dead_blob_leaves_the_live_publication_in_flight_intact() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = Arc::new(FileBlobStore::new(directory.path()).expect("the file store"));
+        let authority = InMemoryManifestAuthority::default();
+
+        // The live blob, sealed at version 1.
+        let live_content = the_content();
+        let live = store
+            .put(&live_content)
+            .await
+            .expect("the live content is stored");
+        seal_registered(
+            &*store,
+            &authority,
+            &live,
+            live_content.len() as u64,
+            BLOCK_V1,
+        )
+        .await
+        .expect("the live seal is registered");
+
+        // The dead blob, sealed and about to be collected.
+        let dead_content = vec![0xabu8; CONTENT_LEN];
+        let dead = store
+            .put(&dead_content)
+            .await
+            .expect("the dead content is stored");
+        seal_registered(
+            &*store,
+            &authority,
+            &dead,
+            dead_content.len() as u64,
+            BLOCK_V1,
+        )
+        .await
+        .expect("the dead seal is registered");
+        let dead_table = the_manifest_table_name(
+            &dead,
+            &authority
+                .the_manifest_record(&dead)
+                .await
+                .expect("the authority answers")
+                .expect("the dead registration stands")
+                .manifest_digest,
+        );
+
+        // The live reseal: its version-2 table, and its publication
+        // held at the register step by the gated authority.
+        let v2 = the_manifest_of_the_content(&*store, &live, live_content.len() as u64, BLOCK_V2)
+            .await
+            .expect("the new table is computable");
+        let v2_table = the_manifest_table_name(&live, &the_digest_of(&v2.the_bytes()));
+        let gated = Arc::new(GatedAuthority::new(authority.clone()));
+        let publishing = {
+            let store = Arc::clone(&store);
+            let gated = Arc::clone(&gated);
+            let live = live.clone();
+            tokio::spawn(async move {
+                seal_registered(&*store, &*gated, &live, CONTENT_LEN as u64, BLOCK_V2).await
+            })
+        };
+        gated.entered.notified().await;
+        assert!(
+            store
+                .get_sidecar(&v2_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the in-flight table is written"
+        );
+
+        // The real collector takes the dead blob under its gate,
+        // while the live publication is in flight.
+        let outcome = store
+            .reclaimer()
+            .expect("the file store is reclaimable")
+            .delete_if_older_than(&dead, Duration::ZERO)
+            .await
+            .expect("the reclaim works");
+        assert!(
+            matches!(outcome, Reclaimed::Deleted { .. }),
+            "the dead blob is reclaimed: {outcome:?}"
+        );
+        assert!(
+            !store.exists(&dead).await.expect("the store answers"),
+            "the dead blob is gone"
+        );
+        assert!(
+            store
+                .get_sidecar(&dead_table)
+                .await
+                .expect("the sidecar reads")
+                .is_none(),
+            "the dead blob's table died with it"
+        );
+        assert!(
+            store
+                .get_sidecar(&v2_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the live publication in flight is untouched by the collection"
+        );
+
+        // The barrier lifts: registration and republication land,
+        // and the live content serves from its standing table.
+        gated.release.notify_one();
+        let published = publishing.await.expect("the publication completes");
+        assert!(
+            published.is_ok(),
+            "the live publication completes after the barrier lifts: {published:?}"
+        );
+        let window = the_authenticated_verified_range(
+            &*store,
+            &authority,
+            &live,
+            Some(live_content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the live content serves after the barrier lifts");
+        assert_eq!(window.bytes, live_content[..100]);
     }
 }
