@@ -29,7 +29,7 @@ members = [
     "crates/hodei-hub-s3",
     "crates/hodei-spike-ladybug",
     "crates/hodei-graph-client",
-    "crates/hodei-cli",
+    "crates/hodei-artifacts-cli",
     ".",
 ]
 resolver = "2"

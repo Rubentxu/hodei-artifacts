@@ -1,5 +1,5 @@
 [package]
-name = "hodei-cli"
+name = "hodei-artifacts-cli"
 version = "0.1.0"
 edition = "2024"
 description = "Thin terminal client over the served Hodei Artifacts application profile: read surface over REST, with the contract reused as served."

@@ -239,7 +239,7 @@ pipeline {
                                     // HSP-457.8 (CLI cut): the thin terminal client
                                     // contract tests, against its own loopback
                                     // stub server: no container, no shared state.
-                                    "--test hodei_cli_contract",
+                                    "--test hodei_artifacts_cli_contract",
                                     // HSP-456: the guard of the comments of the code. It
                                     // reads every .rs file of src/, tests/ and crates/
                                     // with its own lexer and fails when a comment is
