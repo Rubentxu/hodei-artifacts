@@ -50,7 +50,7 @@ export interface paths {
         };
         /**
          * Consultar el historial durable de auditoría de la cuenta del solicitante
-         * @description Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página. La retención declarada es ninguna: el outbox no purga.
+         * @description Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página, sin repetir ni saltar entradas aunque muchas compartan el mismo instante: el grupo del instante del borde se lee entero antes de cortar, y un grupo mayor que la cota declarada de 10000 se rechaza en vez de caminarlo saltando filas. La retención declarada es ninguna: el outbox no purga.
          */
         get: operations["list_audit_events"];
         put?: never;
@@ -784,7 +784,7 @@ export interface paths {
         };
         /**
          * Consultar el estado de la fuente de auditoría
-         * @description Requiere una credencial Bearer verificada. Lee la cola real del outbox durable: eventos en espera, edad del más viejo (el lag) y peor número de intentos, como conteos del deployment sin ninguna entrada. Heartbeat y checkpoint no tienen productor todavía: se declaran `null` (desconocido), nunca como señal sana. Sin eventos en espera el lag es `null` y el conteo es el cero real de la cola vacía.
+         * @description Requiere la superficie administrativa habilitada, una credencial Bearer verificada y el permiso Cedar de la ruta sobre su recurso administrativo. Lee la cola real del outbox durable: eventos en espera, edad del más viejo (el lag) y peor número de intentos, como conteos del deployment sin ninguna entrada. Heartbeat y checkpoint no tienen productor todavía: se declaran `null` (desconocido), nunca como señal sana. Sin eventos en espera el lag es `null` y el conteo es el cero real de la cola vacía.
          */
         get: operations["list_audit_sources"];
         put?: never;
@@ -9479,11 +9479,20 @@ export interface operations {
                     "application/json": components["schemas"]["AuditSourcesView"];
                 };
             };
-            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            /** @description Credencial ausente o inválida: la puerta administrativa de la ruta la produce antes de que el handler decida nada; texto plano. */
             401: {
                 headers: {
                     /** @description Bearer */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La superficie administrativa está deshabilitada, no tiene autenticador/autorizador configurados, o el permiso Cedar de la ruta no fue concedido; texto plano de la puerta administrativa. */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
