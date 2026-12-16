@@ -461,10 +461,20 @@ async fn wire_quota(
     let app_state = match authority {
         Some(authority) => {
             spawn_the_quota_reconciler(Arc::clone(&authority));
-            app_state.with_quota_authority(
+            let app_state = app_state.with_quota_authority(
                 limits,
                 authority as Arc<dyn crate::quota::StoredBytesAuthority>,
-            )
+            );
+            // The CAS-aware half of the reconciliation (HSP-507): the
+            // blind sweep above never touches a ticket carrying a
+            // declared content, so the expired intents are answered
+            // against the store on the same clock, whichever writer
+            // (publication, resolution, OCI, PyPI) declared them and
+            // whether or not another store ever succeeds again.
+            if let Some(store) = app_state.content_store.clone() {
+                spawn_the_content_intent_reconciler(store, Arc::clone(&app_state.quota));
+            }
+            app_state
         }
         None => app_state.with_quota(limits),
     };
@@ -502,6 +512,49 @@ fn spawn_the_quota_reconciler(authority: Arc<crate::quota_dgraph::DgraphQuotaAut
                     warn!(
                         %error,
                         "the quota reconciler could not release the reservations of the dead workers"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// The reconciler of the expired publication intents (HSP-507).
+///
+/// Every minute it answers what the blind sweep must not touch: each
+/// expired intent's declared digest is looked up in the content
+/// store -- present, the intent completes its charge without any new
+/// upload; absent, its reservation simply goes back, with the expiry
+/// revalidated inside the release. Running on the clock, and not
+/// only after some other writer's successful store, is what keeps a
+/// crashed attempt's charge from depending on unrelated traffic:
+/// every writer that declares an intent (publication, resolution,
+/// OCI, PyPI) reconciles here, whichever one crashed.
+fn spawn_the_content_intent_reconciler(
+    store: Arc<dyn hodei_hub::blob::BlobStore>,
+    quota: Arc<crate::quota::QuotaGate>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            match crate::publication::reconcile_pending_content_with(
+                store.as_ref(),
+                quota.as_ref(),
+            )
+            .await
+            {
+                Ok(reconciled) if reconciled > 0 => {
+                    info!(
+                        reconciled,
+                        "the content intent reconciler answered the expired publication intents"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(
+                        ?error,
+                        "the content intent reconciler could not answer the expired publication intents"
                     );
                 }
             }

@@ -56,10 +56,14 @@
 //! the CAS is **adopted** ([`DgraphQuotaStore::adopt_content`]): the
 //! digest receipt is created at zero charge -- the transition for
 //! charges the previous protocol landed without a receipt -- unless
-//! another ticket's unreconciled intent for the digest is still owed
-//! its charge, which adoption then lands exactly once. The receipt
-//! gate arbitrates every race among settlers, adopters and the
-//! reconciler, and nothing here ever deletes shared content.
+//! another ticket's intent for the digest still stands, in which case
+//! adoption settles at zero without creating the receipt and defers
+//! the charge to that intent's owner or to its completion after
+//! expiry. The blind release sweep never releases a ticket carrying
+//! a declared content: only the CAS-aware reconciler answers those,
+//! so an intention is never destroyed before it is reconciled. The
+//! receipt gate arbitrates every race among settlers, adopters and
+//! the reconciler, and nothing here ever deletes shared content.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -960,15 +964,17 @@ impl DgraphQuotaStore {
 
     /// Adopts content that already stood in the CAS before this
     /// attempt committed (HSP-507): the same settlement as
-    /// [`Self::consume_content`], except that when no digest receipt
-    /// stands and no other ticket's unreconciled intent for the digest
-    /// is owed a charge, the receipt is created at **zero** bytes --
-    /// the explicit transition for a charge the previous protocol
-    /// landed without a digest receipt, which must never be charged
-    /// again for that absence. While another ticket's intent stands
-    /// (a crashed attempt that committed the CAS but never settled),
-    /// adoption lands the charge it still owes; the receipt gate
-    /// keeps exactly one of the racers charging.
+    /// [`Self::consume_content`], except that adoption never charges.
+    /// When no digest receipt stands and no other ticket's intent for
+    /// the digest stands either, the receipt is created at **zero**
+    /// bytes -- the explicit transition for a charge the previous
+    /// protocol landed without a digest receipt, which must never be
+    /// charged again for that absence. While another ticket's intent
+    /// stands, adoption settles at zero **without** creating the
+    /// receipt: the charge belongs to the writer that introduced the
+    /// bytes (its own settlement) or to the reconciler completing the
+    /// intent after expiry, so two live adopters of a legacy digest
+    /// cannot land a second charge between them.
     #[allow(clippy::too_many_arguments)]
     pub async fn adopt_content(
         &self,
@@ -994,9 +1000,11 @@ impl DgraphQuotaStore {
     }
 
     /// Whether some *other* reserved ticket in this tenant still
-    /// carries an unreconciled intent for `content_id` (HSP-507): the
-    /// crashed attempt whose charge adoption must land rather than
-    /// adopt away. The adopting ticket's own declaration never counts.
+    /// carries an unreconciled intent for `content_id` (HSP-507): a
+    /// standing intent owns the digest's charge (its owner's
+    /// settlement, or its completion after expiry), so adoption
+    /// defers to it -- zero bytes, no receipt -- instead of charging.
+    /// The adopting ticket's own declaration never counts.
     async fn other_intent_stands(
         &self,
         tenant: &Tenant,
@@ -1092,24 +1100,33 @@ impl DgraphQuotaStore {
             // settlement a logical reference at zero bytes. Only the
             // settlement that creates the receipt charges, and it
             // creates the receipt in this same transaction. Adoption
-            // (HSP-507) shares the gate with one refinement: when no
-            // receipt stands but no other ticket's intent is owed a
-            // charge either, the bytes predate the receipt -- a legacy
-            // charge the previous protocol landed without one -- so
-            // the receipt this settlement creates stands at zero
-            // instead of charging twice.
-            let creating_digest = digest_id.is_some() && !read.digest_receipt_present;
+            // (HSP-507) shares the gate with two refinements: adoption
+            // never charges; when no receipt stands and no other
+            // ticket's intent stands either, the bytes predate the
+            // receipt -- a legacy charge the previous protocol landed
+            // without one -- so the receipt this settlement creates
+            // stands at zero instead of charging twice. While another
+            // ticket's intent stands, adoption settles at zero and
+            // creates **no** receipt: the standing intent owns the
+            // charge (its owner's settlement, or completion after
+            // expiry), and creating the receipt here is what charged a
+            // legacy digest a second time when two adopters raced.
+            let deferring_to_intent = adopt
+                && !read.digest_receipt_present
+                && match digest_id {
+                    Some(digest) => {
+                        self.other_intent_stands(tenant, digest, &ticket_graph_key)
+                            .await?
+                    }
+                    None => false,
+                };
+            let creating_digest = digest_id.is_some()
+                && !read.digest_receipt_present
+                && !deferring_to_intent;
             let effective_bytes = match digest_id {
                 None => stored_new_bytes,
                 Some(_) if read.digest_receipt_present => 0,
-                Some(digest)
-                    if adopt
-                        && !self
-                            .other_intent_stands(tenant, digest, &ticket_graph_key)
-                            .await? =>
-                {
-                    0
-                }
+                Some(_) if adopt => 0,
                 Some(_) => stored_new_bytes,
             };
             let stored_after = read.ledger.stored.saturating_add(effective_bytes);
@@ -1170,6 +1187,24 @@ impl DgraphQuotaStore {
         ticket_id: &str,
     ) -> Result<bool, QuotaGraphError> {
         self.release_if_expired(tenant, account, ticket_id, None)
+            .await
+    }
+
+    /// Releases one expired content intent whose bytes the CAS does
+    /// not hold (HSP-507), revalidating the expiry cutoff inside the
+    /// release transaction: the listing that produced this intent is
+    /// only a candidate set, so a renewal between the snapshot and
+    /// this call leaves the ticket reserved -- alive and pending
+    /// under its new lease -- instead of releasing it from under its
+    /// renewed owner. Answers whether the ticket was released.
+    pub async fn release_content_intent(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QuotaGraphError> {
+        self.release_if_expired(tenant, account, ticket_id, Some(now))
             .await
     }
 
@@ -1234,6 +1269,14 @@ impl DgraphQuotaStore {
     /// its lease died is not touched -- its bytes are already stored, and
     /// releasing them would un-count real content. The cutoff is revalidated
     /// in the conditional commit, so a concurrent renewal is not released.
+    ///
+    /// Tickets carrying a declared content are **excluded**: their
+    /// charge may already be owed (the CAS commit landed, the
+    /// settlement did not), and releasing them here would destroy the
+    /// intent before the CAS-aware reconciler can answer it -- the
+    /// charge would be lost for good. Those tickets are answered only
+    /// by completing or releasing the intent against the CAS
+    /// ([`Self::pending_content_intents`]).
     /// Returns only keys actually released; authority failures and exhausted
     /// revision conflicts are explicit errors.
     pub async fn release_expired(
@@ -1242,7 +1285,8 @@ impl DgraphQuotaStore {
     ) -> Result<Vec<String>, QuotaGraphError> {
         let query = format!(
             "{{ q(func: eq(hodei.quota.ticket.state, \"reserved\")) \
-             @filter(le(hodei.quota.ticket.lease_until, {now})) \
+             @filter(le(hodei.quota.ticket.lease_until, {now}) \
+             AND NOT has(hodei.quota.ticket.content)) \
              {{ hodei.quota.ticket.key hodei.quota.ticket.tenant hodei.quota.ticket.account }} }}",
             now = dql_string(&now.to_rfc3339()),
         );
@@ -2248,9 +2292,9 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
         stored_new_bytes: u64,
     ) -> Result<(), QuotaAuthorityFailure> {
         // Adoption (HSP-507): the receipt answers to the ticket AND to
-        // the digest, exactly as a settlement -- only the charge is
-        // waived when the bytes predate the receipt and no intent is
-        // owed one.
+        // the digest, exactly as a settlement -- the charge is always
+        // waived, and while another intent stands no digest receipt is
+        // created either: the standing intent owns the charge.
         self.store
             .adopt_content(
                 &self.tenant,
@@ -2291,6 +2335,25 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
             )
             .await
             .map_err(unavailable_failure)
+    }
+
+    async fn release_content_intent(
+        &self,
+        intent: &PendingContent,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        // The cutoff is revalidated inside the release transaction,
+        // so a renewal that landed after the reconciler's snapshot
+        // leaves the ticket alive instead of releasing it plain.
+        self.store
+            .release_content_intent(
+                &self.tenant,
+                &intent.account,
+                &intent.ticket,
+                self.clock.now(),
+            )
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(())
     }
 
     async fn release(&self, account: &str, ticket: &str) -> Result<(), QuotaAuthorityFailure> {

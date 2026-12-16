@@ -29,6 +29,19 @@
 //!   reservation simply goes back when the CAS does not hold the
 //!   bytes. The CAS effect is a real `FileBlobStore`, never a
 //!   comment standing in for it (AC4).
+//! - **The blind sweep never destroys an intent** (HSP-507 review):
+//!   `release_expired` releases plain dead tickets but leaves every
+//!   ticket carrying a declared content standing for the CAS-aware
+//!   reconciler, which then completes its charge exactly once.
+//! - **Two live adopters of a legacy digest do not recharge it**
+//!   (HSP-507 review): with both intents standing and no receipt,
+//!   the first adoption settles zero and creates no receipt; the
+//!   legacy charge stands exactly once.
+//! - **A renewal between snapshot and release keeps the intent**
+//!   (HSP-507 review): releasing an intent revalidates its expiry
+//!   inside the transaction, so a ticket renewed after the
+//!   reconciler listed it stays alive and pending under its new
+//!   lease instead of being released plain.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -637,4 +650,324 @@ async fn an_expired_intent_reconciles_cas_and_ledger_without_a_new_upload() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HSP-507 review -- the blind release sweep runs every minute with a
+/// 300 s lease, so it must never destroy an intent: a ticket carrying
+/// a declared content survives `release_expired` (a plain dead ticket
+/// beside it does not), stays pending, and the CAS-aware completion
+/// then lands its charge exactly once.
+#[tokio::test]
+async fn an_expired_intent_survives_the_blind_sweep_and_completes_once() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("sweep");
+    let limits = the_limits();
+    let now = Utc::now();
+    let t0 = now - ChronoDuration::seconds(300);
+    let expired_lease = t0 + ChronoDuration::seconds(120);
+
+    let (dir, cas) = cas_store("sweep");
+    let bytes = vec![11u8; 400];
+    let digest = ContentDigest::of_bytes(&bytes);
+    cas.put(&bytes).await.expect("the crashed commit landed in the CAS");
+
+    // The crashed writer: intent declared, CAS committed, no settle.
+    reserve_expiring(
+        &store,
+        &tenant,
+        "acct-a",
+        "crashed-writer",
+        400,
+        &limits,
+        expired_lease,
+    )
+    .await;
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "crashed-writer",
+            &digest.value,
+            400,
+            expired_lease,
+            t0,
+        )
+        .await
+        .expect("the intent declared before the crash");
+    // Beside it, a plain dead ticket with no declared content.
+    reserve_expiring(&store, &tenant, "acct-a", "plain-dead", 120, &limits, expired_lease).await;
+
+    // The blind sweep: the plain ticket goes back; the intent stands.
+    let released = store
+        .release_expired(now)
+        .await
+        .expect("the sweep answers");
+    assert!(
+        released.iter().any(|key| key.ends_with("plain-dead")),
+        "the plain dead ticket is released by the sweep: {released:?}"
+    );
+    assert!(
+        !released.iter().any(|key| key.ends_with("crashed-writer")),
+        "the ticket carrying content is excluded from the sweep: {released:?}"
+    );
+    let pending = store
+        .pending_content_intents(&tenant, now)
+        .await
+        .expect("the pending intents list");
+    assert!(
+        pending.iter().any(|intent| intent.ticket == "crashed-writer"),
+        "the intent survives the sweep still pending: {pending:?}"
+    );
+    let stranded = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(stranded.stored, 0, "the sweep landed no charge");
+
+    // The CAS-aware reconciler completes it -- exactly once.
+    assert!(cas.exists(&digest).await.expect("the CAS answers"));
+    assert!(
+        store
+            .complete_content_intent(
+                &tenant,
+                "acct-a",
+                "crashed-writer",
+                &digest.value,
+                400,
+                "crashed-writer",
+                now,
+            )
+            .await
+            .expect("the intent completes"),
+        "the CAS-confirmed intent resolves"
+    );
+    let after = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(after.stored, 400, "the charge landed once, without a new upload");
+    let digest_key = format!("{}/receipts/{}", ledger_key_of(&tenant, "cas"), digest.value);
+    assert_eq!(receipt_copies(&client, &digest_key).await, 1);
+    assert!(
+        store
+            .complete_content_intent(
+                &tenant,
+                "acct-a",
+                "crashed-writer",
+                &digest.value,
+                400,
+                "crashed-writer",
+                now,
+            )
+            .await
+            .expect("the re-drive answers"),
+        "the resolved intent stays resolved"
+    );
+    let again = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(again.stored, 400, "still exactly one charge");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HSP-507 review -- two live adopters of one legacy digest (charged
+/// by the old plain protocol, no digest receipt) with both intents
+/// standing: the first adoption settles zero and creates **no**
+/// receipt (it defers to the standing intent), so the already-paid
+/// legacy charge is never charged a second time between them.
+#[tokio::test]
+async fn two_live_adopters_of_a_legacy_digest_do_not_recharge_it() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("adopters");
+    let limits = the_limits();
+    let now = Utc::now();
+
+    let (dir, cas) = cas_store("adopters");
+    let bytes = vec![13u8; 400];
+    let digest = ContentDigest::of_bytes(&bytes);
+    cas.put(&bytes).await.expect("the legacy commit landed in the CAS");
+
+    // The legacy writer: plain consumption by size, no digest receipt.
+    reserve(&store, &tenant, "acct-a", "legacy-writer", 400, &limits).await;
+    store
+        .consume(&tenant, "acct-a", "legacy-writer", 400, "legacy-writer", now)
+        .await
+        .expect("the legacy consumption commits");
+    let digest_key = format!("{}/receipts/{}", ledger_key_of(&tenant, "cas"), digest.value);
+    assert_eq!(receipt_copies(&client, &digest_key).await, 0);
+
+    // Both adopters declare their intents while both are still live,
+    // so each adoption sees the other's intent standing.
+    for ticket in ["adopter-one", "adopter-two"] {
+        reserve(&store, &tenant, "acct-a", ticket, 400, &limits).await;
+        store
+            .declare_content(
+                &tenant,
+                "acct-a",
+                ticket,
+                &digest.value,
+                400,
+                now + ChronoDuration::seconds(120),
+                now,
+            )
+            .await
+            .expect("the adopter's intent declares");
+    }
+
+    store
+        .adopt_content(&tenant, "acct-a", "adopter-one", 400, "adopter-one", &digest.value, now)
+        .await
+        .expect("the first adoption settles");
+    let after_first = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(
+        after_first.stored, 400,
+        "the first adopter defers instead of charging the legacy bytes again"
+    );
+    assert_eq!(
+        receipt_copies(&client, &digest_key).await,
+        0,
+        "no receipt is created while another intent stands"
+    );
+
+    store
+        .adopt_content(&tenant, "acct-a", "adopter-two", 400, "adopter-two", &digest.value, now)
+        .await
+        .expect("the second adoption settles");
+    let after_second = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(after_second.stored, 400, "the legacy charge stands exactly once");
+    assert_eq!(
+        receipt_copies(&client, &digest_key).await,
+        1,
+        "with no intent left standing, the receipt appears once, at zero"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HSP-507 review -- a renewal that lands between the reconciler's
+/// snapshot and the release must keep the ticket alive: the intent
+/// release revalidates the expiry inside its transaction, so the
+/// renewed ticket is neither released nor lost from pending; once
+/// the renewed lease itself dies, the release answers it.
+#[tokio::test]
+async fn a_renewal_between_snapshot_and_release_leaves_the_intent_alive() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("renewal");
+    let limits = the_limits();
+    let now = Utc::now();
+    let t0 = now - ChronoDuration::seconds(300);
+    let original_lease = t0 + ChronoDuration::seconds(120);
+    let renewed_lease = original_lease + ChronoDuration::seconds(600);
+
+    // An intent whose bytes the CAS does not hold: the release path.
+    let absent = ContentDigest::of_bytes(b"never committed renewal");
+    reserve_expiring(
+        &store,
+        &tenant,
+        "acct-a",
+        "renewed-writer",
+        240,
+        &limits,
+        original_lease,
+    )
+    .await;
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "renewed-writer",
+            &absent.value,
+            240,
+            original_lease,
+            t0,
+        )
+        .await
+        .expect("the intent declares");
+
+    // The reconciler's snapshot lists it as expired...
+    let snapshot_at = original_lease + ChronoDuration::seconds(60);
+    let pending = store
+        .pending_content_intents(&tenant, snapshot_at)
+        .await
+        .expect("the pending intents list");
+    assert!(
+        pending.iter().any(|intent| intent.ticket == "renewed-writer"),
+        "the snapshot owes this intent an answer: {pending:?}"
+    );
+
+    // ...but the still-live worker renews its lease in between (the
+    // pin is taken at a moment when the original lease stood).
+    store
+        .pin(
+            &tenant,
+            "acct-a",
+            "renewed-writer",
+            240,
+            &limits,
+            renewed_lease,
+            t0 + ChronoDuration::seconds(60),
+        )
+        .await
+        .expect("the renewal lands");
+
+    // The release driven from the stale snapshot must not kill it.
+    let release_at = original_lease + ChronoDuration::seconds(120);
+    assert!(
+        !store
+            .release_content_intent(&tenant, "acct-a", "renewed-writer", release_at)
+            .await
+            .expect("the intent release answers"),
+        "a renewed ticket is not released from under its owner"
+    );
+    let pending_after = store
+        .pending_content_intents(&tenant, release_at)
+        .await
+        .expect("the pending intents list");
+    assert!(
+        !pending_after
+            .iter()
+            .any(|intent| intent.ticket == "renewed-writer"),
+        "the renewed ticket is alive, not pending: {pending_after:?}"
+    );
+    let alive = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(alive.in_flight, 240, "the reservation still stands");
+    assert_eq!(alive.active, 1);
+
+    // Once the renewed lease itself dies, the same release answers.
+    let after_renewal = renewed_lease + ChronoDuration::seconds(60);
+    assert!(
+        store
+            .release_content_intent(&tenant, "acct-a", "renewed-writer", after_renewal)
+            .await
+            .expect("the intent release answers"),
+        "the expired-under-its-new-lease intent releases"
+    );
+    let end = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(end.in_flight, 0, "the room came back");
+    assert_eq!(end.stored, 0, "no charge for bytes the CAS never held");
+    let digest_key = format!("{}/receipts/{}", ledger_key_of(&tenant, "cas"), absent.value);
+    assert_eq!(receipt_copies(&client, &digest_key).await, 0);
 }
