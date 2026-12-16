@@ -364,11 +364,20 @@ async fn the_monolithic(
             "the content does not match the declared digest",
         ));
     }
-    // The settlement names the committed digest (HSP-497): the quota
-    // charges the bytes only if this digest was never settled before,
-    // so a concurrent writer or a retry after a crash between this
-    // commit and the settlement cannot double -- or lose -- the charge.
-    // An existence guess taken before the commit could do both.
+    // The unified protocol (HSP-507), as in every writer: the durable
+    // intent is declared before the CAS commit; the settlement after
+    // it names the committed digest (HSP-497) -- bytes this attempt
+    // introduced settle, bytes the CAS already held are adopted, so a
+    // legacy charge creates its receipt at zero instead of charging
+    // again, and a crashed attempt's owed charge lands exactly once.
+    let already_had = store
+        .exists(&found)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    if let Err(admission) = ticket.declare_content(&found.value, length).await {
+        let _ = writer.abort().await;
+        return Err(the_quota_admission(admission));
+    }
     let digest = writer
         .commit(CommitExpectation {
             digest: found.clone(),
@@ -376,10 +385,17 @@ async fn the_monolithic(
         })
         .await
         .map_err(|error| the_blob_error(&error))?;
-    ticket
-        .settle_content(&digest.value, length)
-        .await
-        .map_err(the_quota_admission)?;
+    if already_had {
+        ticket
+            .adopt_content(&digest.value, length)
+            .await
+            .map_err(the_quota_admission)?;
+    } else {
+        ticket
+            .settle_content(&digest.value, length)
+            .await
+            .map_err(the_quota_admission)?;
+    }
 
     publish_blob(state, context, name, &digest, length, headers).await?;
 
@@ -877,11 +893,32 @@ async fn close_upload(
             ));
         }
     }
-    // The settlement below names the committed digest (HSP-497): a
-    // layer already pushed by someone else adds no bytes, a concurrent
-    // writer cannot charge it twice, and a retry after a crash between
-    // this commit and the settlement reconciles the missing charge.
-    // What the catalog publishes afterwards is another transaction.
+    // The unified protocol (HSP-507), as in every writer: the durable
+    // intent is declared before the CAS commit; the settlement below
+    // names the committed digest (HSP-497) -- a layer already pushed
+    // by someone else is adopted (its legacy charge creates the
+    // receipt at zero), bytes this attempt introduced settle, a
+    // concurrent writer cannot charge twice, and a crash between
+    // this commit and the settlement reconciles -- by retry, by
+    // adoption, or by completing the expired intent -- without a new
+    // upload. What the catalog publishes afterwards is another
+    // transaction.
+    // An existence or declaration failure publishes nothing and
+    // closes nothing: the journaled session stays resumable, exactly
+    // as a settlement failure leaves it today.
+    let already_had = store
+        .exists(&expectation)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    {
+        let (_, ticket) = session
+            .the_writer_and_ticket()
+            .expect("a session with an offset has its writer");
+        ticket
+            .declare_content(&expectation.value, length)
+            .await
+            .map_err(the_quota_admission)?;
+    }
     let commit = session
         .the_writer()
         .expect("a session with an offset has its writer")
@@ -901,10 +938,22 @@ async fn close_upload(
             return Err(the_blob_error(&error));
         }
     };
-    session
-        .settle_content(&digest.value, length)
-        .await
-        .map_err(the_quota_admission)?;
+    {
+        let (_, ticket) = session
+            .the_writer_and_ticket()
+            .expect("a session with an offset has its writer");
+        if already_had {
+            ticket
+                .adopt_content(&digest.value, length)
+                .await
+                .map_err(the_quota_admission)?;
+        } else {
+            ticket
+                .settle_content(&digest.value, length)
+                .await
+                .map_err(the_quota_admission)?;
+        }
+    }
     drop(session);
     // The authority is closed with the blob already published: what the
     // journal declared is exactly what the store verified. If
@@ -1064,18 +1113,36 @@ async fn put_manifest(
         }
     }
 
-    // The bytes, as they are. The settlement names their digest
-    // (HSP-497): the same manifest twice pays once -- for the new
-    // physical bytes -- however the two publications interleave.
+    // The bytes, as they are. The unified protocol (HSP-507): the
+    // intent is declared before the CAS put, and the settlement names
+    // their digest (HSP-497) -- the same manifest twice pays once --
+    // for the new physical bytes -- however the two publications
+    // interleave; bytes already in the CAS are adopted, so a legacy
+    // charge creates its receipt at zero instead of charging again.
     let store = the_content_store(&state)?;
+    let already_had = store
+        .exists(&digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    ticket
+        .declare_content(&digest.value, body.len() as u64)
+        .await
+        .map_err(the_quota_admission)?;
     store
         .put(&body)
         .await
         .map_err(|error| the_blob_error(&error))?;
-    ticket
-        .settle_content(&digest.value, body.len() as u64)
-        .await
-        .map_err(the_quota_admission)?;
+    if already_had {
+        ticket
+            .adopt_content(&digest.value, body.len() as u64)
+            .await
+            .map_err(the_quota_admission)?;
+    } else {
+        ticket
+            .settle_content(&digest.value, body.len() as u64)
+            .await
+            .map_err(the_quota_admission)?;
+    }
 
     // The tag: the reference is a tag, or the client asks for
     // tags with `?tag=`. Both can happen at once.

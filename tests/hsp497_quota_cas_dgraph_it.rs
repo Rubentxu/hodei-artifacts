@@ -18,6 +18,17 @@
 //! - **Losing the response of a confirmed consumption replays it**
 //!   (AC2, pre-existing guarantee kept): the per-ticket receipt
 //!   answers the re-delivery and the stored total does not move.
+//! - **A legacy charge is adopted, never charged again** (HSP-507
+//!   AC2): bytes really committed to a file CAS and charged by the
+//!   old plain consumption (no digest receipt) are adopted by the
+//!   new protocol at zero -- the digest receipt appears exactly
+//!   once and the stored total does not move.
+//! - **An expired intent reconciles against the real CAS without a
+//!   new upload** (HSP-507 AC3): a crashed writer's declared intent
+//!   completes its charge when the CAS confirms the commit, and its
+//!   reservation simply goes back when the CAS does not hold the
+//!   bytes. The CAS effect is a real `FileBlobStore`, never a
+//!   comment standing in for it (AC4).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +36,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::{Duration as ChronoDuration, Utc};
 use hodei_artifacts_api::quota::QuotaLimits;
 use hodei_artifacts_api::quota_dgraph::{DgraphQuotaStore, QuotaObserved};
+use hodei_evidence::domain::content::ContentDigest;
+use hodei_hub::blob::{BlobStore, FileBlobStore};
 use hodei_graph_client::schema::dql_string;
 use hodei_graph_client::{GraphClient, GraphClientConfig, Tenant};
 use serde_json::Value;
@@ -144,6 +157,56 @@ async fn reserve(
             limits,
             "worker",
             Utc::now() + ChronoDuration::seconds(120),
+        )
+        .await
+        .expect("the reservation commits");
+    store
+        .observe(tenant, account)
+        .await
+        .expect("the ledger reads")
+}
+
+/// A real file CAS in a fresh temp directory: the CAS effect in the
+/// HSP-507 tests below is this store's, not a comment about one.
+fn cas_store(tag: &str) -> (std::path::PathBuf, FileBlobStore) {
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock moves")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "hsp507-cas-{tag}-{nanos}-{}",
+        RUN.fetch_add(1, Ordering::SeqCst)
+    ));
+    let store = FileBlobStore::new(&dir).expect("the file CAS opens");
+    (dir, store)
+}
+
+/// Reserves one ticket whose lease already died at `lease_until`:
+/// the crashed writer's reservation, left behind unsettled.
+async fn reserve_expiring(
+    store: &DgraphQuotaStore,
+    tenant: &Tenant,
+    account: &str,
+    ticket: &str,
+    declared: u64,
+    limits: &QuotaLimits,
+    lease_until: chrono::DateTime<Utc>,
+) -> QuotaObserved {
+    let observed = store
+        .observe(tenant, account)
+        .await
+        .expect("the ledger reads");
+    store
+        .reserve(
+            tenant,
+            account,
+            ticket,
+            &observed,
+            Some(declared),
+            limits,
+            "worker",
+            lease_until,
         )
         .await
         .expect("the reservation commits");
@@ -328,4 +391,250 @@ async fn losing_a_confirmed_consumption_response_replays_it_exactly_once() {
     assert_eq!(after.stored, 400);
     assert_eq!(after.in_flight, 0);
     assert_eq!(after.active, 0);
+}
+
+/// HSP-507 (AC2) -- the legacy transition against the real CAS and
+/// the real ledger: bytes committed to the file CAS and charged by
+/// the old plain consumption (which wrote no digest receipt) are
+/// adopted by the new protocol at zero. The receipt appears exactly
+/// once, the stored total never moves, and a later `consume_content`
+/// is a plain logical reference.
+#[tokio::test]
+async fn a_legacy_charge_is_adopted_once_never_charged_again() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("legacy");
+    let limits = the_limits();
+    let now = Utc::now();
+
+    let (dir, cas) = cas_store("legacy");
+    let bytes = vec![7u8; 400];
+    let digest = ContentDigest::of_bytes(&bytes);
+    let committed = cas.put(&bytes).await.expect("the CAS commit lands");
+    assert_eq!(committed, digest);
+    assert!(cas.exists(&digest).await.expect("the CAS answers"));
+
+    // The legacy writer: plain consumption by size, no digest receipt.
+    reserve(&store, &tenant, "acct-a", "legacy-writer", 400, &limits).await;
+    let legacy = store
+        .consume(&tenant, "acct-a", "legacy-writer", 400, "legacy-writer", now)
+        .await
+        .expect("the legacy consumption commits");
+    assert_eq!(legacy.stored, 400);
+    let digest_key = format!("{}/receipts/{}", ledger_key_of(&tenant, "cas"), digest.value);
+    assert_eq!(
+        receipt_copies(&client, &digest_key).await,
+        0,
+        "the old protocol left no digest receipt"
+    );
+
+    // The new writer finds the blob already in the CAS and adopts it:
+    // the receipt is created at zero and the charge stands once.
+    reserve(&store, &tenant, "acct-a", "new-writer", 400, &limits).await;
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "new-writer",
+            &digest.value,
+            400,
+            now + ChronoDuration::seconds(120),
+            now,
+        )
+        .await
+        .expect("the intent declares");
+    let adopted = store
+        .adopt_content(&tenant, "acct-a", "new-writer", 400, "new-writer", &digest.value, now)
+        .await
+        .expect("the adoption settles");
+    assert_eq!(adopted.stored, 400, "adoption does not move the stored total");
+    let after_adopt = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(after_adopt.stored, 400, "the legacy charge stands exactly once");
+    assert_eq!(
+        receipt_copies(&client, &digest_key).await,
+        1,
+        "adoption creates the digest receipt exactly once"
+    );
+
+    // A later settlement by digest is a logical reference.
+    reserve(&store, &tenant, "acct-a", "third-writer", 400, &limits).await;
+    store
+        .consume_content(
+            &tenant,
+            "acct-a",
+            "third-writer",
+            400,
+            "third-writer",
+            &digest.value,
+            Utc::now(),
+        )
+        .await
+        .expect("the reference settles");
+    let after_third = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(after_third.stored, 400);
+    assert_eq!(receipt_copies(&client, &digest_key).await, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HSP-507 (AC3) -- an expired intent reconciles CAS and ledger
+/// without a new upload: the crashed writer declared its intent and
+/// its CAS commit really landed (file CAS), then it died before
+/// settling. The reconciler's CAS check confirms the bytes, the
+/// intent completion lands the charge exactly once, and a second
+/// completion changes nothing. An intent whose bytes the CAS does
+/// not hold simply releases its reservation -- no charge, no
+/// deletion of shared content.
+#[tokio::test]
+async fn an_expired_intent_reconciles_cas_and_ledger_without_a_new_upload() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("intent");
+    let limits = the_limits();
+    let now = Utc::now();
+    let t0 = now - ChronoDuration::seconds(300);
+    let expired_lease = t0 + ChronoDuration::seconds(120);
+
+    let (dir, cas) = cas_store("intent");
+    let bytes = vec![9u8; 400];
+    let digest = ContentDigest::of_bytes(&bytes);
+    cas.put(&bytes).await.expect("the crashed commit landed in the CAS");
+    assert!(cas.exists(&digest).await.expect("the CAS answers"));
+
+    // The crashed writer: reserved, intent declared while its lease
+    // was alive, CAS committed -- then silence. No settlement.
+    reserve_expiring(&store, &tenant, "acct-a", "crashed-writer", 400, &limits, expired_lease)
+        .await;
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "crashed-writer",
+            &digest.value,
+            400,
+            expired_lease,
+            t0,
+        )
+        .await
+        .expect("the intent declared before the crash");
+    let stranded = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(stranded.stored, 0, "the crash left no charge");
+
+    // The reconciler asks; the CAS confirms the commit landed.
+    let pending = store
+        .pending_content_intents(&tenant, now)
+        .await
+        .expect("the pending intents list");
+    assert_eq!(
+        pending
+            .iter()
+            .find(|intent| intent.ticket == "crashed-writer")
+            .map(|intent| (intent.content_id.clone(), intent.length)),
+        Some((digest.value.clone(), 400)),
+        "the crashed intent is the one the reconciler owes an answer"
+    );
+    assert!(cas.exists(&digest).await.expect("the CAS answers"));
+    assert!(
+        store
+            .complete_content_intent(
+                &tenant,
+                "acct-a",
+                "crashed-writer",
+                &digest.value,
+                400,
+                "crashed-writer",
+                now,
+            )
+            .await
+            .expect("the intent completes"),
+        "the CAS-confirmed intent resolves"
+    );
+    let after = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(after.stored, 400, "the missing charge landed without a new upload");
+    assert_eq!(after.in_flight, 0, "the dead reservation settled");
+    let digest_key = format!("{}/receipts/{}", ledger_key_of(&tenant, "cas"), digest.value);
+    assert_eq!(receipt_copies(&client, &digest_key).await, 1);
+
+    // Re-driving the completion is a constata: still exactly one charge.
+    assert!(
+        store
+            .complete_content_intent(
+                &tenant,
+                "acct-a",
+                "crashed-writer",
+                &digest.value,
+                400,
+                "crashed-writer",
+                now,
+            )
+            .await
+            .expect("the re-drive answers"),
+        "the resolved intent stays resolved"
+    );
+    let again = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(again.stored, 400);
+
+    // An intent whose commit never landed: the CAS does not hold the
+    // bytes, so the reservation goes back and nothing is charged.
+    let absent = ContentDigest::of_bytes(b"never committed");
+    reserve_expiring(&store, &tenant, "acct-a", "absent-writer", 240, &limits, expired_lease)
+        .await;
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "absent-writer",
+            &absent.value,
+            240,
+            expired_lease,
+            t0,
+        )
+        .await
+        .expect("the absent intent declares");
+    assert!(
+        !cas.exists(&absent).await.expect("the CAS answers"),
+        "the absent commit really is absent"
+    );
+    assert!(
+        store
+            .release(&tenant, "acct-a", "absent-writer")
+            .await
+            .expect("the dead reservation releases"),
+        "the uncommitted intent's room comes back"
+    );
+    let end = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    assert_eq!(end.stored, 400, "no charge for bytes the CAS never held");
+    assert_eq!(end.in_flight, 0);
+    let pending_after = store
+        .pending_content_intents(&tenant, now)
+        .await
+        .expect("the pending intents list");
+    assert!(
+        pending_after.is_empty(),
+        "no intent is left owing an answer: {pending_after:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

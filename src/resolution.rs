@@ -1798,6 +1798,24 @@ pub(crate) async fn write_the_stream(
         ));
     }
 
+    // HSP-507 unified protocol, as in every writer: whether the CAS
+    // already held these bytes decides settle-vs-adopt -- never the
+    // charge itself, which the digest receipt arbitrates.
+    let already_had = match store.exists(&found).await {
+        Ok(exists) => exists,
+        Err(error) => {
+            let _ = session.abort().await;
+            return Err(the_blob_error(&error));
+        }
+    };
+    // The durable intent is declared before the CAS commit, so a
+    // crash between commit and settlement reconciles without a new
+    // upload instead of stranding the charge.
+    if let Err(admission) = ticket.declare_content(&found.value, length).await {
+        let _ = session.abort().await;
+        return Err(the_quota_admission(admission));
+    }
+
     let digest = session
         .commit(CommitExpectation {
             digest: found.clone(),
@@ -1805,13 +1823,23 @@ pub(crate) async fn write_the_stream(
         })
         .await
         .map_err(|error| the_blob_error(&error))?;
-    // HSP-497: settle by digest, not by an existence guess taken
-    // before the commit -- concurrent writers and crash retries
-    // reconcile to exactly one charge for the physical bytes.
-    ticket
-        .settle_content(&digest.value, length)
-        .await
-        .map_err(the_quota_admission)?;
+    // HSP-497 + HSP-507: settle by digest, not by an existence guess
+    // taken before the commit -- concurrent writers and crash retries
+    // reconcile to exactly one charge for the physical bytes. Bytes
+    // the CAS already held are adopted instead: a legacy charge is
+    // adopted at zero, never charged again for its missing receipt.
+    if already_had {
+        ticket
+            .adopt_content(&digest.value, length)
+            .await
+            .map_err(the_quota_admission)?;
+    } else {
+        ticket
+            .settle_content(&digest.value, length)
+            .await
+            .map_err(the_quota_admission)?;
+    }
+    crate::publication::reconcile_pending_content_best_effort_with(store, quota).await;
     Ok(WrittenContent { digest, length })
 }
 

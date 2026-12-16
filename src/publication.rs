@@ -944,6 +944,20 @@ where
 
 /// Persists serialized snapshot bytes into the CAS blob store while enforcing
 /// `max_body_size` and per-account quota, completely decoupled from HTTP bodies.
+///
+/// The unified settlement protocol (HSP-507), shared with every other
+/// writer: the intent (ticket, digest, length) is declared before the
+/// CAS commit; bytes this attempt introduced settle by digest, bytes
+/// the CAS already held are adopted -- created as a receipt at zero
+/// charge, the transition for a charge the previous protocol landed
+/// without one. An existence guess no longer decides the charge: it
+/// double-charged two concurrent writers and lost the charge of a
+/// crash between commit and settlement forever. A successful store
+/// also reconciles completed intents left by crashed writers, so CAS
+/// and ledger agree without any new upload; a failed first attempt
+/// leaves at most orphaned CAS bytes -- never a servable reference,
+/// which only the catalog publication creates -- and shared content
+/// is never deleted as a compensation.
 pub(crate) async fn store_snapshot_bytes(
     ports: &PublicationPorts<'_>,
     account: &str,
@@ -979,6 +993,13 @@ pub(crate) async fn store_snapshot_bytes(
             return Err(PublicationError::from_blob(&error));
         }
     };
+    // The durable intent stands before the CAS commit (HSP-507): a
+    // crash after the commit now leaves an intent the reconciler can
+    // complete, instead of bytes nobody can attribute.
+    if let Err(admission) = ticket.declare_content(&digest.value, length).await {
+        let _ = session.abort().await;
+        return Err(PublicationError::from_admission(admission));
+    }
     let committed = match session
         .commit(CommitExpectation {
             digest: digest.clone(),
@@ -992,11 +1013,91 @@ pub(crate) async fn store_snapshot_bytes(
             return Err(PublicationError::from_blob(&error));
         }
     };
-    ticket
-        .settle(if already_had { 0 } else { length })
+    // One settlement for every writer (HSP-507): bytes this attempt
+    // introduced settle by digest; bytes the CAS already held are
+    // adopted, which creates the digest receipt at zero for a legacy
+    // charge and lands only a crashed intent's still-owed charge.
+    if already_had {
+        ticket
+            .adopt_content(&digest.value, length)
+            .await
+            .map_err(PublicationError::from_admission)?;
+    } else {
+        ticket
+            .settle_content(&digest.value, length)
+            .await
+            .map_err(PublicationError::from_admission)?;
+    }
+    reconcile_pending_content_best_effort(ports).await;
+    Ok((committed, length))
+}
+
+/// Reconciles expired publication intents against the CAS (HSP-507):
+/// for each intent the durable authority still owes an answer, the
+/// CAS decides -- the declared blob is there, so the commit landed
+/// and the intent completes its charge without any new upload; it is
+/// not there, so the commit never landed and the reservation simply
+/// goes back. Returns how many intents were answered. This driver is
+/// the CAS-aware half the quota reconciler cannot be: the authority
+/// knows the intents, the store knows the bytes, and only the two
+/// together can say whether a crashed attempt published. Over the
+/// two collaborators it needs, for writers that hold a store and a
+/// quota gate without publication ports (the shared stream writer
+/// in `resolution`).
+pub(crate) async fn reconcile_pending_content_with(
+    store: &dyn BlobStore,
+    quota: &QuotaGate,
+) -> Result<usize, PublicationError> {
+    let mut reconciled = 0;
+    let intents = quota
+        .pending_content_intents()
         .await
         .map_err(PublicationError::from_admission)?;
-    Ok((committed, length))
+    for intent in &intents {
+        let digest = ContentDigest::sha256(intent.content_id.clone());
+        match store.exists(&digest).await {
+            Ok(true) => {
+                if quota
+                    .complete_content_intent(intent)
+                    .await
+                    .map_err(PublicationError::from_admission)?
+                {
+                    reconciled += 1;
+                }
+            }
+            Ok(false) => {
+                quota
+                    .release_content_intent(intent)
+                    .await
+                    .map_err(PublicationError::from_admission)?;
+                reconciled += 1;
+            }
+            Err(error) => return Err(PublicationError::from_blob(&error)),
+        }
+    }
+    Ok(reconciled)
+}
+
+/// [`reconcile_pending_content_with`] without letting an unrelated intent
+/// fail a publication that already succeeded: the next successful
+/// store drives it again, and the lease keeps every intent answerable
+/// until someone does.
+pub(crate) async fn reconcile_pending_content_best_effort(ports: &PublicationPorts<'_>) {
+    reconcile_pending_content_best_effort_with(ports.store, ports.quota).await;
+}
+
+/// [`reconcile_pending_content_with`] in its best-effort form, for
+/// writers that hold a store and a quota gate directly.
+pub(crate) async fn reconcile_pending_content_best_effort_with(
+    store: &dyn BlobStore,
+    quota: &QuotaGate,
+) {
+    if let Err(error) = reconcile_pending_content_with(store, quota).await {
+        tracing::warn!(
+            ?error,
+            "expired publication intents could not be reconciled against the CAS"
+        );
+    }
 }
 
 #[cfg(test)]
