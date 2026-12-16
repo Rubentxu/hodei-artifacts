@@ -1179,3 +1179,181 @@ impl AppState {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use hodei_policies::build_schema::error::BuildSchemaError;
+    use hodei_policies::build_schema::ports::SchemaStoragePort;
+    use kernel::Hrn;
+
+    #[derive(Clone)]
+    struct StubSchemaStorage;
+
+    #[async_trait]
+    impl SchemaStoragePort for StubSchemaStorage {
+        async fn save_schema(
+            &self,
+            _schema_json: String,
+            _version: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            Ok("stub".to_string())
+        }
+
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            Ok(None)
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            _version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            Ok(None)
+        }
+
+        async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+            Ok(false)
+        }
+
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            Ok(vec![])
+        }
+    }
+
+    struct StubPolicyAdapter;
+
+    #[async_trait]
+    impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyAdapter {
+        async fn create(
+            &self,
+            _command: hodei_iam::features::create_policy::dto::CreatePolicyCommand,
+        ) -> Result<
+            hodei_iam::features::create_policy::dto::CreatedPolicy,
+            hodei_iam::features::create_policy::error::CreatePolicyError,
+        > {
+            Err(
+                hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter {
+        async fn get_by_hrn(
+            &self,
+            _hrn: &Hrn,
+        ) -> Result<
+            hodei_iam::features::get_policy::dto::PolicyView,
+            hodei_iam::features::get_policy::error::GetPolicyError,
+        > {
+            Err(
+                hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapter {
+        async fn list(
+            &self,
+            _query: hodei_iam::features::list_policies::dto::ListPoliciesQuery,
+        ) -> Result<
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse,
+            hodei_iam::features::list_policies::error::ListPoliciesError,
+        > {
+            Ok(
+                hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                    policies: vec![],
+                    total_count: 0,
+                    has_next_page: false,
+                    has_previous_page: false,
+                },
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyAdapter {
+        async fn update(
+            &self,
+            _command: hodei_iam::features::update_policy::dto::UpdatePolicyCommand,
+        ) -> Result<
+            hodei_iam::features::update_policy::dto::PolicyView,
+            hodei_iam::features::update_policy::error::UpdatePolicyError,
+        > {
+            Err(
+                hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::delete_policy::ports::DeletePolicyPort for StubPolicyAdapter {
+        async fn delete(
+            &self,
+            _policy_id: &str,
+        ) -> Result<(), hodei_iam::features::delete_policy::error::DeletePolicyError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for StubPolicyAdapter {
+        async fn get_effective_policies(
+            &self,
+            _principal_hrn: &Hrn,
+        ) -> Result<
+            kernel::domain::policy::HodeiPolicySet,
+            hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderError,
+        > {
+            Ok(kernel::domain::policy::HodeiPolicySet::new(Vec::new()))
+        }
+    }
+
+    fn base_state() -> AppState {
+        let root =
+            CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+        AppState::from_composition_root("test".to_string(), root)
+    }
+
+    fn jwt(secret: &[u8]) -> crate::auth::JwtAuthenticator {
+        crate::auth::JwtAuthenticator::from_secret(
+            secret,
+            "https://issuer.example".to_string(),
+            "hodei-artifacts".to_string(),
+        )
+        .expect("a valid secret")
+    }
+
+    /// Replacing the verifier drops the verified-expiry source wired for
+    /// the previous one: an expiration is only meaningful from the
+    /// authenticator that verified the credential, so a source from
+    /// another verifier must not survive the swap. Without a source the
+    /// token exchange refuses with 503 instead of declaring a lifetime
+    /// derived from a stale verifier (see the `oci::token` tests).
+    #[test]
+    fn replacing_the_authenticator_drops_the_previous_credential_expiry() {
+        let secret_a: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let secret_b: &[u8] = b"fedcba9876543210fedcba9876543210";
+        let state = base_state()
+            .with_authenticator(Arc::new(jwt(secret_a)))
+            .with_credential_expiry(Arc::new(jwt(secret_a)));
+        assert!(state.credential_expiry.is_some());
+
+        let state = state.with_authenticator(Arc::new(jwt(secret_b)));
+        assert!(
+            state.credential_expiry.is_none(),
+            "the expiry source of the previous verifier must not survive the swap"
+        );
+
+        let state = state.with_credential_expiry(Arc::new(jwt(secret_b)));
+        assert!(state.credential_expiry.is_some());
+    }
+}
