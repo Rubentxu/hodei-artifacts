@@ -201,7 +201,9 @@ fi
 # the tmp volume (its default "t" is relative to the read-only
 # rootfs) and --my must not come from the hostname binary, which
 # cannot load in the image under the pod security context. ---
-check "dgraph: the alpha declares --tmp on the tmp volume and both roles read /etc/hostname (no hostname binary)" "$(grep -q -- '--tmp=/tmp/dgraph-tmp' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')" && grep -q 'cat /etc/hostname' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.template.spec.containers[0].args[0]')" && ! grep -qF '$(hostname)' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.template.spec.containers[0].args[0]')" && echo ok || echo no)"
+zero_args=$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-zero") | .spec.template.spec.containers[0].args[0]')
+alpha_args=$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')
+check "dgraph: the alpha declares --tmp on the tmp volume and each role reads /etc/hostname in its --my (no hostname binary in either)" "$(grep -q -- '--tmp=/tmp/dgraph-tmp' <<<"$alpha_args" && grep -qF -- '--my=$(cat /etc/hostname)' <<<"$zero_args" && grep -qF -- '--my=$(cat /etc/hostname)' <<<"$alpha_args" && ! grep -qF '$(hostname)' <<<"$zero_args" && ! grep -qF '$(hostname)' <<<"$alpha_args" && echo ok || echo no)"
 # --- Runtime JWT secret gating (DPL-04): a lone JWT secret trips the
 # product's fail-closed production-auth validator at boot, so the
 # chart renders it only inside the complete security bundle. ---
@@ -213,6 +215,11 @@ if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set s
   check "runtime: a partial production-auth bundle fails the render" no
 else
   check "runtime: a partial production-auth bundle fails the render" "$(grep -q 'full production-auth bundle' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json 2>&1 >/dev/null); then
+  check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" no
+else
+  check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" "$(grep -q 'declared production-auth bundle requires secrets.existingSecret' <<<"$err" && echo ok || echo no)"
 fi
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
