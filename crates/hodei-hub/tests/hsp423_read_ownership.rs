@@ -580,9 +580,11 @@ impl Drop for TheDyingLease {
 }
 
 /// The reservation of a spool outlives the spool that lent it when a
-/// handle of it travels with the bytes: the handle shares the
-/// ownership of the reservation, and the reservation is handed back
-/// exactly once -- when the last holder lets it go, never before.
+/// handle of it travels with the bytes, and the retained frame
+/// carries a reservation of its own: the handle shares the spool
+/// reservation, the frame lease travels inside the returned bytes,
+/// and each reservation is handed back exactly once -- when its last
+/// holder lets it go, never before.
 #[tokio::test]
 async fn hsp423_the_spool_reservation_survives_the_spool_that_lent_it() {
     let directory = TempDir::new().expect("the cas directory");
@@ -621,30 +623,50 @@ async fn hsp423_the_spool_reservation_survives_the_spool_that_lent_it() {
         .expect("the chunk of the proved serving");
     assert_eq!(bytes.len(), FRAME, "the serving reads the verified bytes");
 
-    // The spool and its serving are gone; the reservation is not.
+    // The spool and its serving are gone; neither reservation is.
+    // Two leases live: the handle's share of the spool reservation,
+    // and the frame reservation inside the retained bytes. The
+    // transport reservation of the verification was already handed
+    // back at the handover.
     drop(serving);
     assert_eq!(
         live.load(Ordering::SeqCst),
-        1,
-        "the reservation survives the spool that lent it: the bytes that \
-         carry it are still held"
+        2,
+        "the spool reservation survives the spool that lent it: the \
+         handle still holds its share, and the retained bytes hold \
+         the frame reservation"
     );
     assert_eq!(
         deaths.load(Ordering::SeqCst),
-        0,
-        "the reservation has not been handed back while a holder of it \
-         lives"
+        1,
+        "only the transport reservation has been handed back"
     );
 
     drop(handle);
     assert_eq!(
         live.load(Ordering::SeqCst),
-        0,
-        "the reservation dies with the last holder of the handle"
+        1,
+        "the spool reservation dies with the last holder of the \
+         handle; the retained bytes still hold the frame reservation"
     );
     assert_eq!(
         deaths.load(Ordering::SeqCst),
-        1,
-        "the reservation is handed back exactly once"
+        2,
+        "the spool reservation is handed back exactly once, after \
+         the transport reservation"
+    );
+
+    drop(bytes);
+    assert_eq!(
+        live.load(Ordering::SeqCst),
+        0,
+        "the frame reservation dies with the retained bytes, its \
+         last holder"
+    );
+    assert_eq!(
+        deaths.load(Ordering::SeqCst),
+        3,
+        "each reservation -- transport, spool and frame -- is handed \
+         back exactly once"
     );
 }

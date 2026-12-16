@@ -68,7 +68,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hodei_evidence::ContentDigest;
 use sha2::Digest as _;
 
-use crate::blob::{BlobError, BlobReadSession, BlobStore, READ_CHUNK_CEILING_BYTES, ReadRequest};
+use crate::blob::{
+    BlobError, BlobReadSession, BlobStore, READ_CHUNK_BYTES, READ_CHUNK_CEILING_BYTES, ReadRequest,
+};
 
 /// How many bytes one serving chunk of a verified spool carries at most.
 pub const SPOOL_CHUNK_BYTES: u64 = 64 * 1024;
@@ -396,6 +398,62 @@ impl VerifiedLeaseHandle {
     }
 }
 
+/// Reserves `bytes` before the allocation that holds them (the
+/// per-block discipline of the manifest route): the reservation
+/// precedes the allocation, and the lease travels with the allocation
+/// it names until its last owner dies.
+async fn reserve_buffer(
+    gate: Option<&Arc<dyn VerifiedReadGate>>,
+    bytes: u64,
+) -> Result<Option<VerifiedLeaseHandle>, VerifiedReadError> {
+    match gate {
+        Some(gate) => gate
+            .acquire_buffer(bytes)
+            .await
+            .map(VerifiedLeaseHandle::of)
+            .map(Some)
+            .map_err(the_refusal_of_buffer),
+        None => Ok(None),
+    }
+}
+
+/// Runs a read operation under a lease the operation's output names:
+/// the owned task waits for the operation and drops its output BEFORE
+/// its lease, so cancelling the caller cannot return the permit while
+/// the blocking work -- and the allocation it produced -- is still
+/// alive. Ungated fixture reads keep their path.
+async fn with_buffer_lease<T: Send + 'static>(
+    lease: Option<VerifiedLeaseHandle>,
+    operation: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, VerifiedReadError> {
+    if lease.is_none() {
+        return Ok(operation.await);
+    }
+    let (outcome, _lease) = tokio::spawn(async move {
+        let outcome = operation.await;
+        (outcome, lease)
+    })
+    .await
+    .map_err(|error| {
+        VerifiedReadError::SpoolWrite(format!("the reserved read task failed: {error}"))
+    })?;
+    Ok(outcome)
+}
+
+// Field order frees the allocation before returning its permits. Bytes
+// shares this owner across clones and slices, including frames that
+// outlive the serving that read them.
+struct ReservedSpoolChunk {
+    bytes: Vec<u8>,
+    _lease: Option<VerifiedLeaseHandle>,
+}
+
+impl AsRef<[u8]> for ReservedSpoolChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// What a verified read hands out: **only verified content**.
 #[derive(Debug)]
 pub enum VerifiedContent {
@@ -450,7 +508,10 @@ impl VerifiedContent {
                 })?;
                 Ok(bytes[start..start + length as usize].to_vec())
             }
-            Self::OnSpool(spool) => spool.the_interval(offset, length).await,
+            Self::OnSpool(spool) => spool
+                .the_interval(offset, length)
+                .await
+                .map(|bytes| bytes.to_vec()),
         }
     }
 }
@@ -483,6 +544,10 @@ pub struct VerifiedSpool {
     /// The spool reservation; dies with the spool and with the last
     /// handle of it.
     lease: Arc<dyn VerifiedLease>,
+    /// The gate every serving allocation draws its own reservation
+    /// from, before it allocates: one reservation per live allocation,
+    /// never one reservation shared by every retained frame.
+    gate: Option<Arc<dyn VerifiedReadGate>>,
     /// How many descriptors the servings of this spool have opened: a
     /// streaming serving opens ONE proved descriptor for its whole
     /// transfer, so the number measures the reopenings the deliveries
@@ -541,9 +606,11 @@ impl VerifiedSpool {
             .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))??;
         self.serving_opens
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self.gate.clone();
         Ok(VerifiedSpoolServing {
             spool: self,
             file: Some(file),
+            gate,
         })
     }
 }
@@ -569,57 +636,73 @@ impl VerifiedSpool {
         &self,
         offset: u64,
         length: u64,
-    ) -> Result<Vec<u8>, VerifiedReadError> {
+    ) -> Result<bytes::Bytes, VerifiedReadError> {
+        if length == 0 {
+            return Ok(bytes::Bytes::new());
+        }
+        // The allocation is reserved BEFORE it exists, for exactly its
+        // length -- a large read reserves its large length, never a
+        // shared chunk -- and the reservation travels inside the
+        // returned Bytes until its last owner dies.
+        let frame_lease = reserve_buffer(self.gate.as_ref(), length).await?;
         let path = self.path.clone();
         let identity = self.identity;
         let lease = self.the_lease_handle();
-        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, VerifiedReadError> {
-            let _lease = lease;
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(&path)
-                .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-            if !identity.matches(&file) {
-                // The name opened is not the file that was verified: the
-                // strict read refuses instead of guessing.
-                return Err(VerifiedReadError::SpoolWrite(
-                    "the verified spool no longer holds the verified file".to_owned(),
-                ));
-            }
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-            let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
-            let mut filled = 0usize;
-            while filled < bytes.len() {
-                let read = file
-                    .read(&mut bytes[filled..])
+        let outcome = with_buffer_lease(frame_lease.clone(), async move {
+            tokio::task::spawn_blocking(move || -> Result<Vec<u8>, VerifiedReadError> {
+                let _lease = lease;
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::File::open(&path)
                     .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-                if read == 0 {
-                    break;
+                if !identity.matches(&file) {
+                    // The name opened is not the file that was verified: the
+                    // strict read refuses instead of guessing.
+                    return Err(VerifiedReadError::SpoolWrite(
+                        "the verified spool no longer holds the verified file".to_owned(),
+                    ));
                 }
-                filled += read;
-            }
-            if filled != bytes.len() {
-                // The verified file came up short: that is not a short
-                // answer to the client, it is a failure of the serving.
-                return Err(VerifiedReadError::SpoolWrite(format!(
-                    "the verified spool served {filled} of {} bytes",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes)
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
+                let mut filled = 0usize;
+                while filled < bytes.len() {
+                    let read = file
+                        .read(&mut bytes[filled..])
+                        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    filled += read;
+                }
+                if filled != bytes.len() {
+                    // The verified file came up short: that is not a short
+                    // answer to the client, it is a failure of the serving.
+                    return Err(VerifiedReadError::SpoolWrite(format!(
+                        "the verified spool served {filled} of {} bytes",
+                        bytes.len()
+                    )));
+                }
+                Ok(bytes)
+            })
+            .await
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))
         })
-        .await
-        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?
+        .await?;
+        let bytes = outcome??;
+        Ok(bytes::Bytes::from_owner(ReservedSpoolChunk {
+            bytes,
+            _lease: frame_lease,
+        }))
     }
 
     /// One serving chunk of the verified spool, for the streaming
     /// serving: the same identity-checked discipline of
     /// [`VerifiedContent::the_interval`], bounded by
     /// [`SPOOL_CHUNK_BYTES`].
-    pub async fn the_chunk(&self, offset: u64) -> Result<Vec<u8>, VerifiedReadError> {
+    pub async fn the_chunk(&self, offset: u64) -> Result<bytes::Bytes, VerifiedReadError> {
         let wanted = SPOOL_CHUNK_BYTES.min(self.length.saturating_sub(offset));
         if wanted == 0 {
-            return Ok(Vec::new());
+            return Ok(bytes::Bytes::new());
         }
         self.the_interval(offset, wanted).await
     }
@@ -659,6 +742,9 @@ impl Drop for VerifiedSpool {
 pub struct VerifiedSpoolServing {
     spool: VerifiedSpool,
     file: Option<std::fs::File>,
+    /// The gate every read of this serving draws its own reservation
+    /// from, before it allocates.
+    gate: Option<Arc<dyn VerifiedReadGate>>,
 }
 
 impl VerifiedSpoolServing {
@@ -670,54 +756,70 @@ impl VerifiedSpoolServing {
         &mut self,
         offset: u64,
         length: u64,
-    ) -> Result<Vec<u8>, VerifiedReadError> {
+    ) -> Result<bytes::Bytes, VerifiedReadError> {
+        if length == 0 {
+            return Ok(bytes::Bytes::new());
+        }
+        // The allocation is reserved BEFORE it exists, for exactly its
+        // length, and the reservation travels inside the returned
+        // Bytes: each retained frame carries its own, so the admission
+        // counts the bytes actually retained -- never a number of
+        // frames, and never one shared chunk.
+        let frame_lease = reserve_buffer(self.gate.as_ref(), length).await?;
         let mut file = self.file.take().ok_or_else(|| {
             VerifiedReadError::SpoolWrite("the serving lost its descriptor".to_owned())
         })?;
-        let outcome = tokio::task::spawn_blocking(
-            move || -> (std::fs::File, Result<Vec<u8>, VerifiedReadError>) {
-                use std::io::{Read, Seek, SeekFrom};
-                let result = (|| {
-                    file.seek(SeekFrom::Start(offset))
-                        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-                    let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
-                    let mut filled = 0usize;
-                    while filled < bytes.len() {
-                        let read = file
-                            .read(&mut bytes[filled..])
+        let outcome = with_buffer_lease(frame_lease.clone(), async move {
+            tokio::task::spawn_blocking(
+                move || -> (std::fs::File, Result<Vec<u8>, VerifiedReadError>) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let result = (|| {
+                        file.seek(SeekFrom::Start(offset))
                             .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-                        if read == 0 {
-                            break;
+                        let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
+                        let mut filled = 0usize;
+                        while filled < bytes.len() {
+                            let read = file.read(&mut bytes[filled..]).map_err(|error| {
+                                VerifiedReadError::SpoolWrite(error.to_string())
+                            })?;
+                            if read == 0 {
+                                break;
+                            }
+                            filled += read;
                         }
-                        filled += read;
-                    }
-                    if filled != bytes.len() {
-                        // The verified file came up short: that is not a
-                        // short answer to the client, it is a failure of
-                        // the serving.
-                        return Err(VerifiedReadError::SpoolWrite(format!(
-                            "the verified spool served {filled} of {} bytes",
-                            bytes.len()
-                        )));
-                    }
-                    Ok(bytes)
-                })();
-                (file, result)
-            },
-        )
-        .await
-        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-        let (returned, result) = outcome;
+                        if filled != bytes.len() {
+                            // The verified file came up short: that is not a
+                            // short answer to the client, it is a failure of
+                            // the serving.
+                            return Err(VerifiedReadError::SpoolWrite(format!(
+                                "the verified spool served {filled} of {} bytes",
+                                bytes.len()
+                            )));
+                        }
+                        Ok(bytes)
+                    })();
+                    (file, result)
+                },
+            )
+            .await
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))
+        })
+        .await?;
+        let (returned, result) = outcome?;
         self.file = Some(returned);
-        result
+        let bytes = result?;
+        Ok(bytes::Bytes::from_owner(ReservedSpoolChunk {
+            bytes,
+            _lease: frame_lease,
+        }))
     }
 
     /// One serving chunk of the verified spool, bounded by
     /// [`SPOOL_CHUNK_BYTES`], from the descriptor this serving holds.
-    pub async fn the_chunk(&mut self, offset: u64) -> Result<Vec<u8>, VerifiedReadError> {
+    pub async fn the_chunk(&mut self, offset: u64) -> Result<bytes::Bytes, VerifiedReadError> {
         let wanted = SPOOL_CHUNK_BYTES.min(self.spool.length.saturating_sub(offset));
         if wanted == 0 {
-            return Ok(Vec::new());
+            return Ok(bytes::Bytes::new());
         }
         self.the_interval(offset, wanted).await
     }
@@ -919,11 +1021,23 @@ pub async fn the_spooled_content(
     // blocking write holds it while it writes, and drops it when the
     // write is done.
     let guarded = reservation.the_share();
+    // The transport chunk in flight during the verification: reserved
+    // before the first chunk is asked for, held while a chunk or its
+    // blocking write is alive -- cancellation of the caller does not
+    // return it early -- and released at the handover, where the
+    // serving reserves each of its own allocations.
+    let transport_lease = reserve_buffer(route.gate.as_ref(), READ_CHUNK_BYTES as u64).await?;
     let mut guard = SpoolGuard::create(&route.spool_dir).await?;
     let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
     loop {
-        match session.next_chunk().await {
+        let (returned, result) = with_buffer_lease(transport_lease.clone(), async move {
+            let result = session.next_chunk().await;
+            (session, result)
+        })
+        .await?;
+        session = returned;
+        match result {
             Ok(Some(chunk)) => {
                 if chunk.len() > READ_CHUNK_CEILING_BYTES {
                     // The source broke the transport's contract: the
@@ -957,7 +1071,16 @@ pub async fn the_spooled_content(
                     return Err(VerifiedReadError::SpoolExceeds);
                 }
                 hasher.update(&chunk);
-                if let Err(error) = guard.write(chunk.clone(), guarded.clone()).await {
+                let chunk_len = chunk.len() as u64;
+                let guarded_write = guarded.clone();
+                let (returned_guard, write_result) =
+                    with_buffer_lease(transport_lease.clone(), async move {
+                        let result = guard.write(chunk.clone(), guarded_write).await;
+                        (guard, result)
+                    })
+                    .await?;
+                guard = returned_guard;
+                if let Err(error) = write_result {
                     // A full disk is a failure of the strict read,
                     // not a short answer: the session closes, the
                     // spool dies with the guard, the lease dies with
@@ -965,7 +1088,7 @@ pub async fn the_spooled_content(
                     let _ = session.close().await;
                     return Err(VerifiedReadError::SpoolWrite(error.to_string()));
                 }
-                written += chunk.len() as u64;
+                written += chunk_len;
             }
             Ok(None) => break,
             Err(error) => {
@@ -1006,6 +1129,7 @@ pub async fn the_spooled_content(
         identity,
         length: declared,
         lease: Arc::new(OwnedLease(reservation.into_lease())),
+        gate: route.gate.clone(),
         serving_opens: std::sync::atomic::AtomicU64::new(0),
     }))
 }
@@ -1559,8 +1683,9 @@ mod tests {
         );
         assert_eq!(
             gate.leases_died.load(Ordering::SeqCst),
-            1,
-            "the spool lease died with the refused read"
+            gate.leases_out.load(Ordering::SeqCst),
+            "the spool lease and the verification transport lease died \
+             with the refused read"
         );
         the_spool_dir_is_clean(spool.path());
     }
@@ -1820,8 +1945,9 @@ mod tests {
         );
         assert_eq!(
             gate.leases_died.load(Ordering::SeqCst),
-            1,
-            "the spool lease died with the failed read"
+            gate.leases_out.load(Ordering::SeqCst),
+            "the spool lease and the verification transport lease died \
+             with the failed read"
         );
     }
 
@@ -1874,7 +2000,10 @@ mod tests {
             let files = std::fs::read_dir(&spool_dir)
                 .map(|entries| entries.count())
                 .unwrap_or(0);
-            if files == 0 && gate.leases_died.load(Ordering::SeqCst) >= 1 {
+            if files == 0
+                && gate.leases_died.load(Ordering::SeqCst) == gate.leases_out.load(Ordering::SeqCst)
+                && gate.leases_out.load(Ordering::SeqCst) >= 1
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -1883,8 +2012,9 @@ mod tests {
         the_spool_dir_is_clean(&spool_dir);
         assert_eq!(
             gate.leases_died.load(Ordering::SeqCst),
-            1,
-            "the reservation came back with the cancellation"
+            gate.leases_out.load(Ordering::SeqCst),
+            "every reservation came back with the cancellation, once \
+             the owned read work had finished"
         );
     }
 
@@ -1969,6 +2099,273 @@ mod tests {
                 Err(VerifiedReadError::Store(BlobError::LengthMismatch { .. }))
             ),
             "a range past the content is a length refusal: {answer:?}"
+        );
+    }
+
+    /// HSP-496 byte-counting gate double: every lease names its bytes,
+    /// and the counter is the sum of the bytes of the live leases.
+    struct ByteGate {
+        used: Arc<std::sync::atomic::AtomicU64>,
+        ceiling: Option<u64>,
+    }
+
+    #[derive(Debug)]
+    struct ByteLease {
+        bytes: u64,
+        used: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl VerifiedLease for ByteLease {}
+
+    impl Drop for ByteLease {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+
+    impl ByteGate {
+        fn the_lease(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            if let Some(ceiling) = self.ceiling
+                && self.used.load(Ordering::SeqCst) + bytes > ceiling
+            {
+                return Err(SpoolRefusal::Saturated {
+                    retry_after_secs: Some(1),
+                });
+            }
+            self.used.fetch_add(bytes, Ordering::SeqCst);
+            Ok(Box::new(ByteLease {
+                bytes,
+                used: Arc::clone(&self.used),
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VerifiedReadGate for ByteGate {
+        async fn acquire_buffer(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            self.the_lease(bytes)
+        }
+
+        async fn acquire_spool(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            self.the_lease(bytes)
+        }
+    }
+
+    /// HSP-496: the byte ledger of a spool serving. Every retained
+    /// frame carries a reservation for exactly its own bytes -- a
+    /// clone shares the one allocation and its one reservation, a
+    /// large read reserves its large length, and dropping owners
+    /// returns their bytes one by one. Before the fix this ledger
+    /// read reserved=131195 (the spool alone) against 131195 live
+    /// frame bytes retained under no reservation at all.
+    #[tokio::test]
+    async fn retained_spool_frames_each_carry_their_byte_reservation() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+        let used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gate = Arc::new(ByteGate {
+            used: Arc::clone(&used),
+            ceiling: None,
+        });
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let verified = reader
+            .the_whole(&digest, Some(content.len() as u64))
+            .await
+            .expect("the verified spool");
+        let VerifiedContent::OnSpool(spool_content) = verified else {
+            panic!("the content is above the small limit: the spool carries it");
+        };
+        let declared = spool_content.the_length();
+        // The verification transport lease died at the handover: only
+        // the spool reservation the content carries is out.
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared,
+            "after verification only the spool reservation is out"
+        );
+
+        let mut serving = spool_content.the_serving().await.expect("the serving");
+        let frame_one = serving
+            .the_interval(0, SPOOL_CHUNK_BYTES)
+            .await
+            .expect("the first frame");
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared + SPOOL_CHUNK_BYTES,
+            "the first retained frame carries its own {SPOOL_CHUNK_BYTES} bytes"
+        );
+        let frame_two = serving
+            .the_interval(
+                SPOOL_CHUNK_BYTES,
+                SPOOL_CHUNK_BYTES.min(declared - SPOOL_CHUNK_BYTES),
+            )
+            .await
+            .expect("the second frame");
+        // A clone shares the allocation: no second reservation.
+        let frame_one_clone = frame_one.clone();
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared + frame_one.len() as u64 + frame_two.len() as u64,
+            "each retained frame is reserved once, in bytes"
+        );
+        // A large read reserves its large length, not one chunk.
+        let large = serving
+            .the_interval(0, 100_000)
+            .await
+            .expect("the large read");
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared + frame_one.len() as u64 + frame_two.len() as u64 + 100_000,
+            "the large read reserves 100000 bytes of its own"
+        );
+        assert_eq!(&large[..16], &content[..16], "the large read is verified");
+        drop(large);
+        drop(frame_one_clone);
+        drop(frame_one);
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared + frame_two.len() as u64,
+            "dropping a frame returns exactly its bytes"
+        );
+        drop(serving);
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            frame_two.len() as u64,
+            "the spool reservation dies with the serving; the retained \
+             frame keeps only its own"
+        );
+        drop(frame_two);
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            0,
+            "the last owner returns the last reserved byte"
+        );
+    }
+
+    /// HSP-496: a frame the room cannot hold is the explicit
+    /// saturation, and the refused read allocates and reserves
+    /// nothing; once a retained frame dies, the same read succeeds.
+    #[tokio::test]
+    async fn a_spool_frame_past_the_room_is_an_explicit_saturation() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let declared = content.len() as u64;
+        let digest = store.put(&content).await.expect("stored");
+        let used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // Room for the spool, the verification chunk and ONE frame.
+        let gate = Arc::new(ByteGate {
+            used: Arc::clone(&used),
+            ceiling: Some(declared + SPOOL_CHUNK_BYTES),
+        });
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let verified = reader
+            .the_whole(&digest, Some(declared))
+            .await
+            .expect("the verified spool");
+        let VerifiedContent::OnSpool(spool_content) = verified else {
+            panic!("the content is above the small limit: the spool carries it");
+        };
+        let mut serving = spool_content.the_serving().await.expect("the serving");
+        let frame_one = serving
+            .the_interval(0, SPOOL_CHUNK_BYTES)
+            .await
+            .expect("the one frame the room holds");
+        assert_eq!(used.load(Ordering::SeqCst), declared + SPOOL_CHUNK_BYTES);
+        let refused = serving
+            .the_interval(SPOOL_CHUNK_BYTES, SPOOL_CHUNK_BYTES)
+            .await;
+        assert_eq!(
+            refused.err(),
+            Some(VerifiedReadError::SpoolSaturated {
+                retry_after_secs: Some(1)
+            }),
+            "the second retained frame is the explicit saturation"
+        );
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            declared + SPOOL_CHUNK_BYTES,
+            "the refused read reserved nothing"
+        );
+        assert_eq!(
+            frame_one.len() as u64,
+            SPOOL_CHUNK_BYTES,
+            "the retained frame is intact"
+        );
+        drop(frame_one);
+        let frame_two = serving
+            .the_interval(SPOOL_CHUNK_BYTES, SPOOL_CHUNK_BYTES)
+            .await
+            .expect("the room frees when its owner dies");
+        assert_eq!(frame_two.len() as u64, SPOOL_CHUNK_BYTES);
+    }
+
+    /// HSP-496: cancelling the caller does not return the permit of
+    /// work that is still running: the owned task holds it until the
+    /// operation ends and its output has died, and only then is the
+    /// reservation handed back.
+    #[tokio::test]
+    async fn cancelling_the_caller_keeps_the_permit_until_the_owned_work_ends() {
+        let used = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gate: Arc<dyn VerifiedReadGate> = Arc::new(ByteGate {
+            used: Arc::clone(&used),
+            ceiling: None,
+        });
+        let lease = reserve_buffer(Some(&gate), SPOOL_CHUNK_BYTES)
+            .await
+            .expect("the chunk reservation");
+        assert_eq!(used.load(Ordering::SeqCst), SPOOL_CHUNK_BYTES);
+
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_in_work = Arc::clone(&entered);
+        let mut caller = Box::pin(with_buffer_lease(lease, async move {
+            entered_in_work.fetch_add(1, Ordering::SeqCst);
+            let _ = release_rx.await;
+            vec![7u8; 4096]
+        }));
+        // Drive the caller until the owned work is running and paused.
+        let mut waited = 0;
+        while entered.load(Ordering::SeqCst) == 0 && waited < 500 {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(2), &mut caller).await;
+            waited += 1;
+        }
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            1,
+            "the owned work is running"
+        );
+        drop(caller);
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            SPOOL_CHUNK_BYTES,
+            "cancellation must not return the permit while the owned \
+             read is still active"
+        );
+        let _ = release_tx.send(());
+        let mut waited = 0;
+        while used.load(Ordering::SeqCst) != 0 && waited < 500 {
+            tokio::task::yield_now().await;
+            waited += 1;
+        }
+        assert_eq!(
+            used.load(Ordering::SeqCst),
+            0,
+            "when the last owner disappears, the permit comes back"
         );
     }
 }
