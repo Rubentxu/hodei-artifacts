@@ -46,7 +46,12 @@
 //! The suite needs podman and the pinned images, and it owns the lab it
 //! restarts -- a shared server is never stopped by anyone. It runs only
 //! with `HSP472_AUDIT_RESTART_IT=1`; without it the test prints `SKIPPED`
-//! and passes vacuously, like every gated suite of the stack.
+//! and passes vacuously, like every gated suite of the stack. That
+//! declaration is mandatory, not decorative: the pipeline runs cargo
+//! with `--show-output` so the marker reaches the measured output, and
+//! the classifiers (full and selective, HSP-495) record a visible
+//! `SKIPPED` as NOT_RUN -- this guarantee is never accredited as PASS
+//! unless the walk actually ran.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
