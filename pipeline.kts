@@ -698,6 +698,18 @@ pipeline {
                         // fuera de los vigentes, sin inventario nunca complete y
                         // ajeno en vacio honesto, por el router real.
                         "--test hsp457_5_runtime_observations_dgraph_it",
+                        // HSP-475 (corte de aceptacion): el inventario de
+                        // despliegues contra el cluster real hodei-lab,
+                        // gated por HSP475_K8S_IT=1; sin la puerta imprime
+                        // NOT_RUN y pasa, como el resto del carril gated.
+                        // Su parte 3 usa el endpoint Dgraph si se ofrece.
+                        "--test hsp475_deployment_inventory_it",
+                        // HSP-475 (corte de aceptacion): el camino Cedar
+                        // withheld_edges sobre el nodo nuevo deployment/…,
+                        // por el router real, Cedar real y Dgraph real en
+                        // laboratorio PROPIO; sin endpoint se salta a si
+                        // misma (SKIP visible) como el resto del stack.
+                        "--test hsp475_cedar_withheld_it",
                         // La simulacion y el contrafactual: la pregunta de
                         // hipotesis tipadas sobre el mundo proyectado, el
                         // manifiesto de la UNA ejecucion, la union con la causa
