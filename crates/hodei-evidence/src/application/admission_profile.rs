@@ -52,6 +52,20 @@ impl AdmissionAllowance {
         }
     }
 
+    /// The allowance of the Kubernetes deployment collector (HSP-475):
+    /// the platform's own collector observed the deployment through
+    /// the authenticated Kubernetes API and accredited the digest of
+    /// a running pod, and the server fixes both the verification
+    /// (`kubernetes-api`) and the accredited relation
+    /// (`DeployedAs`, artifact to deployment).
+    pub fn observed_deployment() -> Self {
+        Self {
+            evidence_type: EvidenceType::DeploymentObservation,
+            verification: EvidenceVerification::verified("kubernetes-api"),
+            accredited_relation: Some(RelationType::DeployedAs),
+        }
+    }
+
     /// An allowance whose verification is a declaration: the content
     /// was accepted and nothing was verified about it.
     pub fn declared(evidence_type: EvidenceType) -> Self {

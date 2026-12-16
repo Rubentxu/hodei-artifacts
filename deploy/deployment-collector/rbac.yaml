@@ -1,0 +1,39 @@
+# HSP-475: RBAC of the Kubernetes deployment collector.
+#
+# Least privilege for a poller: get/list on deployments, replicasets
+# and pods in ONE namespace — never watch, never ClusterRole, never
+# secrets. Replicate the Role + RoleBinding pair per allowlisted
+# namespace (the example below binds the `production` namespace;
+# the application is applied per namespace with `kubectl apply -n`).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: deployment-collector
+  namespace: production
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deployment-collector-reader
+  namespace: production
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: deployment-collector-reader
+  namespace: production
+subjects:
+  - kind: ServiceAccount
+    name: deployment-collector
+    namespace: production
+roleRef:
+  kind: Role
+  name: deployment-collector-reader
+  apiGroup: rbac.authorization.k8s.io

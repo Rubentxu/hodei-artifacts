@@ -417,7 +417,8 @@ async fn bootstrap_graph_profile(
     );
     let app_state = wire_graph_publishers(app_state, config, &graph).await?;
     let app_state = crate::risk_facts::wire_graph_risk_facts(app_state, config, &graph).await?;
-    let app_state = crate::evidence_dgraph::wire_graph_evidence_reader(app_state, &graph).await?;
+    let app_state =
+        crate::evidence_dgraph::wire_graph_evidence_reader(app_state, &graph, config).await?;
     let app_state = crate::reactor_dgraph::wire_graph_reactor(app_state, config, &graph).await?;
     let app_state =
         crate::investigation_dgraph::wire_graph_investigation(app_state, config, &graph).await?;

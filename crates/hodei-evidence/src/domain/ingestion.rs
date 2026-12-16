@@ -61,6 +61,11 @@ pub struct IngestionEnvelope {
     /// When the source says it became true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<DateTime<Utc>>,
+    /// When the source says it stopped being true. The expiry is
+    /// declared by the freshness dimension; it does not by itself
+    /// withdraw a graph edge (see `EvidenceIngestion::withdraw_support`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<DateTime<Utc>>,
     /// How far the verification of the evidence goes.
     pub verification: EvidenceVerification,
     /// How the evidence was normalized.
@@ -133,6 +138,13 @@ impl IngestionEnvelope {
         write(
             "valid_from",
             self.valid_from
+                .map(|moment| moment.to_rfc3339())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        write(
+            "valid_to",
+            self.valid_to
                 .map(|moment| moment.to_rfc3339())
                 .unwrap_or_default()
                 .as_bytes(),

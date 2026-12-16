@@ -26,6 +26,7 @@ pub mod bundles;
 pub mod composition_root;
 pub mod config;
 pub mod console;
+pub mod deployment_collector;
 pub mod evidence;
 pub mod evidence_dgraph;
 pub mod execution_receipt;

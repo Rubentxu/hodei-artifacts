@@ -2885,6 +2885,146 @@ older release has to be migrated with a release that still shipped the operator 
 /// The start of the refusal of a `[database] db_type` that is not the graph.
 pub const REFUSED_DATABASE_TYPE: &str = "Unsupported database type";
 
+/// The Kubernetes deployment collector (HSP-475): the inventory of
+/// which artifact digest each Deployment is actually running.
+///
+/// OFF by default. When enabled, the service polls the Kubernetes API
+/// (list only, never watch, never secrets) of the declared namespaces
+/// and admits one deployment observation per (Deployment, container)
+/// whose digest a running pod resolved. An unknown field in this
+/// section, or an incoherent value while enabled, stops the boot:
+/// a collector that announces an inventory it cannot take is worse
+/// than one that is absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentsConfig {
+    /// Whether the collector runs. Default: false.
+    pub enabled: bool,
+    /// The account the observations belong to.
+    pub account: String,
+    /// The region the observations belong to.
+    pub region: String,
+    /// The cluster name the observations are attributed to.
+    pub cluster_id: String,
+    /// The namespace allowlist. Required when enabled: the collector
+    /// never reads a namespace the deployment did not name.
+    pub namespaces: Vec<String>,
+    /// The producer principal the observations are admitted under.
+    /// Empty (the default) derives
+    /// `hrn:hodei:artifacts:{region}:{account}:iam:user/k8s-deployment-collector`.
+    pub principal: String,
+    /// The kubeconfig to read when the collector does not run
+    /// in-cluster. Absent: in-cluster credentials.
+    pub kubeconfig: Option<String>,
+    /// The kubeconfig context to use, when several live there.
+    pub kubeconfig_context: Option<String>,
+    /// The service-account token file, when it is not at the
+    /// in-cluster default path.
+    pub sa_token_path: Option<String>,
+    /// How often the collector polls, in seconds. Default: 60.
+    #[serde(default = "the_default_deployments_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// How long an observation is asserted, in seconds. Must exceed
+    /// the poll interval: an observation that expires before the
+    /// next poll would declare a running deployment stale in between.
+    /// Default: 300.
+    #[serde(default = "the_default_deployments_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+impl Default for DeploymentsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            account: String::new(),
+            region: String::new(),
+            cluster_id: String::new(),
+            namespaces: Vec::new(),
+            principal: String::new(),
+            kubeconfig: None,
+            kubeconfig_context: None,
+            sa_token_path: None,
+            poll_interval_secs: the_default_deployments_poll_interval_secs(),
+            ttl_secs: the_default_deployments_ttl_secs(),
+        }
+    }
+}
+
+/// How often the deployment collector polls by default.
+fn the_default_deployments_poll_interval_secs() -> u64 {
+    60
+}
+
+/// How long a deployment observation is asserted by default.
+fn the_default_deployments_ttl_secs() -> u64 {
+    300
+}
+
+impl DeploymentsConfig {
+    /// The principal the observations are admitted under: the
+    /// declared one, or the derived collector identity.
+    pub fn the_principal(&self) -> String {
+        if !self.principal.trim().is_empty() {
+            self.principal.clone()
+        } else {
+            format!(
+                "hrn:hodei:artifacts:{}:{}:iam:user/k8s-deployment-collector",
+                self.region, self.account
+            )
+        }
+    }
+
+    /// Rejects an incoherent collector configuration before serving:
+    /// while enabled, the account, region, cluster and the namespace
+    /// allowlist are required, and the TTL must outlive the poll.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.poll_interval_secs == 0 {
+            return Err(ConfigError::Message(
+                "Invalid deployments configuration: poll_interval_secs must be above zero"
+                    .to_string(),
+            ));
+        }
+        if self.ttl_secs <= self.poll_interval_secs {
+            return Err(ConfigError::Message(
+                "Invalid deployments configuration: ttl_secs must exceed poll_interval_secs, \
+                 or an observation expires before the next poll notices it running"
+                    .to_string(),
+            ));
+        }
+        if !self.principal.trim().is_empty()
+            && kernel::Hrn::from_string(self.principal.trim()).is_none()
+        {
+            return Err(ConfigError::Message(format!(
+                "Invalid deployments configuration: the principal {} does not name an HRN",
+                self.principal
+            )));
+        }
+        if self.enabled {
+            for (value, field) in [
+                (&self.account, "account"),
+                (&self.region, "region"),
+                (&self.cluster_id, "cluster_id"),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid deployments configuration: {field} is required while the collector is enabled"
+                    )));
+                }
+            }
+            if self.namespaces.is_empty()
+                || self.namespaces.iter().any(|ns| ns.trim().is_empty())
+            {
+                return Err(ConfigError::Message(
+                    "Invalid deployments configuration: the namespace allowlist is required \
+                     while the collector is enabled"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Main application configuration
 ///
 /// This struct holds all configuration parameters for the Hodei Artifacts API.
@@ -2992,6 +3132,11 @@ pub struct AppConfig {
 
     /// Logging configuration
     pub logging: LoggingConfig,
+
+    /// The Kubernetes deployment collector (HSP-475). Off by default;
+    /// an unknown field or an incoherent value stops the boot.
+    #[serde(default)]
+    pub deployments: DeploymentsConfig,
 }
 
 /// Server configuration
@@ -3494,6 +3639,7 @@ impl AppConfig {
         self.signing.validate()?;
         self.trust.validate()?;
         self.mcp.validate()?;
+        self.deployments.validate()?;
         Ok(())
     }
 
@@ -3589,6 +3735,7 @@ fn environment_source() -> Environment {
         // that declares the mirror through the environment writes them
         // comma-separated, exactly like the hosts of the egress policy.
         .with_list_parse_key("mcp.mirror.upstream.scopes")
+        .with_list_parse_key("deployments.namespaces")
 }
 
 /// Builds the configuration from the file sources and the environment source.

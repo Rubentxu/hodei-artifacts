@@ -230,6 +230,7 @@ impl Fixture {
             relation_claim: None,
             observed_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             valid_from: None,
+            valid_to: None,
             verification: EvidenceVerification::verified("hmac-sha256"),
             normalization: Normalization::new("contract-normalizer", version),
             correlation_id: Some("ingestion-contract".into()),
@@ -933,4 +934,51 @@ async fn material_persistence_and_readback_failures_never_publish_acceptance() {
             request.content
         );
     }
+}
+
+/// HSP-475: the `valid_to` the envelope declares is part of the
+/// signed canonical form and lands in the accepted record, so
+/// freshness can declare the support expired later.
+#[tokio::test]
+async fn valid_to_of_the_envelope_lands_in_the_accepted_record() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request("1.0.0");
+    let valid_from = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let valid_to = chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap();
+    request.envelope.valid_from = Some(valid_from);
+    request.envelope.valid_to = Some(valid_to);
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    let outcome = fixture.service.ingest(request).await.unwrap();
+    assert!(outcome.is_accepted(), "{outcome:?}");
+    let record = fixture
+        .evidence
+        .get(outcome.evidence_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.valid_to(), Some(valid_to));
+}
+
+/// HSP-475: an envelope that stops being true before it starts
+/// is incoherent and refused before anything is accepted.
+#[tokio::test]
+async fn an_envelope_that_expires_before_it_starts_is_refused() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request("1.0.0");
+    request.envelope.valid_from =
+        Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
+    request.envelope.valid_to =
+        Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    let outcome = fixture.service.ingest(request).await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            IngestionOutcome::Rejected {
+                reason: RejectionReason::InvalidEnvelope(_)
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(fixture.evidence.0.lock().unwrap().is_empty());
 }

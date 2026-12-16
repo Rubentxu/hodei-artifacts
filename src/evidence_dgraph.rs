@@ -53,6 +53,7 @@ pub fn reader_over(store: Arc<DgraphEvidenceStore>) -> Arc<DgraphEvidenceReader>
 pub async fn wire_graph_evidence_reader(
     state: crate::app_state::AppState,
     graph: &crate::profile::GraphAuthority,
+    config: &crate::config::AppConfig,
 ) -> Result<crate::app_state::AppState, Box<dyn std::error::Error + Send + Sync>> {
     let store = DgraphEvidenceStore::open(graph.client.clone())
         .await
@@ -77,14 +78,76 @@ pub async fn wire_graph_evidence_reader(
             )
         }
     };
+    // The deployment collector (HSP-475) is the one producer the
+    // deployment may profile by configuration: when it is enabled,
+    // its principal is admitted for deployment observations only,
+    // with the verification the server fixes. When it is not, the
+    // registry stays empty — the default that refuses every
+    // admission closed.
+    let deployments = &config.deployments;
+    let profiles = if deployments.enabled {
+        hodei_evidence::application::admission_profile::AdmissionProfileRegistry::new(vec![
+            hodei_evidence::application::admission_profile::ProducerProfile {
+                principal: deployments.the_principal(),
+                allowances: vec![
+                    hodei_evidence::application::admission_profile::AdmissionAllowance::observed_deployment(
+                    ),
+                ],
+            },
+        ])
+    } else {
+        hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default()
+    };
+    let deployment_inventory = deployments.enabled.then(|| {
+        crate::handlers::knowledge::DeploymentInventoryScope {
+            cluster: deployments.cluster_id.clone(),
+            namespaces: deployments.namespaces.clone(),
+            ttl_secs: deployments.ttl_secs,
+        }
+    });
     let knowledge = Arc::new(crate::handlers::knowledge::KnowledgeStores {
         evidence: store.clone(),
         graph: Arc::new(DgraphGraphStore::new(graph.client.clone())),
         client: graph.client.clone(),
-        blob,
-        profiles:
-            hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default(),
+        blob: blob.clone(),
+        profiles: profiles.clone(),
+        deployment_inventory,
     });
+    if deployments.enabled {
+        // A collector that cannot resolve how it authenticates stops
+        // the boot: announcing an inventory it cannot take is worse
+        // than none. The poll itself never stops the service.
+        let connection = crate::deployment_collector::resolve_kube_connection(deployments)
+            .map_err(|error| format!("the deployment collector cannot resolve its connection: {error}"))?;
+        let kube_client = crate::deployment_collector::KubeClient::new(connection)
+            .map_err(|error| format!("the deployment collector cannot build its client: {error}"))?;
+        let ingestor = Arc::new(crate::deployment_collector::DeploymentIngestor::new(
+            store.clone(),
+            graph.client.clone(),
+            blob.clone(),
+            profiles,
+            deployments.the_principal(),
+            deployments.account.clone(),
+            deployments.region.clone(),
+            std::time::Duration::from_secs(deployments.ttl_secs),
+        ));
+        let collector = crate::deployment_collector::DeploymentCollector::new(
+            kube_client,
+            ingestor,
+            deployments,
+        );
+        crate::deployment_collector::spawn_deployment_collector(
+            collector,
+            std::time::Duration::from_secs(deployments.poll_interval_secs),
+        );
+        tracing::info!(
+            cluster = %deployments.cluster_id,
+            namespaces = ?deployments.namespaces,
+            poll_interval_secs = deployments.poll_interval_secs,
+            ttl_secs = deployments.ttl_secs,
+            "the deployment collector is polling the Kubernetes API"
+        );
+    }
     Ok(state
         .with_evidence_store(reader_over(store))
         .with_receipt_ingestor(ingestor)

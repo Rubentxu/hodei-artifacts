@@ -212,6 +212,47 @@ impl EvidenceIngestion {
         })
     }
 
+    /// Withdraws the graph support of an accepted evidence record.
+    ///
+    /// Appends an `EvidenceSuperseded` event naming the relation claim
+    /// of `envelope` and the record it supersedes: the projector
+    /// withdraws exactly that record's support of that relation, and
+    /// every other support stays. No evidence record is created,
+    /// rewritten or deleted: the record whose support goes away
+    /// remains in the history, unsaid by the graph.
+    ///
+    /// The two-step withdrawal of a claim (HSP-475) is: ingest a
+    /// `withdrawn` observation carrying the old claim — which revises
+    /// the previous record through its external identity and
+    /// temporarily supports the same relation — and then call this
+    /// with that withdrawal's envelope and record identity. The net
+    /// is a relation with no support from this producer, and a
+    /// complete history of both steps.
+    ///
+    /// Expiring an evidence (`valid_to`) never calls this: an expired
+    /// support stays on the edge and the freshness dimension declares
+    /// it expired. That is the v1 limitation, stated here so nobody
+    /// reads expiry as withdrawal.
+    pub async fn withdraw_support(
+        &self,
+        envelope: &IngestionEnvelope,
+        supersedes_record_id: &EvidenceId,
+    ) -> Result<EventId, IngestionError> {
+        let key = IdempotencyKey::derive(
+            &envelope.producer,
+            &envelope.source,
+            &envelope.content_digest,
+            envelope.normalization.major_version(),
+        );
+        self.append_event(
+            envelope,
+            &key,
+            EventType::EvidenceSuperseded,
+            Some(supersedes_record_id.clone()),
+        )
+        .await
+    }
+
     /// Reads the stored native CycloneDX material of an accepted evidence ID.
     ///
     /// Fetches the record, raw bytes and material through the existing stores.
@@ -436,6 +477,13 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
             "the declared digest is not well formed".to_string(),
         ));
     }
+    if let (Some(valid_from), Some(valid_to)) = (envelope.valid_from, envelope.valid_to)
+        && valid_to < valid_from
+    {
+        return Err(RejectionReason::InvalidEnvelope(
+            "the evidence stops being true before it starts".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -471,7 +519,7 @@ pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
 /// document, and a graph that kept only one of them would be saying
 /// something that nobody said.
 fn record_from(envelope: &IngestionEnvelope) -> EvidenceRecord {
-    EvidenceRecord::builder(
+    let mut builder = EvidenceRecord::builder(
         EvidenceId::new(evidence_identity(envelope)),
         envelope.tenant_hrn.clone(),
     )
@@ -485,8 +533,11 @@ fn record_from(envelope: &IngestionEnvelope) -> EvidenceRecord {
     .observed_at(envelope.observed_at)
     .verification(envelope.verification.clone())
     .normalization(envelope.normalization.clone())
-    .correlation_id(envelope.correlation_id.clone().unwrap_or_default())
-    .build()
+    .correlation_id(envelope.correlation_id.clone().unwrap_or_default());
+    if let Some(valid_to) = envelope.valid_to {
+        builder = builder.valid_to(valid_to);
+    }
+    builder.build()
 }
 
 /// The stream of the events of an account.

@@ -49,7 +49,8 @@ use hodei_evidence::application::ingestion::{
     EvidenceIngestion, IngestionRequest, evidence_identity,
 };
 use hodei_evidence::application::knowledge::{
-    self, CursorError, EdgeAuthorization, KnowledgeEdge, QueryPage, SupportReads,
+    self, CursorError, DimensionState, EdgeAuthorization, KnowledgeCoverage, KnowledgeEdge,
+    QueryPage, SupportReads,
 };
 use hodei_evidence::application::projector::evidence_hrn;
 use hodei_evidence::domain::content::ContentDigest;
@@ -126,6 +127,24 @@ pub struct KnowledgeStores {
     /// The producer profiles of the deployment. Fail-closed: a
     /// principal the registry does not know admits nothing.
     pub profiles: hodei_evidence::application::admission_profile::AdmissionProfileRegistry,
+    /// The deployment inventory scope, when the collector is
+    /// configured (HSP-475): what the absence of a `DeployedAs` edge
+    /// is allowed to mean. Absent: no collector is configured, and
+    /// the query says so instead of reading absence as not-deployed.
+    pub deployment_inventory: Option<DeploymentInventoryScope>,
+}
+
+/// The scope of the configured deployment inventory (HSP-475): the
+/// cluster and namespaces the collector actually observes, and how
+/// long an observation is asserted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentInventoryScope {
+    /// The cluster the observations are attributed to.
+    pub cluster: String,
+    /// The namespace allowlist the collector polls.
+    pub namespaces: Vec<String>,
+    /// How long an observation is asserted, in seconds.
+    pub ttl_secs: u64,
 }
 
 /// What can fail in the knowledge surface.
@@ -750,7 +769,7 @@ pub(crate) async fn run_query(
     }
 
     let read_set = knowledge::read_set_of(&edges, &supports);
-    let report = knowledge::knowledge_report(
+    let mut report = knowledge::knowledge_report(
         trace_detail,
         walk.edges.len(),
         walk.nodes.len(),
@@ -762,6 +781,43 @@ pub(crate) async fn run_query(
         read_set,
         chrono::Utc::now(),
     );
+
+    // The deployment inventory (HSP-475): a complete walk that found
+    // no admitted `DeployedAs` edge out of the subject has measured
+    // the graph, not the deployments. The absence stays unknown —
+    // never observed-absent — and says whether a collector was even
+    // configured to look. An expired observation does not withdraw
+    // its edge in this version, so a present-but-expired edge still
+    // travels and the freshness dimension declares it.
+    let deployed_somewhere = edges
+        .iter()
+        .any(|edge| edge.relation == "deployed_as" && edge.from == subject.to_string());
+    if !deployed_somewhere {
+        let missing = match &stores.deployment_inventory {
+            Some(scope) => format!(
+                "deployment inventory (cluster {}, namespaces [{}], ttl {}s): no DeployedAs \
+                 edge admitted for this subject; absence is unknown, not observed-absent; \
+                 an expired observation (valid_to) does not withdraw an edge in this version",
+                scope.cluster,
+                scope.namespaces.join(", "),
+                scope.ttl_secs
+            ),
+            None => "deployment inventory not configured: no DeployedAs edge admitted for \
+                     this subject; absence is unknown, not observed-absent; an expired \
+                     observation (valid_to) does not withdraw an edge in this version"
+                .to_string(),
+        };
+        match &mut report.coverage.coverage {
+            KnowledgeCoverage::Partial { missing: reasons } => reasons.push(missing),
+            KnowledgeCoverage::Complete => {
+                report.coverage.coverage = KnowledgeCoverage::Partial { missing: vec![missing] };
+            }
+            KnowledgeCoverage::Unmeasured => {}
+        }
+        if matches!(report.coverage.coverage, KnowledgeCoverage::Partial { .. }) {
+            report.coverage.state = DimensionState::Partial;
+        }
+    }
 
     // The page: the same ordered answer, continued coherently. A page
     // of a moved result refuses instead of skipping or repeating.
@@ -969,6 +1025,7 @@ pub(crate) async fn run_admission(
         content_digest: digest.clone(),
         observed_at: chrono::Utc::now(),
         valid_from: None,
+        valid_to: None,
         verification: allowance.verification.clone(),
         normalization: Normalization::new(ADMISSION_NORMALIZER, ADMISSION_NORMALIZER_VERSION),
         correlation_id: None,

@@ -220,6 +220,7 @@ async fn mount() -> Option<SimulationWorld> {
         blob: cas.clone(),
         profiles: hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default(
         ),
+        deployment_inventory: None,
     });
     let state = state
         .with_knowledge(knowledge)

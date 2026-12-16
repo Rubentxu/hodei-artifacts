@@ -239,6 +239,7 @@ async fn mount() -> Option<Vertical> {
         client: client.clone(),
         blob: cas.clone(),
         profiles,
+        deployment_inventory: None,
     });
     let app = build_router(state.with_knowledge(knowledge), &config);
     Some(Vertical {
@@ -502,7 +503,20 @@ async fn the_vertical_admits_projects_queries_and_resolves_the_citation() {
             && answer["read_set"].is_object(),
         "the five dimensions travel separated and named: {answer}"
     );
-    assert_eq!(answer["coverage"]["state"], "measured");
+    // HSP-475: no DeployedAs edge was admitted for this subject and
+    // no deployment inventory is configured, so the coverage of the
+    // deployment question stays partial and says why, even though
+    // the graph walk itself was complete.
+    assert_eq!(answer["coverage"]["state"], "partial");
+    let deployment_missing = answer["coverage"]["coverage"]["partial"]["missing"]
+        .as_array()
+        .expect("the coverage names what it did not cover");
+    assert!(
+        deployment_missing
+            .iter()
+            .any(|reason| reason.as_str().unwrap_or_default().contains("not configured")),
+        "the missing deployment inventory is declared: {answer}"
+    );
     assert_eq!(answer["coverage"]["subject_projected"], true);
     assert_eq!(answer["authenticity"]["state"], "measured");
     assert_eq!(answer["authenticity"]["accredited_edges"], 1);
