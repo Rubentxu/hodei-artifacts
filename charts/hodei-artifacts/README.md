@@ -731,8 +731,9 @@ curl -fsS "https://$HOST/health"              # {"status":"healthy",...}
 curl -fsSI "https://$HOST/"                   # la consola web, mismo origen
 curl -fsS "https://$HOST/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
-# esperado: 2.1.0  (la versión del contrato que sirve la imagen fijada;
-# verificado en vivo en DPL-04: el runbook decía 1.0.0)
+# esperado: 1.0.0  (la versión del contrato que sirve la imagen fijada
+# desde HSP-493.7, construida desde origin/main fbc4a88; la imagen
+# 0.7.0 anterior servía 2.1.0, verificado en vivo en DPL-04)
 
 kubectl logs -n "$NS" deploy/hodei-hodei-artifacts -c api --tail=100
 ```
@@ -1211,7 +1212,7 @@ kubectl rollout status deploy/hodei-hodei-artifacts -n "$NS" --timeout=300s
 curl -kfsS "https://$HOST_LAB/health/ready"   # -k: certificado autofirmado de laboratorio
 curl -kfsS "https://$HOST_LAB/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
-# esperado: 2.1.0
+# esperado: 1.0.0
 ```
 
 Si el Ingress sale sin `ADDRESS` (el `Service` del controlador es
