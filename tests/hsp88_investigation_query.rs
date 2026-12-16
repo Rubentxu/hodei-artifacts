@@ -753,7 +753,7 @@ fn graph_support_nodes(
 }
 
 #[tokio::test]
-async fn citation_documents_preserve_membership_unknown_support_revisions_and_cas_privacy() {
+async fn citation_documents_preserve_membership_live_support_revisions_and_cas_privacy() {
     use hodei_evidence::domain::graph::GraphChangeSet;
     use hodei_evidence::ports::graph::GraphWriter;
     let directory = Workdir::new();
@@ -801,6 +801,10 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
         ("missing-content", tenant(), vec![subject()]),
         ("unrelated-document", tenant(), vec![other.clone()]),
         ("foreign-document", foreign.clone(), vec![foreign.clone()]),
+        ("retired-document", tenant(), vec![subject()]),
+        ("co-support-a", tenant(), vec![subject()]),
+        ("co-support-b", tenant(), vec![subject()]),
+        ("denied-support", tenant(), vec![subject()]),
     ] {
         stores
             .evidence
@@ -829,6 +833,10 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
                     "visible-document",
                     "restricted-relationship",
                     "relation-without-document",
+                    "retired-document",
+                    "co-support-a",
+                    "co-support-b",
+                    "denied-support",
                 ],
                 now,
             )
@@ -864,6 +872,14 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
                 now,
             ))
             .with_relation(GraphRelation::new(
+                RelationType::DescribedBy,
+                subject(),
+                other.clone(),
+                tenant(),
+                EvidenceId::new("denied-support"),
+                now,
+            ))
+            .with_relation(GraphRelation::new(
                 RelationType::DependsOn,
                 subject(),
                 subject(),
@@ -890,6 +906,28 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
         )
         .await
         .unwrap();
+    // HSP-477: a second support on the Contains relation, then two more
+    // on DependsOn in sequence. The scalar rel.evidence ends with the
+    // last writer (retired-document, co-support-b); the supports lists
+    // keep every live supporter.
+    for (relation, evidence) in [
+        (RelationType::Contains, "retired-document"),
+        (RelationType::DependsOn, "co-support-a"),
+        (RelationType::DependsOn, "co-support-b"),
+    ] {
+        stores
+            .graph
+            .apply(GraphChangeSet::empty().with_relation(GraphRelation::new(
+                relation,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new(evidence),
+                chrono::Utc::now(),
+            )))
+            .await
+            .unwrap();
+    }
     let state = state
         .clone()
         .with_investigation(Arc::new(DgraphInvestigation::new(
@@ -932,7 +970,7 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
             .unwrap()
             .contains("secret-value-that-must-not-leak")
     );
-    assert_eq!(view["support_state"], "unknown");
+    assert_eq!(view["support_state"], "live");
     assert!(
         view.get("relations").is_none(),
         "do not attribute relationships from scalar evidence ids"
@@ -955,7 +993,10 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
     let missing_content = the_json(response).await;
     assert_eq!(missing_content["content_state"], "missing");
     assert_eq!(missing_content["text"], serde_json::Value::Null);
-    assert_eq!(missing_content["support_state"], "unknown");
+    assert_eq!(
+        missing_content["support_state"], "withdrawn_only",
+        "a complete enumeration with no live support is historical only, never live"
+    );
     assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
     for extra in [
         serde_json::json!({"observed_digest":"sha256:changed"}),
@@ -975,6 +1016,27 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
     }
+    // HSP-477 live support: every live supporter counts, not only the
+    // scalar's last writer; a support whose far endpoint this reader
+    // may not read does not count and is not disclosed.
+    for (id, expected) in [
+        ("retired-document", "live"),
+        ("co-support-a", "live"),
+        ("denied-support", "withdrawn_only"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(citation_request(
+                serde_json::json!({"subject":subject().to_string(),"evidence_id":id}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{id}");
+        let support_view = the_json(response).await;
+        assert_eq!(support_view["support_state"], expected, "{id}");
+        assert!(support_view.get("relations").is_none(), "{id}");
+    }
+    let before = blobs.reads.load(Ordering::SeqCst);
     let response = app.clone().oneshot(citation_request(serde_json::json!({"subject":subject().to_string(),"evidence_id":"relation-without-document"}))).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(
@@ -1003,6 +1065,38 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
         "withdrawn supports are not attributed through the stale scalar evidence field"
     );
     assert_eq!(before, blobs.reads.load(Ordering::SeqCst));
+    // HSP-477 retired support: withdrawing retired-document leaves the
+    // Contains relation asserted through visible-document and keeps
+    // the stale scalar naming retired-document. The verdict must read
+    // the supports, not the scalar.
+    stores
+        .graph
+        .apply(GraphChangeSet::empty().with_withdrawal(
+            hodei_evidence::domain::graph::GraphRelationWithdrawal::new(
+                RelationType::Contains,
+                subject(),
+                subject(),
+                tenant(),
+                EvidenceId::new("retired-document"),
+                chrono::Utc::now(),
+            ),
+        ))
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(citation_request(
+            serde_json::json!({"subject":subject().to_string(),"evidence_id":"retired-document"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let retired_view = the_json(response).await;
+    assert_eq!(
+        retired_view["support_state"], "withdrawn_only",
+        "a withdrawn support is historical only even though the stale scalar still names it"
+    );
+    assert!(retired_view.get("relations").is_none());
     let response = app
         .clone()
         .oneshot(citation_request(
@@ -1012,10 +1106,10 @@ async fn citation_documents_preserve_membership_unknown_support_revisions_and_ca
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let view = the_json(response).await;
-    assert_eq!(view["support_state"], "unknown");
+    assert_eq!(view["support_state"], "live");
     assert!(
         view.get("relations").is_none(),
-        "withdrawals do not turn an unavailable support contract into an attribution"
+        "withdrawals do not turn the support contract into an attribution"
     );
     let before = blobs.reads.load(Ordering::SeqCst);
     let revoked = build_router(

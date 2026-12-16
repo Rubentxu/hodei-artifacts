@@ -178,6 +178,15 @@ export interface InvestigationPanelProps {
   subject: string;
 }
 
+/** Honest copy for each citation support state; none confirms a simulated action. */
+const SUPPORT_COPY: Record<CitationView['support_state'], string> = {
+  live: 'Live: this evidence currently supports at least one asserted relationship visible under this subject.',
+  withdrawn_only:
+    'Historical only: no live relationship supported by this evidence was found under this subject over endpoints you may read. Earlier support, if any, is not current.',
+  unknown:
+    'Unknown: current relationship support could not be established. This document does not establish that it still supports the conclusion.',
+};
+
 /** The viewer is remounted for each request and session, discarding late answers. */
 const CitationViewer = ({ request, close }: {
   request: CitationRequest;
@@ -224,7 +233,7 @@ const CitationViewer = ({ request, close }: {
           <dt>Source URI (not an authorized navigation link)</dt><dd>{view.provenance.uri ?? 'Unknown'}</dd>
         </dl> : <p>No evidence document is available. Relations do not establish document support.</p>}
         <h4 className="font-medium">Current relationship support: {view.support_state}</h4>
-        <p>Current relationship support is unavailable. This document does not establish that it still supports the conclusion.</p>
+        <p>{SUPPORT_COPY[view.support_state]}</p>
         <h4 className="font-medium">Source and projection state (separate from read-set freshness)</h4>
         <dl className="text-xs">
           <dt>Feed revision</dt><dd>{view.sources.feed_revision ?? 'Unknown'}</dd>

@@ -2515,10 +2515,15 @@ export interface components {
             projection_lag?: number | null;
         };
         /**
-         * @description Whether current relationship support can be established from the available contract.
+         * @description Whether this evidence currently supports a live relationship under the authorized subject.
+         *
+         *     The verdict comes from enumerating the live supports of the asserted
+         *     relationships that touch the subject, over the endpoints this reader
+         *     may read. It is never derived from a relation's scalar evidence: that
+         *     scalar names only the last writer and survives a withdrawal unchanged.
          * @enum {string}
          */
-        CitationSupportState: "unknown";
+        CitationSupportState: "live" | "withdrawn_only" | "unknown";
         /** @description A newly authorized, bounded, redacted view of the available citation material. */
         CitationView: {
             /** @description `loaded`, `missing`, `undecodable`, `unavailable`, or `omitted_by_budget`. */
@@ -2532,7 +2537,7 @@ export interface components {
             sources: components["schemas"]["CitationSources"];
             /** @description The authorized subject. */
             subject: string;
-            /** @description Unknown rather than an empty array falsely claiming no live relationships. */
+            /** @description Live or historical-only support under the authorized subject, or unknown when the enumeration is incomplete. */
             support_state: components["schemas"]["CitationSupportState"];
             /** @description Available UTF-8 content after redaction; never executable HTML. */
             text?: string | null;

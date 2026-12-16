@@ -1700,8 +1700,10 @@
         "type": "object"
       },
       "CitationSupportState": {
-        "description": "Whether current relationship support can be established from the available contract.",
+        "description": "Whether this evidence currently supports a live relationship under the authorized subject.\n\nThe verdict comes from enumerating the live supports of the asserted\nrelationships that touch the subject, over the endpoints this reader\nmay read. It is never derived from a relation's scalar evidence: that\nscalar names only the last writer and survives a withdrawal unchanged.",
         "enum": [
+          "live",
+          "withdrawn_only",
           "unknown"
         ],
         "type": "string"
@@ -1745,7 +1747,7 @@
           },
           "support_state": {
             "$ref": "#/components/schemas/CitationSupportState",
-            "description": "Unknown rather than an empty array falsely claiming no live relationships."
+            "description": "Live or historical-only support under the authorized subject, or unknown when the enumeration is incomplete."
           },
           "text": {
             "description": "Available UTF-8 content after redaction; never executable HTML.",

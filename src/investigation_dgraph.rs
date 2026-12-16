@@ -13,6 +13,7 @@
 //! cannot answer is an error of the investigator (the handler answers `503`),
 //! never an empty report.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,6 +21,7 @@ use chrono::{DateTime, Utc};
 use hodei_authz::VerifiedContext;
 use hodei_evidence::domain::delta::RelationDeltaLedger;
 use hodei_evidence::ports::{ContentStore, EvidenceStore};
+use hodei_evidence_storage::dgraph::graph::LiveSupports;
 use hodei_evidence_storage::{
     DgraphDeltaLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
 };
@@ -179,7 +181,6 @@ impl InvestigationPort for DgraphInvestigation {
                 "The projection cursor is an observation, not read-set freshness, lag, CAS consistency or completeness.".into(),
                 "Content is untrusted third-party text, redacted and bounded by the deployment byte budget.".into(),
                 "Requirement links are unknown: this evidence contract exposes no accepted requirement mapping.".into(),
-                "Current relationship support is unknown: this document does not establish that it still supports the conclusion.".into(),
             ],
         };
         if request.observed_digest.is_none() {
@@ -216,6 +217,64 @@ impl InvestigationPort for DgraphInvestigation {
             };
             view.content_state = state;
             view.text = text;
+        }
+        // The support verdict, inside the same CAS window as the record
+        // and the cursor: a graph that moves under this read answers
+        // 409 below, never a stale live support. Only asserted
+        // relationships touching the authorized subject are enumerated,
+        // and a support counts only when both of its endpoints may be
+        // read by this principal; an endpoint this reader may not read
+        // excludes the relationship without disclosing it. An
+        // enumeration that cannot complete stays unknown.
+        match self
+            .graph
+            .live_supports_for_subject(&tenant, &scope.subject, self.limits.max_relations)
+            .await
+        {
+            Ok(LiveSupports::Complete(supports)) => {
+                let mut readable: BTreeMap<String, bool> =
+                    BTreeMap::from([(scope.subject.to_string(), true)]);
+                let mut live = false;
+                for support in &supports {
+                    if support.evidence_id != request.evidence_id {
+                        continue;
+                    }
+                    let mut endpoints_readable = true;
+                    for endpoint in [&support.from, &support.to] {
+                        let key = endpoint.to_string();
+                        let allowed = match readable.get(&key) {
+                            Some(allowed) => *allowed,
+                            None => {
+                                let allowed =
+                                    authorizer.can_read(&scope.actor, endpoint).await.is_ok();
+                                readable.insert(key, allowed);
+                                allowed
+                            }
+                        };
+                        if !allowed {
+                            endpoints_readable = false;
+                            break;
+                        }
+                    }
+                    if endpoints_readable {
+                        live = true;
+                        break;
+                    }
+                }
+                if live {
+                    view.support_state = CitationSupportState::Live;
+                    view.limits.push("Relationship support is live over asserted relationships whose endpoints this reader may read under the authorized subject; relationships touching endpoints this reader may not read are excluded without disclosure.".into());
+                } else {
+                    view.support_state = CitationSupportState::WithdrawnOnly;
+                    view.limits.push("No live relationship support for this evidence was found under the authorized subject over endpoints this reader may read; any earlier support is historical only and no withdrawn relationship is named.".into());
+                }
+            }
+            Ok(LiveSupports::Truncated) => {
+                view.limits.push("Current relationship support is unknown: the bounded enumeration of live supports for this subject was incomplete, so no support verdict is claimed.".into());
+            }
+            Err(_) => {
+                view.limits.push("Current relationship support is unknown: the live supports of this subject could not be enumerated.".into());
+            }
         }
         let after = self.deltas.version_of(&tenant).await.map_err(unavailable)?;
         if cursor != after {

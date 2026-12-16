@@ -53,11 +53,20 @@ pub struct CitationRequest {
     pub observed_graph_cursor: Option<u64>,
 }
 
-/// Whether current relationship support can be established from the available contract.
+/// Whether this evidence currently supports a live relationship under the authorized subject.
+///
+/// The verdict comes from enumerating the live supports of the asserted
+/// relationships that touch the subject, over the endpoints this reader
+/// may read. It is never derived from a relation's scalar evidence: that
+/// scalar names only the last writer and survives a withdrawal unchanged.
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CitationSupportState {
-    /// No authoritative enumeration of live supports is available to this reader.
+    /// A complete enumeration found this evidence among the live supports of an asserted relationship whose endpoints this reader may read.
+    Live,
+    /// A complete enumeration found no live support for this evidence under the authorized subject over readable endpoints; only the historical record remains, and no withdrawn relationship is named.
+    WithdrawnOnly,
+    /// The live supports could not be enumerated completely for this reader, so no support verdict is claimed.
     Unknown,
 }
 
@@ -110,7 +119,7 @@ pub struct CitationView {
     pub content_state: String,
     /// Available UTF-8 content after redaction; never executable HTML.
     pub text: Option<String>,
-    /// Unknown rather than an empty array falsely claiming no live relationships.
+    /// Live or historical-only support under the authorized subject, or unknown when the enumeration is incomplete.
     pub support_state: CitationSupportState,
     /// Provenance only when a document belongs to the authorized subject/account.
     pub provenance: Option<CitationProvenance>,

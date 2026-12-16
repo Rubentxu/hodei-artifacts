@@ -90,6 +90,46 @@ pub const STATUS_UNKNOWN: &str = "unknown";
 /// The bound is the Surreal adapter's [`crate::CONFLICT_RETRIES`].
 const MAX_ATTEMPTS: usize = 8;
 
+/// One live support: an evidence that currently supports an asserted
+/// relation between the two endpoints. It is read from the relation's
+/// `hodei.graph.supports` edge, never from the relation's scalar
+/// `hodei.graph.rel.evidence`, which names only the last writer and
+/// survives a withdrawal unchanged.
+#[derive(Debug, Clone)]
+pub struct LiveSupport {
+    /// The node the relation starts at.
+    pub from: Hrn,
+    /// The node the relation ends at.
+    pub to: Hrn,
+    /// The evidence that supports the relation.
+    pub evidence_id: String,
+}
+
+/// The live supports of one subject, complete within the caller's quota
+/// or truncated by it. A truncated answer claims nothing: the caller
+/// must not present it as "no live support".
+#[derive(Debug, Clone)]
+pub enum LiveSupports {
+    /// Every live support of the subject fit within the quota.
+    Complete(Vec<LiveSupport>),
+    /// More relations or supports exist than the quota admits.
+    Truncated,
+}
+
+/// One row of the live-support enumeration, as stored: the relation
+/// key, its endpoints and one supporting evidence. The public answer
+/// parses the endpoints; the fingerprint consumes key and evidence.
+struct LiveSupportRow {
+    /// The relation's identity key.
+    rel_key: String,
+    /// The stored `from` HRN of the relation.
+    from: String,
+    /// The stored `to` HRN of the relation.
+    to: String,
+    /// The supporting evidence as stored on the support.
+    evidence: String,
+}
+
 /// The name of the projection that is in use: the one the deployment
 /// serves and the one the frontier emits deltas for. A rebuild builds
 /// into a projection of its own name ([`DgraphGraphStore::named`]); the
@@ -247,47 +287,10 @@ impl DgraphGraphStore {
         // The live supports, read from the asserted relations. The scan
         // is the projection's own: another projection building apart
         // holds records the fingerprint must never see.
-        let tenant_literal = dql_string(&tenant.to_string());
-        let query = format!(
-            "{{ q(func: eq(hodei.graph.rel.tenant, {tenant_literal})) \
-             @filter(eq(hodei.graph.rel.status, {status}) AND eq(hodei.graph.projection, {projection})) {{ \
-             hodei.graph.rel.key hodei.graph.supports {{ hodei.graph.support.evidence }} }} }}",
-            status = dql_string(STATUS_ASSERTED),
-            projection = dql_string(&self.projection),
-        );
-        let response = self
-            .client
-            .execute_dql(&query)
-            .await
-            .map_err(|error| GraphError::Unavailable(error.to_string()))?;
-        let mut supports: Vec<String> = response
-            .json
-            .get("q")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|relation| {
-                let rel_key = relation
-                    .get("hodei.graph.rel.key")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                relation
-                    .get("hodei.graph.supports")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(move |support| {
-                        format!(
-                            "{rel_key}|{}",
-                            support
-                                .get("hodei.graph.support.evidence")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("")
-                        )
-                    })
-            })
+        let rows = self.read_live_supports(tenant, None, None).await?;
+        let mut supports: Vec<String> = rows
+            .into_iter()
+            .map(|row| format!("{}|{}", row.rel_key, row.evidence))
             .collect();
         supports.sort();
 
@@ -302,6 +305,123 @@ impl DgraphGraphStore {
             canonical.push_str(&format!("S|{support}\n"));
         }
         Ok(sha256_key(&canonical))
+    }
+
+    /// The live supports of one subject, bounded by the caller's quota.
+    ///
+    /// Only asserted relations of this projection, of this account,
+    /// that touch the subject are read, and their supports are read
+    /// from the `hodei.graph.supports` edge: the scalar
+    /// `hodei.graph.rel.evidence` is never consulted, because it names
+    /// only the last writer and survives a withdrawal unchanged. When
+    /// more relations or supports touch the subject than the quota
+    /// admits, the answer is [`LiveSupports::Truncated`] and claims
+    /// nothing. Authorization of the endpoints is the caller's read
+    /// policy, not this store's: this method enumerates, it does not
+    /// disclose.
+    pub async fn live_supports_for_subject(
+        &self,
+        tenant: &Hrn,
+        subject: &Hrn,
+        quota: usize,
+    ) -> Result<LiveSupports, GraphError> {
+        let rows = self
+            .read_live_supports(tenant, Some(subject), Some(quota.saturating_add(1)))
+            .await?;
+        let relations: BTreeSet<&str> = rows.iter().map(|row| row.rel_key.as_str()).collect();
+        if relations.len() > quota || rows.len() > quota {
+            return Ok(LiveSupports::Truncated);
+        }
+        let mut supports = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (Some(from), Some(to)) = (Hrn::from_string(&row.from), Hrn::from_string(&row.to))
+            else {
+                // An unreadable endpoint is incomplete knowledge, not
+                // an absent support.
+                return Ok(LiveSupports::Truncated);
+            };
+            supports.push(LiveSupport {
+                from,
+                to,
+                evidence_id: row.evidence,
+            });
+        }
+        Ok(LiveSupports::Complete(supports))
+    }
+
+    /// The live supports of the asserted relations of one account,
+    /// read through the `hodei.graph.supports` edge of this
+    /// projection. With a subject, only the relations that touch it
+    /// are read; `first` bounds how many relations the server returns.
+    /// One row per support: its relation key, the relation's endpoints
+    /// as stored, and the supporting evidence as stored.
+    async fn read_live_supports(
+        &self,
+        tenant: &Hrn,
+        subject: Option<&Hrn>,
+        first: Option<usize>,
+    ) -> Result<Vec<LiveSupportRow>, GraphError> {
+        let tenant_literal = dql_string(&tenant.to_string());
+        let first_clause = first
+            .map(|count| format!(", first: {count}"))
+            .unwrap_or_default();
+        let subject_filter = subject
+            .map(|subject| {
+                let literal = dql_string(&subject.to_string());
+                format!(
+                    " AND (eq(hodei.graph.rel.from_hrn, {literal}) \
+                     OR eq(hodei.graph.rel.to_hrn, {literal}))"
+                )
+            })
+            .unwrap_or_default();
+        let query = format!(
+            "{{ q(func: eq(hodei.graph.rel.tenant, {tenant_literal}){first_clause}) \
+             @filter(eq(hodei.graph.rel.status, {status}) AND eq(hodei.graph.projection, {projection}){subject_filter}) {{ \
+             hodei.graph.rel.key hodei.graph.rel.from_hrn hodei.graph.rel.to_hrn \
+             hodei.graph.supports {{ hodei.graph.support.evidence }} }} }}",
+            status = dql_string(STATUS_ASSERTED),
+            projection = dql_string(&self.projection),
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(|error| GraphError::Unavailable(error.to_string()))?;
+        let text_of = |row: &serde_json::Value, field: &str| {
+            row.get(field)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Ok(response
+            .json
+            .get("q")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|relation| {
+                let rel_key = text_of(relation, "hodei.graph.rel.key");
+                let from = text_of(relation, "hodei.graph.rel.from_hrn");
+                let to = text_of(relation, "hodei.graph.rel.to_hrn");
+                relation
+                    .get("hodei.graph.supports")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |support| LiveSupportRow {
+                        rel_key: rel_key.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        evidence: support
+                            .get("hodei.graph.support.evidence")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    })
+            })
+            .collect())
     }
 
     /// Whether the graph holds the node with this identity, under this
