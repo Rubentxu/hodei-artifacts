@@ -15,7 +15,6 @@ import { ProfilePage } from '@/pages/profile';
 import { TokensPage } from '@/pages/settings/tokens';
 import { AdminPage, UsersPage } from '@/pages/admin';
 import { PoliciesPage } from '@/pages/settings/policies';
-import Artifacts from '@/pages/Artifacts/Artifacts';
 import ConsoleRepositoriesPage from '@/pages/console/ConsoleRepositoriesPage';
 import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
 import ConsolePackagePage from '@/pages/console/ConsolePackagePage';
@@ -91,9 +90,12 @@ export const routeConfig: RouteObject[] = [
         element: <ConsolePackagePage />,
       },
       {
-        // Legacy artifact upload/validation workspace preserved
+        // The legacy artifact workspace uploaded against a client-side
+        // simulation and presented the result as accepted without any
+        // server call. It is retired: the catalog browser is the surface
+        // that answers for artifacts, and the address redirects there.
         path: '/artifacts',
-        element: <Artifacts />,
+        element: <Navigate to="/console/browse" replace />,
       },
       {
         path: '/search',
