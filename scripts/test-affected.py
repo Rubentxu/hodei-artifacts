@@ -2763,7 +2763,7 @@ def cmd_receipts_record(args):
                 stored["reuses"] = int(stored.get("reuses") or 0) + 1
                 _write_receipt_atomically(stored, receipt_path)
                 reused += 1
-        elif status == "NOT_RUN":
+        elif status in ("NOT_RUN", "BLOCKED"):
             # Preserve the old execution as history, but revoke its active
             # reference even if current inputs differ. Otherwise switching back
             # to those inputs can credit a PASS predating this NOT_RUN.
@@ -2789,7 +2789,7 @@ def cmd_receipts_record(args):
                 else:
                     _write_bytes_atomically(archived_path, previous_bytes)
                 os.remove(receipt_path)
-                print(f"recibo archivado e invalidado por NOT_RUN: {gate_name}", file=sys.stderr)
+                print(f"recibo archivado e invalidado por {status}: {gate_name}", file=sys.stderr)
         elif status == "FAIL":
             # Identical inputs must not keep a PASS receipt after a FAIL:
             # delete it so the next run re-executes instead of laundering
@@ -2968,7 +2968,7 @@ def _v4_transition(status, expected, current, previous_valid, reusable, new_log)
     immutable evidence, while executed success requires a NEW execution log.
     """
     bound = expected is not None and current is not None and expected == current
-    if status in ("FAIL", "NOT_RUN"):
+    if status in ("FAIL", "NOT_RUN", "BLOCKED"):
         return status, "revoke"
     if status == "RECEIPT" and bound and previous_valid:
         return "RECEIPT", "reuse"
@@ -3012,7 +3012,7 @@ def cmd_receipts_v4_record(args):
     # treating them as terminal would silently reopen an uncertain guarantee.
     invalid = set()
     seen = set()
-    allowed = {"PASS", "PASSED", "OK", "SUCCESS", "RECEIPT", "FAIL", "FAILED", "ERROR", "NOT_RUN"}
+    allowed = {"PASS", "PASSED", "OK", "SUCCESS", "RECEIPT", "FAIL", "FAILED", "ERROR", "NOT_RUN", "BLOCKED"}
     for row in results:
         if not row or row[0] not in gates:
             continue

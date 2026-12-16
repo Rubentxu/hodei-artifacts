@@ -607,6 +607,10 @@ def build_run_from_test_affected(
                 status = "FAILED"
             elif status == "PASSED" and (log_explicit > 0 or (log_passed == 0 and log_not_run > 0)):
                 status = "NOT_RUN"
+            elif status == "BLOCKED" and log_explicit > 0:
+                # Same exit-77 policy as the full-mode classifier: a bare
+                # 77 is BLOCKED, but a declared skip is NOT_RUN (HSP-505).
+                status = "NOT_RUN"
 
         gate_counts[status] = gate_counts.get(status, 0) + 1
         gate_mandatory = bool(gate.get("mandatory", True))
@@ -624,7 +628,11 @@ def build_run_from_test_affected(
             for item in measured:
                 item_phase = _normalize_phase(str(item.get("phase", "execution")))
                 item_status = _normalize_status(str(item.get("status", "NOT_RUN")))
-                if item_phase == "execution" and status in ("NOT_RUN", "FAILED") and item_status == "PASSED":
+                if item_phase == "execution" and status in ("NOT_RUN", "FAILED", "BLOCKED") and item_status == "PASSED":
+                    item_status = status
+                elif item_phase == "execution" and status == "NOT_RUN" and item_status == "BLOCKED":
+                    # Declared exit 77 reclassified above: the phase keeps
+                    # the gate's NOT_RUN meaning, not the bare BLOCKED.
                     item_status = status
                 phases.append(
                     _make_phase(
