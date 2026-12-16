@@ -34,6 +34,8 @@ export interface StudioFailure {
   status?: number;
   /** Only on `stale_head`: the head the store actually has. */
   foundHead?: number;
+  /** The correlation id of the failed request, when one was resolved. */
+  correlationId?: string;
 }
 
 /** The limit of a body of the studio, as the backend declares it. */
@@ -42,6 +44,9 @@ export const STUDIO_BODY_LIMIT_KIB = 512;
 /** The failure of a request, as the studio tells it. */
 export const studioFailureOf = (error: unknown): StudioFailure => {
   const failure = failureOf(error);
+  const correlationField = failure.correlationId
+    ? { correlationId: failure.correlationId }
+    : {};
   const response = (error as { response?: { data?: unknown } } | null)
     ?.response;
   const body = studioErrorOf(response?.data);
@@ -52,6 +57,7 @@ export const studioFailureOf = (error: unknown): StudioFailure => {
       kind: 'denied',
       status,
       message: body?.message ?? failure.message,
+      ...correlationField,
     };
   }
   if (status === 409 && body?.error === 'stale_head') {
@@ -60,19 +66,31 @@ export const studioFailureOf = (error: unknown): StudioFailure => {
       status,
       message: body.message,
       foundHead: body.found_head,
+      ...correlationField,
     };
   }
   if (status === 409 && body?.error === 'rollback_to_head') {
-    return { kind: 'rollback_to_head', status, message: body.message };
+    return {
+      kind: 'rollback_to_head',
+      status,
+      message: body.message,
+      ...correlationField,
+    };
   }
   if (status === 409 && body?.error === 'history_full') {
-    return { kind: 'history_full', status, message: body.message };
+    return {
+      kind: 'history_full',
+      status,
+      message: body.message,
+      ...correlationField,
+    };
   }
   if (status === 413) {
     return {
       kind: 'too_large',
       status,
       message: `The request is larger than the ${STUDIO_BODY_LIMIT_KIB} KiB that the studio accepts.`,
+      ...correlationField,
     };
   }
   if (status === 501) {
@@ -82,6 +100,7 @@ export const studioFailureOf = (error: unknown): StudioFailure => {
       message:
         body?.message ??
         'The policy lifecycle is not backed by a durable store.',
+      ...correlationField,
     };
   }
   if (status === 400 && body) {

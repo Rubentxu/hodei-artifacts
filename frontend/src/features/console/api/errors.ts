@@ -38,6 +38,8 @@ export interface Failure {
   message: string;
   /** The status the API answered with, when there was one. */
   status?: number;
+  /** The correlation id of the failed request, when one was resolved. */
+  correlationId?: string;
 }
 
 /** What the console says about each kind of failure. */
@@ -82,11 +84,14 @@ const isKnownKind = (value: unknown): value is FailureKind =>
  * the console cannot either.
  */
 export const failureOf = (error: unknown): Failure => {
+  const correlationId = theCorrelationOf(error);
+  const correlationField = correlationId ? { correlationId } : {};
   const response = theResponse(error);
   if (!response) {
     return {
       kind: 'unavailable',
       message: MESSAGES.unavailable,
+      ...correlationField,
     };
   }
   const status = response.status;
@@ -95,6 +100,7 @@ export const failureOf = (error: unknown): Failure => {
     kind,
     message: MESSAGES[kind],
     status,
+    ...correlationField,
   };
 };
 
@@ -128,16 +134,79 @@ const theKindOf = (data: unknown): FailureKind | undefined => {
 interface FailedResponse {
   status: number;
   data: unknown;
+  headers?: unknown;
 }
 
 /** The response of an error, without assuming it is an axios error. */
 const theResponse = (error: unknown): FailedResponse | undefined => {
   if (typeof error !== 'object' || error === null) return undefined;
   const candidate = error as {
-    response?: { status?: unknown; data?: unknown };
+    response?: { status?: unknown; data?: unknown; headers?: unknown };
     isAxiosError?: boolean;
   };
   const response = candidate.response;
   if (!response || typeof response.status !== 'number') return undefined;
-  return { status: response.status, data: response.data };
+  return {
+    status: response.status,
+    data: response.data,
+    headers: response.headers,
+  };
+};
+
+// Empty or blank counts as absent at every resolution step, mirroring
+// the shared API client: body correlation_id, then response header,
+// then the id the client sent.
+const nonBlankCorrelation = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
+const headerCorrelation = (headers: unknown): string | undefined => {
+  if (headers === null || typeof headers !== 'object') {
+    return undefined;
+  }
+  const withGet = headers as { get?: unknown };
+  if (typeof withGet.get === 'function') {
+    return nonBlankCorrelation(
+      (withGet.get as (name: string) => unknown).call(headers, 'x-request-id')
+    );
+  }
+  for (const [name, value] of Object.entries(
+    headers as Record<string, unknown>
+  )) {
+    if (name.toLowerCase() === 'x-request-id') {
+      return nonBlankCorrelation(value);
+    }
+  }
+  return undefined;
+};
+
+/**
+ * The correlation id of a failed request: the body correlation_id when
+ * it is not blank, then the response x-request-id header, then the id
+ * the client sent (attached by the guard, stamped on the config, or
+ * carried in the config headers).
+ */
+const theCorrelationOf = (error: unknown): string | undefined => {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const candidate = error as {
+    correlationId?: unknown;
+    config?: { headers?: unknown; _correlationId?: unknown };
+    response?: { data?: unknown; headers?: unknown };
+  };
+  const data = candidate.response?.data;
+  const body =
+    data !== null && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  return (
+    nonBlankCorrelation(body?.correlation_id) ??
+    headerCorrelation(candidate.response?.headers) ??
+    nonBlankCorrelation(candidate.correlationId) ??
+    nonBlankCorrelation(candidate.config?._correlationId) ??
+    headerCorrelation(candidate.config?.headers)
+  );
 };

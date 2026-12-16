@@ -14,7 +14,10 @@
  * third party can take from it.
  */
 
-import axios, { type AxiosInstance } from 'axios';
+import axios, {
+  type AxiosInstance,
+  type InternalAxiosRequestConfig,
+} from 'axios';
 
 import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import type { User } from '@/shared/types';
@@ -68,8 +71,14 @@ export class SessionRefusalError extends Error {
   readonly reason: SessionRefusalReason;
   /** The status the service answered with, when it answered at all. */
   readonly status?: number;
+  /** The correlation id of the failed verification, when one was resolved. */
+  readonly correlationId?: string;
 
-  constructor(reason: SessionRefusalReason, status?: number) {
+  constructor(
+    reason: SessionRefusalReason,
+    status?: number,
+    correlationId?: string
+  ) {
     super(
       reason === 'refused'
         ? 'The service did not accept the credential.'
@@ -78,6 +87,9 @@ export class SessionRefusalError extends Error {
     this.name = 'SessionRefusalError';
     this.reason = reason;
     this.status = status;
+    if (correlationId) {
+      this.correlationId = correlationId;
+    }
   }
 }
 
@@ -93,11 +105,79 @@ export class SessionRefusalError extends Error {
  * is being verified is not a session yet, and a session must not be able
  * to pass its own verification.
  */
+type CorrelatedRequestConfig = InternalAxiosRequestConfig & {
+  _correlationId?: string;
+};
+
+let correlationFallbackCounter = 0;
+
+// Reuses the platform generator (crypto.randomUUID) when present and
+// falls back to a counter-stamped id, mirroring the shared API client.
+const newCorrelationId = (): string => {
+  const platformCrypto = (globalThis as { crypto?: Crypto }).crypto;
+  if (platformCrypto && typeof platformCrypto.randomUUID === 'function') {
+    return platformCrypto.randomUUID();
+  }
+  correlationFallbackCounter += 1;
+  return `req-${Date.now().toString(36)}-${correlationFallbackCounter.toString(36)}-${Math.random().toString(36).slice(2, 11)}`;
+};
+
+// Empty or blank counts as absent at every resolution step: body
+// correlation_id, then response header, then the id this client sent.
+const nonBlankCorrelation = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
+const headerCorrelation = (headers: unknown): string | undefined => {
+  if (headers === null || typeof headers !== 'object') {
+    return undefined;
+  }
+  const withGet = headers as { get?: unknown };
+  if (typeof withGet.get === 'function') {
+    return nonBlankCorrelation(
+      (withGet.get as (name: string) => unknown).call(headers, 'x-request-id')
+    );
+  }
+  for (const [name, value] of Object.entries(
+    headers as Record<string, unknown>
+  )) {
+    if (name.toLowerCase() === 'x-request-id') {
+      return nonBlankCorrelation(value);
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Stamps every request of a session client with its own x-request-id:
+ * a caller-supplied one travels untouched, otherwise a fresh one is
+ * generated for that single request.
+ */
+const attachCorrelation = (instance: AxiosInstance): void => {
+  instance.interceptors.request.use(config => {
+    const stamped = config as CorrelatedRequestConfig;
+    const callerCorrelation = headerCorrelation(stamped.headers);
+    if (callerCorrelation) {
+      stamped._correlationId = callerCorrelation;
+    } else {
+      const generatedCorrelationId = newCorrelationId();
+      stamped._correlationId = generatedCorrelationId;
+      stamped.headers.set('x-request-id', generatedCorrelationId);
+    }
+    return stamped;
+  });
+};
+
 const verifier: AxiosInstance = axios.create({
   baseURL: apiBaseUrl(),
   timeout: 30000,
   headers: { 'Content-Type': 'application/json' },
 });
+attachCorrelation(verifier);
 
 /**
  * Asks the service whether the credential is one it accepts.
@@ -140,6 +220,7 @@ const administrativeProbe: AxiosInstance = axios.create({
   timeout: 30000,
   headers: { 'Content-Type': 'application/json' },
 });
+attachCorrelation(administrativeProbe);
 
 /**
  * The read-only route of the administrative surface that the console asks
@@ -264,10 +345,37 @@ const theClaimsOf = (token: string): Record<string, unknown> | undefined => {
  */
 const theRefusalOf = (error: unknown): SessionRefusalError => {
   const status = theStatusOf(error);
+  const correlationId = theCorrelationOf(error);
   if (status === 401 || status === 403 || status === 400 || status === 422) {
-    return new SessionRefusalError('refused', status);
+    return new SessionRefusalError('refused', status, correlationId);
   }
-  return new SessionRefusalError('unavailable', status);
+  return new SessionRefusalError('unavailable', status, correlationId);
+};
+
+/**
+ * The correlation id of a failed verification: the body correlation_id
+ * when it is not blank, then the response x-request-id header, then
+ * the id this client sent.
+ */
+const theCorrelationOf = (error: unknown): string | undefined => {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const candidate = error as {
+    correlationId?: unknown;
+    config?: { headers?: unknown; _correlationId?: unknown };
+    response?: { data?: unknown; headers?: unknown };
+  };
+  const data = candidate.response?.data;
+  const body =
+    data !== null && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  return (
+    nonBlankCorrelation(body?.correlation_id) ??
+    headerCorrelation(candidate.response?.headers) ??
+    nonBlankCorrelation(candidate.correlationId) ??
+    nonBlankCorrelation(candidate.config?._correlationId) ??
+    headerCorrelation(candidate.config?.headers)
+  );
 };
 
 /** The status of a failed answer, when there was one. */
