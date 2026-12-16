@@ -209,10 +209,11 @@ cargo run --locked --offline --example export_openapi > target/openapi-preview.g
   cp target/openapi-preview.generated.json docs/openapi/served.json
 ```
 
-La suite activa `tests/hsp132_registry_list.rs` consume el documento HTTP
-servido y contrasta sus formas, parámetros, estados y medios con el handler
-real. Su fixture usa autenticador de pruebas, Cedar y almacenamiento RAM, no
-Graph/JWT ni una prueba de durabilidad. Los clientes frontend manuales
+La suite `tests/hsp132_registry_list.rs` se retiró junto con las operaciones
+del registro efímero (HSP-457.2): ya no hay una suite activa que contraste
+este documento con un handler del registro. El snapshot sigue siendo la
+derivación de las anotaciones y se regenera con el comando de arriba. Los
+clientes frontend manuales
 compilados no son SDKs generados desde este perfil y no se han migrado aquí.
 `server.schema.json` de MCP sigue siendo otro contrato activo, también sin
 migrar ni retirar.

@@ -69,16 +69,16 @@ de git por si una idea se promueve.
 
 | Capacidad | Ruta | Dónde se demuestra |
 | --- | --- | --- |
-| Salud | `GET /health`, `/health/ready`, `/health/live` | `tests/repository_read.rs` |
-| Repositorios del registro: lista paginada, alta y lectura | `GET|POST /api/v1/repositories` | `tests/hsp132_registry_list.rs`, `tests/repository_create.rs`, `tests/repository_read.rs`, `tests/repository_durable.rs` |
+| Salud | `GET /health`, `/health/ready`, `/health/live` | `tests/hsp237_readiness.rs` |
+| Repositorios del registro efímero: lista paginada, alta y lectura | Retirado (HSP-457.2) | n/a |
 | Políticas IAM: alta, listado, lectura, modificación, baja | `/api/v1/iam/policies*` | `tests/iam_policy_timestamps.rs`, `tests/iam_audit.rs` |
 | Evaluación de políticas IAM | `POST /api/v1/iam/evaluate` | `tests/policy_circuits.rs` |
 | Validación y evaluación de políticas | `/api/v1/policies/validate`, `/api/v1/policies/evaluate` | `tests/policy_circuits.rs` |
 | Schema: construir, cargar, registrar IAM | `/api/v1/schemas/*` | `tests/policy_circuits.rs` |
 | Playground de políticas | `POST /api/v1/playground/evaluate` | `crates/hodei-policies` |
-| Autenticación: secreto compartido y JWKS/RS256 | toda ruta protegida | `tests/production_auth.rs`, `tests/repository_restart_contract.rs` |
+| Autenticación: secreto compartido y JWKS/RS256 | toda ruta protegida | `tests/production_auth.rs` |
 | Autorización Cedar con bundle declarado | superficie de repositorios | `tests/policy_circuits.rs` |
-| Auditoría de seguridad | eventos de las mutaciones | `tests/audit_events.rs`, `tests/iam_audit.rs` |
+| Auditoría de seguridad | eventos de las mutaciones | `tests/iam_audit.rs` |
 | Outbox de auditoría | frontera única de commit y entrega | `crates/hodei-catalog-storage/tests/har03_outbox_contract.rs` |
 | Comando operador del índice de políticas | Retirado (HSP-314 F4) | n/a |
 | Contenido crudo: publicar, descargar y describir | `PUT|GET|HEAD /repository/{*target}` | `tests/raw_conformity_uat.rs` |
