@@ -14,7 +14,7 @@ export interface CanonicalNavItem {
  * Canonical 4-area product navigation.
  *
  * `Repositories` and `Artifacts` point to the catalog console as the primary
- * experience, while registry administration lives under `Administration`.
+ * experience.
  */
 export const CANONICAL_NAV_ITEMS: readonly CanonicalNavItem[] = [
   { id: 'overview', label: 'Overview', to: '/' },
@@ -53,7 +53,6 @@ export function isNavItemActive(
         pathname.startsWith('/settings') ||
         pathname.startsWith('/console/policy-studio') ||
         pathname.startsWith('/policies') ||
-        pathname.startsWith('/repositories') ||
         pathname.startsWith('/openapi-demo')
       );
   }
