@@ -1848,6 +1848,9 @@ impl BlobStore for HotBlobCache {
 
     /// Manifest blocks authenticate a pinned local range themselves: no whole
     /// cached-object proof, no admission of fragments, and the same lease check.
+    /// A pinned session that covers the whole content -- the whole download
+    /// shares this opening with the range route -- is the one exception: it
+    /// is admitted on completion, hashed while it flies, like a whole miss.
     async fn open_manifest_read(
         &self,
         digest: &ContentDigest,
@@ -1882,7 +1885,52 @@ impl BlobStore for HotBlobCache {
                 Err(_) => self.core.the_evict(&digest.value),
             }
         }
-        self.inner.open_manifest_read(digest, request).await
+        let session = self.inner.open_manifest_read(digest, request).await?;
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        // A manifest session that covers the whole content is admitted
+        // exactly like a whole `open_read` miss: the bytes pass through
+        // once, hashed while they fly, and only a complete stream that
+        // verifies is published. A fragment is never admitted, and the
+        // admission reads the source neither twice nor before serving.
+        let (offset, length, total_length) = {
+            let info = session.the_info();
+            (info.offset, info.length, info.total_length)
+        };
+        let whole = offset == 0 && length == total_length;
+        if whole && Self::the_digest_is_admissible(digest) {
+            let Some(reservation) = self.core.the_reserve(&digest.value, total_length) else {
+                return Ok(Some(session));
+            };
+            let temp_path =
+                the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
+            return match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
+                Ok(file) => {
+                    let staging = CacheStaging {
+                        temp_path,
+                        file: Some(file),
+                        reservation: Some(reservation),
+                        written: 0,
+                        #[cfg(test)]
+                        before_write: None,
+                    };
+                    Ok(Some(Box::new(PullThroughSession {
+                        inner: Box::new(CacheMissSession(session)),
+                        value: digest.value.clone(),
+                        hasher: Sha256::new(),
+                        staging: Some(staging),
+                        finished: false,
+                    }) as Box<dyn BlobReadSession>))
+                }
+                Err(_) => Ok(Some(session)),
+            };
+        }
+        Ok(Some(session))
     }
 
     /// Checks that the content is still the one its digest says.

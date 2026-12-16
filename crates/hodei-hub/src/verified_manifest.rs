@@ -218,8 +218,39 @@ impl VerifiedManifestSource {
     /// verified WHOLE against the sealed table before it is handed out,
     /// and emitted blocks retain their reservation. No spool, no disk,
     /// and the content's digest is the one the evidence is anchored to.
+    ///
+    /// The session is opened exactly like a window's: through the
+    /// manifest-aware pinned opening when the store offers one, so a
+    /// decorator never proves the whole digest -- or hashes the whole
+    /// cached copy -- before the first block. The blocks are the proof,
+    /// as they are for a window. A store without that opening keeps the
+    /// plain whole session it had. Either way the source is pinned at
+    /// open and is never replaced after it.
     pub async fn the_whole(&self) -> Result<VerifiedBlockStream, IntegrityManifestError> {
         let transport_lease = reserve(&self.gate, READ_CHUNK_CEILING_BYTES as u64).await?;
+        if self.trusted_length > 0 {
+            let request = ReadRequest {
+                range: Some(ReadRange {
+                    offset: 0,
+                    length: self.trusted_length,
+                }),
+                expected_length: Some(self.trusted_length),
+            };
+            let store = self.store.clone();
+            let digest = self.digest.clone();
+            if let Some(session) = with_transport_lease(transport_lease.clone(), async move {
+                store.open_manifest_read(&digest, request).await
+            })
+            .await??
+            {
+                let mut blocks =
+                    VerifiedBlockStream::new(session, self.evidence.clone(), self.trusted_length);
+                blocks.gate = self.gate.clone();
+                blocks.evidence_lease = self.evidence_lease.clone();
+                blocks.transport_lease = transport_lease;
+                return Ok(blocks);
+            }
+        }
         let store = self.store.clone();
         let digest = self.digest.clone();
         let request = ReadRequest {

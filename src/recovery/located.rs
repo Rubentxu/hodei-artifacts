@@ -840,7 +840,8 @@ impl BlobStore for LocatedStore {
 
     /// Pins one candidate for a manifest-authenticated range without a whole
     /// digest proof. Only failed opens may fall back; block verification and
-    /// all failures after open belong to the manifest reader.
+    /// all failures after open belong to the manifest reader. The whole
+    /// download shares this opening, so it pins a candidate the same way.
     async fn open_manifest_read(
         &self,
         digest: &ContentDigest,
@@ -848,7 +849,18 @@ impl BlobStore for LocatedStore {
     ) -> Result<Option<Box<dyn BlobReadSession>>, BlobError> {
         let mut first_error = None;
         for store in self.order(digest).await {
-            match store.open_read(digest, request).await {
+            // The candidate is asked for its manifest-aware opening
+            // first: a store that pins a range without proving the
+            // whole digest keeps that property through the located
+            // store, instead of losing it to a whole-object proof
+            // taken at the candidate's plain open. Only a store
+            // without that opening is answered by its plain session.
+            let opened = match store.open_manifest_read(digest, request).await {
+                Ok(Some(session)) => Ok(session),
+                Ok(None) => store.open_read(digest, request).await,
+                Err(error) => Err(error),
+            };
+            match opened {
                 Ok(mut session) => {
                     if session.the_info().total_length > self.read_ceiling {
                         let _ = session.close().await;
