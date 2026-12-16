@@ -1126,7 +1126,7 @@ impl DeploymentCollector {
             .await?;
         let (pods, _) = self
             .client
-            .list_all::<PodWire>(&format!("/apis/apps/v1/namespaces/{namespace}/pods"))
+            .list_all::<PodWire>(&format!("/api/v1/namespaces/{namespace}/pods"))
             .await?;
         let observed = map_namespace(
             &self.cluster,

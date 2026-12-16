@@ -377,7 +377,7 @@ async fn the_deployment_inventory_against_the_real_cluster() {
         .await
         .expect("fabric-dev replicasets list");
     let (pods, _) = fabric_client
-        .list_all::<PodWire>("/apis/apps/v1/namespaces/fabric-dev/pods")
+        .list_all::<PodWire>("/api/v1/namespaces/fabric-dev/pods")
         .await
         .expect("fabric-dev pods list");
     let mapped = map_namespace(
@@ -493,7 +493,7 @@ async fn part3_real_pipeline(context: &str) {
         .await
         .expect("fabric-dev replicasets list");
     let (pods, _) = client_kube
-        .list_all::<PodWire>("/apis/apps/v1/namespaces/fabric-dev/pods")
+        .list_all::<PodWire>("/api/v1/namespaces/fabric-dev/pods")
         .await
         .expect("fabric-dev pods list");
     let mapped = map_namespace(
@@ -530,8 +530,58 @@ async fn part3_real_pipeline(context: &str) {
         valid_to < chrono::Utc::now(),
         "after the TTL the observation reads expired"
     );
-    let _ = std::fs::remove_dir_all(&cas_dir);
     eprintln!("PART3_OK the observation expired after its TTL");
+
+    // The withdrawal through the same real pipeline, and the ledger
+    // read back through the projector: the DeployedAs relation is
+    // asserted by the admission and left without support by the
+    // two-step withdrawal. (The Cedar gate of the query surface is
+    // exercised by the knowledge vertical, not here.)
+    ingestor
+        .withdraw(&controller)
+        .await
+        .expect("the withdrawal lands through the real pipeline");
+    let ledger =
+        hodei_evidence_storage::DgraphEventLedger::open(client.clone(), "acme")
+            .await
+            .expect("the ledger opens");
+    use hodei_evidence::{EventLedger, GraphProjector, LedgerCursor};
+    let page = ledger
+        .read(LedgerCursor::from_position("tenant-acme", 0), 100)
+        .await
+        .expect("the stream reads");
+    let projector = hodei_evidence::EvidenceGraphProjector::new();
+    let mut supports: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut saw_deployed_as = false;
+    for event in &page.events {
+        let changes = projector.project(event).expect("the event projects");
+        for relation in &changes.relations {
+            if relation.relation == hodei_evidence::RelationType::DeployedAs {
+                saw_deployed_as = true;
+            }
+            supports.insert((
+                relation.identity(),
+                relation.evidence_id.to_string(),
+            ));
+        }
+        for withdrawal in &changes.withdrawals {
+            supports.remove(&(
+                withdrawal.identity(),
+                withdrawal.evidence_id.to_string(),
+            ));
+        }
+    }
+    assert!(saw_deployed_as, "the admission asserted a DeployedAs relation");
+    assert!(
+        supports.is_empty(),
+        "after the two-step withdrawal no support remains: {supports:?}"
+    );
+    eprintln!(
+        "PART3_OK projection: DeployedAs asserted by the admission and left without support by the withdrawal ({} events read)",
+        page.events.len()
+    );
+    let _ = std::fs::remove_dir_all(&cas_dir);
 }
 
 
