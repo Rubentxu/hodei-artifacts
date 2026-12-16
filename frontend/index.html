@@ -8,6 +8,18 @@
   </head>
   <body>
     <div id="root"></div>
+    <div id="hodei-boot-fallback" hidden role="alert" style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:1rem 1.25rem;border:1px solid #b91c1c;border-radius:.5rem">
+      <h1>La consola no se pudo cargar</h1>
+      <p>El código de la interfaz no llegó o no pudo ejecutarse, por eso la página está en blanco. Pulsa Reintentar para volver a cargarla; si el problema continúa, avisa al equipo que administra el servicio.</p>
+      <button type="button" onclick="window.location.reload()">Reintentar</button>
+    </div>
+    <noscript>
+      <div style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:1rem 1.25rem;border:1px solid #b91c1c;border-radius:.5rem">
+        <h1>La consola necesita JavaScript</h1>
+        <p>Activa JavaScript en el navegador y recarga la página para usar la consola.</p>
+      </div>
+    </noscript>
+    <script>window.setTimeout(function(){var notice=document.getElementById('hodei-boot-fallback');var root=document.getElementById('root');if(!notice||!root||root.childElementCount!==0){return;}notice.hidden=false;var timer=null;var observer=null;var settle=function(){var current=document.getElementById('root');if(current&&current!==root){root=current;if(observer){observer.observe(root,{childList:true});}}if(root.childElementCount>0){notice.hidden=true;if(observer){observer.disconnect();}if(timer){window.clearInterval(timer);}return true;}return false;};if(settle()){return;}if(window.MutationObserver){observer=new MutationObserver(settle);observer.observe(root,{childList:true});}timer=window.setInterval(settle,250);},8000);</script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -190,6 +190,176 @@ async fn the_routes_of_the_application_are_answered_by_the_document() {
 }
 
 #[tokio::test]
+async fn a_missing_asset_is_not_answered_with_the_document() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let console = a_console(directory.path());
+
+    // HSP-493.6: a build whose assets are not under the served root must
+    // not produce a blank page that only the network tab can explain. A
+    // missing asset is a 404, never the document dressed as JavaScript.
+    for path in [
+        "/assets/index-abc123.js",
+        "/assets/index-abc123.css",
+        "/assets/vendor-abc123.png",
+        "/assets/no-such-file",
+        "/vite.svg",
+        "/favicon.ico",
+        "/assets/main.JS",
+    ] {
+        let (status, body, headers) = ask(&console, path).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the missing asset {path} is not the document"
+        );
+        assert!(
+            !body.contains("__HODEI_CONSOLE_CONFIG__"),
+            "the missing asset {path} was answered with the document"
+        );
+        assert_ne!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8"),
+            "the missing asset {path} carries the type of the document"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_existing_css_asset_is_served_with_its_own_type() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let console = a_console(directory.path());
+    std::fs::write(
+        directory.path().join("assets").join("app-0123456789ab.css"),
+        "body{margin:0}",
+    )
+    .expect("the css asset");
+
+    let (status, body, headers) = ask(&console, "/assets/app-0123456789ab.css").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "body{margin:0}");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/css; charset=utf-8")
+    );
+}
+
+#[tokio::test]
+async fn an_application_route_with_dots_that_are_not_an_asset_extension_is_the_document() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let console = a_console(directory.path());
+
+    let (status, body, _) = ask(
+        &console,
+        "/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("__HODEI_CONSOLE_CONFIG__"), "{body}");
+}
+
+#[tokio::test]
+async fn a_package_route_that_names_an_asset_like_file_is_the_document() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let console = a_console(directory.path());
+
+    // HSP-493.6 (goldfish A1): the wildcard route
+    // /console/packages/:repository/* generates links whose rest names
+    // repository content (dist/app.js, style.css, img/logo.png). On
+    // reload or share, that link reaches the fallback with an asset
+    // extension and is still a route of the application: no such file
+    // exists under the console root, so the document answers it.
+    for path in [
+        "/console/packages/acme/dist/app.js",
+        "/console/packages/acme/style.css",
+        "/console/packages/acme/img/logo.png",
+    ] {
+        let (status, body, headers) = ask(&console, path).await;
+        assert_eq!(status, StatusCode::OK, "the package route {path}");
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8"),
+            "the package route {path}"
+        );
+        assert!(body.contains("__HODEI_CONSOLE_CONFIG__"), "{path}: {body}");
+    }
+
+    // The exemption does not widen to the assets directory or to the
+    // rest of the roots: a missing build asset still is a 404.
+    for path in ["/assets/index.js", "/vite.svg"] {
+        let (status, body, _) = ask(&console, path).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the missing asset {path} is not the document"
+        );
+        assert!(
+            !body.contains("__HODEI_CONSOLE_CONFIG__"),
+            "the missing asset {path} was answered with the document"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_served_document_shows_a_visible_notice_if_the_application_never_mounts() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let console = a_console(directory.path());
+
+    let (status, body, _) = ask(&console, "/").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("id=\"hodei-boot-fallback\""),
+        "the document carries no visible boot notice: {body}"
+    );
+    assert!(body.contains("La consola no se pudo cargar"), "{body}");
+    assert!(body.contains("Reintentar"), "{body}");
+    assert!(body.contains("<noscript"), "{body}");
+    assert!(body.contains("childElementCount"), "{body}");
+    // Shown at 8 s is not shown forever (goldfish A2): after showing
+    // it, the script watches #root and hides the notice again as soon
+    // as the late application populates it.
+    assert!(body.contains("MutationObserver"), "{body}");
+    assert!(body.contains("setInterval"), "{body}");
+    assert!(body.contains("hidden=true"), "{body}");
+}
+
+#[tokio::test]
+async fn a_document_that_already_carries_the_boot_notice_is_not_given_a_second_one() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let _ = a_console(directory.path());
+    std::fs::write(
+        directory.path().join("index.html"),
+        "<!doctype html><html><head><title>x</title></head><body><div id=\"root\"></div><div id=\"hodei-boot-fallback\">ya-presente</div></body></html>",
+    )
+    .expect("the document");
+    let assets = ConsoleAssets::the_console(&ConsoleConfig {
+        root: directory.path().to_string_lossy().to_string(),
+        api_base_url: DECLARED_API_BASE_URL.to_string(),
+        base_path: "/".to_string(),
+    })
+    .expect("the console")
+    .expect("the declaration");
+    let console = ConsoleFallback::new(assets);
+
+    let (_, body, _) = ask(&console, "/").await;
+
+    assert_eq!(
+        body.matches("id=\"hodei-boot-fallback\"").count(),
+        1,
+        "{body}"
+    );
+    assert!(body.contains("ya-presente"), "{body}");
+}
+
+#[tokio::test]
 async fn the_bytes_of_the_build_carry_no_address_of_an_api() {
     let directory = tempfile::tempdir().expect("a directory");
     let console = a_console(directory.path());
