@@ -58,6 +58,72 @@ export type RevokeBody = components['schemas']['RevokeRequestBody'];
 
 type SessionGuardedConfig = InternalAxiosRequestConfig & {
   _sessionEpoch?: number;
+  _correlationId?: string;
+};
+
+let correlationFallbackCounter = 0;
+
+// Reuses the platform generator (crypto.randomUUID) when present and
+// falls back to a counter-stamped id, mirroring the shared API client.
+const newCorrelationId = (): string => {
+  const platformCrypto = (globalThis as { crypto?: Crypto }).crypto;
+  if (platformCrypto && typeof platformCrypto.randomUUID === 'function') {
+    return platformCrypto.randomUUID();
+  }
+  correlationFallbackCounter += 1;
+  return `req-${Date.now().toString(36)}-${correlationFallbackCounter.toString(36)}-${Math.random().toString(36).slice(2, 11)}`;
+};
+
+// Empty or blank counts as absent at every resolution step: body
+// correlation_id, then response header, then the id this client sent.
+const nonBlankCorrelation = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
+const headerCorrelation = (headers: unknown): string | undefined => {
+  if (headers === null || typeof headers !== 'object') {
+    return undefined;
+  }
+  const withGet = headers as { get?: unknown };
+  if (typeof withGet.get === 'function') {
+    return nonBlankCorrelation(
+      (withGet.get as (name: string) => unknown).call(headers, 'x-request-id')
+    );
+  }
+  for (const [name, value] of Object.entries(
+    headers as Record<string, unknown>
+  )) {
+    if (name.toLowerCase() === 'x-request-id') {
+      return nonBlankCorrelation(value);
+    }
+  }
+  return undefined;
+};
+
+/** The correlation id an error resolves to: body, then header, then sent. */
+const resolveCorrelation = (
+  error: unknown,
+  config?: SessionGuardedConfig
+): string | undefined => {
+  const response = (
+    error as {
+      response?: { data?: unknown; headers?: unknown };
+    } | null
+  )?.response;
+  const data = response?.data;
+  const body =
+    data !== null && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  return (
+    nonBlankCorrelation(body?.correlation_id) ??
+    headerCorrelation(response?.headers) ??
+    nonBlankCorrelation(config?._correlationId)
+  );
 };
 
 /** Binds a client to the session: the credential and the epoch guard. */
@@ -68,6 +134,16 @@ export const attachSessionGuard = (instance: AxiosInstance): void => {
     guarded._sessionEpoch = sessionEpoch;
     if (token) {
       guarded.headers.Authorization = `Bearer ${token}`;
+    }
+    // A caller-supplied x-request-id travels untouched; otherwise this
+    // guard stamps a fresh one, owned by this single request.
+    const callerCorrelation = headerCorrelation(guarded.headers);
+    if (callerCorrelation) {
+      guarded._correlationId = callerCorrelation;
+    } else {
+      const generatedCorrelationId = newCorrelationId();
+      guarded._correlationId = generatedCorrelationId;
+      guarded.headers.set('x-request-id', generatedCorrelationId);
     }
     return guarded;
   });
@@ -97,6 +173,15 @@ export const attachSessionGuard = (instance: AxiosInstance): void => {
         return Promise.reject(
           new axios.CanceledError('Session changed while request was in flight')
         );
+      }
+      if (axios.isCancel(error)) {
+        return Promise.reject(error);
+      }
+      // The raw error travels unchanged except for the resolved
+      // correlation id, attached additively for failureOf and callers.
+      const correlationId = resolveCorrelation(error, config);
+      if (correlationId && error !== null && typeof error === 'object') {
+        (error as { correlationId?: string }).correlationId = correlationId;
       }
       return Promise.reject(error);
     }

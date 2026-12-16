@@ -21,13 +21,6 @@ export {
 // Servicio - Nueva arquitectura Clean Code
 export { useRepositoryService } from './useRepositoryService';
 
-// Legacy hooks (adaptadores para compatibilidad)
-export {
-  useRepositories,
-  useRepository,
-  useRepositoryFilters,
-} from './legacyAdapter';
-
 // Tipos
 export type {
   RepositoryFilters,

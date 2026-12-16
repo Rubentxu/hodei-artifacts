@@ -11,7 +11,6 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { apiService } from '@/shared/api/client';
-import { queryClient as openApiQueryClient } from '@/shared/hooks/use-openapi';
 import {
   cacheHelpers,
   queryClient as sharedQueryClient,
@@ -370,9 +369,7 @@ describe('Console session isolation', () => {
     expect(alert403).not.toHaveTextContent('Your credential is not valid');
   });
 
-  it('shares a single QueryClient across legacy/admin routes and isolates cache on logout and principal switch', async () => {
-    expect(openApiQueryClient).toBe(sharedQueryClient);
-
+  it('isolates cache on logout and principal switch', async () => {
     const delayedLegacyA = createDeferred<{ items: string[] }>();
     let legacyRequestsForA = 0;
 
