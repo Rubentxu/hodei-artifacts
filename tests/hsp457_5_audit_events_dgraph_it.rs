@@ -11,10 +11,20 @@
 //!
 //! # Guard
 //!
-//! The suite needs podman and the pinned images, and it owns the lab it
-//! starts -- a shared server is never touched. It runs only with
-//! `HSP4575_AUDIT_EVENTS_IT=1`; without it the test prints `SKIPPED`
-//! and passes vacuously, like every gated suite of the stack.
+//! Three ways to run, in precedence order:
+//!
+//! 1. External Dgraph: `HODEI_GRAPH_IT_ENDPOINT` is set (the house gate of
+//!    `scripts/dgraph-it-gate.sh`). Each walk gets its OWN ACL namespace
+//!    through `support::graph_profile::GraphTenant` (galaxy guardian from
+//!    `HODEI_GRAPH_IT_USER`/`HODEI_GRAPH_IT_PASSWORD`, alpha admin at
+//!    `HODEI_GRAPH_IT_ADMIN`), deleted on drop, so the global queue count
+//!    the first walk asserts is exact within its namespace -- exactly as
+//!    on a fresh podman lab. Nothing else of the shared alpha is touched.
+//! 2. Own podman lab: `HSP4575_AUDIT_EVENTS_IT=1` and no endpoint. The
+//!    suite starts its own pinned Dgraph and stops it at rest, as before.
+//! 3. Neither: each test prints `SKIPPED`/`NOT_RUN` and passes asserting
+//!    nothing; with `HODEI_REQUIRE_IT=1` it fails instead, because a
+//!    demanded skip would be a false green.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,11 +33,13 @@ use chrono::{DateTime, Utc};
 use hodei_audit::outbox::HistoryCursor;
 use hodei_audit::{AuditContext, AuditEvent, AuditOutbox, AuditResult, EntryState};
 use hodei_graph_client::{GraphClient, GraphClientConfig};
-use support::graph_lab::{Lab, podman, start_dgraph};
+use support::graph_lab::{Dgraph, Lab, podman, start_dgraph};
+use support::graph_profile::{self, GraphTenant};
 
 mod support;
 
-/// The gate of the walk: the suite owns the lab it starts.
+/// The podman gate of the walk: with it (and no endpoint) the suite
+/// owns the lab it starts.
 const GATE: &str = "HSP4575_AUDIT_EVENTS_IT";
 
 const LOGIN_TIMEOUT_SECS: u64 = 120;
@@ -69,6 +81,80 @@ async fn a_client_that_logged_in(endpoint: &str, timeout_secs: u64) -> GraphClie
     }
 }
 
+/// The lab one walk runs against: an external tenant namespace, or the
+/// suite's own podman Dgraph. Kept alive for the whole walk so the
+/// namespace is deleted only after the last read (endpoint mode) and the
+/// podman containers rest before the ownership contract reclaims them
+/// (podman mode).
+struct WalkLab {
+    client: Arc<GraphClient>,
+    tenant: Option<GraphTenant>,
+    podman: Option<(Lab, Dgraph)>,
+}
+
+impl WalkLab {
+    /// Open the lab for one walk, or `None` when neither way is armed:
+    /// the honest skip, which `HODEI_REQUIRE_IT=1` turns into a failure.
+    async fn open(podman_prefix: &str, what: &str) -> Option<Self> {
+        if graph_profile::endpoint().is_some() {
+            let tenant = GraphTenant::create();
+            let client = tenant.client().await;
+            eprintln!(
+                "external lab up: namespace {} at {} answered the login",
+                tenant.namespace, tenant.endpoint
+            );
+            return Some(Self {
+                client,
+                tenant: Some(tenant),
+                podman: None,
+            });
+        }
+        if std::env::var(GATE).as_deref() == Ok("1") {
+            let mut lab = Lab::new(podman_prefix);
+            let dgraph = start_dgraph(&mut lab);
+            let endpoint = format!("127.0.0.1:{}", dgraph.grpc_port);
+            let client = Arc::new(a_client_that_logged_in(&endpoint, LOGIN_TIMEOUT_SECS).await);
+            eprintln!("lab up: the alpha at {endpoint} answered the login");
+            return Some(Self {
+                client,
+                tenant: None,
+                podman: Some((lab, dgraph)),
+            });
+        }
+        graph_profile::require_it_or_skip();
+        eprintln!(
+            "SKIPPED/NOT_RUN: set HODEI_GRAPH_IT_ENDPOINT for the external lab or \
+             {GATE}=1 for {what} on its own podman lab; {what} did not run"
+        );
+        None
+    }
+
+    /// The catalog schema of this lab. On an external tenant the house
+    /// harness retries the transient `Unavailable` of the reindexing
+    /// window; on the fresh podman lab the open answers directly.
+    async fn catalog_store(&self) -> hodei_catalog_storage::DgraphCatalogStore {
+        match &self.tenant {
+            Some(tenant) => tenant.catalog_store().await,
+            None => hodei_catalog_storage::DgraphCatalogStore::open(
+                self.client.clone(),
+                Arc::new(hodei_catalog::AllowAllAuthorizer),
+            )
+            .await
+            .expect("the catalog schema is declared"),
+        }
+    }
+
+    /// Podman mode stops what it started; endpoint mode deletes its
+    /// namespace when this lab drops at the end of the walk.
+    fn rest(&self) {
+        if let Some((lab, dgraph)) = &self.podman {
+            podman(&["stop", "-t", "0", &dgraph.alpha]).expect("the alpha rests");
+            let zero = format!("{}-zero-{}", lab.prefix, lab.suffix);
+            podman(&["stop", "-t", "0", &zero]).expect("the zero rests");
+        }
+    }
+}
+
 fn the_event(run: &str, account: &str, name: &str) -> AuditEvent {
     AuditEvent::new(
         format!("{run}-{name}"),
@@ -87,28 +173,17 @@ fn the_event(run: &str, account: &str, name: &str) -> AuditEvent {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_durable_history_pages_one_accounts_states_without_the_other() {
-    if std::env::var(GATE).as_deref() != Ok("1") {
-        eprintln!("SKIPPED: set {GATE}=1 to run the durable history walk on its own podman lab");
+    let Some(lab) = WalkLab::open("hsp4575", "the durable history walk").await else {
         return;
-    }
+    };
     let run = nonce();
     let account_one = format!("hsp4575-one-{run}");
     let account_two = format!("hsp4575-two-{run}");
-
-    let mut lab = Lab::new("hsp4575");
-    let dgraph = start_dgraph(&mut lab);
-    let endpoint = format!("127.0.0.1:{}", dgraph.grpc_port);
-    let client = Arc::new(a_client_that_logged_in(&endpoint, LOGIN_TIMEOUT_SECS).await);
-    eprintln!("lab up: the alpha at {endpoint} answered the login");
+    let client = lab.client.clone();
 
     // The schema: the catalog store's additive DDL names the outbox
     // predicates, tenant included and indexed.
-    let _catalog = hodei_catalog_storage::DgraphCatalogStore::open(
-        client.clone(),
-        Arc::new(hodei_catalog::AllowAllAuthorizer),
-    )
-    .await
-    .expect("the catalog schema is declared");
+    let _catalog = lab.catalog_store().await;
 
     let outbox = hodei_catalog_storage::DgraphAuditOutbox::new(client.clone());
 
@@ -200,11 +275,10 @@ async fn the_durable_history_pages_one_accounts_states_without_the_other() {
         "the two pending facts wait; the claimed one does not"
     );
 
-    // The lab is returned at rest, like the 472 walk: what the walk
-    // started is stopped before the ownership contract reclaims it.
-    podman(&["stop", "-t", "0", &dgraph.alpha]).expect("the alpha rests");
-    let zero = format!("{}-zero-{}", lab.prefix, lab.suffix);
-    podman(&["stop", "-t", "0", &zero]).expect("the zero rests");
+    // The lab is returned at rest, like the 472 walk: podman mode stops
+    // what it started before the ownership contract reclaims it, and
+    // endpoint mode drops its namespace with the lab.
+    lab.rest();
     eprintln!("the lab is at rest: hsp4575 walk finished for run {run}");
 }
 
@@ -232,25 +306,14 @@ fn the_timed_event(run: &str, account: &str, name: &str, at: DateTime<Utc>) -> A
 /// (instant desc, identifier desc) the cursor names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_durable_history_walks_a_tie_group_without_skipping_or_repeating() {
-    if std::env::var(GATE).as_deref() != Ok("1") {
-        eprintln!("SKIPPED: set {GATE}=1 to run the durable tie walk on its own podman lab");
+    let Some(lab) = WalkLab::open("hsp4575tie", "the durable tie walk").await else {
         return;
-    }
+    };
     let run = nonce();
     let account = format!("hsp4575-tie-{run}");
+    let client = lab.client.clone();
 
-    let mut lab = Lab::new("hsp4575tie");
-    let dgraph = start_dgraph(&mut lab);
-    let endpoint = format!("127.0.0.1:{}", dgraph.grpc_port);
-    let client = Arc::new(a_client_that_logged_in(&endpoint, LOGIN_TIMEOUT_SECS).await);
-    eprintln!("lab up: the alpha at {endpoint} answered the login");
-
-    let _catalog = hodei_catalog_storage::DgraphCatalogStore::open(
-        client.clone(),
-        Arc::new(hodei_catalog::AllowAllAuthorizer),
-    )
-    .await
-    .expect("the catalog schema is declared");
+    let _catalog = lab.catalog_store().await;
     let outbox = hodei_catalog_storage::DgraphAuditOutbox::new(client.clone());
 
     let tie = DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("the tie instant");
@@ -333,8 +396,6 @@ async fn the_durable_history_walks_a_tie_group_without_skipping_or_repeating() {
         "the stated instant is read back unresolved"
     );
 
-    podman(&["stop", "-t", "0", &dgraph.alpha]).expect("the alpha rests");
-    let zero = format!("{}-zero-{}", lab.prefix, lab.suffix);
-    podman(&["stop", "-t", "0", &zero]).expect("the zero rests");
+    lab.rest();
     eprintln!("the lab is at rest: hsp4575 tie walk finished for run {run}");
 }
