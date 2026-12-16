@@ -18,6 +18,55 @@ const BASE_URL = apiBaseUrl();
 type SessionStampedRequestConfig = InternalAxiosRequestConfig & {
   _sessionEpoch?: number;
   _hadAuthToken?: boolean;
+  _correlationId?: string;
+};
+
+// ApiError gains the resolved correlation id as an additive field: existing
+// consumers keep reading message/code/status/details unchanged.
+export type CorrelatedApiError = ApiError & { correlationId?: string };
+
+let correlationFallbackCounter = 0;
+
+// No correlation-id generator existed in the web code, so reuse the platform
+// one (crypto.randomUUID) when present and fall back to a counter-stamped id.
+const newCorrelationId = (): string => {
+  const platformCrypto = (globalThis as { crypto?: Crypto }).crypto;
+  if (platformCrypto && typeof platformCrypto.randomUUID === 'function') {
+    return platformCrypto.randomUUID();
+  }
+  correlationFallbackCounter += 1;
+  return `req-${Date.now().toString(36)}-${correlationFallbackCounter.toString(36)}-${Math.random().toString(36).slice(2, 11)}`;
+};
+
+// Empty or blank counts as absent at every resolution step, mirroring the
+// Rust SDK (parse_http_error): body correlation_id, then response header,
+// then the id this client sent.
+const nonBlankCorrelation = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
+const headerCorrelation = (headers: unknown): string | undefined => {
+  if (headers === null || typeof headers !== 'object') {
+    return undefined;
+  }
+  const withGet = headers as { get?: unknown };
+  if (typeof withGet.get === 'function') {
+    return nonBlankCorrelation(
+      (withGet.get as (name: string) => unknown).call(headers, 'x-request-id')
+    );
+  }
+  for (const [name, value] of Object.entries(
+    headers as Record<string, unknown>
+  )) {
+    if (name.toLowerCase() === 'x-request-id') {
+      return nonBlankCorrelation(value);
+    }
+  }
+  return undefined;
 };
 
 type RedirectHandler = (path: string) => void;
@@ -116,6 +165,17 @@ apiClient.interceptors.request.use(
       stamped.headers.Authorization = `Bearer ${token}`;
     }
 
+    // A caller-supplied x-request-id travels untouched; otherwise this
+    // client stamps a fresh one, owned by this single request.
+    const callerCorrelation = headerCorrelation(stamped.headers);
+    if (callerCorrelation) {
+      stamped._correlationId = callerCorrelation;
+    } else {
+      const generatedCorrelationId = newCorrelationId();
+      stamped._correlationId = generatedCorrelationId;
+      stamped.headers.set('x-request-id', generatedCorrelationId);
+    }
+
     return stamped;
   },
   error => {
@@ -158,9 +218,12 @@ apiClient.interceptors.response.use(
 
     // Handle network errors
     if (!error?.response) {
-      const networkError: ApiError = {
+      const networkError: CorrelatedApiError = {
         message: 'Network error. Please check your connection.',
         code: 'NETWORK_ERROR',
+        ...(config?._correlationId
+          ? { correlationId: config._correlationId }
+          : {}),
       };
       return Promise.reject(networkError);
     }
@@ -173,6 +236,16 @@ apiClient.interceptors.response.use(
       typeof data.error === 'string'
         ? data.error
         : undefined;
+
+    const bodyObject =
+      data !== null && typeof data === 'object' && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : undefined;
+    const correlationId =
+      nonBlankCorrelation(bodyObject?.correlation_id) ??
+      headerCorrelation(error.response.headers) ??
+      nonBlankCorrelation(config?._correlationId);
+    const correlationField = correlationId ? { correlationId } : {};
 
     // Handle specific HTTP status codes
     switch (status) {
@@ -190,18 +263,19 @@ apiClient.interceptors.response.use(
           redirectHandler('/login');
         }
 
-        const unauthorizedError: ApiError = {
+        const unauthorizedError: CorrelatedApiError = {
           status: 401,
           message: data?.message ?? legacyMessage ?? 'Authentication required.',
           code: data?.code ?? 'UNAUTHORIZED',
           details: data?.details,
+          ...correlationField,
         };
         return Promise.reject(unauthorizedError);
       }
 
       case 403: {
         // Reject with a typed ApiError; never navigate to a non-existent /unauthorized route
-        const forbiddenError: ApiError = {
+        const forbiddenError: CorrelatedApiError = {
           status: 403,
           message:
             data?.message ??
@@ -209,12 +283,13 @@ apiClient.interceptors.response.use(
             'You do not have permission to perform this action.',
           code: data?.code ?? 'FORBIDDEN',
           details: data?.details,
+          ...correlationField,
         };
         return Promise.reject(forbiddenError);
       }
 
       case 404: {
-        const notFoundError: ApiError = {
+        const notFoundError: CorrelatedApiError = {
           status: 404,
           message:
             data?.message ??
@@ -222,12 +297,13 @@ apiClient.interceptors.response.use(
             'The requested resource was not found.',
           code: data?.code ?? 'NOT_FOUND',
           details: data?.details,
+          ...correlationField,
         };
         return Promise.reject(notFoundError);
       }
 
       case 429: {
-        const rateLimitError: ApiError = {
+        const rateLimitError: CorrelatedApiError = {
           status: 429,
           message:
             data?.message ??
@@ -235,13 +311,14 @@ apiClient.interceptors.response.use(
             'Too many requests. Please try again later.',
           code: 'RATE_LIMITED',
           details: data?.details,
+          ...correlationField,
         };
         return Promise.reject(rateLimitError);
       }
 
       default: {
         if (typeof status === 'number' && status >= 500) {
-          const serverError: ApiError = {
+          const serverError: CorrelatedApiError = {
             status,
             message:
               data?.message ??
@@ -249,16 +326,18 @@ apiClient.interceptors.response.use(
               'A server error occurred. Please try again later.',
             code: data?.code ?? 'SERVER_ERROR',
             details: data?.details,
+            ...correlationField,
           };
           return Promise.reject(serverError);
         }
 
-        const genericError: ApiError = {
+        const genericError: CorrelatedApiError = {
           status,
           message:
             data?.message ?? legacyMessage ?? 'An unexpected error occurred.',
           code: data?.code ?? 'UNKNOWN_ERROR',
           details: data?.details,
+          ...correlationField,
         };
         return Promise.reject(genericError);
       }
