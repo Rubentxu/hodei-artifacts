@@ -1695,7 +1695,7 @@ fn outbox_event_nquads_as(blank: &str, event: &AuditEvent) -> String {
         resource = dql_string(&event.resource),
         digest = dql_string(event.digest.as_deref().unwrap_or_default()),
         result = event.result,
-        occurred = event.timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
+        occurred = event.timestamp.to_rfc3339_opts(SecondsFormat::Nanos, true),
     )
 }
 
@@ -5926,6 +5926,22 @@ fn the_audit_error(error: impl std::fmt::Display) -> AuditError {
     }
 }
 
+/// The declared bound of one history tie group read whole.
+///
+/// The history order is (occurred_at desc, key desc), but the graph
+/// window orders by the instant alone. When that window cuts inside
+/// the group that shares the boundary instant it returns an arbitrary
+/// subset of the group, and the rows it left behind would sort before
+/// the cursor the page names: no later window would ever see them.
+/// So the group the cut touched is re-read whole (by tenant and
+/// instant) before the page is cut, the same repair the asset
+/// listing applies to its boundary package in `paged_reads`.
+/// A group larger than this bound is refused with an error instead
+/// of being walked by skipping: a shortened history presented as
+/// complete would be a lie, a refusal is a fact. The HTTP surface
+/// declares this same number in its contract description.
+pub const HISTORY_TIE_GROUP_MAX: usize = 10_000;
+
 /// The audit outbox over the graph. The **write** side is held
 /// by the catalog (the event's row is written inside the
 /// transaction that publishes); what is here is the **delivery** side:
@@ -6360,19 +6376,59 @@ impl AuditOutbox for DgraphAuditOutbox {
         // presence — never its content — says whether the walk
         // continues. The continuation filter is the keyset of the
         // newest-first order: strictly older occurrence, or the same
-        // instant with a strictly smaller key.
+        // instant with a strictly smaller key. The instants travel at
+        // the full precision the rows are written with (nanos): a
+        // filter rounded to milliseconds would name a different
+        // instant than the row holds and the keyset would skip the
+        // events that share its millisecond.
+        let after_cursor = |cursor: &HistoryCursor| -> String {
+            let at = cursor
+                .occurred_at
+                .to_rfc3339_opts(SecondsFormat::Nanos, true);
+            format!(
+                "lt(hodei.catalog.outbox.occurred_at, \"{at}\") OR (eq(hodei.catalog.outbox.occurred_at, \"{at}\") AND lt(hodei.catalog.outbox.key, {}))",
+                dql_string(&cursor.event_id),
+            )
+        };
+        let follows_cursor = |entry: &AuditEntry| -> bool {
+            match &after {
+                None => true,
+                Some(cursor) => {
+                    entry.event.timestamp < cursor.occurred_at
+                        || (entry.event.timestamp == cursor.occurred_at
+                            && entry.event.event_id < cursor.event_id)
+                }
+            }
+        };
+        // The total order the cursor names: instant desc, identifier
+        // desc. The graph window below orders by the instant alone,
+        // so this comparator is applied over every fetched set before
+        // any page is cut.
+        let by_newest_first = |left: &AuditEntry, right: &AuditEntry| {
+            right
+                .event
+                .timestamp
+                .cmp(&left.event.timestamp)
+                .then_with(|| right.event.event_id.cmp(&left.event.event_id))
+        };
+        let entries_of = |response: &DqlResponse| -> Result<Vec<AuditEntry>, AuditError> {
+            let nodes = response
+                .json
+                .get("hist")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut entries: Vec<AuditEntry> = Vec::with_capacity(nodes.len());
+            for node in &nodes {
+                let row = OutboxRow::from_node(node).map_err(the_audit_error)?;
+                entries.push(row.the_entry());
+            }
+            Ok(entries)
+        };
         let fetch = limit.saturating_add(1);
         let filter = after
             .as_ref()
-            .map(|cursor| {
-                let at = cursor
-                    .occurred_at
-                    .to_rfc3339_opts(SecondsFormat::Millis, true);
-                format!(
-                    " @filter(lt(hodei.catalog.outbox.occurred_at, \"{at}\") OR (eq(hodei.catalog.outbox.occurred_at, \"{at}\") AND lt(hodei.catalog.outbox.key, {})))",
-                    dql_string(&cursor.event_id),
-                )
-            })
+            .map(|cursor| format!(" @filter({})", after_cursor(cursor)))
             .unwrap_or_default();
         let query = format!(
             "{{ hist(func: eq(hodei.catalog.outbox.tenant, {}), orderdesc: hodei.catalog.outbox.occurred_at, first: {fetch}){filter} {{ {OUTBOX_FIELDS} }} }}",
@@ -6383,37 +6439,72 @@ impl AuditOutbox for DgraphAuditOutbox {
             .execute_dql(&query)
             .await
             .map_err(the_audit_error)?;
-        let nodes = response
-            .json
-            .get("hist")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut entries: Vec<AuditEntry> = Vec::with_capacity(nodes.len());
-        for node in &nodes {
-            let row = OutboxRow::from_node(node).map_err(the_audit_error)?;
-            entries.push(row.the_entry());
-        }
-        // The graph orders by the instant; the identifier tie-break of
-        // the port is applied here, over the page, so the order the
-        // caller walks is the total order the cursor names.
-        entries.sort_by(|left, right| {
-            right
-                .event
-                .timestamp
-                .cmp(&left.event.timestamp)
-                .then_with(|| right.event.event_id.cmp(&left.event.event_id))
-        });
-        if let Some(cursor) = &after {
-            entries.retain(|entry| {
-                entry.event.timestamp < cursor.occurred_at
-                    || (entry.event.timestamp == cursor.occurred_at
-                        && entry.event.event_id < cursor.event_id)
+        let mut fetched = entries_of(&response)?;
+        fetched.sort_by(&by_newest_first);
+        fetched.retain(|entry| follows_cursor(entry));
+        if fetched.len() <= limit {
+            // The window did not cut: it returned everything that
+            // follows the cursor, tie groups included, because a cut
+            // is the only way the graph can hand back a subset.
+            return Ok(HistoryPage {
+                entries: fetched,
+                has_more: false,
             });
         }
-        let has_more = entries.len() > limit;
-        entries.truncate(limit);
-        Ok(HistoryPage { entries, has_more })
+        // The window cut inside the last group it touched, in an order
+        // of its own: the boundary instant's group may be larger than
+        // the part of it the window returned, and the rows left behind
+        // sort before the cursor this page would name — no window that
+        // follows it would ever see them again. So that group is read
+        // WHOLE (the same repair the asset listing applies to its
+        // boundary package in `paged_reads`), and the page is cut over
+        // the merged set. A cut page always has more behind it: the
+        // merged set holds at least the window's `limit + 1` rows that
+        // follow the cursor.
+        let boundary = fetched
+            .last()
+            .expect("a cut window holds the extra row")
+            .event
+            .timestamp;
+        let boundary_at = boundary.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let group_filter = match &after {
+            Some(cursor) => format!(
+                "eq(hodei.catalog.outbox.occurred_at, \"{boundary_at}\") AND ({})",
+                after_cursor(cursor)
+            ),
+            None => format!("eq(hodei.catalog.outbox.occurred_at, \"{boundary_at}\")"),
+        };
+        let group_query = format!(
+            "{{ hist(func: eq(hodei.catalog.outbox.tenant, {}), first: {}) @filter({group_filter}) {{ {OUTBOX_FIELDS} }} }}",
+            dql_string(tenant),
+            HISTORY_TIE_GROUP_MAX.saturating_add(1),
+        );
+        let group_response = self
+            .client
+            .execute_dql(&group_query)
+            .await
+            .map_err(the_audit_error)?;
+        let mut group = entries_of(&group_response)?;
+        if group.len() > HISTORY_TIE_GROUP_MAX {
+            return Err(AuditError::StoreUnavailable {
+                detail: format!(
+                    "the audit history of this account holds more than {HISTORY_TIE_GROUP_MAX} events at one instant; the page cannot be cut without risking a skip"
+                ),
+            });
+        }
+        let mut merged: Vec<AuditEntry> = fetched
+            .into_iter()
+            .filter(|entry| entry.event.timestamp != boundary)
+            .collect();
+        merged.append(&mut group);
+        merged.retain(|entry| follows_cursor(entry));
+        merged.sort_by(&by_newest_first);
+        let has_more = merged.len() > limit;
+        merged.truncate(limit);
+        Ok(HistoryPage {
+            entries: merged,
+            has_more,
+        })
     }
 }
 

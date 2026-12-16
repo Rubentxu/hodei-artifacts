@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hodei_audit::outbox::HistoryCursor;
 use hodei_audit::{AuditContext, AuditEvent, AuditOutbox, AuditResult, EntryState};
 use hodei_graph_client::{GraphClient, GraphClientConfig};
@@ -206,4 +206,135 @@ async fn the_durable_history_pages_one_accounts_states_without_the_other() {
     let zero = format!("{}-zero-{}", lab.prefix, lab.suffix);
     podman(&["stop", "-t", "0", &zero]).expect("the zero rests");
     eprintln!("the lab is at rest: hsp4575 walk finished for run {run}");
+}
+
+fn the_timed_event(run: &str, account: &str, name: &str, at: DateTime<Utc>) -> AuditEvent {
+    AuditEvent::new(
+        format!("{run}-{name}"),
+        AuditContext::new(
+            format!("hrn:hodei:iam:{account}:User/one"),
+            account.to_string(),
+            format!("{run}-corr"),
+        ),
+        at,
+        "publish",
+        format!("{account}/raw/app/one.bin"),
+        Some("sha256:00".to_string()),
+        AuditResult::Allowed,
+    )
+}
+
+/// A tie group larger than the page: seven events at ONE instant
+/// (carrying sub-millisecond precision), one newer and one older.
+/// The graph window orders by the instant alone, so a window that
+/// cuts inside the group returns an arbitrary subset of it; the walk
+/// must still visit every event exactly once, in the total order
+/// (instant desc, identifier desc) the cursor names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_durable_history_walks_a_tie_group_without_skipping_or_repeating() {
+    if std::env::var(GATE).as_deref() != Ok("1") {
+        eprintln!("SKIPPED: set {GATE}=1 to run the durable tie walk on its own podman lab");
+        return;
+    }
+    let run = nonce();
+    let account = format!("hsp4575-tie-{run}");
+
+    let mut lab = Lab::new("hsp4575tie");
+    let dgraph = start_dgraph(&mut lab);
+    let endpoint = format!("127.0.0.1:{}", dgraph.grpc_port);
+    let client = Arc::new(a_client_that_logged_in(&endpoint, LOGIN_TIMEOUT_SECS).await);
+    eprintln!("lab up: the alpha at {endpoint} answered the login");
+
+    let _catalog = hodei_catalog_storage::DgraphCatalogStore::open(
+        client.clone(),
+        Arc::new(hodei_catalog::AllowAllAuthorizer),
+    )
+    .await
+    .expect("the catalog schema is declared");
+    let outbox = hodei_catalog_storage::DgraphAuditOutbox::new(client.clone());
+
+    let tie = DateTime::from_timestamp(1_700_000_000, 123_456_789).expect("the tie instant");
+    let newer = the_timed_event(
+        &run,
+        &account,
+        "tie-newer",
+        tie + chrono::Duration::seconds(1),
+    );
+    let older = the_timed_event(
+        &run,
+        &account,
+        "tie-older",
+        tie - chrono::Duration::seconds(1),
+    );
+    // Scrambled insertion: whichever order the graph keeps inside the
+    // tie, a window subset of the group is not the head of the group
+    // in identifier order, so a walk that trusted the window alone
+    // would lose rows under either direction.
+    let mut tied: Vec<AuditEvent> = Vec::new();
+    for number in ["04", "01", "07", "02", "05", "03", "06"] {
+        tied.push(the_timed_event(
+            &run,
+            &account,
+            &format!("tie-{number}"),
+            tie,
+        ));
+    }
+    outbox.put_pending(&newer).await.expect("the fact is said");
+    for event in &tied {
+        outbox.put_pending(event).await.expect("the fact is said");
+    }
+    outbox.put_pending(&older).await.expect("the fact is said");
+
+    let mut expected: Vec<String> = vec![newer.event_id.clone()];
+    for number in ["07", "06", "05", "04", "03", "02", "01"] {
+        expected.push(format!("{run}-tie-{number}"));
+    }
+    expected.push(older.event_id.clone());
+
+    let mut walked: Vec<String> = Vec::new();
+    let mut after: Option<HistoryCursor> = None;
+    for _ in 0..10 {
+        let page = outbox
+            .history(&account, after.take(), 3)
+            .await
+            .expect("the history answers");
+        assert!(page.entries.len() <= 3, "the page holds at most the limit");
+        for entry in &page.entries {
+            walked.push(entry.event.event_id.clone());
+        }
+        if !page.has_more {
+            break;
+        }
+        let last = page.entries.last().expect("a page that continues is full");
+        after = Some(HistoryCursor {
+            occurred_at: last.event.timestamp,
+            event_id: last.event.event_id.clone(),
+        });
+    }
+    assert!(after.is_none(), "the walk terminates");
+    assert_eq!(
+        walked, expected,
+        "the whole tie group is walked in total order, nothing skipped, nothing repeated"
+    );
+
+    // The tie instant survived the store at full precision: the rows
+    // read back carry the same sub-millisecond instant that was stated.
+    let whole = outbox
+        .history(&account, None, 10)
+        .await
+        .expect("the history answers");
+    assert_eq!(whole.entries.len(), 9);
+    assert!(
+        whole
+            .entries
+            .iter()
+            .filter(|entry| entry.event.event_id.contains("-tie-0"))
+            .all(|entry| entry.event.timestamp == tie),
+        "the stated instant is read back unresolved"
+    );
+
+    podman(&["stop", "-t", "0", &dgraph.alpha]).expect("the alpha rests");
+    let zero = format!("{}-zero-{}", lab.prefix, lab.suffix);
+    podman(&["stop", "-t", "0", &zero]).expect("the zero rests");
+    eprintln!("the lab is at rest: hsp4575 tie walk finished for run {run}");
 }

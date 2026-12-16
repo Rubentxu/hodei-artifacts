@@ -225,6 +225,17 @@ pub trait AuditOutbox: Send + Sync {
     /// anything follows, so the caller never has to guess whether an
     /// empty or a short page is the end.
     ///
+    /// One boundary is declared rather than hidden. The order is the
+    /// pair (instant, identifier), but a store that windows its read
+    /// by the instant alone can cut **inside** the group that shares
+    /// the boundary instant and hand back an arbitrary subset of it:
+    /// the rows it left behind sort before the cursor the page names
+    /// and no later page would ever see them. Such a store therefore
+    /// reads that boundary group **whole** before cutting the page.
+    /// A group larger than the bound the store declares is refused
+    /// with an error, never walked by skipping: the caller sees the
+    /// refusal instead of a shortened history.
+    ///
     /// The default answers that this outbox does not serve its history:
     /// a port that cannot say what was stated says so, instead of
     /// dressing the waiting set as the history.
