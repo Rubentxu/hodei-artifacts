@@ -48,9 +48,11 @@
 //! The configured deployment inventory (cluster, namespaces, TTL)
 //! bounds what an absence may mean. With no inventory configured
 //! the answer is always partial and says the inventory is not
-//! configured — never a complete empty. With one configured and
-//! every asserted support resolved, the asserted set is complete
-//! within that scope; completeness never extends to deployments
+//! configured — never a complete empty. With one configured, a
+//! non-empty asserted set with every support resolved is complete
+//! within that scope; an empty answer is always partial and says
+//! the absence is unknown, not observed-absent — never a complete
+//! empty either. Completeness never extends to deployments
 //! the collector does not poll.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,9 +262,10 @@ pub struct RuntimeObservationsView {
     /// unconfigured inventory never answers complete.
     pub inventory_configured: bool,
     /// The coverage of the answer: `complete` within the configured
-    /// inventory when every asserted support resolved, `partial`
-    /// with the reasons in `coverage_missing` otherwise — always
-    /// partial when no inventory is configured.
+    /// inventory only for a non-empty answer with every asserted
+    /// support resolved, `partial` with the reasons in
+    /// `coverage_missing` otherwise — always partial when no
+    /// inventory is configured or no observation is listed.
     pub coverage: &'static str,
     /// Why the answer is partial, one reason per cause. Empty only
     /// when the coverage is complete.
@@ -286,7 +289,7 @@ fn runtime_limitations() -> Vec<String> {
     vec![
         "only asserted supports are listed as observed: a withdrawn observation removes its support and is not listed; the withdrawn history is out of this answer".to_string(),
         "an expired observation (expires_at in the past) is declared expired and does not withdraw its DeployedAs edge in this version: expiry is not withdrawal".to_string(),
-        "absence of an observation means no DeployedAs edge is admitted for this artifact within the configured inventory scope; it is not proof the artifact is not running outside that scope".to_string(),
+        "absence of a listed observation is unknown, not observed-absent: no observation is listed for this artifact within the configured inventory scope, and that is not proof the artifact is not running, inside or outside that scope".to_string(),
         "the effective digest is accredited only from a running pod's imageID; the desired image never accredits it".to_string(),
         "the producer and verification are those the admitted evidence record names; nothing is accredited beyond them".to_string(),
     ]
@@ -299,6 +302,23 @@ fn inventory_not_configured_reason() -> String {
      configured for this deployment; the absence of observations is unknown, not \
      observed-absent"
         .to_string()
+}
+
+/// The reason an empty answer within a configured inventory is
+/// partial: the graph was measured, the deployments were not —
+/// absence stays unknown, never observed-absent. This is the
+/// bounded knowledge query's deployment-inventory reason, carried
+/// here so an own, foreign or missing artifact answers the same
+/// honest partial empty.
+fn inventory_absence_reason(scope: &DeploymentInventoryScope) -> String {
+    format!(
+        "deployment inventory (cluster {}, namespaces [{}], ttl {}s): no runtime observation \
+         is listed for this artifact within the configured inventory scope; absence is \
+         unknown, not observed-absent",
+        scope.cluster,
+        scope.namespaces.join(", "),
+        scope.ttl_secs
+    )
 }
 
 /// Projects the resolved observations of one artifact into the
@@ -383,6 +403,13 @@ fn project_runtime_observations(
     let mut coverage_missing: Vec<String> = Vec::new();
     if scope.is_none() {
         coverage_missing.push(inventory_not_configured_reason());
+    } else if observations.is_empty() {
+        // Never complete in an empty answer: with a configured
+        // inventory and zero listed observations the absence is
+        // unknown, not observed-absent — for an own unobserved
+        // artifact exactly as for a foreign or missing one, so
+        // the empty carries no existence oracle.
+        coverage_missing.push(inventory_absence_reason(scope.unwrap()));
     }
     if !foreign {
         coverage_missing.extend(missing);
@@ -423,7 +450,7 @@ fn project_runtime_observations(
     path = "/api/v1/runtime/observations",
     tag = "runtime",
     summary = "Consultar las observaciones de despliegue admitidas y aún asertadas de un artefacto de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. `artifact_hrn` es obligatorio y debe ser un HRN canónico de artefacto de este servicio (`hodei/artifacts/artifact/...`): sin él, vacío, mal formado o de otro tipo responde 400 con la forma de la casa. Un HRN bien formado de otra cuenta nunca se lee con su tenant: responde el mismo vacío honesto que un artefacto propio sin observaciones admitidas, sin oráculo de existencia. Cada observación listada procede de una arista `DeployedAs` aún asertada en el grafo proyectado cuyo soporte admitido es, en su contenido vigente, una observación `observed` del inventario de despliegues: digest efectivo acreditado solo desde el `imageID` de un pod en ejecución (la imagen deseada viaja literal y no acredita nada), `first_seen_at`, `last_seen_at`, `expires_at` con su marca `expired` cuando el TTL ya venció — expirada se declara expirada, nunca retirada, y la expiración no retira la arista en esta versión —, despliegue (cluster, namespace, nombre, contenedor), dueño según etiquetas y anotaciones, y el productor con la verificación que el registro admitido nombra. La retirada no se lista: retirar elimina el soporte y con él la entrada; el historial de retirada queda fuera de esta respuesta y se declara en las limitaciones. Cobertura honesta: con inventario configurado (cluster, namespaces y TTL declarados en `inventory_scope`) y todos los soportes resueltos, la cobertura es completa dentro de ese alcance; sin inventario configurado es siempre parcial y lo declara — nunca un completo vacío —; un soporte asertado que no resuelve a su evidencia o a su contenido deja la respuesta parcial con la razón en `coverage_missing`. La ausencia de observaciones significa que ninguna arista `DeployedAs` está admitida para este artefacto dentro del alcance configurado, no que el artefacto no corra fuera de él.",
+    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. `artifact_hrn` es obligatorio y debe ser un HRN canónico de artefacto de este servicio (`hodei/artifacts/artifact/...`): sin él, vacío, mal formado o de otro tipo responde 400 con la forma de la casa. Un HRN bien formado de otra cuenta nunca se lee con su tenant: responde el mismo vacío honesto que un artefacto propio sin observaciones admitidas, sin oráculo de existencia. Cada observación listada procede de una arista `DeployedAs` aún asertada en el grafo proyectado cuyo soporte admitido es, en su contenido vigente, una observación `observed` del inventario de despliegues: digest efectivo acreditado solo desde el `imageID` de un pod en ejecución (la imagen deseada viaja literal y no acredita nada), `first_seen_at`, `last_seen_at`, `expires_at` con su marca `expired` cuando el TTL ya venció — expirada se declara expirada, nunca retirada, y la expiración no retira la arista en esta versión —, despliegue (cluster, namespace, nombre, contenedor), dueño según etiquetas y anotaciones, y el productor con la verificación que el registro admitido nombra. La retirada no se lista: retirar elimina el soporte y con él la entrada; el historial de retirada queda fuera de esta respuesta y se declara en las limitaciones. Cobertura honesta: con inventario configurado (cluster, namespaces y TTL declarados en `inventory_scope`), una respuesta no vacía con todos los soportes resueltos es completa dentro de ese alcance; una respuesta vacía es siempre parcial —también con inventario configurado— y declara en `coverage_missing` que la ausencia es desconocida y no ausencia observada, nunca un completo vacío; sin inventario configurado es siempre parcial y lo declara; un soporte asertado que no resuelve a su evidencia o a su contenido deja la respuesta parcial con la razón en `coverage_missing`. La ausencia de observaciones listadas es desconocida, no ausencia observada: que ninguna observación esté listada no prueba que el artefacto no corra, ni dentro ni fuera del alcance configurado.",
     security(("bearer_auth" = [])),
     params(RuntimeObservationsQuery),
     responses(
@@ -775,6 +802,17 @@ mod tests {
         );
         assert_eq!(view.observation_count, 0);
         assert!(view.observations.is_empty());
+        assert_eq!(
+            view.coverage, "partial",
+            "never complete in an empty answer, even when the only support was withdrawn"
+        );
+        assert!(
+            view.coverage_missing
+                .iter()
+                .any(|reason| reason.contains("absence is unknown, not observed-absent")),
+            "the empty answer declares the unknown absence: {:?}",
+            view.coverage_missing
+        );
     }
 
     #[test]
@@ -839,6 +877,72 @@ mod tests {
         assert_eq!(view.account, ACCOUNT);
         assert_eq!(view.observation_count, 0);
         assert!(view.observations.is_empty());
+        assert_eq!(view.coverage, "partial");
+        assert!(
+            view.coverage_missing
+                .iter()
+                .any(|reason| reason.contains("absence is unknown, not observed-absent")),
+            "the foreign empty declares the unknown absence: {:?}",
+            view.coverage_missing
+        );
+        // Indistinguishable from an own artifact with no
+        // observations: same coverage, same reasons, same scope.
+        let own_empty = project_runtime_observations(
+            ACCOUNT,
+            &subject(),
+            Vec::new(),
+            Vec::new(),
+            Some(&scope()),
+            moment(100),
+        );
+        assert_eq!(view.coverage, own_empty.coverage);
+        assert_eq!(view.coverage_missing, own_empty.coverage_missing);
+        assert!(view.inventory_configured);
+        assert_eq!(
+            view.inventory_scope
+                .as_ref()
+                .map(|scope| scope.cluster.as_str()),
+            Some("hodei-lab")
+        );
+    }
+
+    #[test]
+    fn an_empty_answer_within_a_configured_inventory_is_partial_never_complete() {
+        let subject = subject();
+        let view = project_runtime_observations(
+            ACCOUNT,
+            &subject,
+            Vec::new(),
+            Vec::new(),
+            Some(&scope()),
+            moment(100),
+        );
+        assert_eq!(view.observation_count, 0);
+        assert!(view.observations.is_empty());
+        assert_eq!(view.coverage, "partial");
+        assert!(view.inventory_configured);
+        assert_eq!(
+            view.inventory_scope
+                .as_ref()
+                .map(|scope| scope.cluster.as_str()),
+            Some("hodei-lab")
+        );
+        assert!(
+            view.coverage_missing.iter().any(|reason| {
+                reason.contains("absence is unknown, not observed-absent")
+                    && reason.contains("cluster hodei-lab")
+                    && reason.contains("ttl 600s")
+            }),
+            "the empty answer within scope declares the unknown absence with its scope: {:?}",
+            view.coverage_missing
+        );
+        assert!(
+            view.limitations.iter().any(|limitation| {
+                limitation.contains("absence of a listed observation is unknown")
+            }),
+            "the limits never promise observed-absent: {:?}",
+            view.limitations
+        );
     }
 
     #[test]
@@ -853,6 +957,25 @@ mod tests {
             moment(100),
         );
         assert_eq!(view.coverage, "partial");
-        assert_eq!(view.coverage_missing.len(), 1);
+        assert_eq!(
+            view.coverage_missing.len(),
+            2,
+            "the unresolved support and the unknown absence of a listed observation: {:?}",
+            view.coverage_missing
+        );
+        assert!(
+            view.coverage_missing
+                .iter()
+                .any(|reason| reason.contains("could not be resolved")),
+            "the unresolved support is declared: {:?}",
+            view.coverage_missing
+        );
+        assert!(
+            view.coverage_missing
+                .iter()
+                .any(|reason| reason.contains("absence is unknown, not observed-absent")),
+            "the empty answer declares the unknown absence: {:?}",
+            view.coverage_missing
+        );
     }
 }

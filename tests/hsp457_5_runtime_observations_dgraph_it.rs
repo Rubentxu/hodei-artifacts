@@ -489,12 +489,25 @@ async fn the_admitted_observations_project_over_the_real_stores() {
     let subject = the_subject();
     let now = Utc::now();
 
-    // Nothing admitted yet: honest empty, complete within the
-    // configured inventory, scope declared.
+    // Nothing admitted yet: honest empty, partial within the
+    // configured inventory — absence is unknown, never a complete
+    // empty — scope declared.
     let (status, body) = get(&mount.app, &subject, "alice").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["observations"], json!([]), "{body}");
-    assert_eq!(body["coverage"], json!("complete"), "{body}");
+    assert_eq!(body["coverage"], json!("partial"), "{body}");
+    let missing = body["coverage_missing"]
+        .as_array()
+        .expect("the coverage reasons")
+        .iter()
+        .map(|reason| reason.as_str().expect("a reason"))
+        .collect::<Vec<_>>();
+    assert!(
+        missing
+            .iter()
+            .any(|reason| reason.contains("absence is unknown, not observed-absent")),
+        "the empty answer declares the unknown absence: {missing:?}"
+    );
     assert_eq!(body["inventory_scope"]["cluster"], json!(CLUSTER), "{body}");
     assert_eq!(body["inventory_scope"]["ttl_secs"], json!(600), "{body}");
 
@@ -619,4 +632,21 @@ async fn the_admitted_observations_project_over_the_real_stores() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["account"], json!(ACCOUNT), "{body}");
     assert_eq!(body["observations"], json!([]), "{body}");
+    assert_eq!(
+        body["coverage"],
+        json!("partial"),
+        "the foreign empty is partial, never complete: {body}"
+    );
+    let missing = body["coverage_missing"]
+        .as_array()
+        .expect("the coverage reasons")
+        .iter()
+        .map(|reason| reason.as_str().expect("a reason"))
+        .collect::<Vec<_>>();
+    assert!(
+        missing
+            .iter()
+            .any(|reason| reason.contains("absence is unknown, not observed-absent")),
+        "the foreign empty declares the same unknown absence: {missing:?}"
+    );
 }

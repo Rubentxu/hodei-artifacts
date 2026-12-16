@@ -73,8 +73,9 @@ despliegue, TTL con la expiración declarada como expirada y nunca como
 retirada (la expiración no retira la arista en esta versión), dueño y el
 productor con la verificación que el registro admitido nombra— con el alcance
 del inventario configurado (cluster, namespaces, TTL) y la cobertura
-declaradas: sin inventario configurado la respuesta es parcial, jamás un
-completo vacío, y el artefacto ajeno responde el mismo vacío honesto que el
+declaradas: la respuesta vacía es siempre parcial, jamás un completo
+vacío —también con inventario configurado, con la ausencia desconocida
+declarada—, sin inventario configurado es parcial siempre, y el artefacto ajeno responde el mismo vacío honesto que el
 no observado, sin oráculo de existencia. Es solo lectura: no admite, no retira
 y no toca ni el colector ni el proyector.
 
