@@ -364,13 +364,11 @@ async fn the_monolithic(
             "the content does not match the declared digest",
         ));
     }
-    // What the store gains is what the account pays for: a blob that was already
-    // there adds not a byte. It is looked at before the commit, because
-    // after the commit it is always there.
-    let already_had = store
-        .exists(&found)
-        .await
-        .map_err(|error| the_blob_error(&error))?;
+    // The settlement names the committed digest (HSP-497): the quota
+    // charges the bytes only if this digest was never settled before,
+    // so a concurrent writer or a retry after a crash between this
+    // commit and the settlement cannot double -- or lose -- the charge.
+    // An existence guess taken before the commit could do both.
     let digest = writer
         .commit(CommitExpectation {
             digest: found.clone(),
@@ -379,7 +377,7 @@ async fn the_monolithic(
         .await
         .map_err(|error| the_blob_error(&error))?;
     ticket
-        .settle(if already_had { 0 } else { length })
+        .settle_content(&digest.value, length)
         .await
         .map_err(the_quota_admission)?;
 
@@ -879,14 +877,11 @@ async fn close_upload(
             ));
         }
     }
-    // What the store gains is what the account pays for: a layer that was already
-    // pushed by someone else adds no bytes. It is looked at before the
-    // commit, and settled as soon as the blob exists: what the catalog
-    // publishes afterwards is another transaction, and the bytes are already there.
-    let already_had = the_content_store(&state)?
-        .exists(&expectation)
-        .await
-        .map_err(|error| the_blob_error(&error))?;
+    // The settlement below names the committed digest (HSP-497): a
+    // layer already pushed by someone else adds no bytes, a concurrent
+    // writer cannot charge it twice, and a retry after a crash between
+    // this commit and the settlement reconciles the missing charge.
+    // What the catalog publishes afterwards is another transaction.
     let commit = session
         .the_writer()
         .expect("a session with an offset has its writer")
@@ -907,7 +902,7 @@ async fn close_upload(
         }
     };
     session
-        .settle(if already_had { 0 } else { length })
+        .settle_content(&digest.value, length)
         .await
         .map_err(the_quota_admission)?;
     drop(session);
@@ -1069,19 +1064,16 @@ async fn put_manifest(
         }
     }
 
-    // The bytes, as they are. What the store gains is what the account
-    // pays for: the same manifest twice does not take up space twice.
+    // The bytes, as they are. The settlement names their digest
+    // (HSP-497): the same manifest twice pays once -- for the new
+    // physical bytes -- however the two publications interleave.
     let store = the_content_store(&state)?;
-    let already_had = store
-        .exists(&digest)
-        .await
-        .map_err(|error| the_blob_error(&error))?;
     store
         .put(&body)
         .await
         .map_err(|error| the_blob_error(&error))?;
     ticket
-        .settle(if already_had { 0 } else { body.len() as u64 })
+        .settle_content(&digest.value, body.len() as u64)
         .await
         .map_err(the_quota_admission)?;
 

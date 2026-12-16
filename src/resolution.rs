@@ -1804,10 +1804,6 @@ pub(crate) async fn write_the_stream(
         ));
     }
 
-    let already_had = store
-        .exists(&found)
-        .await
-        .map_err(|error| the_blob_error(&error))?;
     let digest = session
         .commit(CommitExpectation {
             digest: found.clone(),
@@ -1815,8 +1811,11 @@ pub(crate) async fn write_the_stream(
         })
         .await
         .map_err(|error| the_blob_error(&error))?;
+    // HSP-497: settle by digest, not by an existence guess taken
+    // before the commit -- concurrent writers and crash retries
+    // reconcile to exactly one charge for the physical bytes.
     ticket
-        .settle(if already_had { 0 } else { length })
+        .settle_content(&digest.value, length)
         .await
         .map_err(the_quota_admission)?;
     Ok(WrittenContent { digest, length })

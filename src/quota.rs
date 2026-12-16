@@ -39,8 +39,26 @@
 //! before the first request, because a quota that cannot be kept must
 //! not be announced. The concurrency gate needs no such ceremony: it is
 //! rate shaping, it says so, and it is honest about being best-effort.
+//!
+//! # What stored bytes mean (HSP-497)
+//!
+//! `stored_bytes` counts **new physical bytes** of the shared content
+//! store, attributed exactly once per content digest to the account
+//! whose settlement lands first. A **logical reference** to content that
+//! is already settled -- a second writer of the same digest, a retry of
+//! an upload whose first attempt committed to the CAS but died before
+//! settling, a mount -- adds **zero** bytes to any account and deletes
+//! nothing. The identity that makes this exact is the content digest,
+//! carried by [`StoredBytesAuthority::consume_content`]: the durable
+//! authority writes a receipt keyed by digest in the same transaction
+//! as the charge, so two concurrent writers cannot both charge (the
+//! loser re-reads and settles zero) and a retry after a partial failure
+//! reconciles the missing charge instead of losing it forever. The
+//! per-ticket receipt of [`StoredBytesAuthority::consume`] is unchanged:
+//! losing the response of an already-confirmed consumption still
+//! replays that same consumption exactly once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -217,6 +235,31 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
         stored_new_bytes: u64,
     ) -> Result<(), QuotaAuthorityFailure>;
 
+    /// Settles a reservation whose content is already committed to the
+    /// shared content store, charging the content's bytes **only if
+    /// this digest was never settled before** (HSP-497).
+    ///
+    /// `content_id` is the digest of the committed content. The durable
+    /// authority records a receipt keyed by that digest in the same
+    /// transaction as the charge, so exactly one settlement of a digest
+    /// charges its bytes -- however many writers race for it, and
+    /// whichever attempt (the original, or a retry after a crash
+    /// between the CAS commit and the settlement) lands the receipt.
+    /// Every later settlement of the same digest charges zero and is a
+    /// logical reference to settled content.
+    ///
+    /// The default implementation preserves the plain [`Self::consume`]
+    /// contract for authorities that hold no digest registry.
+    async fn consume_content(
+        &self,
+        account: &str,
+        ticket: &str,
+        _content_id: &str,
+        stored_new_bytes: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        self.consume(account, ticket, stored_new_bytes).await
+    }
+
     /// Releases a reservation that will not land: the abort path.
     ///
     /// It is idempotent: a reservation that already settled or was
@@ -290,6 +333,11 @@ struct AccountState {
 struct Ledger {
     limits: QuotaLimits,
     accounts: HashMap<String, AccountState>,
+    /// Digests already settled against this shaping device (HSP-497):
+    /// the first settlement of a digest charges its bytes, every later
+    /// one is a logical reference and charges zero -- the same rule the
+    /// durable authority keeps, at shaping fidelity.
+    settled_content: HashSet<String>,
 }
 
 /// The in-memory shaping device.
@@ -307,6 +355,7 @@ impl QuotaLedger {
         Self(Arc::new(Mutex::new(Ledger {
             limits,
             accounts: HashMap::new(),
+            settled_content: HashSet::new(),
         })))
     }
 
@@ -463,6 +512,26 @@ impl ShapingTicket {
             state.stored = state.stored.saturating_add(stored_new_bytes);
             state.active = state.active.saturating_sub(1);
         }
+    }
+
+    /// Settles committed content by digest (HSP-497): the bytes are
+    /// charged only when this digest was never settled against this
+    /// device before. A second writer, or a retry of an upload that
+    /// committed to the store but never settled, settles zero or the
+    /// missing charge respectively -- never a second charge.
+    pub fn settle_content(&mut self, content_id: &str, length: u64) {
+        if self.settled {
+            return;
+        }
+        let effective = {
+            let mut ledger = self.ledger.lock();
+            if ledger.settled_content.insert(content_id.to_string()) {
+                length
+            } else {
+                0
+            }
+        };
+        self.settle(effective);
     }
 
     /// Give the reservation back: the upload did not land.
@@ -838,6 +907,29 @@ impl QuotaTicket {
         self.shaping.settle(stored_new_bytes);
         Ok(())
     }
+
+    /// Settles committed content by its digest (HSP-497): the durable
+    /// authority charges `length` only if no settlement of this digest
+    /// ever landed, in its own or in a crashed attempt that a retry
+    /// reconciles; any later settlement of the same digest charges
+    /// zero. Callers settle after the CAS commit with the committed
+    /// digest -- never with an existence guess taken before the commit,
+    /// which is what let two concurrent writers both charge and a
+    /// crash between commit and settle lose the charge forever.
+    pub async fn settle_content(
+        &mut self,
+        content_id: &str,
+        length: u64,
+    ) -> Result<(), QuotaAdmission> {
+        if let Some(durable) = self.durable.as_mut() {
+            durable
+                .authority
+                .consume_content(&durable.account, &durable.ticket, content_id, length)
+                .await?;
+        }
+        self.shaping.settle_content(content_id, length);
+        Ok(())
+    }
 }
 
 impl Drop for QuotaTicket {
@@ -906,5 +998,60 @@ mod tests {
             .is_err(),
             "the gate that cannot keep the promise is refused"
         );
+    }
+
+    /// HSP-497 — two concurrent writers of the same digest must not
+    /// double the physical charge: both committed before either
+    /// settled (the old `exists`-before-commit interleaving), and the
+    /// digest settlement charges the length exactly once.
+    #[tokio::test]
+    async fn two_writers_of_one_digest_charge_it_once() {
+        let gate = QuotaGate::shaping(QuotaLimits::default());
+        let mut first = gate.begin("alice", Some(100)).await.expect("admitted");
+        let mut second = gate.begin("alice", Some(100)).await.expect("admitted");
+        first.settle_content("digest-a", 100).await.expect("settles");
+        second.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+        // A logical reference from another account charges zero too:
+        // the physical bytes were already paid for, once.
+        let mut other = gate.begin("bob", Some(100)).await.expect("admitted");
+        other.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("bob").stored_bytes, 0);
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+    }
+
+    /// HSP-497 — a crash between the CAS commit and the settlement
+    /// loses nothing forever: the retry settles the same digest and
+    /// lands the missing charge exactly once (the old caller pattern
+    /// settled zero on the retry because the blob already existed).
+    #[tokio::test]
+    async fn a_retry_after_a_crash_before_settling_reconciles_the_charge() {
+        let gate = QuotaGate::shaping(QuotaLimits::default());
+        {
+            let _crashed = gate.begin("alice", Some(100)).await.expect("admitted");
+            // The CAS commit landed; the process died before settling.
+        }
+        let mut retry = gate.begin("alice", Some(100)).await.expect("admitted");
+        retry.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+        // And a third attempt is a plain logical reference.
+        let mut again = gate.begin("alice", Some(100)).await.expect("admitted");
+        again.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+    }
+
+    /// HSP-497 — settling the same ticket twice (the lost-response
+    /// re-drive at ticket level) charges once, and distinct digests
+    /// charge each.
+    #[tokio::test]
+    async fn settling_one_digest_twice_on_one_ticket_charges_once() {
+        let gate = QuotaGate::shaping(QuotaLimits::default());
+        let mut ticket = gate.begin("alice", Some(100)).await.expect("admitted");
+        ticket.settle_content("digest-a", 100).await.expect("settles");
+        ticket.settle_content("digest-a", 100).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 100);
+        let mut second = gate.begin("alice", Some(40)).await.expect("admitted");
+        second.settle_content("digest-b", 40).await.expect("settles");
+        assert_eq!(gate.usage("alice").stored_bytes, 140);
     }
 }

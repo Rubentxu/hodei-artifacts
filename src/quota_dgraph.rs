@@ -28,6 +28,21 @@
 //! so a lost ACK replays instead of counting twice); a ticket whose lease
 //! died is released by the reconciler, which returns exactly what the dead
 //! worker reserved, and an explicit release is the abort path.
+//!
+//! # The digest receipt (HSP-497)
+//!
+//! Confirming content in the CAS and charging it are separate effects,
+//! so a consumption that names the committed **digest** also writes a
+//! receipt keyed by that digest -- under a tenant-wide content scope,
+//! not under one account -- in the SAME transaction as the charge. The
+//! gate requires that receipt to be absent, so exactly one settlement
+//! of a digest charges its bytes: a concurrent loser aborts on the
+//! receipt key, re-reads, and settles its ticket at zero; a retry after
+//! a crash between the CAS commit and the settlement finds no receipt
+//! and lands the missing charge; a re-delivery after a lost ACK finds
+//! the per-ticket receipt first and replays. `stored` therefore counts
+//! new physical bytes per digest, and a logical reference to settled
+//! content -- from any account -- charges zero and deletes nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,6 +83,10 @@ pub const TICKET_TYPE: &str = "HodeiQuotaTicket";
 pub const RECEIPT_TYPE: &str = "HodeiQuotaReceipt";
 /// The node type of one revision's conflict anchor.
 pub const TOKEN_TYPE: &str = "HodeiQuotaToken";
+/// The account of the tenant-wide content scope (HSP-497): digest
+/// receipts live under it so that every account's settlement of one
+/// digest races on the SAME receipt key, whichever account wins.
+const CONTENT_SCOPE_ACCOUNT: &str = "cas";
 
 /// The DDL slice of this adapter: additive predicates and types, applied
 /// idempotently after the versioned schema boot. It never touches a
@@ -334,6 +353,9 @@ struct ScopeRead {
     ledger: QuotaObserved,
     ticket: Option<TicketRead>,
     receipt_present: bool,
+    /// Whether the receipt keyed by a content digest already stands
+    /// (HSP-497): only read when the operation names a digest.
+    digest_receipt_present: bool,
 }
 
 /// The persistent quota ledger over the graph authority. Open through
@@ -422,6 +444,7 @@ impl DgraphQuotaStore {
         ledger_key: &str,
         ticket_graph_key: Option<&str>,
         receipt_graph_key: Option<&str>,
+        digest_receipt_graph_key: Option<&str>,
     ) -> Result<ScopeRead, QuotaGraphError> {
         let mut query = format!(
             "{{\n  led(func: eq(hodei.quota.key, {key})) {{ \
@@ -440,6 +463,12 @@ impl DgraphQuotaStore {
             query.push_str(&format!(
                 "  rec(func: eq(hodei.quota.receipt.key, {receipt})) {{ uid }}\n",
                 receipt = dql_string(receipt),
+            ));
+        }
+        if let Some(digest_receipt) = digest_receipt_graph_key {
+            query.push_str(&format!(
+                "  drec(func: eq(hodei.quota.receipt.key, {digest_receipt})) {{ uid }}\n",
+                digest_receipt = dql_string(digest_receipt),
             ));
         }
         query.push('}');
@@ -528,10 +557,19 @@ impl DgraphQuotaStore {
                 .map(|nodes| !nodes.is_empty())
                 .unwrap_or(false),
         };
+        let digest_receipt_present = match digest_receipt_graph_key {
+            None => false,
+            Some(_) => response
+                .get("drec")
+                .and_then(Value::as_array)
+                .map(|nodes| !nodes.is_empty())
+                .unwrap_or(false),
+        };
         Ok(ScopeRead {
             ledger,
             ticket,
             receipt_present,
+            digest_receipt_present,
         })
     }
 
@@ -545,7 +583,7 @@ impl DgraphQuotaStore {
     ) -> Result<QuotaObserved, QuotaGraphError> {
         let scope = Self::scope_of(tenant, account)?;
         let read = self
-            .read_scope(&Self::ledger_key(&scope), None, None)
+            .read_scope(&Self::ledger_key(&scope), None, None, None)
             .await?;
         Ok(read.ledger)
     }
@@ -580,7 +618,7 @@ impl DgraphQuotaStore {
         let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
         for attempt in 1..=MAX_ATTEMPTS {
             let read = self
-                .read_scope(&ledger_key, Some(&ticket_graph_key), None)
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None, None)
                 .await?;
             if let Some(ticket) = &read.ticket {
                 // The reservation already stood. On the first look it is a
@@ -603,6 +641,7 @@ impl DgraphQuotaStore {
                 &read,
                 &ticket_graph_key,
                 None,
+                None,
                 ScopeAdvance::Reserve {
                     tenant: tenant.as_str(),
                     account,
@@ -615,7 +654,7 @@ impl DgraphQuotaStore {
             // The verdict is the state AFTER the commit: the ticket stands
             // only if the transaction that created it committed.
             let after = self
-                .read_scope(&ledger_key, Some(&ticket_graph_key), None)
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None, None)
                 .await?;
             if let Some(ticket) = after.ticket {
                 return Ok(Reserved {
@@ -679,7 +718,7 @@ impl DgraphQuotaStore {
         let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
         for _ in 0..MAX_ATTEMPTS {
             let read = self
-                .read_scope(&ledger_key, Some(&ticket_graph_key), None)
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None, None)
                 .await?;
             let Some(ticket) = &read.ticket else {
                 return Err(QuotaGraphError::NoSuchTicket {
@@ -727,6 +766,7 @@ impl DgraphQuotaStore {
                     &read,
                     &ticket_graph_key,
                     None,
+                    None,
                     ScopeAdvance::Pin {
                         total_so_far,
                         more,
@@ -762,18 +802,87 @@ impl DgraphQuotaStore {
         receipt_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Consumed, QuotaGraphError> {
+        self.consume_timed(
+            tenant,
+            account,
+            ticket_id,
+            stored_new_bytes,
+            receipt_id,
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// Settles a reservation by the digest of the content already
+    /// committed to the CAS (HSP-497): the same transaction as
+    /// [`Self::consume`], plus a receipt keyed by `digest_id` under the
+    /// tenant-wide content scope, gated on its absence. The first
+    /// settlement of a digest charges `stored_new_bytes`; concurrent
+    /// losers and later references settle their tickets at zero, and a
+    /// retry after a crash between the CAS commit and the settlement
+    /// lands the charge the crashed attempt never wrote. The
+    /// per-ticket receipt still replays a lost-ACK re-delivery first.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consume_content(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        stored_new_bytes: u64,
+        receipt_id: &str,
+        digest_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Consumed, QuotaGraphError> {
+        self.consume_timed(
+            tenant,
+            account,
+            ticket_id,
+            stored_new_bytes,
+            receipt_id,
+            Some(digest_id),
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn consume_timed(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+        ticket_id: &str,
+        stored_new_bytes: u64,
+        receipt_id: &str,
+        digest_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Consumed, QuotaGraphError> {
         Self::validate_id("ticket", ticket_id)?;
         Self::validate_id("receipt", receipt_id)?;
+        if let Some(digest_id) = digest_id {
+            Self::validate_id("content", digest_id)?;
+        }
         let scope = Self::scope_of(tenant, account)?;
         let ledger_key = Self::ledger_key(&scope);
         let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
         let receipt_graph_key = Self::receipt_key(&ledger_key, receipt_id);
+        let digest_graph_key = match digest_id {
+            Some(digest_id) => {
+                let content_scope = Self::scope_of(tenant, CONTENT_SCOPE_ACCOUNT)?;
+                Some(Self::receipt_key(
+                    &Self::ledger_key(&content_scope),
+                    digest_id,
+                ))
+            }
+            None => None,
+        };
         for attempt in 1..=MAX_ATTEMPTS {
             let read = self
                 .read_scope(
                     &ledger_key,
                     Some(&ticket_graph_key),
                     Some(&receipt_graph_key),
+                    digest_graph_key.as_deref(),
                 )
                 .await?;
             if read.receipt_present {
@@ -800,17 +909,34 @@ impl DgraphQuotaStore {
                     ticket: ticket_id.to_owned(),
                 });
             }
-            let stored_after = read.ledger.stored.saturating_add(stored_new_bytes);
+            // The digest receipt arbitrates the charge (HSP-497): a
+            // digest already settled -- by a concurrent writer that won
+            // the receipt key, or by an earlier attempt -- makes this
+            // settlement a logical reference at zero bytes. Only the
+            // settlement that creates the receipt charges, and it
+            // creates the receipt in this same transaction.
+            let creating_digest = digest_id.is_some() && !read.digest_receipt_present;
+            let effective_bytes = if digest_id.is_some() && read.digest_receipt_present {
+                0
+            } else {
+                stored_new_bytes
+            };
+            let stored_after = read.ledger.stored.saturating_add(effective_bytes);
             self.advance_scope(
                 &ledger_key,
                 &read.ledger,
                 &read,
                 &ticket_graph_key,
                 Some(&receipt_graph_key),
+                if creating_digest {
+                    digest_graph_key.as_deref()
+                } else {
+                    None
+                },
                 ScopeAdvance::Consume {
                     tenant: tenant.as_str(),
                     account,
-                    stored_new_bytes,
+                    stored_new_bytes: effective_bytes,
                     stored_after,
                 },
             )
@@ -822,6 +948,7 @@ impl DgraphQuotaStore {
                     &ledger_key,
                     Some(&ticket_graph_key),
                     Some(&receipt_graph_key),
+                    digest_graph_key.as_deref(),
                 )
                 .await?;
             if after.receipt_present {
@@ -868,7 +995,7 @@ impl DgraphQuotaStore {
         let ticket_graph_key = Self::ticket_key(&ledger_key, ticket_id);
         for _ in 0..MAX_ATTEMPTS {
             let read = self
-                .read_scope(&ledger_key, Some(&ticket_graph_key), None)
+                .read_scope(&ledger_key, Some(&ticket_graph_key), None, None)
                 .await?;
             let Some(ticket) = &read.ticket else {
                 return Ok(false);
@@ -890,6 +1017,7 @@ impl DgraphQuotaStore {
                     &read.ledger,
                     &read,
                     &ticket_graph_key,
+                    None,
                     None,
                     ScopeAdvance::Release {
                         ticket_bytes: ticket.bytes,
@@ -973,6 +1101,7 @@ impl DgraphQuotaStore {
         read: &ScopeRead,
         ticket_graph_key: &str,
         receipt_graph_key: Option<&str>,
+        digest_receipt_graph_key: Option<&str>,
         advance: ScopeAdvance<'_>,
     ) -> Result<bool, QuotaGraphError> {
         let current = basis.revision;
@@ -1031,9 +1160,18 @@ impl DgraphQuotaStore {
                 receipt = dql_string(receipt),
             ));
         }
+        if let Some(digest_receipt) = digest_receipt_graph_key {
+            query.push_str(&format!(
+                "  drec as var(func: eq(hodei.quota.receipt.key, {digest_receipt}))\n",
+                digest_receipt = dql_string(digest_receipt),
+            ));
+        }
         query.push_str("  check_led(func: uid(led)) { uid }\n  check_tick(func: uid(tick)) { uid }\n  check_tok(func: uid(tok)) { uid }\n");
         if receipt_graph_key.is_some() {
             query.push_str("  check_rec(func: uid(rec)) { uid }\n");
+        }
+        if digest_receipt_graph_key.is_some() {
+            query.push_str("  check_drec(func: uid(drec)) { uid }\n");
         }
         query.push('}');
 
@@ -1055,7 +1193,16 @@ impl DgraphQuotaStore {
         } else {
             ""
         };
-        let gate = format!("{ledger_gate} AND eq(len(tok), 0) AND {ticket_gate}{receipt_gate}");
+        // The digest receipt must also be absent (HSP-497): creating it
+        // races on its `@upsert` key, so the concurrent loser aborts
+        // here and re-reads the winner's receipt.
+        let digest_gate = if digest_receipt_graph_key.is_some() {
+            " AND eq(len(drec), 0)"
+        } else {
+            ""
+        };
+        let gate =
+            format!("{ledger_gate} AND eq(len(tok), 0) AND {ticket_gate}{receipt_gate}{digest_gate}");
 
         let nquads = match &advance {
             ScopeAdvance::Reserve {
@@ -1162,12 +1309,26 @@ impl DgraphQuotaStore {
                 );
                 quads.push_str("uid(tick) <hodei.quota.ticket.state> \"settled\" .\n");
                 quads.push_str(&receipt_nquads(
+                    "rec",
                     receipt_graph_key.expect("the consume carries a receipt"),
                     tenant,
                     account,
                     ticket_graph_key,
                     *stored_new_bytes,
                 ));
+                // The digest receipt stands in the same transaction as
+                // the charge it explains (HSP-497): the charge cannot
+                // exist without it, nor it without the charge.
+                if let Some(digest_key) = digest_receipt_graph_key {
+                    quads.push_str(&receipt_nquads(
+                        "drec",
+                        digest_key,
+                        tenant,
+                        account,
+                        ticket_graph_key,
+                        *stored_new_bytes,
+                    ));
+                }
                 quads
             }
             ScopeAdvance::Release { ticket_bytes, .. } => {
@@ -1244,10 +1405,20 @@ impl DgraphQuotaStore {
                 } else {
                     0
                 };
+                let digest_receipt = if digest_receipt_graph_key.is_some() {
+                    count("check_drec").ok_or_else(|| {
+                        QuotaGraphError::Corrupt(
+                            "missing transaction digest receipt witness".into(),
+                        )
+                    })?
+                } else {
+                    0
+                };
                 Ok(ledger == expected_ledger
                     && ticket == expected_ticket
                     && token == 0
-                    && receipt == 0)
+                    && receipt == 0
+                    && digest_receipt == 0)
             }
             Err(GraphClientError::UpsertConflict { .. }) => Ok(false),
             Err(error) => Err(QuotaGraphError::unavailable(error)),
@@ -1317,16 +1488,26 @@ fn ticket_nquads(
     )
 }
 
-/// The N-Quads that write one receipt row.
-fn receipt_nquads(key: &str, tenant: &str, account: &str, ticket_key: &str, bytes: u64) -> String {
+/// The N-Quads that write one receipt row. `label` is the blank-node
+/// label: a consumption that writes two receipts (per-ticket and
+/// per-digest) must label them apart, or Dgraph fuses both rows into
+/// one node and the first key is lost (HSP-497).
+fn receipt_nquads(
+    label: &str,
+    key: &str,
+    tenant: &str,
+    account: &str,
+    ticket_key: &str,
+    bytes: u64,
+) -> String {
     format!(
-        "_:rec <dgraph.type> \"{receipt_type}\" .\n\
-         _:rec <hodei.quota.receipt.key> {key} .\n\
-         _:rec <hodei.quota.receipt.tenant> {tenant} .\n\
-         _:rec <hodei.quota.receipt.account> {account} .\n\
-         _:rec <hodei.quota.receipt.ticket> {ticket} .\n\
-         _:rec <hodei.quota.receipt.bytes> \"{bytes}\" .\n\
-         _:rec <hodei.quota.receipt.at> {at} .\n",
+        "_:{label} <dgraph.type> \"{receipt_type}\" .\n\
+         _:{label} <hodei.quota.receipt.key> {key} .\n\
+         _:{label} <hodei.quota.receipt.tenant> {tenant} .\n\
+         _:{label} <hodei.quota.receipt.account> {account} .\n\
+         _:{label} <hodei.quota.receipt.ticket> {ticket} .\n\
+         _:{label} <hodei.quota.receipt.bytes> \"{bytes}\" .\n\
+         _:{label} <hodei.quota.receipt.at> {at} .\n",
         receipt_type = RECEIPT_TYPE,
         key = dql_string(key),
         tenant = dql_string(tenant),
@@ -1614,6 +1795,31 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
                 ticket,
                 stored_new_bytes,
                 ticket,
+                self.clock.now(),
+            )
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(())
+    }
+
+    async fn consume_content(
+        &self,
+        account: &str,
+        ticket: &str,
+        content_id: &str,
+        stored_new_bytes: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        // The receipt answers to the ticket AND to the digest (HSP-497):
+        // the first settlement of the digest charges, every later one
+        // replays at zero, and a lost ACK finds the ticket receipt.
+        self.store
+            .consume_content(
+                &self.tenant,
+                account,
+                ticket,
+                stored_new_bytes,
+                ticket,
+                content_id,
                 self.clock.now(),
             )
             .await
