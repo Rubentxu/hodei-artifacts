@@ -13,6 +13,24 @@
 //! filtered out of an answer after the fact — it is never selected.
 //! What a caller cannot see, this surface does not confirm exists.
 //!
+//! # Authorization within the account (HSP-498)
+//!
+//! Tenant scoping is not the whole contract. In the least-privilege
+//! profile — a Cedar bundle wired — this read also requires a permit
+//! for the `Investigate` action on the synthetic account resource
+//! `hrn:hodei:artifacts:global:{account}:artifact/audit-history`,
+//! decided before the outbox is consulted, so two identities of the
+//! same account can receive different answers; a deny and an
+//! indeterminate evaluation both refuse with 403. Without a wired
+//! bundle the read keeps the tenant contract above — every verified
+//! identity of the account reads — which is the declared default of
+//! that profile, not a silent fallback (see
+//! `knowledge::authorize_observability_read`): wiring a bundle is the
+//! transition for existing deployments, and the permit above is the
+//! grant to add to it. This gate was never about leakage between
+//! accounts: the tenant condition already prevents that, in both
+//! profiles.
+//!
 //! # States are read as they are
 //!
 //! An entry is `pending`, `claimed` or `delivered`, exactly the state
@@ -44,7 +62,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use hodei_audit::AuditEntry;
 use hodei_audit::outbox::HistoryCursor;
 
+use kernel::Hrn;
+
 use crate::app_state::AppState;
+use crate::handlers::knowledge::{ObservabilityReadAuthorization, authorize_observability_read};
 use crate::handlers::{Authentication, error_body, the_context};
 
 /// The page size when the caller does not name one.
@@ -59,6 +80,11 @@ pub enum AuditApiError {
     Unauthorized,
     /// The request was not coherent.
     BadRequest(String),
+    /// The principal is authenticated and of the account, but Cedar
+    /// did not permit this read (deny, or a decision that could not
+    /// be taken): in the least-privilege profile only a permit
+    /// reads. In tenant mode this answer is unreachable.
+    Forbidden,
     /// The durable outbox is not wired, or it could not answer.
     Unavailable,
 }
@@ -71,6 +97,10 @@ impl IntoResponse for AuditApiError {
                 error_body("unauthenticated", "unauthorized"),
             ),
             Self::BadRequest(reason) => (StatusCode::BAD_REQUEST, error_body("invalid", &reason)),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                error_body("permission", "the principal may not read the audit history"),
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 error_body("unavailable", "the audit history is not available"),
@@ -199,13 +229,14 @@ pub struct AuditEventsPage {
     path = "/api/v1/audit/events",
     tag = "audit",
     summary = "Consultar el historial durable de auditoría de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página, sin repetir ni saltar entradas aunque muchas compartan el mismo instante: el grupo del instante del borde se lee entero antes de cortar, y un grupo mayor que la cota declarada de 10000 se rechaza en vez de caminarlo saltando filas. La retención declarada es ninguna: el outbox no purga.",
+    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Autorización dentro de la cuenta: con un bundle Cedar cableado (perfil de mínimo privilegio) exige además el permiso `Investigate` del servicio Artifacts sobre el recurso sintético de la cuenta `hrn:hodei:artifacts:global:{cuenta}:artifact/audit-history`, resuelto antes de consultar el outbox —denegación o decisión indeterminada: 403, y dos identidades de la misma cuenta pueden recibir respuestas distintas—; sin bundle cableado rige el modo tenant (solo autenticación y alcance de cuenta: cualquier identidad verificada de la cuenta lee), que es el comportamiento por defecto declarado de ese perfil: cablear un bundle es la transición, y ese permiso es el grant que hay que añadir. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página, sin repetir ni saltar entradas aunque muchas compartan el mismo instante: el grupo del instante del borde se lee entero antes de cortar, y un grupo mayor que la cota declarada de 10000 se rechaza en vez de caminarlo saltando filas. La retención declarada es ninguna: el outbox no purga.",
     security(("bearer_auth" = [])),
     params(AuditEventsQuery),
     responses(
         (status = 200, description = "La página del historial durable de la cuenta del solicitante, de más nuevo a más viejo, con el cursor siguiente cuando la historia continúa.", body = AuditEventsPage, content_type = "application/json"),
         (status = 400, description = "El límite pedido es cero o el cursor no decodifica como continuación de este historial; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Con bundle Cedar cableado, el permiso `Investigate` sobre el recurso sintético de auditoría de la cuenta no fue concedido (denegación o decisión indeterminada), resuelto antes de consultar el outbox; en modo tenant sin bundle esta respuesta no se produce; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El outbox durable no está cableado en este deployment o el almacén no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -215,6 +246,27 @@ pub async fn list_audit_events(
     Query(query): Query<AuditEventsQuery>,
 ) -> Result<Json<AuditEventsPage>, AuditApiError> {
     let context = the_context(&state, &headers).await?;
+    // Authorization within the account (HSP-498) is decided before
+    // the outbox is touched: in the least-privilege profile only a
+    // permit for `Investigate` on this account's synthetic audit
+    // resource reads; tenant mode keeps the contract above.
+    let audit_resource = Hrn::with_region(
+        "hodei".to_string(),
+        "artifacts".to_string(),
+        "global".to_string(),
+        context.account().as_str().to_string(),
+        "artifact".to_string(),
+        "audit-history".to_string(),
+    );
+    if authorize_observability_read(
+        &state,
+        &context,
+        crate::actions::investigate(),
+        &audit_resource,
+    ) == ObservabilityReadAuthorization::Refused
+    {
+        return Err(AuditApiError::Forbidden);
+    }
     let outbox = state
         .audit_outbox
         .as_ref()

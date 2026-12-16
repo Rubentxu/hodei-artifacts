@@ -28,6 +28,30 @@
 //! here. There is no existence oracle beyond what the caller's own
 //! query already reveals.
 //!
+//! # Authorization within the account (HSP-498)
+//!
+//! Tenant scoping is not the whole contract. For an artifact of the
+//! caller's own account, the least-privilege profile — a Cedar
+//! bundle wired — also requires a permit for the `Investigate`
+//! action on the artifact subject itself (the same question the
+//! bounded knowledge query asks about a subject, whose
+//! `DeployedAs` edges this surface lists), decided before the
+//! graph or the evidence store is consulted, so two identities of
+//! the same account can receive different answers; a deny and an
+//! indeterminate evaluation both refuse with 403. Without a wired
+//! bundle the read keeps the tenant contract above — every
+//! verified identity of the account reads its own artifacts —
+//! which is the declared default of that profile, not a silent
+//! fallback (see `knowledge::authorize_observability_read`):
+//! wiring a bundle is the transition for existing deployments, and
+//! the permit above is the grant to add to it. An artifact of
+//! another account never reaches the Cedar question: the tenant
+//! gate answers the honest empty first, without consulting a
+//! store, because deciding on a foreign HRN could only leak
+//! through its refusal. This gate was never about leakage between
+//! accounts: the tenant gate already prevents that, in both
+//! profiles.
+//!
 //! # What is listed, and what expiry means
 //!
 //! Only asserted supports count as observed: an entry appears only
@@ -74,7 +98,10 @@ use hodei_evidence::ports::graph::GraphQuery;
 use kernel::Hrn;
 
 use crate::app_state::AppState;
-use crate::handlers::knowledge::{DeploymentInventoryScope, ProducerView};
+use crate::handlers::knowledge::{
+    DeploymentInventoryScope, ObservabilityReadAuthorization, ProducerView,
+    authorize_observability_read,
+};
 use crate::handlers::{Authentication, error_body, the_context};
 
 /// What can fail in a runtime-observations read.
@@ -85,6 +112,12 @@ pub enum RuntimeObservationsApiError {
     /// The request was not coherent: the artifact selector missing,
     /// empty or malformed.
     BadRequest(String),
+    /// The principal is authenticated and the artifact is of its
+    /// own account, but Cedar did not permit this read (deny, or a
+    /// decision that could not be taken): in the least-privilege
+    /// profile only a permit reads. In tenant mode, and for an
+    /// artifact of another account, this answer is unreachable.
+    Forbidden,
     /// The evidence context or a store could not answer.
     Unavailable,
 }
@@ -97,6 +130,13 @@ impl IntoResponse for RuntimeObservationsApiError {
                 error_body("unauthenticated", "unauthorized"),
             ),
             Self::BadRequest(reason) => (StatusCode::BAD_REQUEST, error_body("invalid", &reason)),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                error_body(
+                    "permission",
+                    "the principal may not read the runtime observations",
+                ),
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 error_body("unavailable", "the runtime observations are not available"),
@@ -450,13 +490,14 @@ fn project_runtime_observations(
     path = "/api/v1/runtime/observations",
     tag = "runtime",
     summary = "Consultar las observaciones de despliegue admitidas y aún asertadas de un artefacto de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. `artifact_hrn` es obligatorio y debe ser un HRN canónico de artefacto de este servicio (`hodei/artifacts/artifact/...`): sin él, vacío, mal formado o de otro tipo responde 400 con la forma de la casa. Un HRN bien formado de otra cuenta nunca se lee con su tenant: responde el mismo vacío honesto que un artefacto propio sin observaciones admitidas, sin oráculo de existencia. Cada observación listada procede de una arista `DeployedAs` aún asertada en el grafo proyectado cuyo soporte admitido es, en su contenido vigente, una observación `observed` del inventario de despliegues: digest efectivo acreditado solo desde el `imageID` de un pod en ejecución (la imagen deseada viaja literal y no acredita nada), `first_seen_at`, `last_seen_at`, `expires_at` con su marca `expired` cuando el TTL ya venció — expirada se declara expirada, nunca retirada, y la expiración no retira la arista en esta versión —, despliegue (cluster, namespace, nombre, contenedor), dueño según etiquetas y anotaciones, y el productor con la verificación que el registro admitido nombra. La retirada no se lista: retirar elimina el soporte y con él la entrada; el historial de retirada queda fuera de esta respuesta y se declara en las limitaciones. Cobertura honesta: con inventario configurado (cluster, namespaces y TTL declarados en `inventory_scope`), una respuesta no vacía con todos los soportes resueltos es completa dentro de ese alcance; una respuesta vacía es siempre parcial —también con inventario configurado— y declara en `coverage_missing` que la ausencia es desconocida y no ausencia observada, nunca un completo vacío; sin inventario configurado es siempre parcial y lo declara; un soporte asertado que no resuelve a su evidencia o a su contenido deja la respuesta parcial con la razón en `coverage_missing`. La ausencia de observaciones listadas es desconocida, no ausencia observada: que ninguna observación esté listada no prueba que el artefacto no corra, ni dentro ni fuera del alcance configurado.",
+    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. `artifact_hrn` es obligatorio y debe ser un HRN canónico de artefacto de este servicio (`hodei/artifacts/artifact/...`): sin él, vacío, mal formado o de otro tipo responde 400 con la forma de la casa. Un HRN bien formado de otra cuenta nunca se lee con su tenant: responde el mismo vacío honesto que un artefacto propio sin observaciones admitidas, sin oráculo de existencia. Cada observación listada procede de una arista `DeployedAs` aún asertada en el grafo proyectado cuyo soporte admitido es, en su contenido vigente, una observación `observed` del inventario de despliegues: digest efectivo acreditado solo desde el `imageID` de un pod en ejecución (la imagen deseada viaja literal y no acredita nada), `first_seen_at`, `last_seen_at`, `expires_at` con su marca `expired` cuando el TTL ya venció — expirada se declara expirada, nunca retirada, y la expiración no retira la arista en esta versión —, despliegue (cluster, namespace, nombre, contenedor), dueño según etiquetas y anotaciones, y el productor con la verificación que el registro admitido nombra. La retirada no se lista: retirar elimina el soporte y con él la entrada; el historial de retirada queda fuera de esta respuesta y se declara en las limitaciones. Cobertura honesta: con inventario configurado (cluster, namespaces y TTL declarados en `inventory_scope`), una respuesta no vacía con todos los soportes resueltos es completa dentro de ese alcance; una respuesta vacía es siempre parcial —también con inventario configurado— y declara en `coverage_missing` que la ausencia es desconocida y no ausencia observada, nunca un completo vacío; sin inventario configurado es siempre parcial y lo declara; un soporte asertado que no resuelve a su evidencia o a su contenido deja la respuesta parcial con la razón en `coverage_missing`. La ausencia de observaciones listadas es desconocida, no ausencia observada: que ninguna observación esté listada no prueba que el artefacto no corra, ni dentro ni fuera del alcance configurado. Autorización dentro de la cuenta: para un artefacto de la propia cuenta, con un bundle Cedar cableado (perfil de mínimo privilegio) exige además el permiso `Investigate` del servicio Artifacts sobre el artefacto mismo, resuelto antes de consultar el grafo, el almacén de evidencia o siquiera el contexto de evidencia —denegación o decisión indeterminada: 403, y dos identidades de la misma cuenta pueden recibir respuestas distintas—; sin bundle cableado rige el modo tenant (solo autenticación y alcance de cuenta: cualquier identidad verificada de la cuenta lee sus propios artefactos), que es el comportamiento por defecto declarado de ese perfil: cablear un bundle es la transición, y ese permiso es el grant que hay que añadir. Un artefacto de otra cuenta ni siquiera llega a la pregunta Cedar: la puerta tenant responde el vacío honesto sin consultar ningún almacén, para que una denegación no se convierta en oráculo, y con el contexto sin cablear la respuesta sigue siendo el mismo 503 para el artefacto propio permitido y para el ajeno.",
     security(("bearer_auth" = [])),
     params(RuntimeObservationsQuery),
     responses(
         (status = 200, description = "Las observaciones de despliegue admitidas y aún asertadas del artefacto de la cuenta del solicitante — digest efectivo, instantes, despliegue, TTL y expiración declarada, dueño, productor y verificación acreditados — con el alcance del inventario configurado y la cobertura declaradas; vacío honesto con cobertura para un artefacto sin observaciones, inexistente o ajeno.", body = RuntimeObservationsView, content_type = "application/json"),
         (status = 400, description = "Falta `artifact_hrn`, viene vacío, no es un HRN canónico o no nombra un artefacto de este servicio; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Con bundle Cedar cableado y un artefacto de la propia cuenta, el permiso `Investigate` sobre el artefacto no fue concedido (denegación o decisión indeterminada), resuelto antes de consultar el contexto de evidencia; en modo tenant sin bundle, y para un artefacto de otra cuenta, esta respuesta no se produce; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El contexto de evidencia no está cableado en este deployment, o el grafo o el almacén de evidencia no respondieron; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -485,11 +526,31 @@ pub async fn get_runtime_observations(
             "the artifact_hrn does not name an artifact of this service".to_string(),
         ));
     }
+    let account = context.account().as_str().to_owned();
+    // Authorization within the account (HSP-498): for an artifact of
+    // the caller's own account, the Cedar decision on the artifact
+    // itself is taken before the evidence context is even looked
+    // at — in the least-privilege profile only a permit for
+    // `Investigate` reads; tenant mode keeps the contract above. An
+    // artifact of another account never reaches this question: the
+    // tenant gate below answers the honest empty without consulting
+    // a store or the authorizer, so its refusal cannot become an
+    // oracle, and an unwired context still answers the same 503 for
+    // the permitted own artifact and the foreign one.
+    if subject.account_id() == account.as_str()
+        && authorize_observability_read(
+            &state,
+            &context,
+            crate::actions::investigate(),
+            &subject,
+        ) == ObservabilityReadAuthorization::Refused
+    {
+        return Err(RuntimeObservationsApiError::Forbidden);
+    }
     let stores = state
         .knowledge
         .as_ref()
         .ok_or(RuntimeObservationsApiError::Unavailable)?;
-    let account = context.account().as_str().to_owned();
     let scope = stores.deployment_inventory.as_ref();
     let now = state.identity.now();
 

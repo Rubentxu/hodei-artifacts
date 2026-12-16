@@ -2225,6 +2225,10 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // deployment wired none. No parameter names another account.
         // (The state of the audit delivery source is deployment-wide
         // counts and lives on the administrative surface above.)
+        // Within the account (HSP-498): with a Cedar bundle wired it
+        // requires `Investigate` on the account's synthetic
+        // audit-history resource, decided before the outbox; without
+        // a bundle the tenant contract applies (see the handler).
         .route(
             "/audit/events",
             get(crate::handlers::audit_events::list_audit_events),
@@ -2235,6 +2239,10 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // declared. No parameter names another account, and there is
         // no traversal of the registry: the snapshot reads the exact
         // triple or answers an honest empty.
+        // Within the account (HSP-498): with a Cedar bundle wired it
+        // requires `ReadRepository` on the account's synthetic
+        // repository resource, decided before the registry snapshot;
+        // without a bundle the tenant contract applies.
         .route(
             "/observability/artifact-usage",
             get(crate::handlers::artifact_usage::get_artifact_usage),
@@ -2248,6 +2256,11 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // artifact reads the same honest empty as an unobserved
         // one, and without a configured inventory the answer is
         // partial, never a complete empty.
+        // Within the account (HSP-498): with a Cedar bundle wired
+        // it requires `Investigate` on the artifact itself, decided
+        // before the evidence context; without a bundle the tenant
+        // contract applies, and a foreign artifact never reaches
+        // the Cedar question.
         .route(
             "/runtime/observations",
             get(crate::handlers::runtime_observations::get_runtime_observations),
@@ -2258,6 +2271,11 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // the promotion keeps deciding on the legacy translation — and
         // a subject of another account reads the same honest unknown
         // as an unmeasured one: its tenant is never read.
+        // Within the account (HSP-498): with a Cedar bundle wired
+        // it requires `Investigate` on the subject itself, decided
+        // before the risk facts; without a bundle the tenant
+        // contract applies, and a foreign subject never reaches
+        // the Cedar question.
         .route(
             "/risk/assessments",
             get(crate::handlers::risk_assessments::get_risk_assessment),

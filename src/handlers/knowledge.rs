@@ -23,6 +23,20 @@
 //! 4. Only then does anything get **read**, under the limits the
 //!    deployment fixes and the request can only narrow.
 //!
+//! The knowledge reads above always decide through Cedar (the
+//! `Investigate` action on the subject) in every profile: the surface
+//! is only mounted when the bundle declares that action. The four
+//! tenant observability reads beside it — audit history, artifact
+//! usage, contextual risk and runtime observations — keep their
+//! authentication and account scoping in every profile and add this
+//! same decide-before-reading step in the least-privilege profile,
+//! through [`authorize_observability_read`]: without a wired Cedar
+//! bundle they keep the tenant contract (every verified identity of
+//! the account reads), which is their declared default, and with one
+//! only a permit reads. Cross-account isolation is unchanged in both
+//! profiles; the gate distinguishes identities *within* an account,
+//! which the tenant contract deliberately never could.
+//!
 //! # What the client never declares
 //!
 //! On the admission the client names the repository, the path of the
@@ -43,7 +57,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use hodei_authz::VerifiedContext;
+use hodei_authz::{ActionId, VerifiedContext};
 use hodei_evidence::application::admission_profile::ProfileDecision;
 use hodei_evidence::application::ingestion::{
     EvidenceIngestion, IngestionRequest, evidence_identity,
@@ -1163,6 +1177,79 @@ pub(crate) fn authorize_subject(
         Ok(())
     } else {
         Err(KnowledgeApiError::Forbidden)
+    }
+}
+
+/// How an observability read was authorized (HSP-498).
+///
+/// The four tenant observability reads beside the knowledge surface
+/// — audit history, artifact usage, contextual risk and runtime
+/// observations — authenticate and scope by account in every
+/// profile, exactly as they did before this contract. What they did
+/// not do was ask Cedar, so two identities of one account could not
+/// receive different decisions about them. This outcome is the small
+/// shared seam those reads now decide through, before any store is
+/// consulted; it reuses the one authorization circuit
+/// ([`crate::authorization::AuthorizeResourceUseCase::execute_canonical`])
+/// every other resource already decides through:
+///
+/// - [`ObservabilityReadAuthorization::Permitted`] — a Cedar bundle
+///   is wired (the least-privilege profile) and it permits `action`
+///   on `resource` for this principal.
+/// - [`ObservabilityReadAuthorization::Refused`] — a bundle is wired
+///   and the decision is a deny, an indeterminate evaluation, or a
+///   resource the evaluator cannot model. All three refuse: only an
+///   explicit permit reads, and the caller answers the same 403 for
+///   each, so the refusal does not say which one it was.
+/// - [`ObservabilityReadAuthorization::TenantMode`] — no non-default
+///   authorizer is wired, so there is no bundle to decide with. The
+///   read keeps its pre-HSP-498 tenant contract: authentication and
+///   account scoping only, and every verified identity of the
+///   account reads. That is the declared default of a deployment
+///   composed without a Cedar bundle, not a silent fallback: it is
+///   logged on every such read, and wiring a bundle — which flips
+///   the same readiness bit the administrative gate reads — moves
+///   the read to the least-privilege profile with no other change;
+///   identities the bundle does not permit then receive 403.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservabilityReadAuthorization {
+    /// No authorizer is wired: the tenant contract applies (see the
+    /// type documentation). Not a Cedar permit.
+    TenantMode,
+    /// A wired bundle permits the read.
+    Permitted,
+    /// A wired bundle denies it, or could not decide.
+    Refused,
+}
+
+/// Decides an observability read before its store is consulted.
+///
+/// Tenant mode is read from the same readiness bit the administrative
+/// gate uses to know a non-default authorizer was wired
+/// ([`AppState::admin_surface_ready`]): a deployment that wired an
+/// authenticator but no authorizer has no bundle to consult, and
+/// pretending otherwise would turn every read into a refusal without
+/// saying so. A hand-built state declares both ports at construction
+/// and is therefore always in the least-privilege profile.
+pub(crate) fn authorize_observability_read(
+    state: &AppState,
+    context: &VerifiedContext,
+    action: ActionId,
+    resource: &Hrn,
+) -> ObservabilityReadAuthorization {
+    if !state.admin_surface_ready() {
+        tracing::warn!(
+            "observability read served in tenant mode: no authorizer is wired, so no Cedar \
+             decision is consulted; wire a bundle to enforce per-principal capabilities"
+        );
+        return ObservabilityReadAuthorization::TenantMode;
+    }
+    match state
+        .authorize_resource
+        .execute_canonical(context.clone(), action, resource)
+    {
+        Ok(outcome) if outcome.allows_access() => ObservabilityReadAuthorization::Permitted,
+        _ => ObservabilityReadAuthorization::Refused,
     }
 }
 
