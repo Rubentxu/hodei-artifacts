@@ -4113,8 +4113,11 @@ async fn composed_manifest_whole_cold_origin_reads_the_source_once() {
 
 /// Warm cache: a corrupt LATER block of the cached copy is discovered at
 /// its block, never before the first byte. The whole download delivers
-/// the blocks that check and refuses at the corrupt one; the source
-/// counters stay at zero because the copy is local.
+/// the blocks that check and refuses at the corrupt one without handing
+/// out its bytes; the source counters stay at zero because the copy is
+/// local. The verdict invalidates the entry: the NEXT request
+/// repopulates it from the healthy source with one session, and a
+/// healthy hit after that reads nothing from the source again.
 #[tokio::test]
 async fn composed_manifest_whole_warm_delivers_blocks_before_a_later_corruption() {
     use hodei_hub::integrity_manifest::InMemoryManifestAuthority;
@@ -4174,6 +4177,7 @@ async fn composed_manifest_whole_warm_delivers_blocks_before_a_later_corruption(
     );
     let mut stream = opened.expect("the warm whole content opens");
     let mut failure = None;
+    let mut handed_out: Vec<u8> = Vec::new();
     while let Some(block) = match stream.the_next_block().await {
         Ok(block) => block,
         Err(error) => {
@@ -4182,6 +4186,7 @@ async fn composed_manifest_whole_warm_delivers_blocks_before_a_later_corruption(
         }
     } {
         delivered += block.len() as u64;
+        handed_out.extend_from_slice(&block);
     }
     let sessions = fixture.destination.the_gets() - gets_before;
     let bytes = fixture.destination.the_served() - served_before;
@@ -4197,9 +4202,118 @@ async fn composed_manifest_whole_warm_delivers_blocks_before_a_later_corruption(
         delivered, 2048,
         "the two blocks that check were delivered before the corrupt one"
     );
+    assert_eq!(
+        handed_out,
+        the_composed_expected(fixture.size)[..2048],
+        "no byte of the corrupt block was ever handed out"
+    );
     assert_eq!(sessions, 0, "a warm read never asks the source");
     assert_eq!(bytes, 0, "a warm read hands out no source bytes");
     assert!(stream.the_next_block().await.unwrap().is_none());
+    drop(stream);
+    assert_eq!(
+        fixture.cache.the_entries(),
+        (0, 0),
+        "the corruption verdict invalidated the cached copy for future requests"
+    );
+
+    // Second request: the entry is gone, so the download repopulates
+    // it from the healthy source -- one session, the content once --
+    // and serves the full verified content.
+    let gets_before = fixture.destination.the_gets();
+    let served_before = fixture.destination.the_served();
+    let origin_before = fixture.origin.the_gets();
+    let source = VerifiedManifestSource::open(
+        fixture.cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let mut stream = source.the_whole().await.expect("the second whole opens");
+    assert_eq!(
+        stream.origin_tracker().origin(),
+        hodei_hub::blob::ReadOrigin::Underlying,
+        "the second request is served by the source, not by the corrupt copy"
+    );
+    let mut served: Vec<u8> = Vec::new();
+    while let Some(block) = stream.the_next_block().await.expect("each block checks") {
+        served.extend_from_slice(&block);
+    }
+    drop(stream);
+    let sessions = fixture.destination.the_gets() - gets_before;
+    let bytes = fixture.destination.the_served() - served_before;
+    println!(
+        "AUD16-09 warm_whole_second sessions={sessions} served={bytes} size={} origin_delta={} entries={:?}",
+        fixture.size,
+        fixture.origin.the_gets() - origin_before,
+        fixture.cache.the_entries()
+    );
+    assert_eq!(served, the_composed_expected(fixture.size));
+    assert_eq!(
+        sessions, 1,
+        "the repopulation opened the healthy source once"
+    );
+    assert_eq!(
+        bytes, fixture.size,
+        "the repopulation handed out the content once"
+    );
+    assert_eq!(
+        fixture.origin.the_gets() - origin_before,
+        0,
+        "the destination answered; the origin was never asked"
+    );
+    assert_eq!(
+        fixture.cache.the_entries(),
+        (1, fixture.size),
+        "the second request repopulated a valid entry"
+    );
+    assert!(fixture.cache.the_cache_is_clean());
+
+    // Healthy hit after the repopulation: served locally, with no
+    // source session and no whole-object proof before serving.
+    let gets_before = fixture.destination.the_gets();
+    let served_before = fixture.destination.the_served();
+    let source = VerifiedManifestSource::open(
+        fixture.cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let mut stream = source.the_whole().await.expect("the healthy hit opens");
+    assert_eq!(
+        stream.origin_tracker().origin(),
+        hodei_hub::blob::ReadOrigin::HotCache,
+        "the healthy hit is served by the repopulated local copy"
+    );
+    let first = stream
+        .the_next_block()
+        .await
+        .expect("the first block checks")
+        .expect("the content has a first block");
+    assert_eq!(first.len(), 1024);
+    let mut served: Vec<u8> = Vec::new();
+    served.append(&mut first.to_vec());
+    while let Some(block) = stream.the_next_block().await.expect("each block checks") {
+        served.extend_from_slice(&block);
+    }
+    drop(stream);
+    let sessions = fixture.destination.the_gets() - gets_before;
+    let bytes = fixture.destination.the_served() - served_before;
+    println!(
+        "AUD16-09 warm_whole_third sessions={sessions} served={bytes} delivered={}",
+        served.len()
+    );
+    assert_eq!(served, the_composed_expected(fixture.size));
+    assert_eq!(
+        sessions, 0,
+        "a healthy hit re-reads nothing from the source"
+    );
+    assert_eq!(bytes, 0, "a healthy hit hands out no source bytes");
+    assert_eq!(fixture.cache.the_entries(), (1, fixture.size));
 }
 
 /// The located read ceiling is respected identically by the whole and
