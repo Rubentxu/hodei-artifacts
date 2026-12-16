@@ -935,6 +935,46 @@ impl JointPlane {
         })
     }
 
+    /// Bytes only (HSP-506): the joint pool's RAM for one allocation,
+    /// with no class turn, no account slot and no upload slot. The
+    /// verified-read gate's buffer reservations draw here, so a
+    /// download frame never depends on the upload turnstile.
+    async fn acquire_buffer_bytes(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::ExceedsBudget {
+            class: BudgetClass::Download,
+        })?;
+        if permits as usize > self.limits.per_replica_bytes {
+            return Err(DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Download,
+            });
+        }
+        if permits == 0 {
+            return Ok(BudgetLease {
+                _slot: None,
+                pool: None,
+                _class_slot: None,
+                class_bytes: None,
+                _spool: None,
+                _account: None,
+                reserved: 0,
+            });
+        }
+        let deadline = self.the_deadline();
+        let pool = self.the_pool_permit(permits, deadline).await?;
+        Ok(BudgetLease {
+            _slot: None,
+            pool: Some(pool),
+            _class_slot: None,
+            class_bytes: None,
+            _spool: None,
+            _account: None,
+            reserved: permits as usize,
+        })
+    }
+
     /// One live staging stream, or the typed saturation: sync, because the
     /// store's session opens on its own path and the refusal must be
     /// finite and named before the store is touched.
@@ -1183,9 +1223,12 @@ impl TransferLease for BudgetLease {
 /// The verified reads (HSP-405) draw THIS budget, they do not declare a
 /// new one (HSP-403): the buffer of the small route comes from the joint
 /// RAM pool, the private spool of the large route from the staging disk
-/// gate, and both leases die with the verified content.
+/// gate, and both leases die with the verified content. A buffer
+/// reservation names BYTES ONLY (HSP-506): no upload slot, no class
+/// turn -- a download frame with RAM free never waits on the upload
+/// turnstile.
 #[derive(Debug)]
-struct VerifiedBufferLease(UploadLease);
+struct VerifiedBufferLease(BudgetLease);
 
 impl TransferLease for VerifiedBufferLease {
     fn the_reserved_bytes(&self) -> usize {
@@ -1227,14 +1270,17 @@ impl hodei_hub::verified_read::VerifiedReadGate for UploadBudget {
     > {
         use hodei_hub::verified_read::SpoolRefusal;
         let bytes = usize::try_from(bytes).map_err(|_| SpoolRefusal::Exceeds)?;
-        match self.acquire(bytes).await {
+        // Bytes only (HSP-506): the gate lends RAM, never an operation
+        // turn. Transport chunks and download frames draw here; the
+        // upload slots stay with the uploads that own them.
+        match self.acquire_buffer_bytes(bytes).await {
             Ok(lease) => Ok(Box::new(VerifiedBufferLease(lease))),
-            Err(UploadBudgetRefusal::ExceedsBudget) => Err(SpoolRefusal::Exceeds),
-            Err(UploadBudgetRefusal::Saturated { retry_after_secs }) => {
-                Err(SpoolRefusal::Saturated {
-                    retry_after_secs: Some(retry_after_secs),
-                })
+            Err(DataPlaneRefusal::ExceedsBudget { .. } | DataPlaneRefusal::SpoolExceeds) => {
+                Err(SpoolRefusal::Exceeds)
             }
+            Err(other) => Err(SpoolRefusal::Saturated {
+                retry_after_secs: other.retry_after_secs(),
+            }),
         }
     }
 
@@ -1908,23 +1954,78 @@ impl UploadBudget {
         result
     }
 
+    /// Bytes only (HSP-506): RAM for one allocation, never an operation
+    /// turn. The verified-read gate reserves transport chunks and
+    /// retained frames here; uploads keep their slots in [`UploadBudget::acquire`].
+    pub async fn acquire_buffer_bytes(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            Some(joint) => joint.acquire_buffer_bytes(bytes_needed).await,
+            None => {
+                if bytes_needed > self.limits.max_in_flight_bytes {
+                    return Err(DataPlaneRefusal::ExceedsBudget {
+                        class: BudgetClass::Download,
+                    });
+                }
+                let permits =
+                    u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::ExceedsBudget {
+                        class: BudgetClass::Download,
+                    })?;
+                if permits == 0 {
+                    return Ok(BudgetLease {
+                        _slot: None,
+                        pool: None,
+                        _class_slot: None,
+                        class_bytes: None,
+                        _spool: None,
+                        _account: None,
+                        reserved: 0,
+                    });
+                }
+                let retry_after_secs = self.limits.retry_after_secs;
+                let pool = if self.limits.acquire_timeout.is_zero() {
+                    Arc::clone(&self.bytes)
+                        .try_acquire_many_owned(permits)
+                        .map_err(|_| DataPlaneRefusal::PoolSaturated { retry_after_secs })?
+                } else {
+                    let deadline = Instant::now() + self.limits.acquire_timeout;
+                    acquire_with_deadline(
+                        Arc::clone(&self.bytes),
+                        permits,
+                        deadline,
+                        retry_after_secs,
+                    )
+                    .await
+                    .map_err(|_| DataPlaneRefusal::PoolSaturated { retry_after_secs })?
+                };
+                Ok(BudgetLease {
+                    _slot: None,
+                    pool: Some(pool),
+                    _class_slot: None,
+                    class_bytes: None,
+                    _spool: None,
+                    _account: None,
+                    reserved: permits as usize,
+                })
+            }
+        }
+    }
+
     /// A download's chunk lease (HSP-403): the joint pool under the
     /// account's fairness, never an upload turn. Streaming never
     /// over-reserves the logical size: the lease names the chunk in
-    /// flight, exactly the HSP-395 shape. A standalone budget falls back
-    /// to the plain admission and does not count accounts: the harness
-    /// contracts keep their behavior.
+    /// flight, exactly the HSP-395 shape. A standalone budget lends the
+    /// same bytes-only reservation and does not count accounts
+    /// (HSP-506): a download never consumes an upload slot.
     pub async fn acquire_download(
         &self,
         bytes_needed: usize,
         account: Option<&str>,
     ) -> Result<BudgetLease, DataPlaneRefusal> {
         match &self.joint {
-            None => self
-                .acquire(bytes_needed)
-                .await
-                .map(BudgetLease::of_upload)
-                .map_err(DataPlaneRefusal::of_upload_refusal),
+            None => self.acquire_buffer_bytes(bytes_needed).await,
             Some(joint) => joint.acquire_download(bytes_needed, account).await,
         }
     }
@@ -4456,5 +4557,51 @@ mod hsp423_serving_admission {
             chunk * 4,
             "everything came back when the last owner died"
         );
+    }
+
+    /// HSP-506 (c): a buffer reservation names bytes only. With every
+    /// upload slot taken and RAM free, a download frame still reserves
+    /// its bytes; the slot count is untouched either way.
+    #[tokio::test]
+    async fn a_buffer_reservation_never_takes_an_upload_slot() {
+        let budget = UploadBudget::new(UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 1024 * 1024,
+            max_in_flight_bytes: 1024 * 1024,
+            max_concurrent_uploads: 1,
+            acquire_timeout: Duration::ZERO,
+            retry_after_secs: 2,
+        });
+        let upload = budget.acquire(1024).await.expect("the one upload slot");
+        assert_eq!(budget.available_slots(), 0);
+        use hodei_hub::verified_read::VerifiedReadGate;
+        let frame = budget
+            .acquire_buffer(4096)
+            .await
+            .expect("a download frame with RAM free needs no upload slot");
+        assert_eq!(
+            budget.available_slots(),
+            0,
+            "the buffer reservation took no upload slot"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            1024 * 1024 - 1024 - 4096,
+            "the frame holds exactly its bytes"
+        );
+        let download = budget
+            .acquire_download(2048, None)
+            .await
+            .expect("a download with RAM free needs no upload slot");
+        assert_eq!(
+            budget.available_bytes(),
+            1024 * 1024 - 1024 - 4096 - 2048,
+            "the download holds exactly its bytes"
+        );
+        drop(frame);
+        drop(download);
+        assert_eq!(budget.available_bytes(), 1024 * 1024 - 1024);
+        drop(upload);
+        assert_eq!(budget.available_slots(), 1, "every slot came back");
     }
 }

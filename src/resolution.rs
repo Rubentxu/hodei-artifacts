@@ -1422,7 +1422,9 @@ pub(crate) fn the_verified_window_body(
         }
     };
     match content {
-        TheContent::InMemory { mut bytes, lease } => {
+        TheContent::InMemory {
+            mut bytes, lease, ..
+        } => {
             // The window of the verdict's own buffer, one frame. The
             // lease travels INSIDE the frame: the bytes can outlive the
             // stream that emitted them -- a clone, a connection buffer
@@ -2284,6 +2286,8 @@ mod tests {
         /// The joint budget of the tests: a pool that fits the traffic,
         /// a spool ceiling the tests pick, zero wait (fail closed at
         /// once), a finite `Retry-After`.
+        // Spool-route tests pass a pool above the transport ceiling
+        // (HSP-506): verification reserves it before the first chunk.
         fn the_budget(max_spool_bytes: usize, pool: usize) -> UploadBudget {
             UploadBudget::the_joint_budget(
                 UploadBudgetLimits {
@@ -2487,7 +2491,7 @@ mod tests {
 
             let (reader, spool) = the_reader(
                 Arc::clone(&store),
-                the_budget(8 * 1024 * 1024, 4 * 1024 * 1024),
+                the_budget(8 * 1024 * 1024, 16 * 1024 * 1024),
             )
             .await;
             let answer = reader
@@ -2516,7 +2520,7 @@ mod tests {
             let content = the_large_content();
             let (store, _directory, digest) = a_store_with(&content).await;
             let (reader, spool) =
-                the_reader(store, the_budget(8 * 1024 * 1024, 4 * 1024 * 1024)).await;
+                the_reader(store, the_budget(8 * 1024 * 1024, 16 * 1024 * 1024)).await;
 
             let content = reader
                 .the_range(&digest, Some(content.len() as u64), 1000, 5000)
@@ -2534,7 +2538,7 @@ mod tests {
             let (store, _directory, digest) = a_store_with(&content).await;
             let (reader, spool) = the_reader(
                 Arc::clone(&store),
-                the_budget(8 * 1024 * 1024, 4 * 1024 * 1024),
+                the_budget(8 * 1024 * 1024, 16 * 1024 * 1024),
             )
             .await;
 
@@ -2750,6 +2754,7 @@ mod tests {
             let content = hodei_hub::verified_read::VerifiedContent::InMemory {
                 bytes: the_small_content(),
                 lease: Box::new(TheCountingLease(Arc::clone(&live))),
+                gate: None,
             };
             let body = the_verified_body(content);
             let served = to_bytes(body, usize::MAX).await.expect("the body");
