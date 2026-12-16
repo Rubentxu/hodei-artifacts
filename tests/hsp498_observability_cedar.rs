@@ -21,6 +21,14 @@
 //!   makes the decision-before-context order observable; the
 //!   foreign artifact answers the same 503 body as the permitted
 //!   own one — no oracle.
+//! - HSP-508: every bundle here is validated against the shipped
+//!   community schema (`CedarAuthorizer::from_policies`, never
+//!   unchecked), and the usage read decides `ReadRepository` on the
+//!   catalog repository — its real HRN and trusted `namespace`/`tags`
+//!   scope — so a grant by HRN and a policy by scope see the same
+//!   identity as the rest of the catalog; a grant on the former
+//!   synthetic global identity no longer permits, and a repository
+//!   the catalog cannot resolve refuses in bundle mode.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use cedar_policy::Entities;
+use cedar_policy::{Entities, Schema};
 use chrono::{DateTime, Utc};
 use hodei_artifacts_api::app_state::AppState;
 use hodei_artifacts_api::authorization::AuthorizerPort;
@@ -44,6 +52,10 @@ use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
     AccountId, AuthenticationError, AuthorizationOutcome, Credentials, IndeterminateReason,
     PrincipalAuthenticator, PrincipalClaims, PrincipalId,
+};
+use hodei_catalog::{
+    CatalogError, CatalogReader, CatalogWriter, DigestScope, RepositoryConfig,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode,
 };
 use hodei_policies::build_schema::error::BuildSchemaError;
 use hodei_policies::build_schema::ports::SchemaStoragePort;
@@ -212,21 +224,210 @@ impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for Stu
     }
 }
 
-/// A real Cedar bundle that grants alice — and only alice, of the
-/// acme identities — the two capabilities the observability reads
-/// ask for. Carol, of the same account, matches nothing.
-fn alice_grants() -> Arc<dyn AuthorizerPort> {
+/// A Cedar authorizer built the production way: the policies are
+/// validated against the shipped community schema, never trusted
+/// unchecked (HSP-508). A policy that does not validate against the
+/// real schema fails the test that builds it.
+fn authorizer_for(policies: &str) -> Arc<dyn AuthorizerPort> {
+    let schema = Schema::from_json_str(include_str!("../config/community/schema.json"))
+        .expect("the shipped community schema");
     Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
         Arc::new(
-            CedarAuthorizer::from_policies_unchecked(
-                r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"Investigate", resource);
-permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"ReadRepository", resource);"#,
+            CedarAuthorizer::from_policies(
+                policies,
                 Entities::empty(),
                 Arc::new(HrnCedarMapper),
+                schema,
             )
-            .expect("the authorizer of the test"),
+            .expect("the policies validate against the community schema"),
         ),
     ))
+}
+
+/// A real Cedar bundle that grants alice — and only alice, of the
+/// acme identities — the two capabilities the observability reads
+/// ask for. The `ReadRepository` grant names the catalog repository
+/// by its real HRN, the identity the usage read decides on since
+/// HSP-508. Carol, of the same account, matches nothing.
+fn alice_grants() -> Arc<dyn AuthorizerPort> {
+    authorizer_for(
+        r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"Investigate", resource);
+permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"ReadRepository", resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/releases");"#,
+    )
+}
+
+/// The one catalog repository the usage identity needs: acme's
+/// `releases` in the `eu` region, carrying the trusted scope the
+/// catalog contract publishes — namespace from the account, tags
+/// from its validated settings.
+fn scoped_repository() -> RepositoryDescriptor {
+    let now = Utc::now();
+    RepositoryDescriptor {
+        hrn: hodei_catalog::repository_hrn("hodei", "artifacts", "eu", ACME, "releases"),
+        account: ACME.to_string(),
+        repo_key: "releases".to_string(),
+        format: RepositoryFormat::Raw,
+        mode: RepositoryMode::Hosted,
+        config: RepositoryConfig {
+            version: 1,
+            digest_scope: DigestScope::Global,
+            config_settings: serde_json::json!({ "tags": ["prod"] }),
+        },
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// The catalog of the test: `releases` exists for acme, nothing
+/// exists for anyone else — the same answer a foreign or absent
+/// repository gets from the real catalog.
+struct ScopedCatalog;
+
+impl ScopedCatalog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+#[async_trait]
+impl CatalogReader for ScopedCatalog {
+    async fn repository(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        if principal_account == ACME && repo_key == "releases" {
+            Ok(scoped_repository())
+        } else {
+            Err(CatalogError::missing("repository", repo_key))
+        }
+    }
+
+    async fn assets_under(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _prefix: &str,
+    ) -> Result<Vec<hodei_catalog::AssetRecord>, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn asset(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+    ) -> Result<hodei_catalog::AssetRecord, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn version(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _coordinates: &hodei_catalog::PackageCoordinates,
+    ) -> Result<hodei_catalog::PackageVersion, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn tag(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _tag_name: &str,
+    ) -> Result<hodei_catalog::MutableTag, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn reference(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+    ) -> Result<hodei_catalog::BlobReference, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn tags(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+    ) -> Result<Vec<hodei_catalog::MutableTag>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    async fn referrers(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+        _subject: &hodei_evidence::domain::content::ContentDigest,
+    ) -> Result<Vec<hodei_catalog::ReferrerRecord>, CatalogError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The writer of the test never writes: these surfaces only read.
+#[async_trait]
+impl CatalogWriter for ScopedCatalog {
+    async fn create_repository(
+        &self,
+        _principal_account: &str,
+        _descriptor: RepositoryDescriptor,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        Err(CatalogError::Unavailable {
+            detail: "the test writes no repository".to_string(),
+        })
+    }
+
+    async fn update_config(
+        &self,
+        _principal_account: &str,
+        repo_key: &str,
+        _config: RepositoryConfig,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        Err(CatalogError::missing("repository", repo_key))
+    }
+
+    async fn publish(
+        &self,
+        _principal_account: &str,
+        _publication: hodei_catalog::Publication,
+    ) -> Result<hodei_catalog::PublishOutcome, CatalogError> {
+        Err(CatalogError::Unavailable {
+            detail: "the test writes no content".to_string(),
+        })
+    }
+
+    async fn move_tag(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _tag_name: &str,
+        _coordinates: hodei_catalog::PackageCoordinates,
+    ) -> Result<hodei_catalog::MutableTag, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn move_asset(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+        _coordinates: hodei_catalog::PackageCoordinates,
+    ) -> Result<hodei_catalog::AssetRecord, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
+
+    async fn delete_asset(
+        &self,
+        _principal_account: &str,
+        repository: &str,
+        _asset_path: &str,
+        _actor: &str,
+        _correlation_id: &str,
+    ) -> Result<hodei_catalog::AssetDeletion, CatalogError> {
+        Err(CatalogError::missing("repository", repository))
+    }
 }
 
 /// An authorizer that can decide nothing: every request is
@@ -373,8 +574,10 @@ fn the_router(
 ) -> axum::Router {
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let catalog = ScopedCatalog::new();
     let mut state = AppState::from_composition_root("test".to_string(), root)
-        .with_authenticator(Arc::new(TestAuthenticator));
+        .with_authenticator(Arc::new(TestAuthenticator))
+        .with_catalog(catalog.clone(), catalog);
     if let Some(authorizer) = authorizer {
         state = state.with_authorization(authorizer);
     }
@@ -564,6 +767,75 @@ async fn usage_identities_of_one_account_get_different_decisions() {
     assert_eq!(body["windows"].as_array().map(Vec::len), Some(0));
 
     let (status, body) = get(&router, &uri, Some("carol")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "permission");
+}
+
+#[tokio::test]
+async fn usage_hrn_grant_and_scope_policy_see_the_same_catalog_repository() {
+    let uri = format!("/api/v1/observability/artifact-usage?repository=releases&digest={DIGEST}");
+
+    // By exact repository HRN: the grant names the catalog identity,
+    // region included — the same resource every other repository
+    // decision in the catalog sees.
+    let by_hrn = the_router(
+        None,
+        StubRiskFacts::new(),
+        Some(authorizer_for(
+            r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"ReadRepository", resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/releases");"#,
+        )),
+    );
+    let (status, body) = get(&by_hrn, &uri, Some("alice")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&by_hrn, &uri, Some("carol")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // By trusted scope: namespace and tags come from the catalog
+    // descriptor, carried into the decision exactly as the rest of
+    // the catalog carries them.
+    let by_scope = the_router(
+        None,
+        StubRiskFacts::new(),
+        Some(authorizer_for(
+            r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"ReadRepository", resource) when { resource has namespace && resource.namespace == "acme" && resource has tags && resource.tags.contains("prod") };"#,
+        )),
+    );
+    let (status, body) = get(&by_scope, &uri, Some("alice")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&by_scope, &uri, Some("carol")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn usage_grant_on_the_former_synthetic_global_identity_no_longer_permits() {
+    // Transition (HSP-508): a grant written against the synthetic
+    // region-less HRN this read decided on before decides nothing
+    // now — the decided resource is the catalog repository. A
+    // migrating deployment re-grants on the HRN or the scope above.
+    let router = the_router(
+        None,
+        StubRiskFacts::new(),
+        Some(authorizer_for(
+            r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"ReadRepository", resource == Artifacts::Repository::"hrn:hodei:artifacts:global:acme:repository/releases");"#,
+        )),
+    );
+    let uri = format!("/api/v1/observability/artifact-usage?repository=releases&digest={DIGEST}");
+    let (status, body) = get(&router, &uri, Some("alice")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "permission");
+}
+
+#[tokio::test]
+async fn usage_of_a_repository_the_catalog_cannot_resolve_is_refused_in_bundle_mode() {
+    // No trusted identity, no permit: in the least-privilege profile
+    // a repository the catalog does not resolve for this account
+    // refuses before the registry is read, even for a permitted
+    // principal. (Tenant mode keeps its honest empty; these cases
+    // run with a bundle wired.)
+    let router = the_router(None, StubRiskFacts::new(), Some(alice_grants()));
+    let uri =
+        format!("/api/v1/observability/artifact-usage?repository=never-created&digest={DIGEST}");
+    let (status, body) = get(&router, &uri, Some("alice")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "permission");
 }

@@ -385,12 +385,21 @@ pub fn check_declared(schema: &Schema, action: &ActionId) -> Result<(), String> 
 /// for that permission, because a listing says what is inside. A bundle
 /// that does not declare it would leave those two surfaces without a
 /// verdict, and every request would end in a 500.
+///
+/// The investigation action is always required for the same reason
+/// (HSP-508): the tenant observability reads — audit history,
+/// contextual risk and runtime observations — are mounted on every
+/// deployment and decide `Investigate` in the least-privilege profile,
+/// independently of whether the knowledge surface is enabled. Gating
+/// the check on that surface let a bundle start and then deny those
+/// reads for every principal. The parameter is retained so existing
+/// call sites keep compiling; it no longer gates the check.
 pub fn check_service_declared(
     schema: &Schema,
     admin_enabled: bool,
     raw_enabled: bool,
     oci_enabled: bool,
-    investigation_enabled: bool,
+    _investigation_enabled: bool,
 ) -> Result<(), String> {
     check_declared(schema, &read_repository())?;
     check_declared(schema, &read_capsule())?;
@@ -401,6 +410,11 @@ pub fn check_service_declared(
     check_declared(schema, &manage_repository_freeze())?;
     check_scope_attributes_declared(schema)?;
     check_declared(schema, &download_asset())?;
+    // The observability reads are always mounted and decide this
+    // action in the least-privilege profile (see the fn doc): without
+    // the declaration the bundle cannot grant it, and every such read
+    // would end in a 403 instead of the service refusing to start.
+    check_declared(schema, &investigate())?;
     if admin_enabled {
         check_declared(schema, &access_admin_api())?;
     }
@@ -418,12 +432,6 @@ pub fn check_service_declared(
         // The receipts of execution (HSP-37) are ingested over the same raw
         // surface; the same reasoning applies.
         check_declared(schema, &ingest_execution_receipt())?;
-    }
-    if investigation_enabled {
-        // The investigation surface asks for its own action: a bundle that
-        // does not declare it cannot grant it, and every request would end
-        // in a 403 instead of the service refusing to start.
-        check_declared(schema, &investigate())?;
     }
     Ok(())
 }
@@ -510,7 +518,62 @@ mod scope_tests {
             check_declared(&schema, &verify_trust_passport())
                 .expect("passport verification action declared");
             check_declared(&schema, &manage_repository_freeze()).expect("freeze action declared");
+            check_declared(&schema, &investigate()).expect("investigation action declared");
         }
+    }
+
+    #[test]
+    fn a_schema_without_the_investigation_action_is_refused_at_boot() {
+        // The observability reads are always mounted (HSP-508): the
+        // check refuses a bundle without `Investigate` even when the
+        // knowledge surface is not enabled.
+        let text = include_str!("../config/community/schema.json")
+            .replace("\"Investigate\"", "\"ExploreSomethingElse\"");
+        let error = check_service_declared(&schema_of(&text), false, false, false, false)
+            .expect_err("a bundle without the investigation action must not start");
+        assert!(error.contains("Investigate"), "{error}");
+    }
+
+    #[test]
+    fn the_community_bundle_validates_against_the_community_schema() {
+        use std::sync::Arc;
+
+        use cedar_policy::Entities;
+        use hodei_authz::cedar::CedarAuthorizer;
+        use hodei_authz::hrn_mapper::HrnCedarMapper;
+
+        let schema = schema_of(include_str!("../config/community/schema.json"));
+        let shipped = include_str!("../config/community/policies.cedar")
+            .replace("__ACCOUNT__", "acme")
+            .replace("__USER__", "alice");
+        CedarAuthorizer::from_policies(
+            &shipped,
+            Entities::empty(),
+            Arc::new(HrnCedarMapper),
+            schema.clone(),
+        )
+        .expect("the shipped community policies validate against the shipped schema");
+
+        let grant = r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"Investigate", resource);"#;
+        CedarAuthorizer::from_policies(
+            grant,
+            Entities::empty(),
+            Arc::new(HrnCedarMapper),
+            schema.clone(),
+        )
+        .expect("an explicit Investigate grant validates against the community schema");
+
+        let undeclared = r#"permit(principal == Iam::User::"hrn:hodei:iam::acme:User/alice", action == Artifacts::Action::"TeleportAsset", resource);"#;
+        assert!(
+            CedarAuthorizer::from_policies(
+                undeclared,
+                Entities::empty(),
+                Arc::new(HrnCedarMapper),
+                schema,
+            )
+            .is_err(),
+            "a policy on an undeclared action must not validate"
+        );
     }
 
     #[test]

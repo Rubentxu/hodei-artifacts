@@ -30,7 +30,9 @@
 //! usage, contextual risk and runtime observations — keep their
 //! authentication and account scoping in every profile and add this
 //! same decide-before-reading step in the least-privilege profile,
-//! through [`authorize_observability_read`]: without a wired Cedar
+//! through [`authorize_observability_read`] (usage resolves the
+//! catalog repository and decides on its real HRN and trusted scope,
+//! through [`authorize_repository_usage_read`]): without a wired Cedar
 //! bundle they keep the tenant contract (every verified identity of
 //! the account reads), which is their declared default, and with one
 //! only a permit reads. Cross-account isolation is unchanged in both
@@ -1248,6 +1250,67 @@ pub(crate) fn authorize_observability_read(
         .authorize_resource
         .execute_canonical(context.clone(), action, resource)
     {
+        Ok(outcome) if outcome.allows_access() => ObservabilityReadAuthorization::Permitted,
+        _ => ObservabilityReadAuthorization::Refused,
+    }
+}
+
+/// Decides the artifact-usage read before the registry is read (HSP-508).
+///
+/// The usage registry is keyed by (account, repository key, digest) with
+/// no region, but the decision is taken on the catalog repository: the
+/// descriptor resolved for the caller's account carries the real HRN —
+/// region included — and its trusted scope (`namespace`, `tags`), exactly
+/// the identity every other repository decision sees through
+/// [`crate::authorization::AuthorizeResourceUseCase::execute_repository`].
+/// A grant by HRN and a policy by namespace or tags therefore decide this
+/// read the same way they decide the rest of the catalog. The synthetic
+/// region-less identity this read decided on before HSP-508 is gone: a
+/// grant written against it no longer permits here, and a migrating
+/// deployment re-grants on the repository HRN or on its scope.
+///
+/// Fail closed: with a bundle wired, a repository the catalog cannot
+/// resolve for this account, a missing catalog, or a scope that cannot
+/// be built all refuse — there is no trusted identity to permit on.
+/// Tenant mode consults no catalog and keeps the tenant contract, as
+/// [`authorize_observability_read`] does.
+pub(crate) async fn authorize_repository_usage_read(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository_key: &str,
+) -> ObservabilityReadAuthorization {
+    if !state.admin_surface_ready() {
+        tracing::warn!(
+            "observability read served in tenant mode: no authorizer is wired, so no Cedar \
+             decision is consulted; wire a bundle to enforce per-principal capabilities"
+        );
+        return ObservabilityReadAuthorization::TenantMode;
+    }
+    let Some(reader) = state.catalog_reader.as_ref() else {
+        tracing::warn!(
+            "artifact usage refused: no catalog is wired, so no trusted repository identity \
+             exists to decide on"
+        );
+        return ObservabilityReadAuthorization::Refused;
+    };
+    let descriptor = match reader
+        .repository(context.account().as_str(), repository_key)
+        .await
+    {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "artifact usage refused: the repository could not be resolved for this account"
+            );
+            return ObservabilityReadAuthorization::Refused;
+        }
+    };
+    match state.authorize_resource.execute_repository(
+        context.clone(),
+        crate::actions::read_repository(),
+        &descriptor,
+    ) {
         Ok(outcome) if outcome.allows_access() => ObservabilityReadAuthorization::Permitted,
         _ => ObservabilityReadAuthorization::Refused,
     }
