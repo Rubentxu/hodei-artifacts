@@ -23,16 +23,35 @@
 //!   which is a requirement over the standard, and it is marked as one.
 //! - **L3** -- L2 and the provenance is **unforgeable** (the platform's
 //!   own identity produced it, not a tenant that could say anything about
-//!   anything) and the build platform is **isolated** (nothing beyond the
-//!   declared inputs could influence the build).
+//!   anything) and the build platform is **isolated** in the SLSA v1.2
+//!   sense: concurrent builds cannot influence each other, a build
+//!   cannot reach platform secrets, nothing persists into a subsequent
+//!   build's environment, and the build cache cannot be poisoned across
+//!   builds.
+//!
+//! Isolation is not hermeticity. SLSA v1.2 says so explicitly: the
+//! isolated requirement "is not to be confused with Hermetic, which
+//! roughly means that the build ran with no network access", and no
+//! build level requires hermeticity. Knowing that every declared input
+//! arrived with a digest proves completeness of the declaration, not
+//! isolation between builds. The current evaluator therefore keeps the
+//! two properties as separate findings: `IsolatedPlatform` evaluates
+//! the spec's `isolated_platform` through a specific isolation
+//! establishment, and `HermeticBuild` evaluates Hodei's own demand
+//! that the declared inputs be complete -- an extra over the standard,
+//! marked as such, that also gates L3. An isolated but not hermetic
+//! platform and complete inputs without isolation evidence get
+//! different verdicts on different findings, never one verdict bought
+//! with the other property.
 //!
 //! The platform guarantees -- hosted, unforgeable, isolated -- are
 //! never deduced from a signature or from the statement's own words.
 //! Each rests on an explicit establishment: the issuer the deployment
 //! pins, the builder identity it has proven, the isolation it has
-//! declared. Where the establishment is absent the requirement is
-//! **`NotEvaluated` with the gap named**. A level whose requirements
-//! include a `NotEvaluated` is not asserted, and neither is a level
+//! specifically evaluated. Where the establishment is absent the
+//! requirement is **`NotEvaluated` with the gap named**. A level
+//! whose requirements include a `NotEvaluated` is not asserted, and
+//! neither is a level
 //! whose findings omit a mandatory requirement: the level profiles
 //! iterate the **complete** matrix, so an absent verdict is an absent
 //! requirement, and an absent requirement is not a pass. That is the
@@ -57,13 +76,25 @@ use serde::{Deserialize, Serialize};
 /// evaluator implements: the build track at slsa.dev/spec/v1.2.
 pub const SLSA_SPEC_VERSION: &str = "1.2";
 
-/// The version of the assessor. The 2.0.0 ladder is the SLSA v1.2
-/// alignment: provenance exists at L1, authenticity and the hosted
-/// platform at L2, unforgeable provenance and the isolated platform at
-/// L3. Every assessment records the version that produced it.
-pub const SLSA_ASSESSMENT_VERSION: &str = "2.0.0";
+/// The version of the assessor. The 3.0.0 ladder keeps the SLSA v1.2
+/// alignment of 2.0.0 -- provenance exists at L1, authenticity and the
+/// hosted platform at L2, unforgeable provenance and the isolated
+/// platform at L3 -- and separates what 2.0.0 conflated: completeness
+/// of the declared inputs is no longer read as `isolated_platform`.
+/// `IsolatedPlatform` evaluates the spec requirement through a
+/// specific isolation establishment, and `HermeticBuild` is Hodei's
+/// own extra over the standard. Every assessment records the version
+/// that produced it.
+pub const SLSA_ASSESSMENT_VERSION: &str = "3.0.0";
 
-/// The previous assessor version, whose ladder asked for a signature at
+/// The previous assessor version. Its ladder read hermeticity of the
+/// declared inputs plus a completeness establishment as the isolated
+/// platform. Assessments recorded by it stay readable with their own
+/// matrix and citation -- conserved with the version that produced
+/// them, never re-graded in place, and not current.
+pub const PREVIOUS_ASSESSMENT_VERSION: &str = "2.0.0";
+
+/// The legacy assessor version, whose ladder asked for a signature at
 /// L1 and put the subject and the builder at L2. Assessments recorded by
 /// it stay readable with their own matrix -- conserved with the version
 /// that produced them, never re-graded in place.
@@ -93,11 +124,23 @@ pub struct SlsaExpectations {
     /// itself. This establishment sustains the **unforgeable**-provenance
     /// requirement of L3; a signature alone sustains nothing of it.
     pub builder_identity_proven: bool,
-    /// Whether the deployment has established that nothing beyond the
-    /// declared inputs influenced the build. This establishment sustains
-    /// the **isolated**-platform requirement of L3; the statement's
-    /// digests alone sustain nothing of it.
+    /// Whether the deployment has established that the declared inputs
+    /// are the whole input set -- nothing was left undeclared. This
+    /// establishment sustains **hermetic completeness** (Hodei's own
+    /// extra over the standard), never the isolated platform: knowing
+    /// what entered a build does not show that builds were isolated
+    /// from each other.
     pub hermetic_declared_complete: bool,
+    /// Whether the deployment has specifically evaluated that the build
+    /// platform is **isolated** in the SLSA v1.2 sense: builds that
+    /// overlap in time cannot influence each other, a build cannot
+    /// access platform secrets, nothing persists into a subsequent
+    /// build's environment, and a build cannot poison another build's
+    /// cache. This establishment alone sustains the
+    /// **`isolated_platform`** requirement of L3; complete declared
+    /// inputs alone sustain nothing of it, and without this evaluation
+    /// the requirement stays `NotEvaluated`.
+    pub isolated_platform_established: bool,
 }
 
 /// The SLSA build levels, in order, as the v1.2 build track defines them.
@@ -144,10 +187,20 @@ pub enum SlsaRequirement {
     /// platform's own identity produced it. Evaluated through the
     /// deployment's establishment, never through the signature alone.
     NonFalsifiable,
-    /// *SLSA v1.2, L3+:* the build platform is **isolated** -- nothing
-    /// beyond the declared inputs could influence the build. Offline,
-    /// Hodei reads it as hermeticity of the declared inputs plus the
-    /// deployment's establishment that nothing was left undeclared.
+    /// *SLSA v1.2, L3+:* the build platform is **isolated** -- builds
+    /// cannot influence each other, platform secrets stay unreachable
+    /// to a build, nothing persists from one build into the next, and
+    /// the cache cannot be poisoned across builds. Evaluated through
+    /// the deployment's specific isolation establishment, never
+    /// through completeness of the declared inputs.
+    IsolatedPlatform,
+    /// *Hodei's own, L3+ under the current matrix:* the declared inputs
+    /// are **complete** -- every resolved dependency carries a digest
+    /// and the deployment establishes that nothing was left
+    /// undeclared. SLSA v1.2 requires hermeticity at no level, so this
+    /// evaluates no spec requirement; under the 2.0.0 and 1.0.0
+    /// matrices it was read as `isolated_platform`, and recorded
+    /// assessments keep that citation under their own version.
     HermeticBuild,
 }
 
@@ -166,26 +219,43 @@ impl SlsaRequirement {
     /// no level.
     pub(crate) fn minimum_level_in(&self, assessor_version: &str) -> Option<SlsaBuildLevel> {
         use SlsaRequirement::{
-            BuilderTrusted, HermeticBuild, IssuerPinned, NonFalsifiable, ProvenanceAvailable,
-            ProvenanceSigned, SubjectVerified,
+            BuilderTrusted, HermeticBuild, IsolatedPlatform, IssuerPinned, NonFalsifiable,
+            ProvenanceAvailable, ProvenanceSigned, SubjectVerified,
         };
         match assessor_version {
-            // The current matrix: SLSA v1.2. The subject, the builder and
-            // the consumer's expectations apply at every level; the
-            // signature and the hosted platform turn L2 on; unforgeable
-            // provenance and the isolated platform turn L3 on.
+            // The current matrix: SLSA v1.2 with isolation and
+            // hermetic completeness kept apart. The subject, the
+            // builder and the consumer's expectations apply at every
+            // level; the signature and the hosted platform turn L2 on;
+            // unforgeable provenance, the isolated platform and
+            // Hodei's hermetic-completeness extra turn L3 on.
             SLSA_ASSESSMENT_VERSION => Some(match self {
                 ProvenanceAvailable | SubjectVerified | BuilderTrusted => SlsaBuildLevel::L1,
                 ProvenanceSigned | IssuerPinned => SlsaBuildLevel::L2,
-                NonFalsifiable | HermeticBuild => SlsaBuildLevel::L3,
+                NonFalsifiable | IsolatedPlatform | HermeticBuild => SlsaBuildLevel::L3,
             }),
+            // The 2.0.0 matrix, kept so its recorded assessments stay
+            // readable with the ladder that produced them. It had no
+            // isolated-platform finding of its own: `HermeticBuild`
+            // carried that requirement then, so `IsolatedPlatform`
+            // gates nothing under this version and an assessment
+            // recorded by it is classified exactly as it was then.
+            PREVIOUS_ASSESSMENT_VERSION => match self {
+                IsolatedPlatform => None,
+                ProvenanceAvailable | SubjectVerified | BuilderTrusted => {
+                    Some(SlsaBuildLevel::L1)
+                }
+                ProvenanceSigned | IssuerPinned => Some(SlsaBuildLevel::L2),
+                NonFalsifiable | HermeticBuild => Some(SlsaBuildLevel::L3),
+            },
             // The previous matrix, kept so its recorded assessments stay
             // readable with the ladder that produced them.
-            LEGACY_ASSESSMENT_VERSION => Some(match self {
-                ProvenanceAvailable | ProvenanceSigned => SlsaBuildLevel::L1,
-                SubjectVerified | BuilderTrusted | IssuerPinned => SlsaBuildLevel::L2,
-                NonFalsifiable | HermeticBuild => SlsaBuildLevel::L3,
-            }),
+            LEGACY_ASSESSMENT_VERSION => match self {
+                IsolatedPlatform => None,
+                ProvenanceAvailable | ProvenanceSigned => Some(SlsaBuildLevel::L1),
+                SubjectVerified | BuilderTrusted | IssuerPinned => Some(SlsaBuildLevel::L2),
+                NonFalsifiable | HermeticBuild => Some(SlsaBuildLevel::L3),
+            },
             _ => None,
         }
     }
@@ -195,12 +265,27 @@ impl SlsaRequirement {
     /// levels **plus** these; a consumer reading a published level knows
     /// which verdicts were the spec's and which were Hodei's.
     pub fn is_hodei_extra(&self) -> bool {
-        matches!(self, Self::IssuerPinned)
+        matches!(self, Self::IssuerPinned | Self::HermeticBuild)
     }
 
-    /// The SLSA v1.2 requirement this finding evaluates, as the build
-    /// track names it. `None` for a requirement that is Hodei's own and
-    /// evaluates no spec requirement.
+    /// Whether the requirement was Hodei's own under the matrix of the
+    /// given assessor version. Under 2.0.0 and 1.0.0 only the issuer
+    /// pin was an extra; `HermeticBuild` carried the spec's
+    /// `isolated_platform` then and is cited as such, under its own
+    /// version, never reclassified after the fact.
+    pub(crate) fn is_hodei_extra_in(&self, assessor_version: &str) -> bool {
+        match assessor_version {
+            PREVIOUS_ASSESSMENT_VERSION | LEGACY_ASSESSMENT_VERSION => {
+                matches!(self, Self::IssuerPinned)
+            }
+            _ => self.is_hodei_extra(),
+        }
+    }
+
+    /// The SLSA v1.2 requirement this finding evaluates under the
+    /// current matrix, as the build track names it. `None` for a
+    /// requirement that is Hodei's own and evaluates no spec
+    /// requirement: hermetic completeness is required at no SLSA level.
     pub fn slsa_v12_requirement(&self) -> Option<&'static str> {
         match self {
             Self::ProvenanceAvailable | Self::SubjectVerified | Self::BuilderTrusted => {
@@ -209,7 +294,27 @@ impl SlsaRequirement {
             Self::ProvenanceSigned => Some("provenance_authentic"),
             Self::IssuerPinned => Some("hosted_platform"),
             Self::NonFalsifiable => Some("provenance_unforgeable"),
-            Self::HermeticBuild => Some("isolated_platform"),
+            Self::IsolatedPlatform => Some("isolated_platform"),
+            Self::HermeticBuild => None,
+        }
+    }
+
+    /// The SLSA v1.2 requirement this finding evaluated under the
+    /// matrix of the given assessor version. The 2.0.0 and 1.0.0
+    /// matrices read `HermeticBuild` as `isolated_platform`, and a
+    /// recorded assessment keeps that citation under its own version:
+    /// historical evidence is conserved, never re-cited in place.
+    pub(crate) fn slsa_v12_requirement_in(
+        &self,
+        assessor_version: &str,
+    ) -> Option<&'static str> {
+        match assessor_version {
+            PREVIOUS_ASSESSMENT_VERSION | LEGACY_ASSESSMENT_VERSION => match self {
+                Self::HermeticBuild => Some("isolated_platform"),
+                Self::IsolatedPlatform => None,
+                other => other.slsa_v12_requirement(),
+            },
+            _ => self.slsa_v12_requirement(),
         }
     }
 }
@@ -261,15 +366,15 @@ pub struct SlsaFinding {
 /// The identity match over every variant is exhaustive on purpose: a
 /// variant added to the enum fails this build until it takes its place
 /// in the canon.
-fn all_requirements() -> [SlsaRequirement; 7] {
+fn all_requirements() -> [SlsaRequirement; 8] {
     use SlsaRequirement::{
-        BuilderTrusted, HermeticBuild, IssuerPinned, NonFalsifiable, ProvenanceAvailable,
-        ProvenanceSigned, SubjectVerified,
+        BuilderTrusted, HermeticBuild, IsolatedPlatform, IssuerPinned, NonFalsifiable,
+        ProvenanceAvailable, ProvenanceSigned, SubjectVerified,
     };
     fn identity(requirement: SlsaRequirement) -> SlsaRequirement {
         match requirement {
             ProvenanceAvailable | SubjectVerified | BuilderTrusted | ProvenanceSigned
-            | IssuerPinned | NonFalsifiable | HermeticBuild => requirement,
+            | IssuerPinned | NonFalsifiable | IsolatedPlatform | HermeticBuild => requirement,
         }
     }
     [
@@ -279,8 +384,24 @@ fn all_requirements() -> [SlsaRequirement; 7] {
         identity(ProvenanceSigned),
         identity(IssuerPinned),
         identity(NonFalsifiable),
+        identity(IsolatedPlatform),
         identity(HermeticBuild),
     ]
+}
+
+/// The requirements of the matrix an assessor version carries, in
+/// canonical order. The 2.0.0 and 1.0.0 matrices had seven entries:
+/// `isolated_platform` was carried by `HermeticBuild` and there was
+/// no separate isolation finding to cite. Any other version is cited
+/// against the current matrix.
+fn requirements_for_version(assessor_version: &str) -> Vec<SlsaRequirement> {
+    match assessor_version {
+        PREVIOUS_ASSESSMENT_VERSION | LEGACY_ASSESSMENT_VERSION => all_requirements()
+            .into_iter()
+            .filter(|requirement| *requirement != SlsaRequirement::IsolatedPlatform)
+            .collect(),
+        _ => all_requirements().to_vec(),
+    }
 }
 
 /// A requirement of a level that does not hold: the verdict the
@@ -361,7 +482,7 @@ impl SlsaAssessment {
     pub fn ladder_recognized(&self) -> bool {
         matches!(
             self.assessor_version.as_str(),
-            SLSA_ASSESSMENT_VERSION | LEGACY_ASSESSMENT_VERSION
+            SLSA_ASSESSMENT_VERSION | PREVIOUS_ASSESSMENT_VERSION | LEGACY_ASSESSMENT_VERSION
         )
     }
 
@@ -479,7 +600,7 @@ impl SlsaAssessment {
             slsa_spec_version: SLSA_SPEC_VERSION.to_string(),
             evaluator_version: self.assessor_version.clone(),
             evaluator_is_current: self.evaluator_is_current(),
-            normative_requirements: all_requirements()
+            normative_requirements: requirements_for_version(&self.assessor_version)
                 .into_iter()
                 .map(|requirement| {
                     let status = self.carried_verdict(requirement).unwrap_or_else(|| {
@@ -491,10 +612,10 @@ impl SlsaAssessment {
                     NormativeRequirement {
                         requirement,
                         slsa_v12_requirement: requirement
-                            .slsa_v12_requirement()
+                            .slsa_v12_requirement_in(&self.assessor_version)
                             .map(str::to_string),
                         minimum_level: requirement.minimum_level_in(&self.assessor_version),
-                        is_hodei_extra: requirement.is_hodei_extra(),
+                        is_hodei_extra: requirement.is_hodei_extra_in(&self.assessor_version),
                         status,
                     }
                 })
@@ -731,10 +852,33 @@ pub fn assess_provenance(
         },
     });
 
-    // HermeticBuild: the isolated-platform requirement, read offline as
-    // hermeticity of the declared inputs plus the deployment's
-    // establishment (`hermetic_declared_complete`) that nothing was left
-    // undeclared. The statement's digests alone sustain nothing.
+    // IsolatedPlatform: the SLSA v1.2 `isolated_platform` requirement,
+    // evaluated only through the deployment's specific isolation
+    // establishment (`isolated_platform_established`). Complete
+    // declared inputs sustain nothing of it: knowing what entered a
+    // build does not show that concurrent builds cannot influence each
+    // other, that a build cannot reach platform secrets, that nothing
+    // persists into the next build's environment, or that the cache
+    // cannot be poisoned across builds. Without that evaluation the
+    // requirement stays `NotEvaluated`, however complete the inputs.
+    findings.push(SlsaFinding {
+        requirement: SlsaRequirement::IsolatedPlatform,
+        status: if expectations.isolated_platform_established {
+            RequirementStatus::Met
+        } else {
+            RequirementStatus::NotEvaluated {
+                gap: "isolated_platform: the deployment has not established that the build platform is isolated (build-to-build isolation, protection of platform secrets, ephemeral environments and cache controls); complete declared inputs alone do not prove isolation".to_string(),
+            }
+        },
+    });
+
+    // HermeticBuild: Hodei's own extra over the standard, evaluated
+    // apart from `isolated_platform`. SLSA v1.2 requires hermeticity
+    // at no level; Hodei additionally requires for L3 that the declared
+    // inputs be complete -- every resolved dependency digested, and
+    // the deployment establishing (`hermetic_declared_complete`) that
+    // nothing was left undeclared. An isolated platform that is not
+    // hermetic meets IsolatedPlatform above and fails only here.
     let declared_with_digests = attestation
         .statement
         .predicate
@@ -748,13 +892,13 @@ pub fn assess_provenance(
         requirement: SlsaRequirement::HermeticBuild,
         status: if !declared_with_digests {
             RequirementStatus::NotMet {
-                reason: "a resolved dependency is declared without a digest".to_string(),
+                reason: "a resolved dependency is declared without a digest: the declared inputs are not completely declared".to_string(),
             }
         } else if expectations.hermetic_declared_complete {
             RequirementStatus::Met
         } else {
             RequirementStatus::NotEvaluated {
-                gap: "isolated build platform: that nothing beyond the declared inputs influenced the build cannot be read from the JSON; the deployment must establish it".to_string(),
+                gap: "hermetic completeness: that the declared inputs are the whole input set cannot be read from the JSON; the deployment must establish that nothing was left undeclared. This is distinct from isolated_platform, which complete inputs do not satisfy either".to_string(),
             }
         },
     });

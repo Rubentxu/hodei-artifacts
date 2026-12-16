@@ -113,7 +113,11 @@ pub const SBOM_MEDIA_TYPE: &str = "application/vnd.cyclonedx+json";
 pub const TRUST_ROOTS_MEDIA_TYPE: &str = "application/vnd.hodei.trust-roots.v1+json";
 
 /// The version of this passport writer, named in the VSA verifier id.
-pub const PASSPORT_VERSION: &str = "1.0.0";
+/// 2.0.0 writes findings under assessor 3.0.0, which separates
+/// `isolated_platform` from hermetic completeness; a passport written
+/// by 1.0.0 keeps its own findings and assessor version and is never
+/// re-read as if the current writer had produced it.
+pub const PASSPORT_VERSION: &str = "2.0.0";
 
 /// The refusal codes of a passport reading. Stable identifiers a
 /// consumer can branch on without string matching.
@@ -206,8 +210,17 @@ pub struct PassportPolicy {
     pub builder_identity_proven: bool,
     /// What the deployment established: the declared inputs are the
     /// whole input set (the hermetic completeness JSON cannot say).
+    /// This sustains hermetic completeness only, never isolation.
     #[serde(default)]
     pub hermetic_declared_complete: bool,
+    /// What the deployment specifically evaluated: the build platform
+    /// is isolated in the SLSA v1.2 sense (build-to-build isolation,
+    /// platform-secret protection, ephemeral environments, cache
+    /// controls). This alone sustains `isolated_platform`; complete
+    /// declared inputs alone sustain nothing of it. Absent from
+    /// policies written before assessor 3.0.0, where it reads `false`.
+    #[serde(default)]
+    pub isolated_platform_established: bool,
 }
 
 /// Everything the export needs. `verified_at` is an input, not wall
@@ -526,6 +539,7 @@ fn requirement_name(requirement: SlsaRequirement) -> &'static str {
         SlsaRequirement::BuilderTrusted => "builder_trusted",
         SlsaRequirement::IssuerPinned => "issuer_pinned",
         SlsaRequirement::NonFalsifiable => "non_falsifiable",
+        SlsaRequirement::IsolatedPlatform => "isolated_platform",
         SlsaRequirement::HermeticBuild => "hermetic_build",
     }
 }
@@ -545,6 +559,7 @@ fn assessment_from_findings(
             "builder_trusted" => SlsaRequirement::BuilderTrusted,
             "issuer_pinned" => SlsaRequirement::IssuerPinned,
             "non_falsifiable" => SlsaRequirement::NonFalsifiable,
+            "isolated_platform" => SlsaRequirement::IsolatedPlatform,
             "hermetic_build" => SlsaRequirement::HermeticBuild,
             other => {
                 return Err(PassportProblem::new(
@@ -845,6 +860,7 @@ pub fn export_passport(
             pinned_issuer: inputs.policy.pinned_issuer.clone(),
             builder_identity_proven: inputs.policy.builder_identity_proven,
             hermetic_declared_complete: inputs.policy.hermetic_declared_complete,
+            isolated_platform_established: inputs.policy.isolated_platform_established,
         },
     );
 
@@ -1462,6 +1478,7 @@ pub fn verify_passport_pinned(
             pinned_issuer: reader.policy.pinned_issuer.clone(),
             builder_identity_proven: reader.policy.builder_identity_proven,
             hermetic_declared_complete: reader.policy.hermetic_declared_complete,
+            isolated_platform_established: reader.policy.isolated_platform_established,
         },
     );
     let recorded = assessment_from_findings(

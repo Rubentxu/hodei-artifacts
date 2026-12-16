@@ -7,11 +7,14 @@
 //! nothing, a requirement nobody evaluated is a visible gap, never a
 //! silent pass, and a level the matrix cannot classify asserts nothing.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
+use hodei_evidence::domain::standards::attestation::ResolvedDependency;
 use hodei_evidence::standards::dsse::VerificationKey;
 use hodei_evidence::standards::slsa::{
-    RequirementStatus, SLSA_ASSESSMENT_VERSION, SlsaAssessment, SlsaBuildLevel, SlsaExpectations,
-    SlsaFinding, SlsaRequirement, assess_provenance,
+    PREVIOUS_ASSESSMENT_VERSION, RequirementStatus, SLSA_ASSESSMENT_VERSION, SlsaAssessment,
+    SlsaBuildLevel, SlsaExpectations, SlsaFinding, SlsaRequirement, assess_provenance,
 };
 use hodei_evidence::standards::{ExpectedIdentity, RootRevision, TrustRoots, cosign_verify};
 
@@ -82,6 +85,7 @@ fn expectations() -> SlsaExpectations {
         pinned_issuer: Some(ISSUER.to_string()),
         builder_identity_proven: false,
         hermetic_declared_complete: false,
+        isolated_platform_established: false,
     }
 }
 
@@ -137,9 +141,16 @@ fn a_verified_provenance_asserts_l2_with_the_l3_gaps_visible() {
     let gaps = assessment.gaps();
     assert_eq!(
         gaps.len(),
-        2,
-        "unforgeable provenance and the isolated platform: {gaps:?}"
+        3,
+        "unforgeable provenance, the isolated platform and hermetic completeness: {gaps:?}"
     );
+    let gap_requirements = gaps
+        .iter()
+        .map(|gap| gap.requirement)
+        .collect::<Vec<_>>();
+    assert!(gap_requirements.contains(&SlsaRequirement::NonFalsifiable), "{gap_requirements:?}");
+    assert!(gap_requirements.contains(&SlsaRequirement::IsolatedPlatform), "{gap_requirements:?}");
+    assert!(gap_requirements.contains(&SlsaRequirement::HermeticBuild), "{gap_requirements:?}");
     assert!(
         gaps.iter()
             .all(|gap| matches!(gap.status, RequirementStatus::NotEvaluated { .. })),
@@ -258,6 +269,7 @@ fn a_refused_authenticity_claim_asserts_nothing() {
     let expectations = SlsaExpectations {
         builder_identity_proven: true,
         hermetic_declared_complete: true,
+        isolated_platform_established: true,
         ..expectations()
     };
 
@@ -282,6 +294,142 @@ fn a_refused_authenticity_claim_asserts_nothing() {
     );
 }
 
+/// R16-07: complete inputs alone do not satisfy `isolated_platform`.
+/// Knowing every declared input (each with a digest, and the deployment
+/// establishing that nothing was left undeclared) proves hermetic
+/// completeness, not isolation between builds, protection of platform
+/// secrets or cache controls. Without a specific isolation evaluation
+/// the isolated-platform requirement stays `NotEvaluated` and L3 is not
+/// asserted, however complete the inputs are.
+#[test]
+fn complete_inputs_without_isolation_evaluation_do_not_satisfy_isolated_platform() {
+    let mut chain = verify(GOOD, GOOD_DIGEST, &expected(GOOD_DIGEST));
+    // A completely declared input set: the one resolved dependency
+    // carries its digest, and the deployment establishes that nothing
+    // was left undeclared. Completeness is real here -- and still buys
+    // nothing toward isolation. (The parsed statement is the
+    // evaluator's input fact; the chain already ran over the fixture.)
+    chain
+        .attestation
+        .statement
+        .predicate
+        .resolved_dependencies
+        .push(ResolvedDependency {
+            uri: "https://deps.example/lib@v1".to_string(),
+            digests: BTreeMap::from([(
+                "sha256".to_string(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            )]),
+        });
+    let expectations = SlsaExpectations {
+        builder_identity_proven: true,
+        hermetic_declared_complete: true,
+        ..expectations()
+    };
+
+    let assessment = assess_provenance(&chain, &expected(GOOD_DIGEST), &expectations);
+
+    // Hermetic completeness holds on its own finding...
+    assert_eq!(
+        *status_of(&assessment, SlsaRequirement::HermeticBuild),
+        RequirementStatus::Met,
+        "every declared input is digested and completeness established"
+    );
+    // ...but isolated_platform was never specifically evaluated, so it
+    // stays a gap that names what is missing, never a pass.
+    let isolated = status_of(&assessment, SlsaRequirement::IsolatedPlatform);
+    assert!(
+        matches!(isolated, RequirementStatus::NotEvaluated { .. }),
+        "complete inputs alone must not satisfy isolated_platform: {isolated:?}"
+    );
+    assert!(
+        isolated
+            .gap()
+            .is_some_and(|gap| gap.contains("isolated_platform")),
+        "the gap names the unevaluated requirement: {isolated:?}"
+    );
+    assert_eq!(
+        assessment.asserted_level(),
+        Some(SlsaBuildLevel::L2),
+        "without isolation evaluated, L3 is never asserted on completeness alone"
+    );
+    assert!(
+        !assessment.may_assert(SlsaBuildLevel::L3),
+        "completeness is not isolation: L3 stays unasserted"
+    );
+}
+
+/// The mirror case: a specifically evaluated isolated platform that is
+/// not hermetic meets `isolated_platform` and fails only the hermetic
+/// extra. The two directions are distinguished finding by finding --
+/// neither property is bought with the other.
+#[test]
+fn an_isolated_platform_that_is_not_hermetic_is_distinguished_from_complete_inputs() {
+    let chain = verify(GOOD, GOOD_DIGEST, &expected(GOOD_DIGEST));
+    let isolated = SlsaExpectations {
+        builder_identity_proven: true,
+        isolated_platform_established: true,
+        ..expectations()
+    };
+
+    // Isolation established, completeness not established.
+    let without_completeness = assess_provenance(&chain, &expected(GOOD_DIGEST), &isolated);
+    assert_eq!(
+        *status_of(&without_completeness, SlsaRequirement::IsolatedPlatform),
+        RequirementStatus::Met,
+        "the specific isolation evaluation sustains isolated_platform"
+    );
+    assert!(
+        matches!(
+            status_of(&without_completeness, SlsaRequirement::HermeticBuild),
+            RequirementStatus::NotEvaluated { .. }
+        ),
+        "hermetic completeness was not established: {:?}",
+        status_of(&without_completeness, SlsaRequirement::HermeticBuild)
+    );
+    assert_eq!(
+        without_completeness.asserted_level(),
+        Some(SlsaBuildLevel::L2),
+        "Hodei's hermetic extra still gates L3, on its own finding"
+    );
+
+    // Isolation established, but a resolved dependency is declared
+    // without a digest: isolated_platform still holds, hermeticity is
+    // refused with the reason named.
+    let mut incomplete_chain = verify(GOOD, GOOD_DIGEST, &expected(GOOD_DIGEST));
+    incomplete_chain
+        .attestation
+        .statement
+        .predicate
+        .resolved_dependencies
+        .push(ResolvedDependency {
+            uri: "https://deps.example/undigested@v1".to_string(),
+            digests: BTreeMap::new(),
+        });
+    let with_undigested = assess_provenance(
+        &incomplete_chain,
+        &expected(GOOD_DIGEST),
+        &SlsaExpectations {
+            hermetic_declared_complete: true,
+            ..isolated.clone()
+        },
+    );
+    assert_eq!(
+        *status_of(&with_undigested, SlsaRequirement::IsolatedPlatform),
+        RequirementStatus::Met,
+        "a digest-less declaration says nothing against platform isolation"
+    );
+    assert!(
+        matches!(
+            status_of(&with_undigested, SlsaRequirement::HermeticBuild),
+            RequirementStatus::NotMet { .. }
+        ),
+        "the hermetic finding refuses the undigested declaration: {:?}",
+        status_of(&with_undigested, SlsaRequirement::HermeticBuild)
+    );
+    assert_eq!(with_undigested.asserted_level(), Some(SlsaBuildLevel::L2));
+}
+
 /// When the deployment establishes the L3 requirements elsewhere, the
 /// ladder says L3: the level follows the evaluation, in both directions.
 #[test]
@@ -290,6 +438,7 @@ fn a_fully_established_ladder_asserts_l3() {
     let expectations = SlsaExpectations {
         builder_identity_proven: true,
         hermetic_declared_complete: true,
+        isolated_platform_established: true,
         ..expectations()
     };
 
@@ -322,6 +471,10 @@ fn the_platform_guarantees_rest_on_the_evaluation_not_on_the_signature() {
         status_of(&without, SlsaRequirement::HermeticBuild),
         RequirementStatus::NotEvaluated { .. }
     ));
+    assert!(matches!(
+        status_of(&without, SlsaRequirement::IsolatedPlatform),
+        RequirementStatus::NotEvaluated { .. }
+    ));
 
     // Without a pinned issuer the platform identity is unevaluated even
     // though the signature holds: L2 is not asserted.
@@ -344,23 +497,26 @@ fn the_platform_guarantees_rest_on_the_evaluation_not_on_the_signature() {
     );
 }
 
-/// The issuer pin is Hodei's extra over the standard, and the assessment
-/// cites which requirement is the spec's and which is Hodei's own.
+/// The issuer pin and hermetic completeness are Hodei's extras over
+/// the standard, and the assessment cites which requirement is the
+/// spec's and which is Hodei's own. Isolation is the spec's finding:
+/// it carries the exact crate name `isolated_platform`, and
+/// hermetic completeness evaluates no SLSA v1.2 requirement at all.
 #[test]
 fn the_hodei_extras_are_marked_apart_from_the_standard() {
     use SlsaRequirement::{
-        BuilderTrusted, HermeticBuild, IssuerPinned, NonFalsifiable, ProvenanceAvailable,
-        ProvenanceSigned, SubjectVerified,
+        BuilderTrusted, HermeticBuild, IsolatedPlatform, IssuerPinned, NonFalsifiable,
+        ProvenanceAvailable, ProvenanceSigned, SubjectVerified,
     };
 
-    let extras = [IssuerPinned];
+    let extras = [IssuerPinned, HermeticBuild];
     for requirement in [
         ProvenanceAvailable,
         SubjectVerified,
         BuilderTrusted,
         ProvenanceSigned,
         NonFalsifiable,
-        HermeticBuild,
+        IsolatedPlatform,
     ] {
         assert!(
             !requirement.is_hodei_extra(),
@@ -393,8 +549,14 @@ fn the_hodei_extras_are_marked_apart_from_the_standard() {
         Some("provenance_unforgeable")
     );
     assert_eq!(
+        IsolatedPlatform.slsa_v12_requirement(),
+        Some("isolated_platform"),
+        "isolation is the spec requirement, under its exact name"
+    );
+    assert_eq!(
         HermeticBuild.slsa_v12_requirement(),
-        Some("isolated_platform")
+        None,
+        "hermetic completeness is required at no SLSA v1.2 level: it evaluates no spec requirement"
     );
 }
 
@@ -429,6 +591,22 @@ fn the_evaluation_cites_the_spec_the_evaluator_and_the_requirements_considered()
     assert_eq!(hosted["slsa_v12_requirement"], "hosted_platform");
     assert_eq!(hosted["is_hodei_extra"], true);
     assert_eq!(hosted["minimum_level"], "L2");
+
+    let isolated = cited
+        .iter()
+        .find(|entry| entry["requirement"] == "isolated_platform")
+        .expect("the isolated platform is cited under its exact name");
+    assert_eq!(isolated["slsa_v12_requirement"], "isolated_platform");
+    assert_eq!(isolated["is_hodei_extra"], false);
+    assert_eq!(isolated["minimum_level"], "L3");
+
+    let hermetic = cited
+        .iter()
+        .find(|entry| entry["requirement"] == "hermetic_build")
+        .expect("hermetic completeness is cited apart from isolation");
+    assert_eq!(hermetic["slsa_v12_requirement"], serde_json::Value::Null);
+    assert_eq!(hermetic["is_hodei_extra"], true);
+    assert_eq!(hermetic["minimum_level"], "L3");
 }
 
 /// A requirement that is missing or not evaluated refuses its level: no
@@ -442,6 +620,7 @@ fn an_incomplete_evaluation_asserts_no_level() {
         &SlsaExpectations {
             builder_identity_proven: true,
             hermetic_declared_complete: true,
+            isolated_platform_established: true,
             ..expectations()
         },
     );
@@ -535,6 +714,85 @@ fn a_recorded_legacy_ladder_is_read_with_its_own_matrix() {
     unknown.assessor_version = "9.9.9".to_string();
     assert!(!unknown.ladder_recognized());
     assert_eq!(unknown.asserted_level(), None);
+}
+
+/// A 2.0.0 recorded assessment is conserved with the semantics that
+/// produced it: there, hermetic completeness was read as
+/// `isolated_platform`. It still asserts L3 under its own matrix, it
+/// is not current, and its citation keeps that historical reading --
+/// issued evidence never changes meaning in place. The same seven
+/// findings stamped with the current version assert only L2: the
+/// current matrix requires an `isolated_platform` verdict of its own,
+/// which a 2.0.0 record never carried.
+#[test]
+fn a_recorded_2_0_0_assessment_keeps_its_own_isolated_platform_semantics() {
+    let recorded: SlsaAssessment = serde_json::from_str(
+        r#"{
+        "assessor_version": "2.0.0",
+        "findings": [
+            {"requirement": "provenance_available", "status": "met"},
+            {"requirement": "provenance_signed", "status": "met"},
+            {"requirement": "subject_verified", "status": "met"},
+            {"requirement": "builder_trusted", "status": "met"},
+            {"requirement": "issuer_pinned", "status": "met"},
+            {"requirement": "non_falsifiable", "status": "met"},
+            {"requirement": "hermetic_build", "status": "met"}
+        ]
+    }"#,
+    )
+    .expect("a recorded 2.0.0 assessment reads back");
+
+    assert!(recorded.ladder_recognized());
+    assert!(
+        !recorded.evaluator_is_current(),
+        "2.0.0 is conserved, not current: {} is",
+        SLSA_ASSESSMENT_VERSION
+    );
+    assert_eq!(
+        recorded.asserted_level(),
+        Some(SlsaBuildLevel::L3),
+        "under its own 2.0.0 matrix the record asserts what it asserted then"
+    );
+
+    let descriptor = recorded.evaluation_descriptor();
+    assert_eq!(descriptor.evaluator_version, PREVIOUS_ASSESSMENT_VERSION);
+    assert!(!descriptor.evaluator_is_current);
+    assert_eq!(
+        descriptor.normative_requirements.len(),
+        7,
+        "the 2.0.0 citation covers its own seven-requirement matrix"
+    );
+    assert!(
+        descriptor
+            .normative_requirements
+            .iter()
+            .all(|entry| entry.requirement != SlsaRequirement::IsolatedPlatform),
+        "2.0.0 carried no separate isolation finding: {:?}",
+        descriptor.normative_requirements
+    );
+    let hermetic = descriptor
+        .normative_requirements
+        .iter()
+        .find(|entry| entry.requirement == SlsaRequirement::HermeticBuild)
+        .expect("hermetic_build is cited");
+    assert_eq!(
+        hermetic.slsa_v12_requirement.as_deref(),
+        Some("isolated_platform"),
+        "historically, hermetic_build carried isolated_platform under 2.0.0"
+    );
+    assert!(
+        !hermetic.is_hodei_extra,
+        "and it was the spec finding then, not an extra"
+    );
+    assert_eq!(hermetic.minimum_level, Some(SlsaBuildLevel::L3));
+
+    // The identical findings under the current version: the absent
+    // isolated_platform verdict refuses L3. Nothing was re-graded in
+    // place -- the version stamp is what changed the reading.
+    let mut current = recorded.clone();
+    current.assessor_version = SLSA_ASSESSMENT_VERSION.to_string();
+    assert_eq!(current.asserted_level(), Some(SlsaBuildLevel::L2));
+    assert_eq!(current.evaluation_descriptor().normative_requirements.len(), 8);
 }
 
 /// A pin nobody enforced cannot be reported as satisfied
