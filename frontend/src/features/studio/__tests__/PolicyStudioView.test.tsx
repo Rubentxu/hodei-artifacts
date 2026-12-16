@@ -21,7 +21,7 @@ import decisionSource from '../../../../../crates/hodei-trust-policy/src/decisio
 
 // Reuse the payload whose exact bytes the Rust serializer round-trip test checks.
 const approvalPayload = decisionSource.match(
-  /let payload = r#"(\{"outcome":"REQUIREAPPROVAL"[^\n]+)"#;/
+  /let payload = r#"(\{"outcome":"REQUIRE_APPROVAL"[^\n]+)"#;/
 )?.[1];
 if (!approvalPayload)
   throw new Error('The serialized approval golden is missing');
@@ -308,7 +308,7 @@ describe('PolicyStudioView', () => {
     expect(Object.keys(sent).sort()).toEqual(['policy', 'subjects']);
   });
 
-  it.each(['REQUIREAPPROVAL', 'REQUIRE_APPROVAL'])(
+  it.each(['REQUIRE_APPROVAL'])(
     'shows %s as approval required without activating anything',
     async outcome => {
       serveHead(1);

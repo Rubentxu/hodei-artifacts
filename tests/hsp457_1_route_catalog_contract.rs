@@ -61,7 +61,7 @@ const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("packslip_routes", "", 2),
     ("raw_routes", "", 14),
     ("mcp_routes", "", 6),
-    ("repository_v1_routes", ADMIN_PREFIX, 39),
+    ("repository_v1_routes", ADMIN_PREFIX, 38),
     ("investigation_route", ADMIN_PREFIX, 3),
     ("knowledge_route", ADMIN_PREFIX, 3),
     ("simulation_route", ADMIN_PREFIX, 2),
@@ -938,5 +938,29 @@ fn the_embedded_contract_is_the_fresh_derivation() {
         missing.is_empty(),
         "the derivation declares operations the embedded contract does not announce; regenerate docs/openapi/served.json: {}",
         missing.join(", ")
+    );
+}
+
+/// The ephemeral registry is retired: neither the router nor the served
+/// contract carries `/api/v1/repositories` any more, so the path answers
+/// the `404` of a route that does not exist. Re-adding the route without
+/// the announcement turns the comparator red; re-adding both moves the
+/// operation pins of the capabilities and MCP suites.
+#[test]
+fn the_ephemeral_repository_registry_is_retired() {
+    let router = strip_comments(ROUTER_SOURCE);
+    assert!(
+        !router.contains("\".route(\n            \"/repositories\"")
+            && !router.contains(".route(\"/repositories\""),
+        "the ephemeral registry route is served again"
+    );
+    let announced = the_announced_plan();
+    assert!(
+        !announced.contains_key("/api/v1/repositories"),
+        "the served contract announces the retired ephemeral registry again"
+    );
+    assert!(
+        announced.contains_key("/api/v1/catalog/repositories"),
+        "the catalog repositories surface survives the retirement"
     );
 }

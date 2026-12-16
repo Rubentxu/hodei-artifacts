@@ -2184,16 +2184,9 @@ fn mcp_routes(app_state: AppState) -> Router {
 /// deliberately not behind `admin_api_enabled`.
 fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Router {
     Router::new()
-        .route(
-            "/repositories",
-            get(crate::handlers::repositories::get_repository)
-                .post(crate::handlers::repositories::create_repository),
-        )
         .route("/capsules", get(crate::handlers::capsules::get_capsule))
         // The repositories of the catalog: the ones that hold content, and
-        // the way they behave. They live under their own path because
-        // `/repositories` is the registry of repositories, which is a
-        // different thing: a name and a description, without content.
+        // the way they behave.
         .route(
             "/catalog/repositories",
             get(crate::handlers::catalog_repositories::list_repositories)

@@ -228,8 +228,10 @@ fn the_staging_margin_secs(config: &AppConfig) -> u64 {
 /// - Nothing about the Cedar schema is missing: `SchemaStoragePort` is
 ///   implemented over Dgraph (`DgraphSchemaStore`), the bundle schema is
 ///   persisted, and the IAM schema registration runs when it is asked for.
-/// - The investigation and the `/repositories` registry have no port over
-///   Dgraph yet: the surfaces answer with their default closed behavior.
+/// - The investigation surfaces have no port over Dgraph yet: they
+///   answer with their default closed behavior. (The ephemeral
+///   `/repositories` registry was retired outright: no route answers
+///   there any more.)
 ///   (The evidence reader, the risk facts and the CVE reactor are wired over
 ///   Dgraph: HSP-314 F3a/F3b.)
 async fn bootstrap_graph_profile(
@@ -968,7 +970,11 @@ fn configure_production_security(
     )
     .map_err(|error| BootstrapError::Security(format!("invalid Cedar policy bundle: {error}")))?;
 
-    let authenticator: Arc<dyn hodei_authz::PrincipalAuthenticator> = match (secret, jwks_path) {
+    // The concrete JWT authenticator is kept whole so the same verified
+    // decode that accepts a credential can also contribute its verified
+    // expiration (see `CredentialExpiry`); it is then erased to the port
+    // and to the expiry source over one shared instance.
+    let jwt_authenticator: Arc<JwtAuthenticator> = match (secret, jwks_path) {
         (Some(secret), None) => Arc::new(
             JwtAuthenticator::new(secret, issuer, audience)
                 .map_err(|error| BootstrapError::Security(error.to_string()))?,
@@ -996,8 +1002,11 @@ fn configure_production_security(
             ));
         }
     };
+    let authenticator: Arc<dyn hodei_authz::PrincipalAuthenticator> = jwt_authenticator.clone();
+    let credential_expiry: Arc<dyn crate::auth::CredentialExpiry> = jwt_authenticator;
     Ok(state
         .with_authenticator(authenticator)
+        .with_credential_expiry(credential_expiry)
         .with_authorization(Arc::new(SharedAuthorizer::new(Arc::new(cedar)))))
 }
 

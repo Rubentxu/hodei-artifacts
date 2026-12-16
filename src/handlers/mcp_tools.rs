@@ -23,8 +23,8 @@
 //! # The first catalog: reading, investigation and simulation
 //!
 //! This cut serves no mutation. The catalog binds the operations whose
-//! handlers only read -- the catalog search, the repository and capsule
-//! reads, the capabilities discovery, the evidence detail, the
+//! handlers only read -- the catalog search, the catalog repository
+//! list and capsule reads, the capabilities discovery, the evidence detail, the
 //! investigations and their citations and freshness, the bounded
 //! knowledge query, and the simulation and counterfactual, whose answer
 //! carries `applied: false` and never touches the world. A mutation
@@ -378,12 +378,6 @@ static TOOLS: &[ToolBinding] = &[
         title: "Repositorios del catálogo",
         kind: ToolKind::Read,
         dispatch: the_catalog_list_call,
-    },
-    ToolBinding {
-        operation_id: "get_repository",
-        title: "Detalle de repositorio",
-        kind: ToolKind::Read,
-        dispatch: the_repository_call,
     },
     ToolBinding {
         operation_id: "get_capsule",
@@ -956,22 +950,6 @@ fn the_catalog_list_call(state: AppState, headers: HeaderMap, _arguments: Value)
     })
 }
 
-fn the_repository_call(state: AppState, headers: HeaderMap, arguments: Value) -> BoxedCall {
-    Box::pin(async move {
-        let query = the_query_string(&arguments);
-        let query = (!query.is_empty()).then_some(query);
-        let response =
-            crate::handlers::repositories::get_repository(
-                State(state),
-                headers,
-                axum::extract::RawQuery(query),
-            )
-            .await
-            .map_err(|error| the_execution_of(error.into_response()))?;
-        the_json_response(response).await
-    })
-}
-
 fn the_capsule_call(state: AppState, headers: HeaderMap, arguments: Value) -> BoxedCall {
     Box::pin(async move {
         let query = the_query_string(&arguments);
@@ -1110,23 +1088,6 @@ fn the_counterfactual_call(state: AppState, headers: HeaderMap, arguments: Value
             })
             .map_err(|error| the_execution_of(error.into_response()))
     })
-}
-
-/// A handler that answers with a bare `Response` (the repository read can
-/// answer one of two shapes) is read back as JSON: the shape on the wire
-/// is whatever the handler wrote, carried byte for byte.
-async fn the_json_response(response: Response) -> Result<Value, CallFailure> {
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .map_err(|_| {
-            CallFailure::InvalidParams("the answer of the operation could not be read".to_string())
-        })?;
-    let value = serde_json::from_slice(&bytes).map_err(|error| {
-        CallFailure::InvalidParams(format!(
-            "the answer of the operation could not be read as JSON: {error}"
-        ))
-    })?;
-    Ok(value)
 }
 
 #[cfg(test)]

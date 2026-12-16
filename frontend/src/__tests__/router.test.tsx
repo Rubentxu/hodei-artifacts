@@ -53,14 +53,6 @@ vi.mock('@/pages/console/ConsoleBrowsePage', () => ({
   default: () => <div data-testid="catalog-browse-page">Catalog Browse</div>,
 }));
 
-vi.mock('@/pages/Repositories', () => ({
-  Repositories: () => (
-    <div data-testid="registry-repositories-page">
-      Repository Registry (/api/v1/repositories)
-    </div>
-  ),
-}));
-
 const LocationDisplay = () => {
   const location = useLocation();
   const fromPath = (location.state as { from?: { pathname?: string } } | null)
@@ -167,15 +159,6 @@ describe('Canonical product routing & legacy aliases', () => {
     );
     catalogView.unmount();
 
-    const registryView = renderRoute('/admin/registry');
-    expect(
-      await screen.findByTestId('registry-repositories-page')
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('current-pathname')).toHaveTextContent(
-      '/repositories'
-    );
-    registryView.unmount();
-
     const policiesView = renderRoute('/policies');
     expect(
       await screen.findByRole('heading', {
@@ -189,10 +172,10 @@ describe('Canonical product routing & legacy aliases', () => {
     policiesView.unmount();
   });
 
-  it('does NOT redirect Registry (/repositories) to Catalog (/console/repositories)', async () => {
+  it('retired Registry (/repositories) falls to the catch-all instead of announcing repositories', async () => {
     const registryView = renderRoute('/repositories');
     expect(
-      await screen.findByTestId('registry-repositories-page')
+      await screen.findByRole('heading', { name: 'Page not found' })
     ).toBeInTheDocument();
     expect(screen.getByTestId('current-pathname')).toHaveTextContent(
       '/repositories'
@@ -208,17 +191,16 @@ describe('Canonical product routing & legacy aliases', () => {
     );
   });
 
-  it('presents Registry Admin as distinct from Catalog in Administration hub', async () => {
+  it('Administration hub no longer links to the retired Registry surface', async () => {
     renderRoute('/admin');
 
     expect(
       await screen.findByRole('heading', { name: 'Administration' })
     ).toBeInTheDocument();
-    expect(screen.getByText('Repository Registry')).toBeInTheDocument();
-    expect(screen.getByText('Registry Admin')).toBeInTheDocument();
+    expect(screen.queryByText('Repository Registry')).not.toBeInTheDocument();
     expect(
-      screen.getByText(/Distinct from Catalog Repositories/i)
-    ).toBeInTheDocument();
+      screen.queryByRole('link', { name: /Repository Registry/i })
+    ).not.toBeInTheDocument();
   });
 
   it('renders skip-to-content link targeting main content in MainLayout', async () => {
@@ -254,7 +236,6 @@ describe('Route authentication guard', () => {
     '/console/usage',
     '/console/policy-studio',
     '/admin',
-    '/repositories',
     '/repositories/repo-1',
     '/artifacts',
     '/admin/users',

@@ -15,10 +15,7 @@ use crate::audit::{AuditSink, TracingAuditSink};
 use crate::authorization::{AuthorizeResourceUseCase, AuthorizerPort};
 use crate::composition_root::CompositionRoot;
 use crate::evidence::{EmptyEvidenceReader, EvidenceReader};
-use crate::repository::{
-    DenyAllAuthenticator, InMemoryRepositoryStore, RepositoryReader, RepositoryWriter,
-};
-use hodei_authz::PrincipalAuthenticator;
+use hodei_authz::{AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims};
 use hodei_catalog::{
     AptSnapshotStore, CatalogReader, CatalogSearch, CatalogWriter, RpmSnapshotStore,
 };
@@ -72,6 +69,22 @@ impl S3Observability for hodei_hub_s3::S3BlobStore {
 
     fn the_settlements(&self) -> hodei_hub_s3::PublicationSettlements {
         hodei_hub_s3::S3BlobStore::the_settlement_snapshot(self)
+    }
+}
+
+/// Fail-closed authenticator used until a real credential adapter is configured.
+///
+/// Every request without an injected authenticator is refused; it is never
+/// opened by `admin_api_enabled`.
+struct DenyAllAuthenticator;
+
+#[async_trait::async_trait]
+impl PrincipalAuthenticator for DenyAllAuthenticator {
+    async fn authenticate(
+        &self,
+        _credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        Err(AuthenticationError::InvalidCredentials)
     }
 }
 
@@ -145,8 +158,11 @@ pub struct AppState {
     pub(crate) authorization: Arc<dyn AuthorizerPort>,
     pub authorize_resource: Arc<AuthorizeResourceUseCase>,
     pub(crate) authenticator: Arc<dyn PrincipalAuthenticator>,
-    pub(crate) repository_reader: Arc<dyn RepositoryReader>,
-    pub(crate) repository_writer: Arc<dyn RepositoryWriter>,
+    /// The source of verified credential expirations, when the wired
+    /// authenticator can contribute one (the house JWT authenticator
+    /// does). Optional and fail-closed: a seam that must declare a
+    /// lifetime refuses instead of inventing one.
+    pub(crate) credential_expiry: Option<Arc<dyn crate::auth::CredentialExpiry>>,
     /// The reader of the accepted evidence.
     ///
     /// The trust capsule is assembled from the evidence that is there, and
@@ -479,8 +495,6 @@ impl AppState {
         >,
         authorization: Arc<dyn AuthorizerPort>,
         authenticator: Arc<dyn PrincipalAuthenticator>,
-        repository_reader: Arc<dyn RepositoryReader>,
-        repository_writer: Arc<dyn RepositoryWriter>,
         audit_sink: Arc<dyn AuditSink>,
         identity: Identity,
     ) -> Self {
@@ -505,8 +519,7 @@ impl AppState {
             authorization,
             authorize_resource,
             authenticator,
-            repository_reader,
-            repository_writer,
+            credential_expiry: None,
             evidence_reader: Arc::new(EmptyEvidenceReader),
             receipt_ingestor: None,
             knowledge: None,
@@ -589,10 +602,6 @@ impl AppState {
     pub fn from_composition_root(schema_version: String, root: CompositionRoot) -> Self {
         let authorization = root.authorization;
         let authenticate = Arc::new(DenyAllAuthenticator);
-        // Reader and writer share one store in the production wiring.
-        let repository_store = Arc::new(InMemoryRepositoryStore::empty());
-        let repository_reader: Arc<dyn RepositoryReader> = repository_store.clone();
-        let repository_writer: Arc<dyn RepositoryWriter> = repository_store;
         let audit_sink = Arc::new(TracingAuditSink);
         Self {
             schema_version,
@@ -614,8 +623,7 @@ impl AppState {
             authorize_resource: Arc::new(AuthorizeResourceUseCase::new(authorization.clone())),
             authorization,
             authenticator: authenticate,
-            repository_reader,
-            repository_writer,
+            credential_expiry: None,
             evidence_reader: Arc::new(EmptyEvidenceReader),
             receipt_ingestor: None,
             knowledge: None,
@@ -692,18 +700,6 @@ impl AppState {
         self.authorize_resource = Arc::new(AuthorizeResourceUseCase::new(authorization.clone()));
         self.authorization = authorization;
         self.admin_authorizer_configured = true;
-        self
-    }
-
-    /// Inject the credential verifier and repository reader for read/create.
-    pub fn with_repository_auth(
-        mut self,
-        authenticator: Arc<dyn PrincipalAuthenticator>,
-        repository_reader: Arc<dyn RepositoryReader>,
-    ) -> Self {
-        self.authenticator = authenticator;
-        self.repository_reader = repository_reader;
-        self.admin_authenticator_configured = true;
         self
     }
 
@@ -814,21 +810,6 @@ impl AppState {
         risk_facts: Arc<dyn hodei_risk_storage::subject_risk::RiskFactsReader>,
     ) -> Self {
         self.risk_facts = risk_facts;
-        self
-    }
-
-    pub fn with_repository_store<S>(mut self, store: Arc<S>) -> Self
-    where
-        S: RepositoryReader + RepositoryWriter + 'static,
-    {
-        self.repository_reader = store.clone();
-        self.repository_writer = store;
-        self
-    }
-
-    /// Inject the writer used by the create route.
-    pub fn with_repository_writer(mut self, repository_writer: Arc<dyn RepositoryWriter>) -> Self {
-        self.repository_writer = repository_writer;
         self
     }
 
@@ -1172,10 +1153,207 @@ impl AppState {
         self
     }
 
-    /// Replace only the credential verifier, keeping the shared default store.
+    /// Replace only the credential verifier.
+    ///
+    /// Replacing the verifier also drops any verified-expiry source wired
+    /// for the previous one: an expiration is only meaningful from the
+    /// authenticator that verified the credential, so it has to be wired
+    /// again explicitly with [`Self::with_credential_expiry`].
     pub fn with_authenticator(mut self, authenticator: Arc<dyn PrincipalAuthenticator>) -> Self {
         self.authenticator = authenticator;
+        self.credential_expiry = None;
         self.admin_authenticator_configured = true;
         self
+    }
+
+    /// Wire the source of verified credential expirations.
+    ///
+    /// Call it with the very authenticator that [`Self::with_authenticator`]
+    /// installed, when that authenticator can contribute verified
+    /// expirations (the house JWT authenticator does).
+    pub fn with_credential_expiry(
+        mut self,
+        credential_expiry: Arc<dyn crate::auth::CredentialExpiry>,
+    ) -> Self {
+        self.credential_expiry = Some(credential_expiry);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use hodei_policies::build_schema::error::BuildSchemaError;
+    use hodei_policies::build_schema::ports::SchemaStoragePort;
+    use kernel::Hrn;
+
+    #[derive(Clone)]
+    struct StubSchemaStorage;
+
+    #[async_trait]
+    impl SchemaStoragePort for StubSchemaStorage {
+        async fn save_schema(
+            &self,
+            _schema_json: String,
+            _version: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            Ok("stub".to_string())
+        }
+
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            Ok(None)
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            _version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            Ok(None)
+        }
+
+        async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+            Ok(false)
+        }
+
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            Ok(vec![])
+        }
+    }
+
+    struct StubPolicyAdapter;
+
+    #[async_trait]
+    impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyAdapter {
+        async fn create(
+            &self,
+            _command: hodei_iam::features::create_policy::dto::CreatePolicyCommand,
+        ) -> Result<
+            hodei_iam::features::create_policy::dto::CreatedPolicy,
+            hodei_iam::features::create_policy::error::CreatePolicyError,
+        > {
+            Err(
+                hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter {
+        async fn get_by_hrn(
+            &self,
+            _hrn: &Hrn,
+        ) -> Result<
+            hodei_iam::features::get_policy::dto::PolicyView,
+            hodei_iam::features::get_policy::error::GetPolicyError,
+        > {
+            Err(
+                hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapter {
+        async fn list(
+            &self,
+            _query: hodei_iam::features::list_policies::dto::ListPoliciesQuery,
+        ) -> Result<
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse,
+            hodei_iam::features::list_policies::error::ListPoliciesError,
+        > {
+            Ok(
+                hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                    policies: vec![],
+                    total_count: 0,
+                    has_next_page: false,
+                    has_previous_page: false,
+                },
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyAdapter {
+        async fn update(
+            &self,
+            _command: hodei_iam::features::update_policy::dto::UpdatePolicyCommand,
+        ) -> Result<
+            hodei_iam::features::update_policy::dto::PolicyView,
+            hodei_iam::features::update_policy::error::UpdatePolicyError,
+        > {
+            Err(
+                hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::delete_policy::ports::DeletePolicyPort for StubPolicyAdapter {
+        async fn delete(
+            &self,
+            _policy_id: &str,
+        ) -> Result<(), hodei_iam::features::delete_policy::error::DeletePolicyError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for StubPolicyAdapter {
+        async fn get_effective_policies(
+            &self,
+            _principal_hrn: &Hrn,
+        ) -> Result<
+            kernel::domain::policy::HodeiPolicySet,
+            hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderError,
+        > {
+            Ok(kernel::domain::policy::HodeiPolicySet::new(Vec::new()))
+        }
+    }
+
+    fn base_state() -> AppState {
+        let root =
+            CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+        AppState::from_composition_root("test".to_string(), root)
+    }
+
+    fn jwt(secret: &[u8]) -> crate::auth::JwtAuthenticator {
+        crate::auth::JwtAuthenticator::from_secret(
+            secret,
+            "https://issuer.example".to_string(),
+            "hodei-artifacts".to_string(),
+        )
+        .expect("a valid secret")
+    }
+
+    /// Replacing the verifier drops the verified-expiry source wired for
+    /// the previous one: an expiration is only meaningful from the
+    /// authenticator that verified the credential, so a source from
+    /// another verifier must not survive the swap. Without a source the
+    /// token exchange refuses with 503 instead of declaring a lifetime
+    /// derived from a stale verifier (see the `oci::token` tests).
+    #[test]
+    fn replacing_the_authenticator_drops_the_previous_credential_expiry() {
+        let secret_a: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let secret_b: &[u8] = b"fedcba9876543210fedcba9876543210";
+        let state = base_state()
+            .with_authenticator(Arc::new(jwt(secret_a)))
+            .with_credential_expiry(Arc::new(jwt(secret_a)));
+        assert!(state.credential_expiry.is_some());
+
+        let state = state.with_authenticator(Arc::new(jwt(secret_b)));
+        assert!(
+            state.credential_expiry.is_none(),
+            "the expiry source of the previous verifier must not survive the swap"
+        );
+
+        let state = state.with_credential_expiry(Arc::new(jwt(secret_b)));
+        assert!(state.credential_expiry.is_some());
     }
 }

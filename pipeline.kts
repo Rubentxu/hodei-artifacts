@@ -803,11 +803,7 @@ pipeline {
                             "cargo test --workspace " + listOf(
                         // HSP-314 F4 S7: the four suites that used to seed the embedded
                         // engine now deploy their own namespace on the graph profile.
-                        "--test audit_events",
-                        "--test repository_create",
-                        "--test repository_read",
-                        "--test hsp132_registry_list",
-                        "--test hsp112_pypi_cli",
+                                                                                                                        "--test hsp112_pypi_cli",
                         "--test admin_surface",
                         "--test iam_scope",
                         // HSP-314 P4: the three suites that measured a defect of the graph

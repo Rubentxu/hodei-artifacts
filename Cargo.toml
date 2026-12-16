@@ -699,20 +699,12 @@ name = "admin_surface"
 path = "tests/admin_surface.rs"
 
 [[test]]
-name = "audit_events"
-path = "tests/audit_events.rs"
-
-[[test]]
 name = "bootstrap_integration"
 path = "tests/bootstrap_integration.rs"
 
 [[test]]
 name = "capsule_read"
 path = "tests/capsule_read.rs"
-
-[[test]]
-name = "hsp132_registry_list"
-path = "tests/hsp132_registry_list.rs"
 
 [[test]]
 name = "hsp222_search_cursor_surface"
@@ -769,14 +761,6 @@ path = "tests/policy_circuits.rs"
 [[test]]
 name = "production_auth"
 path = "tests/production_auth.rs"
-
-[[test]]
-name = "repository_create"
-path = "tests/repository_create.rs"
-
-[[test]]
-name = "repository_read"
-path = "tests/repository_read.rs"
 
 [[test]]
 name = "hsp387_mcp_pagination"

@@ -8,7 +8,6 @@ import {
 // Import from index files for consistency
 import { Login } from '@/pages/Login';
 import { Dashboard } from '@/pages/Dashboard';
-import { Repositories } from '@/pages/Repositories';
 import { RepositoryDetail } from '@/pages/RepositoryDetail';
 import { NotFound } from '@/pages/NotFound';
 import { SearchPage } from '@/pages/search';
@@ -112,17 +111,8 @@ export const routeConfig: RouteObject[] = [
         ),
       },
       {
-        // Registry Admin (/api/v1/repositories) — semantically distinct from Catalog Repositories
-        path: '/repositories',
-        element: <Repositories />,
-      },
-      {
         path: '/repositories/:id',
         element: <RepositoryDetail />,
-      },
-      {
-        path: '/admin/registry',
-        element: <Navigate to="/repositories" replace />,
       },
       {
         path: '/admin/users',

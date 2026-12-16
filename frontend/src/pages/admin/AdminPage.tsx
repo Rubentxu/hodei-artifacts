@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { Database, FlaskConical, KeyRound, Shield, Users } from 'lucide-react';
+import { FlaskConical, KeyRound, Shield, Users } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 
 interface AdminDestination {
@@ -7,20 +7,11 @@ interface AdminDestination {
   description: string;
   to: string;
   badge: string;
-  icon: typeof Database;
+  icon: typeof Shield;
   note?: string;
 }
 
 const ADMIN_DESTINATIONS: readonly AdminDestination[] = [
-  {
-    title: 'Repository Registry',
-    description:
-      'Manage physical repository definitions and registry configuration via /api/v1/repositories.',
-    to: '/repositories',
-    badge: 'Registry Admin',
-    icon: Database,
-    note: 'Distinct from Catalog Repositories (/console/repositories).',
-  },
   {
     title: 'User Management',
     description: 'Manage system users, roles, and directory attributes.',

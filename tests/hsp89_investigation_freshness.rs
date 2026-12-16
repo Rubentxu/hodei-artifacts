@@ -260,10 +260,7 @@ async fn app_with(
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(authorizer).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(authorizer).with_authenticator(Arc::new(TestAuthenticator));
     let state = match investigation {
         Some(investigation) => state.with_investigation(investigation),
         None => state,
@@ -354,10 +351,7 @@ async fn the_world() -> TheWorld {
     )
     .await
     .expect("bootstrap");
-    let state = state.with_authorization(cedar()).with_repository_auth(
-        Arc::new(TestAuthenticator),
-        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
-    );
+    let state = state.with_authorization(cedar()).with_authenticator(Arc::new(TestAuthenticator));
 
     let client = tmp.tenant().client().await;
     let evidence = Arc::new(

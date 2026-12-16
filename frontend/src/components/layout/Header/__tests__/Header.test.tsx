@@ -82,7 +82,7 @@ describe('Header canonical navigation', () => {
     ]);
   });
 
-  it('marks Catalog Repositories as Repositories and Registry Admin as Administration', () => {
+  it('marks Catalog Repositories as Repositories and the retired registry path as no area', () => {
     const { unmount } = renderHeader('/console/repositories');
     const catalogNav = screen.getByRole('navigation', {
       name: 'Primary navigation',
@@ -100,8 +100,11 @@ describe('Header canonical navigation', () => {
       name: 'Primary navigation',
     });
     expect(
+      within(registryNav).queryByRole('link', { current: 'page' })
+    ).not.toBeInTheDocument();
+    expect(
       within(registryNav).getByRole('link', { name: 'Administration' })
-    ).toHaveAttribute('aria-current', 'page');
+    ).not.toHaveAttribute('aria-current');
     expect(
       within(registryNav).getByRole('link', { name: 'Repositories' })
     ).not.toHaveAttribute('aria-current');
@@ -202,7 +205,6 @@ describe('Header canonical navigation', () => {
     ['/settings', 'Administration'],
     ['/console/policy-studio', 'Administration'],
     ['/policies', 'Administration'],
-    ['/repositories', 'Administration'],
     ['/openapi-demo', 'Administration'],
   ])('keeps %s in only the %s area', (path, area) => {
     renderHeader(path);

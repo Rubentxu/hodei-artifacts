@@ -169,25 +169,6 @@ export interface SimulateResponse {
   applied: boolean;
 }
 
-/** The canonical serde spelling and the compatible UI spelling accepted over HTTP. */
-export type WireOutcome = Outcome | 'REQUIREAPPROVAL';
-
-/** The simulation before the HTTP boundary normalizes its Outcome fields. */
-export type SimulateWireResponse = Omit<
-  SimulateResponse,
-  'effects' | 'changes'
-> & {
-  effects: (Omit<SimulatedEffect, 'decision'> & {
-    decision:
-      | (Omit<TrustDecisionView, 'outcome'> & { outcome: WireOutcome })
-      | null;
-  })[];
-  changes: (Omit<EffectChange, 'before' | 'after'> & {
-    before: WireOutcome;
-    after: WireOutcome;
-  })[];
-};
-
 /** `POST /policy-studio/activate` and `/rollback`. */
 export interface ActivationResponse {
   head: Head;

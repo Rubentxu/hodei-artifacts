@@ -97,12 +97,12 @@ pub struct DecisionChange {
     /// The subject whose decision changes.
     #[schema(value_type = HrnSchema)]
     pub subject: Hrn,
-    /// What was decided before. One of `ALLOW`, `WARN`, `REQUIREAPPROVAL`,
+    /// What was decided before. One of `ALLOW`, `WARN`, `REQUIRE_APPROVAL`,
     /// `DENY` or `INDETERMINATE`.
     #[schema(value_type = HrnSchema)]
     pub before: Outcome,
     /// What would be decided now. One of `ALLOW`, `WARN`,
-    /// `REQUIREAPPROVAL`, `DENY` or `INDETERMINATE`.
+    /// `REQUIRE_APPROVAL`, `DENY` or `INDETERMINATE`.
     #[schema(value_type = HrnSchema)]
     pub after: Outcome,
     /// The version of the previous policy.
