@@ -7,20 +7,30 @@ the dgraph.yaml Service `grpc` port; Zero 5080 / Alpha-internal 7080 are
 the dgraph.yaml `grpc-zero`/`grpc-int` ports; Garage 3900/3901/3903 are
 the garage.yaml Service ports (s3/rpc/admin). A disabled component
 renders no policy and no allow to it; a declared external endpoint
-(graph.endpoint, s3.endpoint) opens only its declared port. */}}
+(graph.endpoint, s3.endpoint) opens only its port. The S3 endpoint is
+peeled like the product identity does (src/config.rs,
+the_stable_identity_of_s3): scheme and path/query are dropped before
+the port is read, a bare host takes the channel default port
+(443 with TLS, 80 without), and an authority with no parseable port
+fails the render instead of silently rendering no egress. */}}
 {{- $binding := include "hodei.storage.binding" . | fromJson }}
 {{- $externalGraphPort := "" }}
 {{- if and (not .Values.dgraph.enabled) (regexMatch "^[A-Za-z0-9.-]+:[0-9]+$" (toString .Values.graph.endpoint)) }}
 {{- $externalGraphPort = regexFind "[0-9]+$" (toString .Values.graph.endpoint) }}
 {{- end }}
 {{- $externalS3Port := "" }}
-{{- if and (eq $binding.provider "s3External") (ne (trim (toString .Values.s3.endpoint)) "") (regexMatch "^[A-Za-z0-9.-]+(:[0-9]+)?$" (trim (toString .Values.s3.endpoint))) }}
-{{- if regexMatch ":[0-9]+$" (trim (toString .Values.s3.endpoint)) }}
-{{- $externalS3Port = regexFind "[0-9]+$" (trim (toString .Values.s3.endpoint)) }}
-{{- else if .Values.s3.tls }}
-{{- $externalS3Port = "443" }}
+{{- $s3Endpoint := trim (toString .Values.s3.endpoint) }}
+{{- if and (eq $binding.provider "s3External") (ne $s3Endpoint "") }}
+{{- /* Peel scheme and path/query/fragment like the product identity:
+lowercase first (the scheme is spelled in any case), drop an
+http/https scheme, then keep only the authority before any /, ? or #. */}}
+{{- $s3Authority := regexReplaceAll "[/?#].*$" (regexReplaceAll "^https?://" (lower $s3Endpoint) "") "" }}
+{{- if regexMatch "^[A-Za-z0-9.-]+:[0-9]+$" $s3Authority }}
+{{- $externalS3Port = regexFind "[0-9]+$" $s3Authority }}
+{{- else if regexMatch "^[A-Za-z0-9.-]+$" $s3Authority }}
+{{- $externalS3Port = ternary "443" "80" .Values.s3.tls }}
 {{- else }}
-{{- $externalS3Port = "80" }}
+{{- fail (printf "s3.endpoint %q does not yield a host[:port] authority after removing its scheme and path (got %q): declare the S3 endpoint as host or host:port (an http(s) scheme and a path are accepted and peeled) so the NetworkPolicy egress port can be derived; a declared endpoint never renders without its egress allow" $s3Endpoint $s3Authority) }}
 {{- end }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
@@ -37,9 +47,13 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     # The ingress controller's namespace is the operator's topology, not
-    # derivable here: the API port is open to ingress from anywhere and
-    # the operator pins it with additionalIngress (below) when that
-    # topology is known. Everything else stays denied.
+    # derivable here: the base rule below opens the API port to any
+    # source. additionalIngress only ADDS allows (NetworkPolicy rules
+    # are a union across rules and policies, never a restriction), so it
+    # cannot pin or narrow that origin. Restricting who may reach the
+    # API port requires removing or replacing this base allow (a patched
+    # rendered policy today) or enforcing the source allowlist upstream,
+    # at the Ingress/load-balancer layer. Everything else stays denied.
     - ports:
         - {port: {{ .Values.config.server.port }}, protocol: TCP}
     {{- with .Values.networkPolicy.additionalIngress }}

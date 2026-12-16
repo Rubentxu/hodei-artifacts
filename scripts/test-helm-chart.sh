@@ -277,7 +277,8 @@ check "signing: a ring of two keys keeps the order (index 0 signs)" "$([ "$(q "$
 
 # --- Productive hardening (HSP-493.2): values schema, PDB absence, Dgraph
 # retention/limits/liveness/rootfs, API CPU limit and preferred
-# anti-affinity, NetworkPolicy opt-in, Service annotations, ServiceMonitor ---
+# anti-affinity, NetworkPolicy opt-in, Service annotations, and the
+# retired ServiceMonitor (the metrics endpoint is a JSON snapshot) ---
 # The schema owns structure (typos, ranges, enums): the typos that used to
 # render silently must now fail naming the offending key.
 if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCountt=3 2>&1 >/dev/null); then
@@ -306,6 +307,14 @@ else
   check "schema: an unknown pullPolicy fails naming the key" "$(grep -q "pullPolicy" <<<"$err" && echo ok || echo no)"
 fi
 check "schema: a valid pullPolicy still renders" "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set image.pullPolicy=Always)"
+# Probes declared in values must reach the manifest (goldfish review): the
+# schema admits timeoutSeconds/initialDelaySeconds on every probe, so the
+# template renders them when declared and leaves them absent otherwise
+# (Kubernetes defaults; the default render is unchanged).
+probeinit=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set probes.startup.initialDelaySeconds=7 --set probes.startup.timeoutSeconds=3 --set probes.liveness.initialDelaySeconds=5 --set probes.readiness.initialDelaySeconds=9)
+check "probes: declared startup timeoutSeconds and initialDelaySeconds render" "$([ "$(q "$probeinit" "$dep | .spec.template.spec.containers[0].startupProbe.timeoutSeconds")" = 3 ] && [ "$(q "$probeinit" "$dep | .spec.template.spec.containers[0].startupProbe.initialDelaySeconds")" = 7 ] && echo ok || echo no)"
+check "probes: declared liveness and readiness initialDelaySeconds render" "$([ "$(q "$probeinit" "$dep | .spec.template.spec.containers[0].livenessProbe.initialDelaySeconds")" = 5 ] && [ "$(q "$probeinit" "$dep | .spec.template.spec.containers[0].readinessProbe.initialDelaySeconds")" = 9 ] && echo ok || echo no)"
+check "probes: undeclared initialDelaySeconds/timeoutSeconds stay absent (default render unchanged)" "$([ "$(q "$base" "$dep | .spec.template.spec.containers[0].startupProbe.initialDelaySeconds")" = null ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].startupProbe.timeoutSeconds")" = null ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].livenessProbe.initialDelaySeconds")" = null ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].readinessProbe.initialDelaySeconds")" = null ] && echo ok || echo no)"
 # Two invalid fixtures are now schema-owned (enum/range) instead of
 # template-owned; the diagnosis must name their schema paths.
 if err=$(helm template t "$chart" -f "$chart/fixtures/invalid-retention-negative.yaml" --set graph.tls.caConfigMap=hodei-dgraph-ca 2>&1 >/dev/null); then
@@ -334,7 +343,7 @@ check "dgraph: Alpha limits declared (cpu 1, memory 2Gi over the 250m/1Gi reques
 check "dgraph: Zero limits declared (cpu 500m, memory 512Mi over the 100m/256Mi requests)" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].resources.limits.cpu")" = 500m ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].resources.limits.memory")" = 512Mi ] && echo ok || echo no)"
 check "dgraph: Alpha liveness /health on http, readiness /probe/graphql untouched" "$([ "$(q "$ext" "$das | .spec.template.spec.containers[0].livenessProbe.httpGet.path")" = /health ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].livenessProbe.httpGet.port")" = http ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].readinessProbe.httpGet.path")" = /probe/graphql ] && echo ok || echo no)"
 check "dgraph: Zero liveness /health on http-zero" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].livenessProbe.httpGet.path")" = /health ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].livenessProbe.httpGet.port")" = http-zero ] && echo ok || echo no)"
-check "dgraph: Zero and Alpha run readOnlyRootFilesystem with a /tmp emptyDir" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")" = true ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")" = true ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"tmp\") | .mountPath")" = /tmp ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"tmp\") | .mountPath")" = /tmp ] && echo ok || echo no)"
+check "dgraph: Zero and Alpha run readOnlyRootFilesystem with the tmp emptyDir volume mounted at /tmp" "$([ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")" = true ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")" = true ] && [ "$(q "$ext" "$dzs | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"tmp\") | .mountPath")" = /tmp ] && [ "$(q "$ext" "$das | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"tmp\") | .mountPath")" = /tmp ] && [ "$(q "$ext" "$dzs | .spec.template.spec.volumes[] | select(.name==\"tmp\") | .emptyDir")" = "{}" ] && [ "$(q "$ext" "$das | .spec.template.spec.volumes[] | select(.name==\"tmp\") | .emptyDir")" = "{}" ] && echo ok || echo no)"
 check "api: CPU limit declared by default (cpu 1, memory 1Gi kept)" "$([ "$(q "$base" "$dep | .spec.template.spec.containers[0].resources.limits.cpu")" = 1 ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].resources.limits.memory")" = 1Gi ] && echo ok || echo no)"
 check "api: preferred anti-affinity on hostname when replicas > 1 (never required)" "$([ "$(q "$base" "$dep | .spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm.topologyKey")" = kubernetes.io/hostname ] && [ "$(q "$base" "$dep | .spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight")" = 100 ] && [ "$(q "$base" "$dep | .spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution")" = null ] && echo ok || echo no)"
 oneshot=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCount=1)
@@ -347,18 +356,40 @@ check "api: an operator podAntiAffinity takes over (required renders, no preferr
 npsel='select(.kind=="NetworkPolicy")'
 check "networkpolicy: absent by default (API and in-cluster Dgraph renders)" "$([ -z "$(q "$base" "$npsel | .kind")" ] && [ -z "$(q "$ext" "$npsel | .kind")" ] && echo ok || echo no)"
 npbase=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set networkPolicy.enabled=true)
-check "networkpolicy: enabling renders default-deny on the API pods with the declared external Alpha port and DNS" "$([ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.policyTypes[0]')" = Ingress ] && [ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.policyTypes[1]')" = Egress ] && grep -q "port: 9080" <<<"$(q "$npbase" "$npsel")" && grep -q "port: 53" <<<"$(q "$npbase" "$npsel")" && echo ok || echo no)"
+check "networkpolicy: enabling renders default-deny on the API pods with the declared external Alpha port (9080) and DNS (53)" "$([ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.policyTypes[0]')" = Ingress ] && [ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.policyTypes[1]')" = Egress ] && [ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[0].ports[0].port')" = 9080 ] && [ "$(q "$npbase" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[-1].ports[0].port')" = 53 ] && echo ok || echo no)"
 npd=$(helm template t "$chart" -f "$chart/values-graph.yaml" --set networkPolicy.enabled=true)
 check "networkpolicy: with in-cluster Dgraph, Zero and Alpha policies render and API egress selects the Alpha pods" "$([ -n "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-zero") | .kind')" ] && [ -n "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .kind')" ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[0].to[0].podSelector.matchLabels."app.kubernetes.io/component"')" = dgraph-alpha ] && echo ok || echo no)"
+check "networkpolicy: concrete Dgraph mesh ports (API to Alpha 9080, Zero 5080, Alpha internal 7080)" "$([ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[0].ports[0].port')" = 9080 ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-zero") | .spec.ingress[0].ports[0].port')" = 5080 ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-zero") | .spec.egress[0].ports[1].port')" = 7080 ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.ingress[0].ports[0].port')" = 9080 ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.ingress[1].ports[0].port')" = 7080 ] && [ "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.egress[0].ports[0].port')" = 5080 ] && echo ok || echo no)"
 check "networkpolicy: no Garage policy when Garage is not managed" "$([ -z "$(q "$npd" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && echo ok || echo no)"
 npg=$(helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set networkPolicy.enabled=true)
-check "networkpolicy: managed Garage renders its policy with S3/admin/RPC ports" "$([ -n "$(q "$npg" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && grep -q "port: 3903" <<<"$(q "$npg" "$npsel")" && grep -q "port: 3901" <<<"$(q "$npg" "$npsel")" && echo ok || echo no)"
+check "networkpolicy: managed Garage renders its policy with S3/admin/RPC ports (3900, 3903, 3901)" "$([ -n "$(q "$npg" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && [ "$(q "$npg" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[] | select(.to[0].podSelector.matchLabels."app.kubernetes.io/component"=="garage") | [.ports[].port] | join(",")')" = 3900,3903 ] && [ "$(q "$npg" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | [.spec.ingress[0].ports[].port] | join(",")')" = 3900,3903 ] && [ "$(q "$npg" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .spec.ingress[1].ports[0].port')" = 3901 ] && echo ok || echo no)"
+# External S3 endpoint peeling (goldfish review): the product accepts an
+# endpoint spelled with scheme and path (src/config.rs,
+# the_stable_identity_of_s3), so the policy peels both before reading the
+# port instead of silently rendering no egress for such a spelling.
+nps3=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set networkPolicy.enabled=true --set s3.tls=true --set 's3.endpoint=HTTPS://s3.example.invalid:9000/prefix?version=1')
+check "networkpolicy: an S3 endpoint with scheme and path renders egress on its peeled port (9000)" "$(grep -qx 9000 <<<"$(q "$nps3" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[] | select(.to[0].ipBlock) | .ports[0].port')" && echo ok || echo no)"
+nps3bare=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set networkPolicy.enabled=true --set s3.tls=true --set 's3.endpoint=https://s3.example.invalid/prefix')
+check "networkpolicy: a bare-host S3 endpoint with scheme takes the TLS default port (443, as the product identity appends it)" "$(grep -qx 443 <<<"$(q "$nps3bare" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[] | select(.to[0].ipBlock) | .ports[0].port')" && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set networkPolicy.enabled=true --set 's3.endpoint=https://s3.example.invalid:notaport/prefix' 2>&1 >/dev/null); then
+  check "networkpolicy: a declared S3 endpoint with no parseable port fails naming s3.endpoint" no
+else
+  check "networkpolicy: a declared S3 endpoint with no parseable port fails naming s3.endpoint" "$(grep -q "s3.endpoint" <<<"$err" && echo ok || echo no)"
+fi
 check "service: no annotations by default (the Service is unchanged)" "$([ "$(q "$base" 'select(.kind=="Service" and .metadata.name=="t-hodei-artifacts") | .metadata.annotations')" = null ] && echo ok || echo no)"
 svcann=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set 'service.annotations.example\.com/team=sec')
 check "service: declared annotations render on the Service" "$([ "$(q "$svcann" 'select(.kind=="Service" and .metadata.name=="t-hodei-artifacts") | .metadata.annotations."example.com/team"')" = sec ] && echo ok || echo no)"
-check "servicemonitor: absent by default" "$([ -z "$(q "$base" 'select(.kind=="ServiceMonitor") | .kind')" ] && echo ok || echo no)"
-smon=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true)
-check "servicemonitor: opt-in renders the standard shape over the API Service" "$([ "$(q "$smon" 'select(.kind=="ServiceMonitor") | .spec.endpoints[0].port')" = http ] && [ "$(q "$smon" 'select(.kind=="ServiceMonitor") | .spec.endpoints[0].path')" = /api/v1/metrics ] && [ "$(q "$smon" 'select(.kind=="ServiceMonitor") | .spec.selector.matchLabels."app.kubernetes.io/component"')" = api ] && echo ok || echo no)"
+# ServiceMonitor retired (goldfish review): /api/v1/metrics returns a
+# JSON Snapshot behind the admin gate (src/handlers/metrics.rs), not
+# Prometheus exposition format, so a scrapeable monitor would fail to
+# parse. The declarations below pin the removal instead of the monitor.
+check "servicemonitor: template and values key removed (the JSON snapshot endpoint is not Prometheus exposition)" "$([ ! -e "$chart/templates/servicemonitor.yaml" ] && [ "$(yq -r '.serviceMonitor' "$chart/values.yaml")" = null ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true 2>&1 >/dev/null); then
+  check "servicemonitor: declaring serviceMonitor now fails by schema (no silent dead key)" no
+else
+  check "servicemonitor: declaring serviceMonitor now fails by schema (no silent dead key)" "$(grep -q "serviceMonitor" <<<"$err" && echo ok || echo no)"
+fi
+check "servicemonitor: no ServiceMonitor kind in the default render" "$([ -z "$(q "$base" 'select(.kind=="ServiceMonitor") | .kind')" ] && echo ok || echo no)"
 
 # --- helm package is reproducible only with SOURCE_DATE_EPOCH (HSP-269) ---
 # Without it the archive embeds the mtime of every file, so two checkouts differ.

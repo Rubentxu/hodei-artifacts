@@ -309,17 +309,6 @@
         "additionalEgress": {"type": "array", "items": {"type": "object"}}
       }
     },
-    "serviceMonitor": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "path": {"type": "string"},
-        "interval": {"type": "string", "pattern": "^$|^[0-9]+(ms|s|m|h|d|w|y)$"},
-        "scrapeTimeout": {"type": "string", "pattern": "^$|^[0-9]+(ms|s|m|h|d|w|y)$"},
-        "labels": {"type": "object", "additionalProperties": {"type": "string"}}
-      }
-    },
     "garage": {
       "type": "object",
       "additionalProperties": false,

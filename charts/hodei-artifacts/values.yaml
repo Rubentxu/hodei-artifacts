@@ -294,7 +294,9 @@ resources:
   requests: {cpu: 100m, memory: 256Mi}
   limits: {cpu: "1", memory: 1Gi}
 
-# Probes use the distinct contracts of HSP-237.
+# Probes use the distinct contracts of HSP-237. timeoutSeconds and
+# initialDelaySeconds render only when declared (startup included);
+# undeclared, they stay absent and the Kubernetes defaults apply.
 probes:
   startup: {path: /health/live, failureThreshold: 30, periodSeconds: 2}
   liveness: {path: /health/live, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3}
@@ -325,27 +327,24 @@ affinity: {}
 # policy and no allow to it. REQUIRES a CNI plugin that enforces
 # NetworkPolicy (e.g. Calico or Cilium): on a cluster without one these
 # objects are inert. Endpoints the chart cannot derive (the AWS default
-# endpoints under workloadIdentity, an ingress controller in a known
-# namespace you want to pin) belong in additionalIngress/additionalEgress
-# below, rendered verbatim on the API policy.
+# endpoints under workloadIdentity) belong in additionalEgress below,
+# rendered verbatim on the API policy. additionalIngress likewise only
+# ADDS allows: the base rule already opens the API port to any source
+# and NetworkPolicy allows are a union, so it can never pin or narrow
+# that origin. Restricting who may reach the API port requires removing
+# or replacing the base allow (a patched rendered policy today) or an
+# allowlist upstream, at the Ingress/load-balancer layer.
 networkPolicy:
   enabled: false
   additionalIngress: []
   additionalEgress: []
 
-# ServiceMonitor opt-in (HSP-493.2), OFF by default. Enabling it renders a
-# monitoring.coreos.com/v1 ServiceMonitor for the API Service; it needs
-# the prometheus-operator CRDs in the cluster. The declared path is the
-# product's metrics endpoint (/api/v1/metrics, src/handlers/metrics.rs),
-# which sits behind the admin API gate (Bearer JWT plus Cedar permit):
-# a scrape therefore needs operator-side credentials that this chart does
-# not carry — the monitor only declares what to scrape and where.
-serviceMonitor:
-  enabled: false
-  path: /api/v1/metrics
-  interval: 30s
-  scrapeTimeout: ""
-  labels: {}
+# No ServiceMonitor (retired in the HSP-493.2 review): the only metrics
+# endpoint, /api/v1/metrics (src/handlers/metrics.rs), returns a JSON
+# Snapshot behind the admin API gate, not Prometheus exposition format,
+# so a scrapeable monitor would fail to parse. See README.md,
+# "Observabilidad". The monitor returns when a scrapeable Prometheus
+# endpoint exists.
 
 # The stateless API renders NO PodDisruptionBudget (HSP-407): the only PDB
 # of this chart belongs to the Garage StatefulSet, under garage.pdb below.

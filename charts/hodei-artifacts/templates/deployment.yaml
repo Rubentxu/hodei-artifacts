@@ -332,16 +332,28 @@ spec:
             httpGet: {path: {{ .Values.probes.startup.path }}, port: http}
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
             failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+            {{- if hasKey .Values.probes.startup "timeoutSeconds" }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            {{- end }}
+            {{- if hasKey .Values.probes.startup "initialDelaySeconds" }}
+            initialDelaySeconds: {{ .Values.probes.startup.initialDelaySeconds }}
+            {{- end }}
           livenessProbe:
             httpGet: {path: {{ .Values.probes.liveness.path }}, port: http}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            {{- if hasKey .Values.probes.liveness "initialDelaySeconds" }}
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            {{- end }}
           readinessProbe:
             httpGet: {path: {{ .Values.probes.readiness.path }}, port: http}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            {{- if hasKey .Values.probes.readiness "initialDelaySeconds" }}
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
