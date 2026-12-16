@@ -225,7 +225,7 @@ mod tests {
     use super::*;
     use hodei_hub::blob::InMemoryBlobStore;
     use hodei_hub::integrity_manifest::{
-        InMemoryManifestAuthority, IntegrityManifest, seal_registered, the_manifest_sidecar_name,
+        InMemoryManifestAuthority, IntegrityManifest, seal_registered, the_manifest_table_name,
     };
     use sha2::{Digest, Sha256};
 
@@ -289,13 +289,26 @@ mod tests {
             Arc::clone(&self.store) as Arc<dyn BlobStore>
         }
 
+        /// The sidecar name of the anchored table: the one the
+        /// registration names (HSP-501), where the forgery must land
+        /// to be the evidence the route reads.
+        async fn the_anchored_name(&self) -> String {
+            let record = self
+                .authority
+                .the_manifest_record(&self.digest)
+                .await
+                .expect("the authority answers")
+                .expect("the registration stands");
+            the_manifest_table_name(&self.digest, &record.manifest_digest)
+        }
+
         /// The manifest an attacker writes when it rewrites a block and
         /// its hash TOGETHER: the header's digest and length stay
         /// honest, and the table declares the altered block.
         async fn the_forged_manifest(&self, altered: &[u8]) -> IntegrityManifest {
             let authentic = self
                 .store
-                .get_sidecar(&the_manifest_sidecar_name(&self.digest))
+                .get_sidecar(&self.the_anchored_name().await)
                 .await
                 .expect("the sidecar is read")
                 .expect("the sidecar is there");
@@ -450,7 +463,7 @@ mod tests {
         laboratory
             .store
             .put_sidecar(
-                &the_manifest_sidecar_name(&laboratory.digest),
+                &laboratory.the_anchored_name().await,
                 &forged.the_bytes(),
             )
             .await

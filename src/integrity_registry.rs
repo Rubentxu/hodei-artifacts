@@ -25,6 +25,14 @@
 //! - [`ManifestAuthority::register_the_manifest`]: the registration
 //!   itself, written after the seal's verdicts. Registering the same
 //!   content again replaces the record: the last seal is the evidence.
+//!
+//! The registration is the publication's commit point (HSP-501): the
+//! seal writes the immutable, hash-named table first and registers
+//! its digest here last, so a failed or concurrent publication can
+//! never strand a standing anchor pointing at a table of another
+//! version -- whichever registration lands last names a table that
+//! was already written, under its own name. The upsert below is
+//! unchanged by that protocol; only the order around it moved.
 
 use std::sync::Arc;
 
@@ -115,7 +123,11 @@ impl ManifestAuthority for DgraphManifestAuthority {
     ///
     /// The write is an UPSERT on the key: registering the same content
     /// again replaces the record, because the last seal is the
-    /// evidence.
+    /// evidence. This registration is the commit point of the seal's
+    /// publication (HSP-501): the caller has already written the
+    /// hash-named table, so replacing the record can never point a
+    /// reader at a table of a different version, and a failure here
+    /// leaves the previous record -- and its table -- standing.
     ///
     /// The version is written as an INT LITERAL, the type the schema
     /// declares for it: a quoted value would be a string, and the

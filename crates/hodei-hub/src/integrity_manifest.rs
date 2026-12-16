@@ -34,8 +34,10 @@
 //! the store's own namespace ([`the_manifest_sidecar_name`], the
 //! `manifests/` prefix of the file root and of the bucket) --, so there
 //! is NO second database: the census never lists sidecars, the digest
-//! never deduplicates them, and the collector's path removes them with
-//! their content.
+//! never deduplicates them, and the collector's path removes the
+//! legacy slot with its content (the hash-named tables a reseal
+//! supersedes are unreferenced orphans for the sweeper: see
+//! [`remove_the_manifest_table`]).
 //!
 //! # The two routes
 //!
@@ -107,6 +109,25 @@
 //! at a sidecar's size refuses past the evidence bound
 //! ([`BlobStore::get_sidecar_bounded`]) before one byte is collected.
 //!
+//! The publication of that pair -- table in the store, anchor in the
+//! authority -- is ordered so no failure and no interleaving can
+//! strand a healthy content (HSP-501): [`seal_registered`] writes the
+//! table under its immutable hash name ([`the_manifest_table_name`]),
+//! registers its digest as the commit point, and only then retires
+//! the pre-HSP-501 single-slot name. A reseal that fails before the
+//! registration leaves the previous anchor and its table untouched
+//! and readable; concurrent publications each write their own table
+//! object, so the standing anchor always names a table that is
+//! already there. Readers fetch the table the standing anchor
+//! derives, falling back to the legacy slot -- authenticated against
+//! the same anchor -- only for evidence sealed before this protocol,
+//! so already-registered versions stay readable with no migration.
+//! Tables no anchor references (a publication that never landed, a
+//! superseded reseal) are unreachable by construction and are
+//! collected by [`remove_the_manifest_table`] under the sweeper's
+//! grace period; the legacy slot still dies with its content on the
+//! collector's path.
+//!
 //! The authenticated route is IMPLEMENTED AND DISCONNECTED: nothing in
 //! the serving path wires it, and no configuration turns it on. The
 //! consumer that adopts the manifest path decides its own activation,
@@ -160,6 +181,17 @@ pub const MAX_MANIFEST_BLOCKS: u32 = ((MAX_MANIFEST_BYTES - MANIFEST_HEADER_BYTE
 /// The sidecar name of the integrity manifest of a digest: re-exported
 /// from the store's convention, where the collector's path also lives.
 pub use crate::blob::the_manifest_sidecar_name;
+
+/// The sidecar name of one immutable manifest table (HSP-501): the
+/// single-slot name of a content extended with the digest of the
+/// canonical table bytes it holds. A name therefore holds exactly one
+/// table -- the bytes whose SHA-256 the name carries -- and writing it
+/// can never replace the table another publication anchored: the
+/// anchor names this table, and the table is published before the
+/// anchor that names it.
+pub fn the_manifest_table_name(digest: &ContentDigest, manifest_digest: &ContentDigest) -> String {
+    format!("manifests/{}-{}", digest.value, manifest_digest.value)
+}
 
 /// Why a manifest read does not serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,12 +686,32 @@ pub async fn seal(
 
 /// Seals the integrity manifest AND registers it with the authority.
 ///
-/// The order is the promise's: the verdicts come first, the sidecar is
-/// written only after they pass, and the registration is the LAST word.
-/// A registration that fails leaves behind a sidecar no authenticated
-/// read will trust, and the reads keep the conservative strict route --
-/// fail-closed both ways. The record names the canonical bytes the
-/// sidecar now holds, with the version of the format that sealed them.
+/// The publication protocol (HSP-501) is the promise's, in this order:
+///
+/// 1. The verdicts: the full SHA-256 and the length of the content.
+/// 2. The table, written under its immutable hash name
+///    ([`the_manifest_table_name`]): a name holds exactly the bytes
+///    whose digest it carries, so this write can never replace the
+///    table a previous publication anchored -- a reseal with a
+///    different table writes a different object, and a reseal with
+///    the same table rewrites the same bytes under the same name.
+/// 3. The registration: the commit point. Until it lands, readers
+///    resolve the previous anchor (or none) and fetch its table by
+///    that anchor's name; a failure here leaves an unreferenced
+///    immutable table behind -- unreachable, because readers only
+///    ever fetch the name the standing anchor derives -- and the
+///    previous version stays readable exactly as it was.
+/// 4. The retirement of the pre-HSP-501 single-slot name
+///    ([`the_manifest_sidecar_name`]), which no publication writes
+///    any more: removed only after the commit, so a failure before
+///    it can never strand the standing anchor without its table.
+///
+/// Concurrent publications therefore never expose a table and an
+/// anchor of different versions: whichever registration lands last
+/// is the anchor, and the table it names was written before it --
+/// under its own name, untouched by the other publication. A
+/// failure of step 4 is reported after the commit it follows; the
+/// next publication of the same content retries the retirement.
 pub async fn seal_registered(
     store: &dyn BlobStore,
     authority: &dyn ManifestAuthority,
@@ -669,19 +721,71 @@ pub async fn seal_registered(
 ) -> Result<IntegrityManifest, IntegrityManifestError> {
     let manifest = the_manifest_of_the_content(store, digest, expected_length, block_size).await?;
     let bytes = manifest.the_bytes();
+    let manifest_digest = the_digest_of(&bytes);
     store
-        .put_sidecar(&the_manifest_sidecar_name(digest), &bytes)
+        .put_sidecar(
+            &the_manifest_table_name(digest, &manifest_digest),
+            &bytes,
+        )
         .await?;
     authority
         .register_the_manifest(
             digest,
             ManifestRecord {
                 version: manifest.version,
-                manifest_digest: the_digest_of(&bytes),
+                manifest_digest,
             },
         )
         .await?;
+    store
+        .remove_sidecar(&the_manifest_sidecar_name(digest))
+        .await?;
     Ok(manifest)
+}
+
+/// Removes one manifest table that no standing anchor references
+/// (HSP-501 AC3): the cleanup endpoint for the orphans the publication
+/// protocol can leave -- a table whose registration never landed, and
+/// a table superseded by a later reseal of the same content.
+///
+/// The caller is the deployment's sweeper, but the rule lives HERE,
+/// not only in the sweeper's documentation: a table named by
+/// [`the_manifest_table_name`] is removable exactly when the
+/// authority's standing record for its content names a different
+/// manifest digest -- or no record at all -- and, for a content the
+/// collector has already reclaimed, when the content itself is
+/// gone. Immediately before the removal this function asks the
+/// authority for that standing record. If it names this very
+/// manifest digest, the table is NOT removed and the call refuses.
+/// If the authority cannot answer, the error propagates and nothing
+/// is removed either. Only an unreferenced table -- an orphan whose
+/// registration never landed, a superseded reseal, or a table of a
+/// content with no record -- is collected. Removing a superseded
+/// table can still race a reader still holding the previous anchor;
+/// that reader then finds no evidence and takes the conservative
+/// strict route, never bytes it did not authenticate -- so the
+/// sweeper additionally applies its grace period before collecting.
+/// The legacy single-slot name dies with its content on the
+/// collector's path, as before.
+pub async fn remove_the_manifest_table(
+    store: &dyn BlobStore,
+    authority: &dyn ManifestAuthority,
+    digest: &ContentDigest,
+    manifest_digest: &ContentDigest,
+) -> Result<(), IntegrityManifestError> {
+    let record = authority.the_manifest_record(digest).await?;
+    if let Some(record) = record {
+        if record.manifest_digest == *manifest_digest {
+            return Err(IntegrityManifestError::Authority(format!(
+                "the standing manifest record for {digest} names the table \
+                 {manifest_digest}; refusing to remove a referenced table"
+            )));
+        }
+    }
+    store
+        .remove_sidecar(&the_manifest_table_name(digest, manifest_digest))
+        .await?;
+    Ok(())
 }
 
 /// What a verified manifest range hands out: ONLY the window, and the
@@ -727,20 +831,17 @@ async fn the_trusted_interval(
     Ok(trusted_length)
 }
 
-/// The evidence of a digest, fetched under the evidence bound. Absent
-/// is the conservative strict route's signal; a sidecar past the bound
-/// is refused by the store -- the verdict names the bound and the size,
-/// and the reads take the same refusal the parse would give.
-async fn the_fetched_evidence(
+/// The evidence under one sidecar name, fetched under the evidence
+/// bound. Absent is the conservative strict route's signal; a sidecar
+/// past the bound is refused by the store -- the verdict names the
+/// bound and the size, and the reads take the same refusal the parse
+/// would give.
+async fn the_fetched_evidence_named(
     store: &dyn BlobStore,
-    digest: &ContentDigest,
-) -> Result<Vec<u8>, IntegrityManifestError> {
-    match store
-        .get_sidecar_bounded(&the_manifest_sidecar_name(digest), MAX_MANIFEST_BYTES)
-        .await
-    {
-        Ok(Some(bytes)) => Ok(bytes),
-        Ok(None) => Err(IntegrityManifestError::Absent),
+    name: &str,
+) -> Result<Option<Vec<u8>>, IntegrityManifestError> {
+    match store.get_sidecar_bounded(name, MAX_MANIFEST_BYTES).await {
+        Ok(bytes) => Ok(bytes),
         Err(BlobError::LengthMismatch { expected, found }) => {
             Err(IntegrityManifestError::Corrupted(format!(
                 "the evidence holds {found} bytes and the bound is {expected}"
@@ -748,6 +849,17 @@ async fn the_fetched_evidence(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// The evidence of a digest, fetched under the evidence bound: the
+/// unauthenticated route's single slot.
+async fn the_fetched_evidence(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+) -> Result<Vec<u8>, IntegrityManifestError> {
+    the_fetched_evidence_named(store, &the_manifest_sidecar_name(digest))
+        .await?
+        .ok_or(IntegrityManifestError::Absent)
 }
 
 /// The verified range read over the manifest.
@@ -933,7 +1045,11 @@ pub async fn the_authenticated_verified_range(
 ///    route's signal -- and a record of a version this reader does not
 ///    support is [`IntegrityManifestError::Stale`], never a parse
 ///    attempt.
-/// 2. The evidence, fetched under the bound.
+/// 2. The evidence, fetched under the bound: from the immutable
+///    hash name the anchor derives ([`the_manifest_table_name`]), or
+///    -- only when no anchored table is there -- from the legacy
+///    single-slot name of evidence sealed before HSP-501, whose bytes
+///    are authenticated against the same anchor in step 3.
 /// 3. The authentication: the fetched bytes must BE the bytes the
 ///    authority registered. A block and its table hash rewritten
 ///    together -- the header's digest and length left honest -- change
@@ -959,7 +1075,34 @@ pub(crate) async fn the_authenticated_evidence(
             supported: MANIFEST_VERSION,
         });
     }
-    let bytes = the_fetched_evidence(store, digest).await?;
+    // The table the anchor names, under its immutable hash name
+    // (HSP-501): the anchor digest selects exactly one table, so the
+    // pair this read assembles is consistent by construction -- a
+    // concurrent publication can move the anchor, never rewrite the
+    // table under a standing anchor.
+    let anchored = the_fetched_evidence_named(
+        store,
+        &the_manifest_table_name(digest, &record.manifest_digest),
+    )
+    .await?;
+    let bytes = match anchored {
+        Some(bytes) => {
+            let found = the_digest_of(&bytes);
+            if found != record.manifest_digest {
+                return Err(IntegrityManifestError::Unauthenticated {
+                    registered: record.manifest_digest.clone(),
+                    found,
+                });
+            }
+            the_legacy_slot_verdict(store, digest, &record, trusted_length).await?;
+            bytes
+        }
+        // Compatibility (HSP-501 AC3): evidence sealed before the
+        // hash-named publication lives under the single-slot name.
+        // It is read only when no anchored table is there, and it is
+        // authenticated against the same anchor below.
+        None => the_fetched_evidence(store, digest).await?,
+    };
     // The authentication: the bytes that arrived must hash to the
     // digest the authority registered, before anything about them is
     // trusted -- not even their structure.
@@ -980,6 +1123,42 @@ pub(crate) async fn the_authenticated_evidence(
         });
     }
     Ok(evidence)
+}
+
+/// The verdict on the legacy single slot when the anchored table is
+/// present and authentic (HSP-501): the slot is retired by
+/// [`seal_registered`] after its commit, so while it still exists it
+/// must either BE the anchored bytes or a superseded table of this
+/// same content awaiting retirement -- a table that parses and binds
+/// this digest and length. Anything else under that name is
+/// manipulated evidence and a refusal, exactly as a tampered anchored
+/// table is: doubt never serves, and a dead slot cannot launder a
+/// refusal into a serve.
+async fn the_legacy_slot_verdict(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    record: &ManifestRecord,
+    trusted_length: u64,
+) -> Result<(), IntegrityManifestError> {
+    let Some(legacy) =
+        the_fetched_evidence_named(store, &the_manifest_sidecar_name(digest)).await?
+    else {
+        return Ok(());
+    };
+    if the_digest_of(&legacy) == record.manifest_digest {
+        return Ok(());
+    }
+    let superseded = IntegrityManifest::the_bytes_parse(&legacy)
+        .is_ok_and(|evidence| {
+            evidence.blob_digest == *digest && evidence.total_length == trusted_length
+        });
+    if superseded {
+        return Ok(());
+    }
+    Err(IntegrityManifestError::Unauthenticated {
+        registered: record.manifest_digest.clone(),
+        found: the_digest_of(&legacy),
+    })
 }
 
 /// The savings evidence BY COUNTER (AC#3): what the manifest route cost,
@@ -2222,8 +2401,29 @@ mod hsp430_manifest_authority_tests {
         (0..len).map(|index| (index % 251) as u8).collect()
     }
 
-    fn the_sidecar_path(store: &FileBlobStore, digest: &ContentDigest) -> std::path::PathBuf {
-        store.the_sidecar_dir().join(&digest.value)
+    /// The path of the anchored table of a content (HSP-501): the
+    /// table its registration names, under its immutable hash name.
+    fn the_table_path(
+        store: &FileBlobStore,
+        digest: &ContentDigest,
+        manifest_digest: &ContentDigest,
+    ) -> std::path::PathBuf {
+        store
+            .the_sidecar_dir()
+            .join(format!("{}-{}", digest.value, manifest_digest.value))
+    }
+
+    /// The manifest digest the authority currently anchors for a content.
+    async fn the_anchored_digest(
+        authority: &InMemoryManifestAuthority,
+        digest: &ContentDigest,
+    ) -> ContentDigest {
+        authority
+            .the_manifest_record(digest)
+            .await
+            .expect("the authority answers")
+            .expect("the registration stands")
+            .manifest_digest
     }
 
     async fn a_registered_store(
@@ -2382,7 +2582,8 @@ mod hsp430_manifest_authority_tests {
 
         // The matching forgery of the table: block 1's hash recomputed
         // over the tampered bytes. The header is untouched.
-        let path = the_sidecar_path(&store, &digest);
+        let anchored = the_anchored_digest(&authority, &digest).await;
+        let path = the_table_path(&store, &digest, &anchored);
         let mut forged = std::fs::read(&path).expect("the sealed manifest");
         let block_hash: [u8; 32] =
             Sha256::digest(&tampered[BLOCK as usize..2 * BLOCK as usize]).into();
@@ -2432,7 +2633,8 @@ mod hsp430_manifest_authority_tests {
         let mut tampered = content.clone();
         tampered[mid] ^= 0xff;
         std::fs::write(store.the_path_of(&digest), &tampered).expect("the tampered blob");
-        let path = the_sidecar_path(&store, &digest);
+        let anchored = the_anchored_digest(&authority, &digest).await;
+        let path = the_table_path(&store, &digest, &anchored);
         let mut forged = std::fs::read(&path).expect("the sealed manifest");
         let block_hash: [u8; 32] =
             Sha256::digest(&tampered[BLOCK as usize..2 * BLOCK as usize]).into();
@@ -2501,18 +2703,29 @@ mod hsp430_manifest_authority_tests {
         .expect("the healthy evidence is served");
         assert_eq!(window.bytes, the_content(CONTENT_LEN)[..100]);
         assert_eq!(unbounded_asks.load(AtomicOrdering::SeqCst), 0);
+        // The asks name the anchored table first -- the name the
+        // registration derives (HSP-501) -- and then the legacy
+        // slot, whose verdict the reader also takes while it exists.
+        let anchored = the_anchored_digest(&authority, &digest).await;
         assert_eq!(
             bounded_asks
                 .lock()
                 .expect("the spy is not poisoned")
                 .as_slice(),
-            &[(the_manifest_sidecar_name(&digest), MAX_MANIFEST_BYTES)],
+            &[
+                (
+                    the_manifest_table_name(&digest, &anchored),
+                    MAX_MANIFEST_BYTES
+                ),
+                (the_manifest_sidecar_name(&digest), MAX_MANIFEST_BYTES),
+            ],
         );
 
         // The evidence past the bound: refused, and still through the
         // bounded ask only.
         let giant = vec![b'x'; 2 * MAX_MANIFEST_BYTES];
-        std::fs::write(the_sidecar_path(&store, &digest), &giant).expect("the giant sidecar");
+        std::fs::write(the_table_path(&store, &digest, &anchored), &giant)
+            .expect("the giant sidecar");
         let answer = the_authenticated_verified_range(
             &spy,
             &authority,
@@ -2681,7 +2894,9 @@ mod hsp430_manifest_authority_tests {
         seal_registered(&store, &authority, &digest, CONTENT_LEN as u64, BLOCK)
             .await
             .expect("the sealed and registered manifest");
-        std::fs::remove_file(the_sidecar_path(&store, &digest)).expect("the sidecar removed");
+        let anchored = the_anchored_digest(&authority, &digest).await;
+        std::fs::remove_file(the_table_path(&store, &digest, &anchored))
+            .expect("the sidecar removed");
 
         let answer = the_authenticated_verified_range(
             &store,
@@ -2824,7 +3039,9 @@ mod hsp430_manifest_authority_tests {
         seal_registered(&store, &authority, &digest, CONTENT_LEN as u64, BLOCK)
             .await
             .expect("the sealed and registered manifest");
-        let sidecar = std::fs::read(the_sidecar_path(&store, &digest)).expect("the sidecar");
+        let anchored = the_anchored_digest(&authority, &digest).await;
+        let sidecar = std::fs::read(the_table_path(&store, &digest, &anchored))
+            .expect("the sidecar");
         assert_eq!(
             authority
                 .the_manifest_record(&digest)
@@ -2911,5 +3128,563 @@ mod hsp430_manifest_authority_tests {
         let snapshot = accounting.the_snapshot();
         assert_eq!(snapshot.manifest_ranges_served, 1);
         assert_eq!(snapshot.source_bytes_read, block);
+    }
+}
+
+#[cfg(test)]
+mod hsp501_publication_tests {
+    use super::*;
+    use crate::blob::{BlobReadSession, InMemoryBlobStore};
+    use std::sync::Arc;
+
+    const BLOCK_V1: u64 = 4096;
+    const BLOCK_V2: u64 = 8192;
+    const CONTENT_LEN: usize = 10 * 1024;
+
+    fn the_content() -> Vec<u8> {
+        (0..CONTENT_LEN).map(|index| (index % 251) as u8).collect()
+    }
+
+    /// An authority whose registrations fail after its reads succeeded:
+    /// the publish step of a reseal is the step that breaks.
+    struct FailingRegisterAuthority {
+        inner: InMemoryManifestAuthority,
+    }
+
+    #[async_trait::async_trait]
+    impl ManifestAuthority for FailingRegisterAuthority {
+        async fn the_manifest_record(
+            &self,
+            digest: &ContentDigest,
+        ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+            self.inner.the_manifest_record(digest).await
+        }
+
+        async fn register_the_manifest(
+            &self,
+            _digest: &ContentDigest,
+            _record: ManifestRecord,
+        ) -> Result<(), IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry refused the publication".to_owned(),
+            ))
+        }
+    }
+
+    /// An authority that cannot answer the standing record: the
+    /// cleanup must refuse the removal rather than guess.
+    struct AnUnavailableAuthority;
+
+    #[async_trait::async_trait]
+    impl ManifestAuthority for AnUnavailableAuthority {
+        async fn the_manifest_record(
+            &self,
+            _digest: &ContentDigest,
+        ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry is unreachable".to_owned(),
+            ))
+        }
+
+        async fn register_the_manifest(
+            &self,
+            _digest: &ContentDigest,
+            _record: ManifestRecord,
+        ) -> Result<(), IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry is unreachable".to_owned(),
+            ))
+        }
+    }
+
+    /// HSP-501 AC1: an incompatible reseal that fails before publishing
+    /// its reference leaves the previous version readable. The previous
+    /// seal registers version 1; the reseal seals a different block
+    /// size (a different table) and its registration is refused. The
+    /// authenticated range must still serve version 1's window.
+    #[tokio::test]
+    async fn hsp501_a_failed_incompatible_reseal_leaves_the_previous_version_readable() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the first seal is registered");
+
+        let failing = FailingRegisterAuthority {
+            inner: authority.clone(),
+        };
+        let reseal = seal_registered(&store, &failing, &digest, content.len() as u64, BLOCK_V2)
+            .await;
+        assert!(
+            matches!(reseal, Err(IntegrityManifestError::Authority(_))),
+            "the reseal publication is refused: {reseal:?}"
+        );
+
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the previous version stays readable after the failed reseal");
+        assert_eq!(window.bytes, content[..100]);
+    }
+
+    /// A store double that holds every sidecar write until both
+    /// concurrent sealers have written theirs: the writes of two
+    /// publications are complete before either publishes its reference.
+    struct BarrierStore {
+        inner: InMemoryBlobStore,
+        wrote: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for BarrierStore {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            self.inner.get(digest).await
+        }
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
+        async fn begin(&self) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+        async fn begin_declared(
+            &self,
+            expected: &ContentDigest,
+        ) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+            self.inner.begin_declared(expected).await
+        }
+        async fn resume(
+            &self,
+            handle: &str,
+            written: u64,
+        ) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+            self.inner.resume(handle, written).await
+        }
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: crate::blob::ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.get_with(digest, policy).await
+        }
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            self.inner.open_read(digest, request).await
+        }
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+        async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+            let answer = self.inner.put_sidecar(name, bytes).await;
+            self.wrote.wait().await;
+            answer
+        }
+        async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+            self.inner.get_sidecar(name).await
+        }
+        async fn get_sidecar_bounded(
+            &self,
+            name: &str,
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, BlobError> {
+            self.inner.get_sidecar_bounded(name, max_bytes).await
+        }
+        async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+            self.inner.remove_sidecar(name).await
+        }
+    }
+
+    /// HSP-501 AC2: two concurrent publications of different tables
+    /// never leave a table and an anchor of different versions behind:
+    /// once both have published, the authenticated read serves a
+    /// consistent pair -- the table its anchor names. Repeated rounds
+    /// make an inconsistent interleaving unavoidable on a single-slot
+    /// publication and impossible on a hash-named one.
+    #[tokio::test]
+    async fn hsp501_concurrent_publications_never_leave_a_mixed_table_and_anchor() {
+        for _round in 0..6 {
+            let inner = InMemoryBlobStore::empty();
+            let content = the_content();
+            let digest = inner.put(&content).await.expect("the content is stored");
+            let store = Arc::new(BarrierStore {
+                inner,
+                wrote: Arc::new(tokio::sync::Barrier::new(2)),
+            });
+            let authority = Arc::new(InMemoryManifestAuthority::default());
+            let first = {
+                let store = Arc::clone(&store);
+                let authority = Arc::clone(&authority);
+                let digest = digest.clone();
+                tokio::spawn(async move {
+                    seal_registered(&*store, &*authority, &digest, CONTENT_LEN as u64, BLOCK_V1)
+                        .await
+                })
+            };
+            let second = {
+                let store = Arc::clone(&store);
+                let authority = Arc::clone(&authority);
+                let digest = digest.clone();
+                tokio::spawn(async move {
+                    seal_registered(&*store, &*authority, &digest, CONTENT_LEN as u64, BLOCK_V2)
+                        .await
+                })
+            };
+            let _ = first.await.expect("the first publication completes");
+            let _ = second.await.expect("the second publication completes");
+
+            let window = the_authenticated_verified_range(
+                &*store,
+                &*authority,
+                &digest,
+                Some(content.len() as u64),
+                0,
+                100,
+            )
+            .await
+            .expect("table and anchor agree after both publications");
+            assert_eq!(window.bytes, content[..100]);
+            // And the read still refuses unauthenticated evidence: a
+            // tampered table under the anchored name is a refusal, and
+            // the anchored name is the one the anchor digest derives.
+            let record = authority
+                .the_manifest_record(&digest)
+                .await
+                .expect("the authority answers")
+                .expect("a registration stands");
+            let anchored_name = the_manifest_table_name(&digest, &record.manifest_digest);
+            store
+                .remove_sidecar(&anchored_name)
+                .await
+                .expect("the anchored table is removed for the tamper probe");
+            store
+                .inner
+                .put_sidecar(&anchored_name, b"tampered evidence")
+                .await
+                .expect("the tampered evidence is written");
+            let answer = the_authenticated_verified_range(
+                &*store,
+                &*authority,
+                &digest,
+                Some(content.len() as u64),
+                0,
+                100,
+            )
+            .await;
+            assert!(
+                matches!(answer, Err(IntegrityManifestError::Unauthenticated { .. })),
+                "a tampered anchored table is refused, never served: {answer:?}"
+            );
+        }
+    }
+
+    /// HSP-501 AC3 (compatibility): evidence sealed under the legacy
+    /// single-slot name and registered against it stays readable --
+    /// the authenticated read falls back to that slot only when no
+    /// anchored table is there, and authenticates it against the
+    /// same anchor. A tampered legacy table is refused, never a
+    /// downgrade of the authentication.
+    #[tokio::test]
+    async fn hsp501_legacy_evidence_stays_readable_and_authenticated() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        // The pre-HSP-501 publication: table in the legacy slot,
+        // anchor registered against its bytes.
+        let manifest = seal(&store, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the legacy seal");
+        authority
+            .register_the_manifest(
+                &digest,
+                ManifestRecord {
+                    version: manifest.version,
+                    manifest_digest: the_digest_of(&manifest.the_bytes()),
+                },
+            )
+            .await
+            .expect("the legacy registration");
+
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the legacy evidence stays readable");
+        assert_eq!(window.bytes, content[..100]);
+
+        store
+            .put_sidecar(&the_manifest_sidecar_name(&digest), b"tampered")
+            .await
+            .expect("the tampered legacy evidence is written");
+        let answer = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Unauthenticated { .. })),
+            "tampered legacy evidence is a refusal, never a serve: {answer:?}"
+        );
+    }
+
+    /// HSP-501 AC3 (cleanup): a publication that fails before its
+    /// registration leaves an unreferenced table behind -- present in
+    /// the store, unreachable by readers -- and
+    /// [`remove_the_manifest_table`] collects it without touching the
+    /// standing version. A superseded table is collected the same
+    /// way after a successful reseal.
+    #[tokio::test]
+    async fn hsp501_unreferenced_tables_are_unreachable_and_removable() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the first seal is registered");
+        let v1_digest = authority
+            .the_manifest_record(&digest)
+            .await
+            .expect("the authority answers")
+            .expect("the first registration stands")
+            .manifest_digest;
+
+        // A reseal that fails at the publication step.
+        let failing = FailingRegisterAuthority {
+            inner: authority.clone(),
+        };
+        let _ = seal_registered(&store, &failing, &digest, content.len() as u64, BLOCK_V2)
+            .await
+            .expect_err("the reseal publication is refused");
+        let orphan = the_manifest_of_the_content(
+            &store,
+            &digest,
+            content.len() as u64,
+            BLOCK_V2,
+        )
+        .await
+        .expect("the incompatible table is computable");
+        let orphan_digest = the_digest_of(&orphan.the_bytes());
+        assert!(
+            store
+                .get_sidecar(&the_manifest_table_name(&digest, &orphan_digest))
+                .await
+                .expect("the store answers")
+                .is_some(),
+            "the failed publication left its table behind, unreferenced"
+        );
+        remove_the_manifest_table(&store, &authority, &digest, &orphan_digest)
+            .await
+            .expect("the orphan is collected");
+        assert!(
+            store
+                .get_sidecar(&the_manifest_table_name(&digest, &orphan_digest))
+                .await
+                .expect("the store answers")
+                .is_none(),
+            "the orphan table is gone"
+        );
+
+        // The standing version was never disturbed, and a successful
+        // reseal supersedes it: the old table collects the same way.
+        seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V2)
+            .await
+            .expect("the reseal is registered");
+        remove_the_manifest_table(&store, &authority, &digest, &v1_digest)
+            .await
+            .expect("the superseded table is collected");
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the current version serves after the cleanup");
+        assert_eq!(window.bytes, content[..100]);
+    }
+
+    /// HSP-501 AC3 (cleanup guard): the table the standing anchor
+    /// names is not removable -- the cleanup refuses it, leaves it
+    /// intact, and the authenticated read keeps serving from it.
+    #[tokio::test]
+    async fn hsp501_the_standing_table_is_not_removable_and_still_serves() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        seal_registered(&store, &authority, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the seal is registered");
+        let standing_digest = authority
+            .the_manifest_record(&digest)
+            .await
+            .expect("the authority answers")
+            .expect("the registration stands")
+            .manifest_digest;
+
+        let answer = remove_the_manifest_table(&store, &authority, &digest, &standing_digest).await;
+        assert!(
+            answer.is_err(),
+            "the standing table is not removable: {answer:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&the_manifest_table_name(&digest, &standing_digest))
+                .await
+                .expect("the store answers")
+                .is_some(),
+            "the standing table is intact after the refused removal"
+        );
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the standing version still serves after the refused removal");
+        assert_eq!(window.bytes, content[..100]);
+
+        // An authority that cannot answer refuses the removal too:
+        // the error propagates and the table is still there.
+        let answer =
+            remove_the_manifest_table(&store, &AnUnavailableAuthority, &digest, &standing_digest)
+                .await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Authority(_))),
+            "an unreachable authority refuses the removal: {answer:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&the_manifest_table_name(&digest, &standing_digest))
+                .await
+                .expect("the store answers")
+                .is_some(),
+            "the standing table is intact after the unanswered removal"
+        );
+    }
+
+    /// HSP-501 AC2/AC3 (the legacy slot beside an anchored table): a
+    /// superseded legacy table awaiting retirement does not refuse
+    /// the anchored read, but garbage under the legacy name does --
+    /// a dead slot can neither strand a healthy publication nor
+    /// launder manipulated evidence into a serve.
+    #[tokio::test]
+    async fn hsp501_a_stale_legacy_table_does_not_refuse_but_garbage_does() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content();
+        let digest = store.put(&content).await.expect("the content is stored");
+        let authority = InMemoryManifestAuthority::default();
+        // Version 1 as a pre-HSP-501 deployment sealed it: legacy slot.
+        let v1 = seal(&store, &digest, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the legacy seal");
+        authority
+            .register_the_manifest(
+                &digest,
+                ManifestRecord {
+                    version: v1.version,
+                    manifest_digest: the_digest_of(&v1.the_bytes()),
+                },
+            )
+            .await
+            .expect("the legacy registration");
+        // A successful HSP-501 reseal whose retirement step has not
+        // run yet: publish the anchored table and move the anchor by
+        // hand, leaving the legacy table in place.
+        let v2 = the_manifest_of_the_content(
+            &store,
+            &digest,
+            content.len() as u64,
+            BLOCK_V2,
+        )
+        .await
+        .expect("the new table is computable");
+        let v2_digest = the_digest_of(&v2.the_bytes());
+        store
+            .put_sidecar(
+                &the_manifest_table_name(&digest, &v2_digest),
+                &v2.the_bytes(),
+            )
+            .await
+            .expect("the anchored table is written");
+        authority
+            .register_the_manifest(
+                &digest,
+                ManifestRecord {
+                    version: v2.version,
+                    manifest_digest: v2_digest,
+                },
+            )
+            .await
+            .expect("the anchor moves");
+
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the anchored table serves beside a stale legacy table");
+        assert_eq!(window.bytes, content[..100]);
+
+        store
+            .put_sidecar(&the_manifest_sidecar_name(&digest), b"tampered")
+            .await
+            .expect("the garbage legacy evidence is written");
+        let answer = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(content.len() as u64),
+            0,
+            100,
+        )
+        .await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Unauthenticated { .. })),
+            "garbage in the legacy slot is a refusal, never a serve: {answer:?}"
+        );
     }
 }
