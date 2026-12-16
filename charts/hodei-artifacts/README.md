@@ -13,9 +13,12 @@ fichero de valores, sigue
 [Instalación en un cliente](#instalación-en-un-cliente)** (con su
 apéndice para el laboratorio de un nodo, listo para DPL-04). El resto
 de este documento describe el contrato de render del chart; la
-sección nueva no lo sustituye: lo vuelve instalable. Sigue sin
-haberse desplegado en vivo (DPL-04): el procedimiento está probado
-en render (`scripts/test-helm-chart.sh`), no en un clúster real.
+sección nueva no lo sustituye: lo vuelve instalable. Desplegado en
+vivo en el laboratorio de un nodo (DPL-04/HSP-493.4, con las
+desviaciones del apéndice: Garage lean, host nip.io y clase del
+nodo); en un clúster de cliente con el perfil balanced sigue sin
+desplegarse, y allí el procedimiento está probado en render
+(`scripts/test-helm-chart.sh`), no en un clúster real.
 
 ## Estado honesto
 
@@ -27,14 +30,20 @@ en render (`scripts/test-helm-chart.sh`), no en un clúster real.
   llega al Alpha por `graph.endpoint` o, con `dgraph.enabled`, al Alpha del
   propio chart. La contraseña ACL de la cuenta de servicio se referencia desde
   un Secret (`graph.credentials.existingSecret`): el chart nunca la renderiza.
-- **Sin probar en vivo:** el chart solo se renderiza (`scripts/test-helm-chart.sh`);
-  no se ha desplegado en un clúster real. Lo que sí está probado con Dgraph y S3
-  reales es el binario y la imagen en perfil de grafo (`hsp237`, `hsp308`).
+- **Sin probar en vivo en producción:** en un clúster de cliente
+  (con el perfil balanced) el chart solo se ha renderizado
+  (`scripts/test-helm-chart.sh`); no se ha desplegado allí. En el
+  laboratorio de un nodo sí se desplegó en vivo (DPL-04/HSP-493.4,
+  topología lean): instalación limpia, rotación de `groot`,
+  upgrade, desinstalación con claims `Retain` y reinstalación con
+  el testigo legible, todo verificado. Lo que además está probado
+  con Dgraph y S3 reales es el binario y la imagen en perfil de
+  grafo (`hsp237`, `hsp308`).
   El perfil Nano (HSP-407) está en el mismo caso: el render y sus fixtures
   inválidos están probados; **no se ha ejecutado** una instalación real con
-  restart sobre un claim, ni se declara como instalada. Las topologías Lean y
-  Balanced de Garage (HSP-408) tampoco salen del render y del doble de la API
-  de administración: sin despliegue en vivo, sin prometer HA operada.
+  restart sobre un claim, ni se declara como instalada. La topología Lean
+  de Garage (HSP-408) quedó ejercitada en vivo en ese laboratorio; la
+  Balanced sigue sin despliegue en vivo, sin prometer HA operada.
 - **Superficies cerradas hasta F3 (HSP-314):** la investigación, los hechos de
   riesgo y el reactor de CVE no tienen cableado sobre Dgraph y siguen cerrados
   en este perfil.
@@ -69,7 +78,8 @@ esquema `https`.
   Garage), Zero y Alpha declaran límites de CPU/memoria y sonda de vida
   (`/health` además de la readiness existente) y corren con
   `readOnlyRootFilesystem` (las escrituras declaradas van al PVC y a un
-  `emptyDir` en `/tmp`); sin probar en vivo todavía (DPL-04).
+  `emptyDir` en `/tmp`, con el `--tmp` del Alpha declarado en la
+  plantilla); ejercitado en vivo en el laboratorio de DPL-04.
 - **NetworkPolicy** (opcional, `networkPolicy.enabled: false` por defecto,
   HSP-493.2): al activarla se renderiza una política `default-deny` por
   componente presente (API, Dgraph si está habilitado, Garage si está
@@ -388,9 +398,11 @@ Secretos, claves y cableado sale de las plantillas del chart
 `templates/garage.yaml`, `templates/garage-bootstrap.yaml`,
 `templates/ingress.yaml` y `templates/_storage.tpl`); si algo
 discrepa, manda la plantilla. El alcance es deliberadamente el
-mismo que el del chart: **el despliegue en vivo es DPL-04 y aún no
-se ha ejecutado**; aquí se documenta y se prueba el render, no se
-declara instalado nada.
+mismo que el del chart: **el despliegue en vivo (DPL-04) se
+ejecutó en el laboratorio de un nodo** con las desviaciones del
+apéndice; en un clúster de cliente este procedimiento sigue
+probado solo en render, y nada de lo aquí escrito declara
+instalado un entorno de producción.
 
 > **Tráfico interno en claro: supuesto explícito de esta topología.**
 > En este perfil, la API habla con el Alpha de Dgraph sin TLS
@@ -1116,7 +1128,11 @@ de microk8s hasta el pod: eso lo prueba DPL-04 en vivo. En este
 momento `microk8s` ni siquiera está instalado en esta máquina
 (`microk8s: orden no encontrada`, sin contexto kubeconfig): el
 apéndice es la receta lista para el nodo de laboratorio, no una
-instalación ejecutada.
+instalación ejecutada. (Nota de DPL-04: la receta se ejecutó
+contra el clúster `hodei-lab` desde la estación de trabajo, con
+el operador fuera del nodo; la resolución nip.io a loopback no
+alcanzaba allí el puerto 443 y el humo se hizo por el NodePort
+del controlador, como documenta el paso 4 de abajo.)
 
 **4. Resto igual a producción, a propósito**: API con 2 réplicas
 (su anti-afinidad es preferida: agenda en un nodo), Dgraph del
@@ -1238,7 +1254,9 @@ con 77, es decir `NOT_RUN`, si falta `helm`, `yq`, `python3` o `curl`).
 El script solo renderiza: no necesita clúster. El `bootstrap.sh` del Job de
 Garage se ejecuta contra un doble local de la API de administración v2
 (`scripts/garage-admin-double.py`): comprueba la idempotencia y los 404 y 5xx,
-pero no contra un Garage real. No hay prueba contra un clúster real; el Job
-(imagen `curlimages/curl`) y los StatefulSets de Dgraph están sin probar en vivo, y
+pero no contra un Garage real. Contra un Garage real se ejercitó en vivo en
+el laboratorio de DPL-04 (layout, bucket e importación de clave, y la
+reinstalación idempotente sin reescribirlos), igual que los StatefulSets de
+Dgraph; el perfil balanced de producción sigue sin prueba en clúster real, y
 las versiones de imagen son etiquetas, no resúmenes verificados, salvo Dgraph
 (el de `deploy/dgraph/compose.yaml`).
