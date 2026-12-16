@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 80 operations the served contract announces. The Cedar
+/// The gates of the 82 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -1004,6 +1004,11 @@ static GATES: &[OperationGate] = &[
     // ones that ask Cedar name the action and the resource it decides on.
     gate("get_usage", Surface::Tenant, None, None, None, &[], None, None, None),
     gate("get_capabilities", Surface::Tenant, None, None, None, &[], None, None, None),
+    // The durable audit history and the audit source state: the handler
+    // asks for the credential and reads only the caller's own account;
+    // no Cedar action is asked, and the page is capped at 100.
+    gate("list_audit_events", Surface::Tenant, None, None, None, &[], None, None, Some(100)),
+    gate("list_audit_sources", Surface::Tenant, None, None, None, &[], None, None, None),
     gate(
         "list_repositories",
         Surface::Tenant,
