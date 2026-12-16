@@ -16,7 +16,7 @@
 //! `HODEI_ARTIFACTS_TOKEN` and nowhere else: an argument would be
 //! visible in the process list of every other tool on the machine.
 
-use hodei_cli::{Client, ClientError, DEFAULT_BASE_URL};
+use hodei_artifacts_cli::{Client, ClientError, DEFAULT_BASE_URL};
 use std::io::{Read, Write};
 
 const USAGE: &str = "\

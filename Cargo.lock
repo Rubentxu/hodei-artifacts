@@ -2509,6 +2509,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hodei-artifacts-cli"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "hodei-audit"
 version = "0.1.0"
 dependencies = [
@@ -2577,16 +2587,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "hodei-cli"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde_json",
- "tokio",
- "uuid",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@
 //! (request line, headers, body) and answers one programmed response,
 //! which is all the passthrough contract needs to be proven against.
 
-use hodei_cli::{Client, ClientError};
+use hodei_artifacts_cli::{Client, ClientError};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -463,8 +463,10 @@ async fn binary_investigate_reads_stdin_and_file_verbatim() {
     assert_eq!(stub.last().body, from_stdin);
 
     let from_file = "{\"subject\":\"hrn:artifact:file\"}";
-    let path =
-        std::env::temp_dir().join(format!("hodei-cli-investigate-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "hodei-artifacts-cli-investigate-{}.json",
+        std::process::id()
+    ));
     std::fs::write(&path, from_file).expect("the body file is written");
     let path_arg = path.to_string_lossy().into_owned();
     let (code, _, _) = run_binary(

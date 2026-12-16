@@ -1,4 +1,4 @@
-# hodei-cli — cliente fino de terminal
+# hodei-artifacts-cli — cliente fino de terminal
 
 Cliente de terminal sobre el perfil de aplicación que el servidor ya
 sirve. No define DTOs nuevos, no envuelve las respuestas en un sobre
