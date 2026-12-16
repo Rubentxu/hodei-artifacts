@@ -60,7 +60,8 @@ use utoipa::OpenApi;
         (name = "reactions", description = "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada"),
         (name = "audit", description = "El historial durable de auditoría de la cuenta del solicitante: lo que el catálogo asentó en el outbox dentro de su transacción, con su estado de entrega real y su cursor; el rastro diagnóstico best-effort no es historial"),
         (name = "observability", description = "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa; y el uso de transferencias ya registrado en proceso por cuenta, repositorio y digest, con su cobertura parcial declarada"),
-        (name = "risk", description = "La valoración contextual de riesgo por lectura: las tres dimensiones separadas de lo medido sobre un sujeto de la cuenta del solicitante, con lo no medido siempre desconocido declarado y los contadores solo cuando el estado los sostiene; esta lectura no decide ninguna promoción ni toca la traducción heredada")
+        (name = "risk", description = "La valoración contextual de riesgo por lectura: las tres dimensiones separadas de lo medido sobre un sujeto de la cuenta del solicitante, con lo no medido siempre desconocido declarado y los contadores solo cuando el estado los sostiene; esta lectura no decide ninguna promoción ni toca la traducción heredada"),
+        (name = "runtime", description = "Las observaciones de despliegue ya admitidas por el inventario (HSP-475) de un artefacto de la cuenta del solicitante y aún asertadas en el grafo: digest efectivo, instantes, despliegue, TTL con la expiración declarada como expiración — nunca como retirada — y el productor acreditado; sin inventario configurado la respuesta es parcial, nunca un completo vacío")
     ),
     paths(
         // Health endpoints
@@ -86,6 +87,7 @@ use utoipa::OpenApi;
         crate::handlers::audit_events::list_audit_sources,
         crate::handlers::artifact_usage::get_artifact_usage,
         crate::handlers::risk_assessments::get_risk_assessment,
+        crate::handlers::runtime_observations::get_runtime_observations,
 
         // The knowledge surface: the original evidence with its
         // traceability, the bounded query over the projected graph and
@@ -259,6 +261,10 @@ use utoipa::OpenApi;
             crate::handlers::artifact_usage::ArtifactUsageWindowView,
             crate::handlers::artifact_usage::ArtifactUsageTotalsView,
             crate::handlers::risk_assessments::RiskAssessmentView,
+            crate::handlers::runtime_observations::RuntimeObservationsView,
+            crate::handlers::runtime_observations::RuntimeObservationView,
+            crate::handlers::runtime_observations::RuntimeObservationOwnerView,
+            crate::handlers::runtime_observations::RuntimeInventoryScopeView,
             crate::handlers::risk_assessments::DependencyDimensionView,
             crate::handlers::risk_assessments::CodeReachabilityDimensionView,
             crate::handlers::risk_assessments::ExposureDimensionView,

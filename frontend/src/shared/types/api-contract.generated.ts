@@ -1363,6 +1363,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/runtime/observations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consultar las observaciones de despliegue admitidas y aún asertadas de un artefacto de la cuenta del solicitante
+         * @description Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. `artifact_hrn` es obligatorio y debe ser un HRN canónico de artefacto de este servicio (`hodei/artifacts/artifact/...`): sin él, vacío, mal formado o de otro tipo responde 400 con la forma de la casa. Un HRN bien formado de otra cuenta nunca se lee con su tenant: responde el mismo vacío honesto que un artefacto propio sin observaciones admitidas, sin oráculo de existencia. Cada observación listada procede de una arista `DeployedAs` aún asertada en el grafo proyectado cuyo soporte admitido es, en su contenido vigente, una observación `observed` del inventario de despliegues: digest efectivo acreditado solo desde el `imageID` de un pod en ejecución (la imagen deseada viaja literal y no acredita nada), `first_seen_at`, `last_seen_at`, `expires_at` con su marca `expired` cuando el TTL ya venció — expirada se declara expirada, nunca retirada, y la expiración no retira la arista en esta versión —, despliegue (cluster, namespace, nombre, contenedor), dueño según etiquetas y anotaciones, y el productor con la verificación que el registro admitido nombra. La retirada no se lista: retirar elimina el soporte y con él la entrada; el historial de retirada queda fuera de esta respuesta y se declara en las limitaciones. Cobertura honesta: con inventario configurado (cluster, namespaces y TTL declarados en `inventory_scope`) y todos los soportes resueltos, la cobertura es completa dentro de ese alcance; sin inventario configurado es siempre parcial y lo declara — nunca un completo vacío —; un soporte asertado que no resuelve a su evidencia o a su contenido deja la respuesta parcial con la razón en `coverage_missing`. La ausencia de observaciones significa que ninguna arista `DeployedAs` está admitida para este artefacto dentro del alcance configurado, no que el artefacto no corra fuera de él.
+         */
+        get: operations["get_runtime_observations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/schemas/build": {
         parameters: {
             query?: never;
@@ -5918,6 +5938,164 @@ export interface components {
             root: string;
             /** @description The path or the version. */
             subject: string;
+        };
+        /** @description The configured deployment inventory bounding this answer. */
+        RuntimeInventoryScopeView: {
+            /** @description The cluster the observations are attributed to. */
+            cluster: string;
+            /** @description The namespace allowlist the collector polls. */
+            namespaces: string[];
+            /**
+             * Format: int64
+             * @description How long an observation is asserted, in seconds.
+             */
+            ttl_secs: number;
+        };
+        /**
+         * @description The owner of a deployment, in the words of its labels and
+         *     annotations. Absent is unknown (`null`), never invented.
+         */
+        RuntimeObservationOwnerView: {
+            /** @description `app.kubernetes.io/name`. */
+            app_name: string | null;
+            /** @description The Helm release namespace (`meta.helm.sh/release-namespace`). */
+            helm_namespace: string | null;
+            /** @description The Helm release (`meta.helm.sh/release-name` annotation). */
+            helm_release: string | null;
+            /** @description `app.kubernetes.io/instance`. */
+            instance: string | null;
+            /** @description `app.kubernetes.io/managed-by`. */
+            managed_by: string | null;
+        };
+        /** @description One admitted deployment observation still asserted in the graph. */
+        RuntimeObservationView: {
+            /**
+             * @description The cluster the deployment runs in, in the deployment's own
+             *     name, from the admitted observation.
+             */
+            cluster: string;
+            /** @description The container this observation is about. */
+            container: string;
+            /**
+             * @description The deployment the artifact is deployed as: the deployment
+             *     node the asserted `DeployedAs` edge reaches.
+             */
+            deployment_hrn: string;
+            /** @description The name of the deployment. */
+            deployment_name: string;
+            /** @description `deployment.kubernetes.io/revision`, when annotated. */
+            deployment_revision: string | null;
+            /**
+             * @description `spec` image verbatim. It accredits nothing by itself; it
+             *     travels so the distance to the effective digest stays
+             *     visible.
+             */
+            desired_image: string;
+            /**
+             * @description How the effective digest was provenanced:
+             *     `pinned-in-spec` or `resolved-by-running-pod`.
+             */
+            digest_provenance: string;
+            /**
+             * @description The effective digest, `sha256:<64 hex>`, accredited only
+             *     from a running pod's `imageID`.
+             */
+            effective_digest: string;
+            /** @description The `imageID` of the running pod, verbatim. */
+            effective_image_id: string;
+            /**
+             * @description The identity of the admitted evidence record sustaining
+             *     this observation.
+             */
+            evidence_id: string;
+            /**
+             * @description Whether the observation's TTL has run out at answer time.
+             *     An expired observation is stated, never presented as
+             *     withdrawn or current.
+             */
+            expired: boolean;
+            /**
+             * @description When this observation stops being asserted (its TTL). Past
+             *     this instant the observation is expired — declared in
+             *     `expired` — and expiry does not withdraw its edge.
+             */
+            expires_at: string;
+            /** @description When this (deployment, container, digest) was first seen. */
+            first_seen_at: string;
+            /**
+             * Format: int64
+             * @description `metadata.generation` of the deployment, when the API said
+             *     it.
+             */
+            generation: number | null;
+            /** @description When it was last seen: the instant of the observation. */
+            last_seen_at: string;
+            /** @description The namespace of the deployment. */
+            namespace: string;
+            /** @description Who owns the deployment, in its own labels and annotations. */
+            owner: components["schemas"]["RuntimeObservationOwnerView"];
+            /** @description The pods that resolved the digest, sorted. */
+            pod_names: string[];
+            /**
+             * @description Who admitted the evidence: the producer the record names,
+             *     with the verification the admission carried. Accredited from
+             *     the admitted record, never invented here.
+             */
+            producer: components["schemas"]["ProducerView"];
+            /**
+             * @description The state of the observation in the evidence currently
+             *     admitted: `observed` for every listed entry. Withdrawn
+             *     observations are not listed; their history is out of this
+             *     answer, declared in the limitations.
+             */
+            state: string;
+            /** @description The Kubernetes UID of the deployment. */
+            uid: string;
+            /** @description How far the verification of the admitted evidence goes. */
+            verification: components["schemas"]["EvidenceVerification"];
+        };
+        /**
+         * @description The admitted runtime observations of one artifact of the
+         *     caller's account, with the inventory scope and the coverage
+         *     declared beside them.
+         */
+        RuntimeObservationsView: {
+            /**
+             * @description The account taken from the verified principal, never from
+             *     request parameters.
+             */
+            account: string;
+            /** @description The artifact the observations were read for, as asked. */
+            artifact_hrn: string;
+            /**
+             * @description The coverage of the answer: `complete` within the configured
+             *     inventory when every asserted support resolved, `partial`
+             *     with the reasons in `coverage_missing` otherwise — always
+             *     partial when no inventory is configured.
+             */
+            coverage: string;
+            /**
+             * @description Why the answer is partial, one reason per cause. Empty only
+             *     when the coverage is complete.
+             */
+            coverage_missing: string[];
+            /**
+             * @description Whether a deployment inventory is configured at all. An
+             *     unconfigured inventory never answers complete.
+             */
+            inventory_configured: boolean;
+            inventory_scope: null | components["schemas"]["RuntimeInventoryScopeView"];
+            /** @description The limits of this read, declared one by one. */
+            limitations: string[];
+            /** @description How many observations the answer carries. */
+            observation_count: number;
+            /**
+             * @description The observations still asserted in the projected graph for
+             *     this artifact, only ever `observed`: expired ones are
+             *     declared in their own `expired` flag, withdrawn ones are
+             *     not listed.
+             */
+            observations: components["schemas"]["RuntimeObservationView"][];
         };
         /**
          * @description The four measured groups the retained S3 store already publishes:
@@ -11451,6 +11629,63 @@ export interface operations {
                 };
             };
             /** @description El lector de hechos de riesgo no respondió, o el verificador de credenciales no respondió; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    get_runtime_observations: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The artifact to read the admitted runtime observations of, as
+                 *     a canonical HRN. Required: absent, empty or malformed is a
+                 *     400. A well-formed HRN of another account reads as the same
+                 *     honest empty as an unobserved artifact of the caller.
+                 */
+                artifact_hrn?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Las observaciones de despliegue admitidas y aún asertadas del artefacto de la cuenta del solicitante — digest efectivo, instantes, despliegue, TTL y expiración declarada, dueño, productor y verificación acreditados — con el alcance del inventario configurado y la cobertura declaradas; vacío honesto con cobertura para un artefacto sin observaciones, inexistente o ajeno. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeObservationsView"];
+                };
+            };
+            /** @description Falta `artifact_hrn`, viene vacío, no es un HRN canónico o no nombra un artefacto de este servicio; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El contexto de evidencia no está cableado en este deployment, o el grafo o el almacén de evidencia no respondieron; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;

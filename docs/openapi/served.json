@@ -8926,6 +8926,281 @@
         ],
         "type": "object"
       },
+      "RuntimeInventoryScopeView": {
+        "description": "The configured deployment inventory bounding this answer.",
+        "properties": {
+          "cluster": {
+            "description": "The cluster the observations are attributed to.",
+            "type": "string"
+          },
+          "namespaces": {
+            "description": "The namespace allowlist the collector polls.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ttl_secs": {
+            "description": "How long an observation is asserted, in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cluster",
+          "namespaces",
+          "ttl_secs"
+        ],
+        "type": "object"
+      },
+      "RuntimeObservationOwnerView": {
+        "description": "The owner of a deployment, in the words of its labels and\nannotations. Absent is unknown (`null`), never invented.",
+        "properties": {
+          "app_name": {
+            "description": "`app.kubernetes.io/name`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "helm_namespace": {
+            "description": "The Helm release namespace (`meta.helm.sh/release-namespace`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "helm_release": {
+            "description": "The Helm release (`meta.helm.sh/release-name` annotation).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance": {
+            "description": "`app.kubernetes.io/instance`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "managed_by": {
+            "description": "`app.kubernetes.io/managed-by`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "app_name",
+          "instance",
+          "managed_by",
+          "helm_release",
+          "helm_namespace"
+        ],
+        "type": "object"
+      },
+      "RuntimeObservationView": {
+        "description": "One admitted deployment observation still asserted in the graph.",
+        "properties": {
+          "cluster": {
+            "description": "The cluster the deployment runs in, in the deployment's own\nname, from the admitted observation.",
+            "type": "string"
+          },
+          "container": {
+            "description": "The container this observation is about.",
+            "type": "string"
+          },
+          "deployment_hrn": {
+            "description": "The deployment the artifact is deployed as: the deployment\nnode the asserted `DeployedAs` edge reaches.",
+            "type": "string"
+          },
+          "deployment_name": {
+            "description": "The name of the deployment.",
+            "type": "string"
+          },
+          "deployment_revision": {
+            "description": "`deployment.kubernetes.io/revision`, when annotated.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "desired_image": {
+            "description": "`spec` image verbatim. It accredits nothing by itself; it\ntravels so the distance to the effective digest stays\nvisible.",
+            "type": "string"
+          },
+          "digest_provenance": {
+            "description": "How the effective digest was provenanced:\n`pinned-in-spec` or `resolved-by-running-pod`.",
+            "type": "string"
+          },
+          "effective_digest": {
+            "description": "The effective digest, `sha256:<64 hex>`, accredited only\nfrom a running pod's `imageID`.",
+            "type": "string"
+          },
+          "effective_image_id": {
+            "description": "The `imageID` of the running pod, verbatim.",
+            "type": "string"
+          },
+          "evidence_id": {
+            "description": "The identity of the admitted evidence record sustaining\nthis observation.",
+            "type": "string"
+          },
+          "expired": {
+            "description": "Whether the observation's TTL has run out at answer time.\nAn expired observation is stated, never presented as\nwithdrawn or current.",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "description": "When this observation stops being asserted (its TTL). Past\nthis instant the observation is expired — declared in\n`expired` — and expiry does not withdraw its edge.",
+            "type": "string"
+          },
+          "first_seen_at": {
+            "description": "When this (deployment, container, digest) was first seen.",
+            "type": "string"
+          },
+          "generation": {
+            "description": "`metadata.generation` of the deployment, when the API said\nit.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_seen_at": {
+            "description": "When it was last seen: the instant of the observation.",
+            "type": "string"
+          },
+          "namespace": {
+            "description": "The namespace of the deployment.",
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/RuntimeObservationOwnerView",
+            "description": "Who owns the deployment, in its own labels and annotations."
+          },
+          "pod_names": {
+            "description": "The pods that resolved the digest, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "producer": {
+            "$ref": "#/components/schemas/ProducerView",
+            "description": "Who admitted the evidence: the producer the record names,\nwith the verification the admission carried. Accredited from\nthe admitted record, never invented here."
+          },
+          "state": {
+            "description": "The state of the observation in the evidence currently\nadmitted: `observed` for every listed entry. Withdrawn\nobservations are not listed; their history is out of this\nanswer, declared in the limitations.",
+            "type": "string"
+          },
+          "uid": {
+            "description": "The Kubernetes UID of the deployment.",
+            "type": "string"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/EvidenceVerification",
+            "description": "How far the verification of the admitted evidence goes."
+          }
+        },
+        "required": [
+          "deployment_hrn",
+          "cluster",
+          "namespace",
+          "deployment_name",
+          "container",
+          "uid",
+          "effective_digest",
+          "desired_image",
+          "digest_provenance",
+          "effective_image_id",
+          "pod_names",
+          "generation",
+          "deployment_revision",
+          "first_seen_at",
+          "last_seen_at",
+          "expires_at",
+          "expired",
+          "state",
+          "owner",
+          "producer",
+          "verification",
+          "evidence_id"
+        ],
+        "type": "object"
+      },
+      "RuntimeObservationsView": {
+        "description": "The admitted runtime observations of one artifact of the\ncaller's account, with the inventory scope and the coverage\ndeclared beside them.",
+        "properties": {
+          "account": {
+            "description": "The account taken from the verified principal, never from\nrequest parameters.",
+            "type": "string"
+          },
+          "artifact_hrn": {
+            "description": "The artifact the observations were read for, as asked.",
+            "type": "string"
+          },
+          "coverage": {
+            "description": "The coverage of the answer: `complete` within the configured\ninventory when every asserted support resolved, `partial`\nwith the reasons in `coverage_missing` otherwise — always\npartial when no inventory is configured.",
+            "type": "string"
+          },
+          "coverage_missing": {
+            "description": "Why the answer is partial, one reason per cause. Empty only\nwhen the coverage is complete.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "inventory_configured": {
+            "description": "Whether a deployment inventory is configured at all. An\nunconfigured inventory never answers complete.",
+            "type": "boolean"
+          },
+          "inventory_scope": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RuntimeInventoryScopeView",
+                "description": "The configured deployment inventory, when one is: the\ncluster and namespaces the collector actually observes and\nhow long an observation is asserted. `null` when no\ninventory is configured."
+              }
+            ]
+          },
+          "limitations": {
+            "description": "The limits of this read, declared one by one.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "observation_count": {
+            "description": "How many observations the answer carries.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observations": {
+            "description": "The observations still asserted in the projected graph for\nthis artifact, only ever `observed`: expired ones are\ndeclared in their own `expired` flag, withdrawn ones are\nnot listed.",
+            "items": {
+              "$ref": "#/components/schemas/RuntimeObservationView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account",
+          "artifact_hrn",
+          "observations",
+          "observation_count",
+          "inventory_scope",
+          "inventory_configured",
+          "coverage",
+          "coverage_missing",
+          "limitations"
+        ],
+        "type": "object"
+      },
       "S3Counters": {
         "description": "The four measured groups the retained S3 store already publishes:\nthe routes' object-store operations and bytes, the staging cleanups\nand the publication settlements. The counters travel verbatim from\nthe store's own snapshots; this endpoint adds no instrumentation.",
         "properties": {
@@ -10584,7 +10859,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 82 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 83 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -16650,6 +16925,85 @@
         ]
       }
     },
+    "/api/v1/runtime/observations": {
+      "get": {
+        "description": "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. `artifact_hrn` es obligatorio y debe ser un HRN canónico de artefacto de este servicio (`hodei/artifacts/artifact/...`): sin él, vacío, mal formado o de otro tipo responde 400 con la forma de la casa. Un HRN bien formado de otra cuenta nunca se lee con su tenant: responde el mismo vacío honesto que un artefacto propio sin observaciones admitidas, sin oráculo de existencia. Cada observación listada procede de una arista `DeployedAs` aún asertada en el grafo proyectado cuyo soporte admitido es, en su contenido vigente, una observación `observed` del inventario de despliegues: digest efectivo acreditado solo desde el `imageID` de un pod en ejecución (la imagen deseada viaja literal y no acredita nada), `first_seen_at`, `last_seen_at`, `expires_at` con su marca `expired` cuando el TTL ya venció — expirada se declara expirada, nunca retirada, y la expiración no retira la arista en esta versión —, despliegue (cluster, namespace, nombre, contenedor), dueño según etiquetas y anotaciones, y el productor con la verificación que el registro admitido nombra. La retirada no se lista: retirar elimina el soporte y con él la entrada; el historial de retirada queda fuera de esta respuesta y se declara en las limitaciones. Cobertura honesta: con inventario configurado (cluster, namespaces y TTL declarados en `inventory_scope`) y todos los soportes resueltos, la cobertura es completa dentro de ese alcance; sin inventario configurado es siempre parcial y lo declara — nunca un completo vacío —; un soporte asertado que no resuelve a su evidencia o a su contenido deja la respuesta parcial con la razón en `coverage_missing`. La ausencia de observaciones significa que ninguna arista `DeployedAs` está admitida para este artefacto dentro del alcance configurado, no que el artefacto no corra fuera de él.",
+        "operationId": "get_runtime_observations",
+        "parameters": [
+          {
+            "description": "The artifact to read the admitted runtime observations of, as\na canonical HRN. Required: absent, empty or malformed is a\n400. A well-formed HRN of another account reads as the same\nhonest empty as an unobserved artifact of the caller.",
+            "in": "query",
+            "name": "artifact_hrn",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeObservationsView"
+                }
+              }
+            },
+            "description": "Las observaciones de despliegue admitidas y aún asertadas del artefacto de la cuenta del solicitante — digest efectivo, instantes, despliegue, TTL y expiración declarada, dueño, productor y verificación acreditados — con el alcance del inventario configurado y la cobertura declaradas; vacío honesto con cobertura para un artefacto sin observaciones, inexistente o ajeno."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta `artifact_hrn`, viene vacío, no es un HRN canónico o no nombra un artefacto de este servicio; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El contexto de evidencia no está cableado en este deployment, o el grafo o el almacén de evidencia no respondieron; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar las observaciones de despliegue admitidas y aún asertadas de un artefacto de la cuenta del solicitante",
+        "tags": [
+          "runtime"
+        ]
+      }
+    },
     "/api/v1/schemas/build": {
       "post": {
         "description": "This endpoint builds a Cedar schema from all currently registered\nentity and action types.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Build schema request parameters\n\n# Returns\n\nA JSON response with the build result or an error",
@@ -18399,6 +18753,10 @@
     {
       "description": "La valoración contextual de riesgo por lectura: las tres dimensiones separadas de lo medido sobre un sujeto de la cuenta del solicitante, con lo no medido siempre desconocido declarado y los contadores solo cuando el estado los sostiene; esta lectura no decide ninguna promoción ni toca la traducción heredada",
       "name": "risk"
+    },
+    {
+      "description": "Las observaciones de despliegue ya admitidas por el inventario (HSP-475) de un artefacto de la cuenta del solicitante y aún asertadas en el grafo: digest efectivo, instantes, despliegue, TTL con la expiración declarada como expiración — nunca como retirada — y el productor acreditado; sin inventario configurado la respuesta es parcial, nunca un completo vacío",
+      "name": "runtime"
     }
   ]
 }
