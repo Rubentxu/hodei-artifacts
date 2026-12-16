@@ -588,7 +588,7 @@ async fn a_subject_of_another_account_is_not_admitted() {
     );
 }
 
-// ───────────────── una ejecucion, dos vistas ─────────────────
+// ───────────────── one execution, two views ─────────────────
 
 /// The graph that counts how many times the walk asked the world for
 /// its version: the walk of ONE execution asks twice, before and

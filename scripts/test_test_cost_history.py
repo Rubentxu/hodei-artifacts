@@ -187,7 +187,7 @@ else:
 
     def test_helm_diagnostics_are_isolated_and_wrong_errors_cannot_pass(self):
         source = (SCRIPT_PATH.parent / 'test-helm-chart.sh').read_text()
-        whitelist = source.split('# Capture each render', 1)[1].split('\n\ncheck "removed profile', 1)[0]
+        whitelist = source.split('# Capture each render', 1)[1].split('\n# --- Dgraph live-boot contract', 1)[0]
         fixtures = source.split('for f in "$chart"/fixtures/rojo-*.yaml', 1)[1].split('\n\nif command -v kubeconform', 1)[0]
         body = '# Capture each render' + whitelist + '\nfor f in "$chart"/fixtures/rojo-*.yaml' + fixtures
         self.assertNotIn('/tmp/dgraph-whitelist-err', source)
@@ -371,7 +371,7 @@ sys.exit(0 if os.environ.get('CHILD_STARTED') == 'fake-success' else 1)
             for path in ('README.md', 'LICENSE', 'CHANGELOG.md', 'config/default.toml',
                          'config/release.toml', 'config/community/schema.json',
                          'config/community/policies.cedar', 'docs/community/quickstart.md',
-                         'scripts/community-quickstart.sh'):
+                         'docs/openapi/served.json', 'scripts/community-quickstart.sh'):
                 file = product / path
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text('fixture')
@@ -407,7 +407,7 @@ else
   printf asset > dist/assets/app.js
 fi
 ''',
-                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
+                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) printf \'name: HODEI_CONSOLE__ROOT\\nvalue: ""\\n\'; exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
                 'podman': '#!/bin/sh\ntouch "$PODMAN_CALLED"\nexit 1\n',
             }
             for name, body in commands.items():
@@ -585,7 +585,7 @@ printf 'fixture passed\\n'
             commands = {
                 'npm': '#!/bin/sh\nset -e\nrm -rf node_modules\nmkdir node_modules\nprintf own > node_modules/marker\nsleep 0.3\n',
                 'podman': '#!/bin/sh\ntouch "$PODMAN_CALLED"\nexit 1\n',
-                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
+                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) printf \'name: HODEI_CONSOLE__ROOT\\nvalue: ""\\n\'; exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
             }
             for name, body in commands.items():
                 path = fake_bin / name
@@ -632,7 +632,7 @@ printf 'fixture passed\\n'
             for name, body in {
                 'bwrap': '#!/bin/sh\nexit 1\n',
                 'podman': '#!/bin/sh\ntouch "$CALLED_PODMAN"\nexit 1\n',
-                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
+                'helm': '#!/bin/sh\ncase "$*" in *console.enabled=false*) printf \'name: HODEI_CONSOLE__ROOT\\nvalue: ""\\n\'; exit 0;; esac\nprintf \'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n\'\n',
             }.items():
                 path = fake_bin / name
                 path.write_text(body)
@@ -822,7 +822,7 @@ printf 'fixture passed\\n'
             for path in ('README.md', 'LICENSE', 'CHANGELOG.md', 'config/default.toml',
                          'config/release.toml', 'config/community/schema.json',
                          'config/community/policies.cedar', 'docs/community/quickstart.md',
-                         'scripts/community-quickstart.sh'):
+                         'docs/openapi/served.json', 'scripts/community-quickstart.sh'):
                 file = product / path
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text('fixture')
@@ -909,7 +909,7 @@ fi
             fake_bin.mkdir()
             helm = fake_bin / 'helm'
             helm.write_text('''#!/bin/sh
-case "$*" in *console.enabled=false*) exit 0;; esac
+case "$*" in *console.enabled=false*) printf 'name: HODEI_CONSOLE__ROOT\\nvalue: ""\\n'; exit 0;; esac
 printf 'name: HODEI_CONSOLE__ROOT\\nvalue: "/app/web"\\nname: HODEI_CONSOLE__API_BASE_URL\\n'
 ''')
             helm.chmod(0o755)
