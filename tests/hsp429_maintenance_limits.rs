@@ -3833,3 +3833,368 @@ async fn a_saturated_budget_refuses_the_located_read_without_asking_the_source()
     );
     assert_eq!(origin.the_gets(), 0, "the origin was never asked either");
 }
+
+// ---------------------------------------------------------------------------
+// HSP-502 (AUD16-09): the whole-content manifest download must share the
+// pinned authenticated opening of the range route. Its counters are the
+// evidence: sessions opened over the source and bytes the source handed
+// out, cold and warm, at a placed (retired) and a single (origin) location.
+// No benchmark is claimed: the counters are exact counts of the cheap
+// composed case above (eight 64 KiB virtual blocks, evidence block of
+// 1024 bytes).
+
+/// The expected bytes of the composed virtual content: the pattern block
+/// repeated to the fixture size.
+fn the_composed_expected(size: u64) -> Vec<u8> {
+    let block = the_virtual_block();
+    let mut expected = Vec::with_capacity(size as usize);
+    while (expected.len() as u64) < size {
+        expected.extend_from_slice(&block);
+    }
+    expected.truncate(size as usize);
+    expected
+}
+
+/// Seals and registers the evidence of the composed fixture over its
+/// destination, exactly as the window cases do.
+async fn seal_the_composed_destination(
+    fixture: &ComposedRead,
+) -> hodei_hub::integrity_manifest::InMemoryManifestAuthority {
+    use hodei_hub::integrity_manifest::{InMemoryManifestAuthority, seal_registered};
+    let authority = InMemoryManifestAuthority::default();
+    seal_registered(
+        &*fixture.destination,
+        &authority,
+        &fixture.digest,
+        fixture.size,
+        1024,
+    )
+    .await
+    .unwrap();
+    authority
+}
+
+/// Cold cache, placed digest (retired: destination first, origin second):
+/// the whole download by manifest reads the source ONCE -- one session,
+/// `size` bytes -- and admits the verified whole content, while the
+/// range route already cost one session over its touched blocks.
+#[tokio::test]
+async fn composed_manifest_whole_cold_retired_reads_the_source_once() {
+    use hodei_hub::integrity_manifest::InMemoryManifestAuthority;
+    use hodei_hub::verified_manifest::VerifiedManifestSource;
+
+    let fixture = ComposedRead::new();
+    let authority: InMemoryManifestAuthority = seal_the_composed_destination(&fixture).await;
+    let source = VerifiedManifestSource::open(
+        fixture.cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.cache.the_entries(), (0, 0), "the cache starts cold");
+    let gets_before = fixture.destination.the_gets();
+    let served_before = fixture.destination.the_served();
+
+    let mut stream = source.the_whole().await.expect("the whole content opens");
+    let mut served: Vec<u8> = Vec::new();
+    // Pinning is part of the contract: switching the journal after the
+    // open cannot move a live stream to the other location.
+    let mut journal_switched = false;
+    while let Some(block) = stream.the_next_block().await.expect("each block checks") {
+        if !journal_switched {
+            fixture.journal.place_at(&fixture.digest, Phase::Origin);
+            journal_switched = true;
+        }
+        served.extend_from_slice(&block);
+    }
+
+    let sessions = fixture.destination.the_gets() - gets_before;
+    let bytes = fixture.destination.the_served() - served_before;
+    println!(
+        "AUD16-09 cold_retired_whole sessions={sessions} served={bytes} size={} origin_gets={}",
+        fixture.size,
+        fixture.origin.the_gets()
+    );
+    assert_eq!(served, the_composed_expected(fixture.size));
+    assert_eq!(
+        sessions, 1,
+        "the whole download opened the source once: no whole-object proof before serving"
+    );
+    assert_eq!(
+        bytes, fixture.size,
+        "the source handed out the content once, not once to prove it and once to serve it"
+    );
+    assert_eq!(fixture.origin.the_gets(), 0, "the origin was never asked");
+    assert_eq!(
+        fixture.cache.the_entries(),
+        (1, fixture.size),
+        "a complete whole download still admits the verified content"
+    );
+    assert!(fixture.cache.the_cache_is_clean());
+}
+
+/// Cold cache, single location (origin phase): the whole download by
+/// manifest also reads the source once. This is the counterpoint of the
+/// placed case: with one candidate there was never a proof to skip, and
+/// the shared opening must not invent a second read either.
+#[tokio::test]
+async fn composed_manifest_whole_cold_origin_reads_the_source_once() {
+    use hodei_hub::hot_cache::HotBlobCache;
+    use hodei_hub::integrity_manifest::{InMemoryManifestAuthority, seal_registered};
+    use hodei_hub::verified_manifest::VerifiedManifestSource;
+
+    let size = THE_VIRTUAL_BLOCK_BYTES * 8;
+    let digest = the_virtual_digest(size);
+    let origin = VirtualStore::holding(size);
+    let destination = VirtualStore::absent();
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Origin);
+    let located = Arc::new(LocatedStore::new(
+        origin.clone(),
+        destination.clone(),
+        journal.clone(),
+    ));
+    let root = the_spool_place();
+    let cache = Arc::new(
+        HotBlobCache::open(
+            located,
+            hodei_hub::hot_cache::HotCacheConfig::over(root.path().join("cache")),
+        )
+        .expect("the cache opens"),
+    );
+    let authority = InMemoryManifestAuthority::default();
+    seal_registered(&*origin, &authority, &digest, size, 1024)
+        .await
+        .unwrap();
+    let source =
+        VerifiedManifestSource::open(cache.clone(), &authority, &digest, size)
+            .await
+            .unwrap();
+    let gets_before = origin.the_gets();
+    let served_before = origin.the_served();
+
+    let mut stream = source.the_whole().await.expect("the whole content opens");
+    let mut served: Vec<u8> = Vec::new();
+    while let Some(block) = stream.the_next_block().await.expect("each block checks") {
+        served.extend_from_slice(&block);
+    }
+
+    let sessions = origin.the_gets() - gets_before;
+    let bytes = origin.the_served() - served_before;
+    println!(
+        "AUD16-09 cold_origin_whole sessions={sessions} served={bytes} size={size} destination_gets={}",
+        destination.the_gets()
+    );
+    assert_eq!(served, the_composed_expected(size));
+    assert_eq!(sessions, 1, "the source was opened once");
+    assert_eq!(bytes, size, "the source handed out the content once");
+    assert_eq!(destination.the_gets(), 0, "the destination was never asked");
+    assert_eq!(cache.the_entries(), (1, size), "the whole download admits");
+}
+
+/// Warm cache: a corrupt LATER block of the cached copy is discovered at
+/// its block, never before the first byte. The whole download delivers
+/// the blocks that check and refuses at the corrupt one; the source
+/// counters stay at zero because the copy is local.
+#[tokio::test]
+async fn composed_manifest_whole_warm_delivers_blocks_before_a_later_corruption() {
+    use hodei_hub::integrity_manifest::InMemoryManifestAuthority;
+    use hodei_hub::verified_manifest::VerifiedManifestSource;
+
+    let fixture = ComposedRead::new();
+    let authority: InMemoryManifestAuthority = seal_the_composed_destination(&fixture).await;
+    // Warm the cache through the strict route, then snapshot the source.
+    let reader = VerifiedReader::strict(fixture.cache.clone(), None, fixture.root.path(), 1024);
+    drop(
+        reader
+            .the_whole(&fixture.digest, Some(fixture.size))
+            .await
+            .unwrap(),
+    );
+    drop(reader);
+    assert_eq!(fixture.cache.the_entries(), (1, fixture.size));
+    let gets_before = fixture.destination.the_gets();
+    let served_before = fixture.destination.the_served();
+
+    // Corrupt one byte inside block 2 (evidence block: 1024 bytes).
+    let value = &fixture.digest.value;
+    let entry = fixture
+        .root
+        .path()
+        .join("cache")
+        .join(&value[..2])
+        .join(&value[2..4])
+        .join(value);
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(entry).unwrap();
+        file.seek(SeekFrom::Start(2048)).unwrap();
+        file.write_all(&[0]).unwrap();
+    }
+
+    let source = VerifiedManifestSource::open(
+        fixture.cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let opened = source.the_whole().await;
+    let mut delivered: u64 = 0;
+    let verdict = match &opened {
+        Ok(_) => "opened",
+        Err(error) => {
+            println!("AUD16-09 warm_whole open_refused={error:?}");
+            "refused_at_open"
+        }
+    };
+    assert_eq!(
+        verdict, "opened",
+        "the warm whole download opens without proving the cached copy whole"
+    );
+    let mut stream = opened.expect("the warm whole content opens");
+    let mut failure = None;
+    while let Some(block) = match stream.the_next_block().await {
+        Ok(block) => block,
+        Err(error) => {
+            failure = Some(error);
+            None
+        }
+    } {
+        delivered += block.len() as u64;
+    }
+    let sessions = fixture.destination.the_gets() - gets_before;
+    let bytes = fixture.destination.the_served() - served_before;
+    println!(
+        "AUD16-09 warm_whole sessions={sessions} served={bytes} delivered_before_refusal={delivered}"
+    );
+    assert_eq!(
+        failure,
+        Some(hodei_hub::integrity_manifest::IntegrityManifestError::BlockCorrupted { index: 2 }),
+        "the refusal names the corrupt block, at its block"
+    );
+    assert_eq!(
+        delivered, 2048,
+        "the two blocks that check were delivered before the corrupt one"
+    );
+    assert_eq!(sessions, 0, "a warm read never asks the source");
+    assert_eq!(bytes, 0, "a warm read hands out no source bytes");
+    assert!(stream.the_next_block().await.unwrap().is_none());
+}
+
+/// The located read ceiling is respected identically by the whole and
+/// the range manifest downloads, warm and cold: above the ceiling both
+/// refuse as a capacity verdict before a byte of the source is served,
+/// exactly as the range route already did.
+#[tokio::test]
+async fn composed_manifest_whole_and_window_respect_the_located_ceiling() {
+    use hodei_hub::integrity_manifest::{InMemoryManifestAuthority, IntegrityManifestError};
+    use hodei_hub::verified_manifest::VerifiedManifestSource;
+
+    // Warm first under the default ceiling, then reopen the same cache
+    // directory over a located store whose ceiling is one byte short,
+    // as in `composed_cache_hit_retains_the_located_read_ceiling`.
+    let fixture = ComposedRead::new();
+    let authority: InMemoryManifestAuthority = seal_the_composed_destination(&fixture).await;
+    let reader = VerifiedReader::strict(fixture.cache.clone(), None, fixture.root.path(), 1024);
+    drop(
+        reader
+            .the_whole(&fixture.digest, Some(fixture.size))
+            .await
+            .unwrap(),
+    );
+    drop(reader);
+    // Release the first cache (and its directory lock) so the same cache
+    // directory can be reopened over the ceilinged located store.
+    drop(fixture.cache);
+    let located = LocatedStore::new(
+        fixture.origin.clone(),
+        fixture.destination.clone(),
+        fixture.journal.clone(),
+    )
+    .with_read_ceiling(fixture.size - 1)
+    .unwrap();
+    let warm_cache = Arc::new(
+        hodei_hub::hot_cache::HotBlobCache::open(
+            Arc::new(located),
+            hodei_hub::hot_cache::HotCacheConfig::over(fixture.root.path().join("cache")),
+        )
+        .unwrap(),
+    );
+    let source = VerifiedManifestSource::open(
+        warm_cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let served_before = fixture.destination.the_served();
+    let whole = source.the_whole().await;
+    let whole_served = fixture.destination.the_served() - served_before;
+    println!(
+        "AUD16-09 warm_ceiling whole={:?} destination_served_delta={whole_served}",
+        whole.as_ref().map(|_| "opened").unwrap_or("refused")
+    );
+    assert!(
+        matches!(whole, Err(IntegrityManifestError::Store(BlobError::Unavailable(_)))),
+        "the warm whole download refuses above the located ceiling like the range does"
+    );
+    assert_eq!(whole_served, 0, "no source byte was served above the ceiling");
+
+    let window = source.the_window(0, 1024).await;
+    assert!(
+        matches!(window, Err(IntegrityManifestError::Store(BlobError::Unavailable(_)))),
+        "the warm window refuses above the located ceiling"
+    );
+
+    // Cold: a fresh cache over the same ceiling. The refusal still costs
+    // no served byte -- the session may be opened to learn its length,
+    // but nothing is handed out for a content above the ceiling.
+    let cold_root = the_spool_place();
+    let cold_located = LocatedStore::new(
+        fixture.origin.clone(),
+        fixture.destination.clone(),
+        fixture.journal.clone(),
+    )
+    .with_read_ceiling(fixture.size - 1)
+    .unwrap();
+    let cold_cache = Arc::new(
+        hodei_hub::hot_cache::HotBlobCache::open(
+            Arc::new(cold_located),
+            hodei_hub::hot_cache::HotCacheConfig::over(cold_root.path().join("cache")),
+        )
+        .unwrap(),
+    );
+    let cold_source = VerifiedManifestSource::open(
+        cold_cache.clone(),
+        &authority,
+        &fixture.digest,
+        fixture.size,
+    )
+    .await
+    .unwrap();
+    let gets_before = fixture.destination.the_gets();
+    let served_before = fixture.destination.the_served();
+    let whole = cold_source.the_whole().await;
+    let sessions = fixture.destination.the_gets() - gets_before;
+    let bytes = fixture.destination.the_served() - served_before;
+    println!(
+        "AUD16-09 cold_ceiling_whole sessions={sessions} served={bytes} size={}",
+        fixture.size
+    );
+    assert!(
+        matches!(whole, Err(IntegrityManifestError::Store(BlobError::Unavailable(_)))),
+        "the cold whole download refuses above the located ceiling"
+    );
+    assert_eq!(bytes, 0, "the cold whole refusal served no byte");
+
+    let window = cold_source.the_window(0, 1024).await;
+    assert!(
+        matches!(window, Err(IntegrityManifestError::Store(BlobError::Unavailable(_)))),
+        "the cold window refuses above the located ceiling"
+    );
+}
