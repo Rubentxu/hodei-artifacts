@@ -775,6 +775,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/observability/artifact-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consultar el uso de transferencias registrado de un artefacto de la cuenta del solicitante
+         * @description Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `repository` y `digest` son obligatorios: sin ellos, vacíos, o con un digest que no es `sha256:<64 hex>`, responde 400 con la forma de la casa. Lee el triple exacto (cuenta, repositorio, digest) del registro en proceso que solo alimenta la ruta Raw: ventanas horarias retenidas, de la más vieja a la más nueva, y sus totales sumados. `authorized` cuenta autorizaciones de descarga y va separado de `started`, `completed`, `failed` y `cancelled`: autorización de descarga no es entrega. `completed` significa que el servidor emitió el cuerpo entero, explícitamente nunca recepción ni instalación en el cliente. Cobertura honesta y parcial, declarada en la respuesta: un solo proceso (un reinicio lo olvida y cada réplica lleva el suyo), solo la ruta Raw, retención volátil de 24 horas, descarte silencioso del productor al llenar 10000 ventanas (limitación heredada del registro, no corregida aquí), y una transferencia que cruza el cambio de hora reparte sus contadores entre las ventanas que toca. Un HEAD suma `heads` y último acceso, nunca `started`. Sin observaciones para el triple exacto devuelve ventanas vacías y totales a cero, con la cobertura declarada: ausencia en este proceso, no prueba de que nada ocurrió en ningún sitio.
+         */
+        get: operations["get_artifact_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/observability/sources": {
         parameters: {
             query?: never;
@@ -2077,6 +2097,207 @@ export interface components {
              *     validity it carried lapsed.
              */
             what: string;
+        };
+        /**
+         * @description The counters of every returned window summed: the same window
+         *     fields without the window start, added with saturation exactly as
+         *     the producer's summary adds them. `authorized` is summed apart
+         *     from `started`/`completed`/`failed`/`cancelled`, never into them.
+         */
+        ArtifactUsageTotalsView: {
+            /**
+             * Format: int64
+             * @description Download authorizations across the returned windows.
+             */
+            authorized: number;
+            /**
+             * Format: int64
+             * @description Bytes emitted across the returned windows.
+             */
+            bytes_emitted: number;
+            /**
+             * Format: int64
+             * @description Hot-cache servings across the returned windows.
+             */
+            cache_hits: number;
+            /**
+             * Format: int64
+             * @description Underlying-store servings across the returned windows.
+             */
+            cache_misses: number;
+            /**
+             * Format: int64
+             * @description Mixed-origin servings across the returned windows.
+             */
+            cache_mixed: number;
+            /**
+             * Format: int64
+             * @description Unknown-origin servings across the returned windows.
+             */
+            cache_unknown: number;
+            /**
+             * Format: int64
+             * @description Cancelled transfers across the returned windows.
+             */
+            cancelled: number;
+            /**
+             * Format: int64
+             * @description Completed transfers across the returned windows: whole body
+             *     emitted by the server, never client receipt or installation.
+             */
+            completed: number;
+            /**
+             * Format: int64
+             * @description Failed transfers across the returned windows.
+             */
+            failed: number;
+            /**
+             * Format: int64
+             * @description `HEAD` requests across the returned windows.
+             */
+            heads: number;
+            /**
+             * Format: int64
+             * @description Latest last-access across the returned windows, unix seconds;
+             *     `null` when no window holds an access.
+             */
+            last_access: number | null;
+            /**
+             * Format: int64
+             * @description Range requests across the returned windows.
+             */
+            ranges: number;
+            /**
+             * Format: int64
+             * @description Started transfers across the returned windows.
+             */
+            started: number;
+        };
+        /**
+         * @description The registered use of one exact triple of the caller's account,
+         *     with the coverage of the registry declared beside the numbers.
+         */
+        ArtifactUsageView: {
+            /**
+             * @description The account taken from the verified principal, never from
+             *     request parameters.
+             */
+            account: string;
+            /**
+             * @description What `completed` means, in the producer's own literal: the
+             *     server body only — never client receipt or installation.
+             */
+            completion: string;
+            /**
+             * @description The coverage of the registry, in the producer's own literal:
+             *     partial, one process and one asset route, losable to a restart.
+             */
+            coverage: string;
+            /** @description The digest of the triple, canonical `sha256:<64 hex>`. */
+            digest: string;
+            /**
+             * @description The limits of the registry, declared one by one. Numbers are
+             *     formatted from the producer's own bounds, so the declaration
+             *     cannot drift from the registry it describes.
+             */
+            limitations: string[];
+            /** @description The repository of the triple, as asked. */
+            repository: string;
+            /**
+             * Format: int64
+             * @description The retention of the registry in seconds: volatile, in this
+             *     process only.
+             */
+            retention_seconds: number;
+            /** @description The counters of the returned windows summed. */
+            totals: components["schemas"]["ArtifactUsageTotalsView"];
+            /** @description How many windows the answer carries. */
+            window_count: number;
+            /**
+             * Format: int64
+             * @description The length of one window in seconds.
+             */
+            window_seconds: number;
+            /** @description The retained hourly windows of the triple, oldest first. */
+            windows: components["schemas"]["ArtifactUsageWindowView"][];
+        };
+        /** @description One hourly window of registered use, as the producer counted it. */
+        ArtifactUsageWindowView: {
+            /**
+             * Format: int64
+             * @description Download authorizations granted in the window. Not deliveries:
+             *     see `started`/`completed`/`failed`/`cancelled`.
+             */
+            authorized: number;
+            /**
+             * Format: int64
+             * @description Bytes the server emitted in the window, per emitted chunk.
+             */
+            bytes_emitted: number;
+            /**
+             * Format: int64
+             * @description Transfers served wholly from the hot cache in the window.
+             */
+            cache_hits: number;
+            /**
+             * Format: int64
+             * @description Transfers served wholly from the underlying store.
+             */
+            cache_misses: number;
+            /**
+             * Format: int64
+             * @description Transfers served from both origins mixed.
+             */
+            cache_mixed: number;
+            /**
+             * Format: int64
+             * @description Transfers whose serving origin stayed unknown.
+             */
+            cache_unknown: number;
+            /**
+             * Format: int64
+             * @description Transfers the server dropped before emitting the whole body.
+             */
+            cancelled: number;
+            /**
+             * Format: int64
+             * @description Transfers whose whole body the server emitted. Never client
+             *     receipt or installation.
+             */
+            completed: number;
+            /**
+             * Format: int64
+             * @description Transfers the server failed.
+             */
+            failed: number;
+            /**
+             * Format: int64
+             * @description `HEAD` requests served in the window.
+             */
+            heads: number;
+            /**
+             * Format: int64
+             * @description Last access in the window, unix seconds: a successful `HEAD`
+             *     or the first server-side body poll, never completion. `null`
+             *     when the window holds only authorizations or failures before
+             *     any access.
+             */
+            last_access: number | null;
+            /**
+             * Format: int64
+             * @description Range requests answered in the window.
+             */
+            ranges: number;
+            /**
+             * Format: int64
+             * @description Transfers whose first body poll the server emitted.
+             */
+            started: number;
+            /**
+             * Format: int64
+             * @description Start of the window, unix seconds, aligned to the hour.
+             */
+            window_start: number;
         };
         /** @description Attribute value DTO for context */
         AttributeValueDto: {
@@ -9456,6 +9677,67 @@ export interface operations {
                 };
             };
             /** @description El re-baseline no quedó registrado: el ledger no pudo responder y el fallo es auditable; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    get_artifact_usage: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The repository of the triple. Required: absent or empty is a
+                 *     400. It names no account and enumerates nothing — a repository
+                 *     without observations in this process answers empty, declared.
+                 */
+                repository?: string | null;
+                /**
+                 * @description The digest of the triple, `sha256:<64 lowercase hex>`.
+                 *     Required: absent, empty or malformed is a 400.
+                 */
+                digest?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Las ventanas horarias retenidas del triple exacto de la cuenta del solicitante y sus totales, con la cobertura y las limitaciones del registro declaradas; vacío honesto con cobertura cuando el triple no tiene observaciones en este proceso. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactUsageView"];
+                };
+            };
+            /** @description Falta `repository` o `digest`, alguno viene vacío, o el digest no es `sha256:<64 hex>`; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El verificador de credenciales no respondió; texto plano de la superficie compartida. */
             503: {
                 headers: {
                     [name: string]: unknown;

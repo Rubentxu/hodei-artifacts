@@ -475,6 +475,15 @@ pipeline {
                                     // solicitante, claimed jamas entregado, cursor
                                     // honesto y desconocidos declarados.
                                     "--test hsp457_5_audit_events",
+                                    // HSP-457.5: el uso de transferencias ya
+                                    // registrado sobre el router real, en
+                                    // memoria: el GET Raw completo suma bytes
+                                    // y completed aparte de authorized, el
+                                    // drop a mitad suma cancelled con bytes
+                                    // parciales, HEAD nunca suma started, y
+                                    // otra cuenta ve su vacio honesto con la
+                                    // cobertura declarada.
+                                    "--test hsp457_5_artifact_usage",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
