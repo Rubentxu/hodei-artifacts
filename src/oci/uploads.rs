@@ -163,6 +163,16 @@ impl UploadSession {
         self.ticket.settle(stored_new_bytes).await
     }
 
+    /// Settles by the committed content's digest (HSP-497): the bytes
+    /// are charged only if this digest was never settled before.
+    pub async fn settle_content(
+        &mut self,
+        content_id: &str,
+        length: u64,
+    ) -> Result<(), crate::quota::QuotaAdmission> {
+        self.ticket.settle_content(content_id, length).await
+    }
+
     /// Notes that the session has been touched.
     ///
     /// Expiry is counted from the last use, not from the
