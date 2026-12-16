@@ -25,6 +25,28 @@
 //! nobody measured. There is no existence oracle: foreign, missing and
 //! unmeasured subjects are indistinguishable in this answer.
 //!
+//! # Authorization within the account (HSP-498)
+//!
+//! Tenant scoping is not the whole contract. For a subject of the
+//! caller's own account, the least-privilege profile — a Cedar
+//! bundle wired — also requires a permit for the `Investigate`
+//! action on the subject itself (the same question the knowledge
+//! query asks about a subject), decided before the risk facts are
+//! read, so two identities of the same account can receive
+//! different answers; a deny and an indeterminate evaluation both
+//! refuse with 403. Without a wired bundle the read keeps the
+//! tenant contract above — every verified identity of the account
+//! reads its own subjects — which is the declared default of that
+//! profile, not a silent fallback (see
+//! `knowledge::authorize_observability_read`): wiring a bundle is
+//! the transition for existing deployments, and the permit above
+//! is the grant to add to it. A subject of another account never
+//! reaches the Cedar question: the tenant gate answers the honest
+//! unknown first, without consulting a store, because deciding on
+//! a foreign HRN could only leak through its refusal. This gate
+//! was never about leakage between accounts: the tenant gate
+//! already prevents that, in both profiles.
+//!
 //! # What is measured, and what is declared unknown
 //!
 //! The three dimensions travel separated, each with its own state. The
@@ -58,6 +80,7 @@ use hodei_trust_policy::risk_context::{
 use kernel::Hrn;
 
 use crate::app_state::AppState;
+use crate::handlers::knowledge::{ObservabilityReadAuthorization, authorize_observability_read};
 use crate::handlers::{Authentication, error_body, the_context};
 use crate::risk_facts::{ContextualInputs, SignalTable, contextual_report};
 
@@ -69,6 +92,12 @@ pub enum RiskAssessmentApiError {
     /// The request was not coherent: the subject HRN is missing or
     /// malformed.
     BadRequest(String),
+    /// The principal is authenticated and the subject is of its own
+    /// account, but Cedar did not permit this read (deny, or a
+    /// decision that could not be taken): in the least-privilege
+    /// profile only a permit reads. In tenant mode, and for a
+    /// subject of another account, this answer is unreachable.
+    Forbidden,
     /// The risk facts could not be read.
     Unavailable,
 }
@@ -81,6 +110,10 @@ impl IntoResponse for RiskAssessmentApiError {
                 error_body("unauthenticated", "unauthorized"),
             ),
             Self::BadRequest(reason) => (StatusCode::BAD_REQUEST, error_body("invalid", &reason)),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                error_body("permission", "the principal may not read the risk assessment"),
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 error_body("unavailable", "the risk assessment is not available"),
@@ -321,13 +354,14 @@ impl RiskAssessmentView {
     path = "/api/v1/risk/assessments",
     tag = "risk",
     summary = "Consultar la valoración contextual de riesgo de un artefacto de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `artifact_hrn` es obligatorio y se valida con la gramática HRN de la casa: ausente, vacío o malformado responde 400 con la forma de la casa. La lectura es solo lectura: publica la valoración contextual ya medida (las tres dimensiones separadas, cada una con su estado `measured`, `partial` o `unknown` y su cobertura) y no toca ninguna decisión de política: la promoción, la reacción y la simulación siguen decidiendo con la traducción heredada, exactamente como antes. Los contadores de la dimensión de dependencia (`criticals`, `reaching`, `critical_known`, la lista de advisories y la versión del ledger) solo viajan cuando el estado los sostiene: con estado `unknown` son `null`, porque la ausencia de medición no es un cero; `critical_known` (los críticos que el grafo conoce del sujeto, lleguen o no por camino) viaja `null` siempre que no se midió nada. Alcanzabilidad de código y exposición no tienen productor cableado en este corte: ningún análisis de código observa al sujeto y ninguna declaración VEX se lee, así que ambas dimensiones responden siempre `unknown` con la exposición observada en `null`; desconocido jamás se presenta como `not_exposed` ni como inalcanzable. Un sujeto de otra cuenta, inexistente o nunca medido responde la misma valoración desconocida honesta, sin oráculo de existencia: su tenant jamás se lee. Donde no se cableó grafo de riesgo, el lector responde no medido y la valoración lo dice en las tres dimensiones.",
+    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `artifact_hrn` es obligatorio y se valida con la gramática HRN de la casa: ausente, vacío o malformado responde 400 con la forma de la casa. La lectura es solo lectura: publica la valoración contextual ya medida (las tres dimensiones separadas, cada una con su estado `measured`, `partial` o `unknown` y su cobertura) y no toca ninguna decisión de política: la promoción, la reacción y la simulación siguen decidiendo con la traducción heredada, exactamente como antes. Los contadores de la dimensión de dependencia (`criticals`, `reaching`, `critical_known`, la lista de advisories y la versión del ledger) solo viajan cuando el estado los sostiene: con estado `unknown` son `null`, porque la ausencia de medición no es un cero; `critical_known` (los críticos que el grafo conoce del sujeto, lleguen o no por camino) viaja `null` siempre que no se midió nada. Alcanzabilidad de código y exposición no tienen productor cableado en este corte: ningún análisis de código observa al sujeto y ninguna declaración VEX se lee, así que ambas dimensiones responden siempre `unknown` con la exposición observada en `null`; desconocido jamás se presenta como `not_exposed` ni como inalcanzable. Un sujeto de otra cuenta, inexistente o nunca medido responde la misma valoración desconocida honesta, sin oráculo de existencia: su tenant jamás se lee. Donde no se cableó grafo de riesgo, el lector responde no medido y la valoración lo dice en las tres dimensiones. Autorización dentro de la cuenta: para un sujeto de la propia cuenta, con un bundle Cedar cableado (perfil de mínimo privilegio) exige además el permiso `Investigate` del servicio Artifacts sobre el sujeto mismo, resuelto antes de leer los hechos de riesgo —denegación o decisión indeterminada: 403, y dos identidades de la misma cuenta pueden recibir respuestas distintas—; sin bundle cableado rige el modo tenant (solo autenticación y alcance de cuenta: cualquier identidad verificada de la cuenta valora sus propios sujetos), que es el comportamiento por defecto declarado de ese perfil: cablear un bundle es la transición, y ese permiso es el grant que hay que añadir. Un sujeto de otra cuenta ni siquiera llega a la pregunta Cedar: la puerta tenant responde la valoración desconocida sin consultar ningún almacén, para que una denegación no se convierta en oráculo.",
     security(("bearer_auth" = [])),
     params(RiskAssessmentQuery),
     responses(
         (status = 200, description = "La valoración contextual del sujeto pedido en la cuenta del solicitante: las tres dimensiones con su estado y cobertura declarados y los contadores solo cuando el estado los sostiene; desconocido honesto para el sujeto ajeno, inexistente o no medido.", body = RiskAssessmentView, content_type = "application/json"),
         (status = 400, description = "Falta `artifact_hrn`, viene vacío o no es un HRN canónico; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "Con bundle Cedar cableado y un sujeto de la propia cuenta, el permiso `Investigate` sobre el sujeto no fue concedido (denegación o decisión indeterminada), resuelto antes de leer los hechos de riesgo; en modo tenant sin bundle, y para un sujeto de otra cuenta, esta respuesta no se produce; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El lector de hechos de riesgo no respondió, o el verificador de credenciales no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
@@ -348,6 +382,25 @@ pub async fn get_risk_assessment(
         RiskAssessmentApiError::BadRequest("the artifact_hrn is not a canonical HRN".to_string())
     })?;
     let account = context.account().as_str().to_owned();
+
+    // Authorization within the account (HSP-498): for a subject of
+    // the caller's own account, the Cedar decision on the subject
+    // itself is taken before the risk facts are read — in the
+    // least-privilege profile only a permit for `Investigate`
+    // reads; tenant mode keeps the contract above. A subject of
+    // another account never reaches this question: the tenant gate
+    // below answers the honest unknown without consulting a store
+    // or the authorizer, so its refusal cannot become an oracle.
+    if subject.account_id() == account.as_str()
+        && authorize_observability_read(
+            &state,
+            &context,
+            crate::actions::investigate(),
+            &subject,
+        ) == ObservabilityReadAuthorization::Refused
+    {
+        return Err(RiskAssessmentApiError::Forbidden);
+    }
 
     // The subject facts, read through the graph tenant of the
     // principal — the derivation the promotion makes, applied here

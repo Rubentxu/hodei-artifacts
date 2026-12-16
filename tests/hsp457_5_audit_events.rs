@@ -202,11 +202,17 @@ fn permit_all() -> Arc<dyn AuthorizerPort> {
 /// An authorizer that grants the administrative surface to the acme
 /// account's alice only, on the exact resource the gate derives for
 /// the sources route: every other principal is refused by default.
+/// Bob additionally holds the HSP-498 grant for his own history
+/// read (`Investigate` on his account's synthetic audit resource),
+/// so the case below keeps pinning what it always pinned — the
+/// history stays the caller's own tenant read — under the bundle
+/// profile instead of the tenant one.
 fn admin_alice_only() -> Arc<dyn AuthorizerPort> {
     Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
         Arc::new(
             CedarAuthorizer::from_policies_unchecked(
-                r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-observability-sources");"#,
+                r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-observability-sources");
+permit(principal == Iam::User::"hrn:hodei:iam::globex:User/bob", action == Artifacts::Action::"Investigate", resource == Artifacts::Artifact::"hrn:hodei:artifacts:global:globex:artifact/audit-history");"#,
                 Entities::empty(),
                 Arc::new(HrnCedarMapper),
             )
