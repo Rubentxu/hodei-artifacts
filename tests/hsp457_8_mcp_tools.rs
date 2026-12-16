@@ -47,6 +47,12 @@ use hodei_catalog::{
 };
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::blob::FileBlobStore;
+use hodei_investigator::claim::{AIClaim, ClaimKind, InvestigationTrace};
+use hodei_investigator::freshness::Freshness;
+use hodei_investigator::investigator::InvestigationError;
+use hodei_investigator::report::InvestigationReport;
+use hodei_investigator::scope::Coverage;
+use hodei_investigator::{Investigation, ReadSet};
 use hodei_policies::build_schema::error::BuildSchemaError;
 use hodei_policies::build_schema::ports::SchemaStoragePort;
 use serde_json::{Value, json};
@@ -451,9 +457,90 @@ fn deny_all() -> Arc<dyn AuthorizerPort> {
     cedar_of("")
 }
 
+/// The investigation port of the probes: it counts its calls and serves
+/// one empty-but-complete report, so a probe can tell a delegated run
+/// from a refusal that never reached the port.
+struct CountingInvestigation {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl hodei_artifacts_api::investigation::InvestigationPort for CountingInvestigation {
+    async fn resolve_citation(
+        &self,
+        _context: &hodei_authz::VerifiedContext,
+        _scope: &hodei_investigator::scope::RetrievalScope,
+        _request: &hodei_artifacts_api::investigation::CitationRequest,
+    ) -> Result<Option<hodei_artifacts_api::investigation::CitationView>, InvestigationError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(InvestigationError::NoAnswer(
+            "the stub resolves no citation".to_string(),
+        ))
+    }
+
+    async fn investigate(
+        &self,
+        _investigation: &str,
+        _context: &hodei_authz::VerifiedContext,
+        scope: &hodei_investigator::scope::RetrievalScope,
+        _question: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Investigation, InvestigationError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let trace = InvestigationTrace::new(
+            "inv-1",
+            "deterministic",
+            "none",
+            None,
+            "none",
+            Vec::new(),
+            Coverage::Complete,
+            ReadSet::empty(),
+            Vec::new(),
+            Vec::new(),
+            now,
+        );
+        Ok(Investigation {
+            claims: vec![AIClaim::new(
+                "nothing was read",
+                ClaimKind::Unknown,
+                Vec::new(),
+            )],
+            trace,
+            report: InvestigationReport {
+                schema_version: "1".to_string(),
+                subject: scope.subject.to_string(),
+                findings: Vec::new(),
+                coverage: Coverage::Complete,
+                read_set: ReadSet::empty(),
+            },
+        })
+    }
+
+    async fn freshness_of(
+        &self,
+        _scope: &hodei_investigator::scope::RetrievalScope,
+        _report: &ReadSet,
+    ) -> Result<Freshness, InvestigationError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Freshness::Current)
+    }
+}
+
 /// The router of the probes: the investigation surface mounted, one
 /// repository in the catalog, and the authorizer it is told to run.
 fn the_router(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, Arc<OneRepositoryCatalog>, tempfile::TempDir) {
+    the_router_with_investigation(authorizer, true, None)
+}
+
+/// The router of the probes with the mount flag and the investigation
+/// port it is told to run: the gate probes mount the surface closed
+/// with the port wired, which is the deployment that used to leak.
+fn the_router_with_investigation(
+    authorizer: Arc<dyn AuthorizerPort>,
+    investigation_enabled: bool,
+    investigation: Option<Arc<dyn hodei_artifacts_api::investigation::InvestigationPort>>,
+) -> (axum::Router, Arc<OneRepositoryCatalog>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("the directory of the probes");
     let store =
         Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the probes"));
@@ -468,9 +555,13 @@ fn the_router(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, Arc<OneRepo
         .with_public_url(
             PublicUrl::of(Some(PUBLIC_BASE_URL), &[]).expect("the public address of the probes"),
         );
+    let state = match investigation {
+        Some(investigation) => state.with_investigation(investigation),
+        None => state,
+    };
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
-    config.security.investigation_api_enabled = true;
+    config.security.investigation_api_enabled = investigation_enabled;
     (build_router(state, &config), catalog, dir)
 }
 
@@ -1432,4 +1523,362 @@ fn the_contract_declares_the_tools_operation() {
     assert_eq!(count, 80, "the served surface is at the pin this cut set");
     let description = document["info"]["description"].as_str().unwrap();
     assert!(description.contains("the 80 operations"));
+}
+
+// ---------------------------------------------------------------------------
+// The mount gate of the investigation surface
+// ---------------------------------------------------------------------------
+
+/// The subject the gate probes investigate.
+const THE_ARTIFACT: &str = "hrn:hodei:artifacts:eu:acme:artifact/probe-1.0.0";
+
+/// The gated tools, one valid argument set each: with the surface
+/// mounted every one reaches its handler, so a refusal of any of them
+/// under a closed flag can only be the gate.
+fn the_gated_calls() -> Vec<(&'static str, Value)> {
+    vec![
+        ("evidence_detail", json!({ "id": "probe-evidence" })),
+        ("investigate", json!({ "subject": THE_ARTIFACT })),
+        (
+            "resolve_citation",
+            json!({ "subject": THE_ARTIFACT, "evidence_id": "probe-evidence" }),
+        ),
+        (
+            "freshness",
+            json!({ "subject": THE_ARTIFACT, "read_set": { "generations": [], "stamps": [] } }),
+        ),
+        ("knowledge_query", json!({ "subject": THE_ARTIFACT })),
+        ("create_simulation", json!({ "subject": THE_ARTIFACT })),
+        (
+            "create_counterfactual",
+            json!({ "subject": THE_ARTIFACT, "question": "why is this blocked?" }),
+        ),
+    ]
+}
+
+/// A request with the caller's credential and one correlation both runs
+/// of an oracle share: the answers are compared, and the correlation a
+/// handler stamps into its answer must not be the difference.
+fn the_correlated_request(method: &str, path: &str, body: Option<Value>) -> Request<Body> {
+    let builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", "Bearer alice")
+        .header("x-request-id", "oracle-correlation");
+    match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("a request"),
+        None => builder.body(Body::empty()).expect("a request"),
+    }
+}
+
+/// With the flag off and the port wired, the deployment that used to
+/// leak: the flat route is a 404, the list announces only the reads,
+/// every gated call is refused before its handler with the 404 of its
+/// flat route, and the wired port is never consulted. A read still
+/// runs: the gate closes the investigation surface, not the endpoint.
+#[tokio::test]
+async fn the_mount_gate_closes_the_investigation_tools_when_the_surface_is_not_mounted() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let investigation: Arc<dyn hodei_artifacts_api::investigation::InvestigationPort> =
+        Arc::new(CountingInvestigation {
+            calls: calls.clone(),
+        });
+    let (app, _catalog, _dir) =
+        the_router_with_investigation(permit_reads_only(), false, Some(investigation));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/investigations",
+            Some("alice"),
+            Some(json!({ "subject": THE_ARTIFACT })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            THE_TOOLS_PATH,
+            Some("alice"),
+            Some(the_rpc(json!(1), "tools/list", json!({}))),
+        ))
+        .await
+        .unwrap();
+    let listed: Vec<String> = the_result(&the_body(response).await)["tools"]
+        .as_array()
+        .expect("the tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("the tool name").to_string())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            "get_capabilities",
+            "list_repositories",
+            "get_repository",
+            "get_capsule",
+            "search_catalog",
+        ],
+        "with the surface closed the list announces only the reads it serves"
+    );
+
+    for (name, arguments) in the_gated_calls() {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                THE_TOOLS_PATH,
+                Some("alice"),
+                Some(the_rpc(
+                    json!(2),
+                    "tools/call",
+                    json!({ "name": name, "arguments": arguments }),
+                )),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let result = the_result(&the_body(response).await);
+        assert_eq!(result["isError"], true, "the gated tool {name} is refused: {result}");
+        assert_eq!(
+            result["_meta"]["hodei/status"].as_u64(),
+            Some(404),
+            "the gated tool {name} answers the absence of its flat route"
+        );
+        let text = result["content"][0]["text"].as_str().expect("the refusal body");
+        assert!(
+            text.contains("investigation_api_enabled"),
+            "the refusal of {name} names the gate: {text}"
+        );
+        assert!(
+            !result["_meta"]["hodei/correlationId"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "the refusal of {name} carries its correlation"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no gated call reached the wired investigation port"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            THE_TOOLS_PATH,
+            Some("alice"),
+            Some(the_rpc(
+                json!(3),
+                "tools/call",
+                json!({ "name": "search_catalog", "arguments": { "text": "probe", "limit": 10 } }),
+            )),
+        ))
+        .await
+        .unwrap();
+    let result = the_result(&the_body(response).await);
+    assert!(
+        result.get("isError").is_none(),
+        "a read still runs with the surface closed: {result}"
+    );
+    assert_eq!(result["structuredContent"]["results"][0]["repository"], "releases");
+}
+
+/// The control: with the flag on, the same wired port runs the call --
+/// flat route and tool answer the same report, and the counter moved.
+/// A gate that refused everything would pass the closed probe and fail
+/// this one.
+#[tokio::test]
+async fn the_mount_gate_open_lets_the_investigation_tools_run() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let investigation: Arc<dyn hodei_artifacts_api::investigation::InvestigationPort> =
+        Arc::new(CountingInvestigation {
+            calls: calls.clone(),
+        });
+    let (app, _catalog, _dir) =
+        the_router_with_investigation(permit_reads_only(), true, Some(investigation));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            THE_TOOLS_PATH,
+            Some("alice"),
+            Some(the_rpc(
+                json!(1),
+                "tools/call",
+                json!({ "name": "investigate", "arguments": { "subject": THE_ARTIFACT } }),
+            )),
+        ))
+        .await
+        .unwrap();
+    let result = the_result(&the_body(response).await);
+    assert!(
+        result.get("isError").is_none(),
+        "with the surface mounted the call runs: {result}"
+    );
+    assert_eq!(result["structuredContent"]["subject"], THE_ARTIFACT);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the call reached the wired investigation port"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/investigations",
+            Some("alice"),
+            Some(json!({ "subject": THE_ARTIFACT })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(the_body(response).await["subject"], THE_ARTIFACT);
+}
+
+// ---------------------------------------------------------------------------
+// Every delegation against its flat route
+// ---------------------------------------------------------------------------
+
+/// The eight delegations the search oracle did not already cover, one
+/// case per tool, with the pattern of that oracle: the same credential,
+/// and the tool answers what the flat route answers -- the same
+/// document on a success, the same status and body on a refusal. Both
+/// runs in a case carry one correlation, so an answer that stamps its
+/// correlation compares equal by the stamp it was handed.
+#[tokio::test]
+async fn every_tool_matches_its_plain_route() {
+    let (app, catalog, _dir) = the_router(permit_reads_only());
+    let repo_hrn =
+        hodei_catalog::repository_hrn("hodei", "artifacts", "eu", ACCOUNT, "releases").to_string();
+    let freshness = json!({
+        "subject": THE_ARTIFACT,
+        "read_set": { "generations": [], "stamps": [] },
+    });
+    let citation = json!({ "subject": THE_ARTIFACT, "evidence_id": "probe-evidence" });
+    let counterfactual =
+        json!({ "subject": THE_ARTIFACT, "question": "why is this blocked?" });
+    // (tool, arguments, flat method, flat path, flat body)
+    let cases: Vec<(&str, Value, &str, String, Option<Value>)> = vec![
+        (
+            "get_capabilities",
+            json!({}),
+            "GET",
+            "/api/v1/capabilities".to_string(),
+            None,
+        ),
+        (
+            "list_repositories",
+            json!({}),
+            "GET",
+            "/api/v1/catalog/repositories".to_string(),
+            None,
+        ),
+        (
+            "get_repository",
+            json!({ "hrn": repo_hrn }),
+            "GET",
+            format!("/api/v1/repositories?hrn={repo_hrn}"),
+            None,
+        ),
+        (
+            "evidence_detail",
+            json!({ "id": "probe-evidence" }),
+            "GET",
+            "/api/v1/evidence/probe-evidence".to_string(),
+            None,
+        ),
+        (
+            "resolve_citation",
+            citation.clone(),
+            "POST",
+            "/api/v1/investigations/citations".to_string(),
+            Some(citation),
+        ),
+        (
+            "freshness",
+            freshness.clone(),
+            "POST",
+            "/api/v1/investigations/freshness".to_string(),
+            Some(freshness),
+        ),
+        (
+            "knowledge_query",
+            json!({ "subject": THE_ARTIFACT }),
+            "POST",
+            "/api/v1/knowledge/query".to_string(),
+            Some(json!({ "subject": THE_ARTIFACT })),
+        ),
+        (
+            "create_counterfactual",
+            counterfactual.clone(),
+            "POST",
+            "/api/v1/counterfactuals".to_string(),
+            Some(counterfactual),
+        ),
+    ];
+    for (name, arguments, method, path, flat_body) in cases {
+        let flat = app
+            .clone()
+            .oneshot(the_correlated_request(method, &path, flat_body))
+            .await
+            .unwrap();
+        let flat_status = flat.status();
+        let flat_text = the_text(flat).await;
+
+        let tool = app
+            .clone()
+            .oneshot(the_correlated_request(
+                "POST",
+                THE_TOOLS_PATH,
+                Some(the_rpc(
+                    json!(1),
+                    "tools/call",
+                    json!({ "name": name, "arguments": arguments }),
+                )),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(tool.status(), StatusCode::OK, "{name}");
+        let result = the_result(&the_body(tool).await);
+        if flat_status == StatusCode::OK {
+            assert!(
+                result.get("isError").is_none(),
+                "the tool {name} answers the success of its flat route: {result}"
+            );
+            let flat_value: Value =
+                serde_json::from_str(&flat_text).expect("the flat answer is JSON");
+            assert_eq!(
+                result["structuredContent"], flat_value,
+                "the tool {name} answers the document its flat route answers"
+            );
+        } else {
+            assert_eq!(
+                result["isError"], true,
+                "the tool {name} carries the refusal of its flat route: {result}"
+            );
+            assert_eq!(
+                result["_meta"]["hodei/status"].as_u64(),
+                Some(flat_status.as_u16() as u64),
+                "the tool {name} carries the status of its flat route"
+            );
+            assert_eq!(
+                result["content"][0]["text"].as_str().expect("the refusal body"),
+                flat_text,
+                "the tool {name} carries the body its flat route answers"
+            );
+        }
+    }
+    assert_eq!(catalog.the_writes(), 0, "no tool of the twelve wrote");
 }
