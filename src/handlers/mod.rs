@@ -11,6 +11,7 @@ pub mod apt;
 
 pub mod advisories;
 pub mod apm;
+pub mod audit_events;
 pub mod capabilities;
 pub mod capsules;
 pub mod cargo;

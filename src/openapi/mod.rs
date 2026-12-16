@@ -58,7 +58,9 @@ use utoipa::OpenApi;
         (name = "evidence", description = "La evidencia original con su trazabilidad y la admisión de contenido ya almacenado mediante el perfil de productor del principal verificado"),
         (name = "knowledge", description = "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe"),
         (name = "simulation", description = "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real"),
-        (name = "reactions", description = "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada")
+        (name = "reactions", description = "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada"),
+        (name = "audit", description = "El historial durable de auditoría de la cuenta del solicitante: lo que el catálogo asentó en el outbox dentro de su transacción, con su estado de entrega real y su cursor; el rastro diagnóstico best-effort no es historial"),
+        (name = "observability", description = "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa")
     ),
     paths(
         // Health endpoints
@@ -80,6 +82,8 @@ use utoipa::OpenApi;
         crate::handlers::investigation::resolve_citation,
         crate::handlers::investigation::investigate,
         crate::handlers::investigation::freshness,
+        crate::handlers::audit_events::list_audit_events,
+        crate::handlers::audit_events::list_audit_sources,
 
         // The knowledge surface: the original evidence with its
         // traceability, the bounded query over the projected graph and
@@ -248,6 +252,10 @@ use utoipa::OpenApi;
             crate::handlers::investigation::InvestigationRequest,
             crate::handlers::investigation::FreshnessRequest,
             crate::handlers::investigation::FreshnessView,
+            crate::handlers::audit_events::AuditEventView,
+            crate::handlers::audit_events::AuditEventsPage,
+            crate::handlers::audit_events::AuditSourceView,
+            crate::handlers::audit_events::AuditSourcesView,
             hodei_investigator::report::InvestigationReport,
             hodei_investigator::report::Finding,
             hodei_investigator::report::FindingKind,

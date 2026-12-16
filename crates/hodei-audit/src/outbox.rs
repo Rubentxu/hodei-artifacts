@@ -206,6 +206,58 @@ pub trait AuditOutbox: Send + Sync {
 
     /// The entry of an event, for whoever asks what became of it.
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError>;
+
+    /// One page of the stated history of one account, newest first.
+    ///
+    /// The history is not the waiting set: [`Self::pending`] only ever
+    /// names what is waiting to be carried, while this read names what
+    /// was **stated** for the tenant — delivered, claimed and pending
+    /// alike — in the order of their occurrence. The tenant is a
+    /// condition of the read, never a parameter the caller chooses from
+    /// another account's history: an entry of another tenant is not in
+    /// the page, and the page does not say that it exists.
+    ///
+    /// The continuation [`HistoryCursor`] is the last entry of the
+    /// previous page: the next page carries only what comes strictly
+    /// after it in the newest-first order, so walking the history
+    /// neither repeats nor skips an entry while the set stands still.
+    /// `limit` bounds the page; `has_more` on the answer says whether
+    /// anything follows, so the caller never has to guess whether an
+    /// empty or a short page is the end.
+    ///
+    /// The default answers that this outbox does not serve its history:
+    /// a port that cannot say what was stated says so, instead of
+    /// dressing the waiting set as the history.
+    async fn history(
+        &self,
+        _tenant: &str,
+        _after: Option<HistoryCursor>,
+        _limit: usize,
+    ) -> Result<HistoryPage, AuditError> {
+        Err(AuditError::StoreUnavailable {
+            detail: "this outbox does not serve its stated history".to_owned(),
+        })
+    }
+}
+
+/// Where a page of the stated history continues from: the last entry the
+/// caller already holds, by its occurrence and its identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCursor {
+    /// When the last seen event occurred.
+    pub occurred_at: DateTime<Utc>,
+    /// The identifier of the last seen event, the tie-breaker of the
+    /// order when two events share an instant.
+    pub event_id: String,
+}
+
+/// One page of the stated history, with whether anything follows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPage {
+    /// The entries of the page, newest first.
+    pub entries: Vec<AuditEntry>,
+    /// Whether the history of the tenant continues past this page.
+    pub has_more: bool,
 }
 
 /// The queue of the outbox, said in numbers.
@@ -431,6 +483,46 @@ impl AuditOutbox for InMemoryAuditOutbox {
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError> {
         let inner = self.inner.lock().expect("the audit outbox is not poisoned");
         Ok(inner.get(event_id).cloned())
+    }
+
+    async fn history(
+        &self,
+        tenant: &str,
+        after: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AuditError> {
+        if limit == 0 {
+            return Ok(HistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+        let inner = self.inner.lock().expect("the audit outbox is not poisoned");
+        let mut entries: Vec<AuditEntry> = inner
+            .values()
+            .filter(|entry| entry.event.context.tenant == tenant)
+            .cloned()
+            .collect();
+        // Newest first; the identifier breaks the tie of a shared
+        // instant, so the order is total and a cursor can name the
+        // exact place the walk continues from.
+        entries.sort_by(|left, right| {
+            right
+                .event
+                .timestamp
+                .cmp(&left.event.timestamp)
+                .then_with(|| right.event.event_id.cmp(&left.event.event_id))
+        });
+        if let Some(cursor) = &after {
+            entries.retain(|entry| {
+                entry.event.timestamp < cursor.occurred_at
+                    || (entry.event.timestamp == cursor.occurred_at
+                        && entry.event.event_id < cursor.event_id)
+            });
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(HistoryPage { entries, has_more })
     }
 }
 
@@ -696,5 +788,74 @@ mod tests {
             .expect("claim");
         let queue = outbox.queue(the_moment()).await.expect("queue");
         assert_eq!(queue.waiting, 1);
+    }
+
+    fn the_event_at(event_id: &str, tenant: &str, seconds: i64) -> AuditEvent {
+        AuditEvent::new(
+            event_id.to_string(),
+            AuditContext::new("hrn:hodei:iam:acme:User/alice", tenant, "corr-1"),
+            DateTime::from_timestamp(1_700_000_000 + seconds, 0).expect("the moment"),
+            "publish",
+            "raw/app/one.bin",
+            Some("sha256:00".to_string()),
+            AuditResult::Allowed,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_history_names_only_the_tenant_that_was_asked_for() {
+        let outbox = InMemoryAuditOutbox::empty();
+        outbox
+            .put_pending(&the_event_at("e-mine", "acme", 10))
+            .await
+            .expect("put");
+        outbox
+            .put_pending(&the_event_at("e-theirs", "globex", 20))
+            .await
+            .expect("put");
+
+        let page = outbox.history("acme", None, 10).await.expect("history");
+        let ids: Vec<&str> = page.entries.iter().map(|entry| entry.event.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["e-mine"], "the foreign event is not in the page");
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn the_history_walks_newest_first_without_repeating_or_skipping() {
+        let outbox = InMemoryAuditOutbox::empty();
+        outbox.put_pending(&the_event_at("e-1", "acme", 10)).await.expect("put");
+        outbox.put_pending(&the_event_at("e-2", "acme", 30)).await.expect("put");
+        outbox.put_pending(&the_event_at("e-3", "acme", 20)).await.expect("put");
+
+        let first = outbox.history("acme", None, 2).await.expect("history");
+        assert!(first.has_more);
+        let first_ids: Vec<&str> = first.entries.iter().map(|entry| entry.event.event_id.as_str()).collect();
+        assert_eq!(first_ids, vec!["e-2", "e-3"]);
+
+        let last = first.entries.last().expect("the page has a last entry");
+        let cursor = HistoryCursor {
+            occurred_at: last.event.timestamp,
+            event_id: last.event.event_id.clone(),
+        };
+        let second = outbox.history("acme", Some(cursor), 2).await.expect("history");
+        assert!(!second.has_more);
+        let second_ids: Vec<&str> = second.entries.iter().map(|entry| entry.event.event_id.as_str()).collect();
+        assert_eq!(second_ids, vec!["e-1"], "the walk continues where the page ended");
+    }
+
+    #[tokio::test]
+    async fn the_history_keeps_a_claimed_entry_claimed() {
+        let outbox = InMemoryAuditOutbox::empty();
+        outbox.put_pending(&the_event("e-1")).await.expect("put");
+        let until = the_moment() + chrono::Duration::minutes(1);
+        outbox.claim("e-1", "worker-1", until, the_moment()).await.expect("claim");
+
+        let page = outbox.history("acme", None, 10).await.expect("history");
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(
+            page.entries[0].state,
+            EntryState::Claimed,
+            "claimed is read as claimed, never as delivered"
+        );
     }
 }

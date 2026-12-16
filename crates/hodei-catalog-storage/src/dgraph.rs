@@ -40,6 +40,7 @@ use hodei_audit::{
     AuditContext, AuditEntry, AuditError, AuditEvent, AuditOutbox, AuditResult, EntryState,
     OutboxQueue,
 };
+use hodei_audit::outbox::{HistoryCursor, HistoryPage};
 use hodei_catalog::search::{
     RepositoryAttribute, SearchHit, SearchPage, SearchQuery, parse_search_cursor,
 };
@@ -6339,6 +6340,80 @@ impl AuditOutbox for DgraphAuditOutbox {
 
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError> {
         Ok(self.the_row(event_id).await?.map(|row| row.the_entry()))
+    }
+
+    async fn history(
+        &self,
+        tenant: &str,
+        after: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AuditError> {
+        if limit == 0 {
+            return Ok(HistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+        // The tenant is a condition of the query, said by the indexed
+        // predicate: a row of another account is never selected, so the
+        // page cannot name it. One extra row is asked for, and its
+        // presence — never its content — says whether the walk
+        // continues. The continuation filter is the keyset of the
+        // newest-first order: strictly older occurrence, or the same
+        // instant with a strictly smaller key.
+        let fetch = limit.saturating_add(1);
+        let filter = after
+            .as_ref()
+            .map(|cursor| {
+                let at = cursor
+                    .occurred_at
+                    .to_rfc3339_opts(SecondsFormat::Millis, true);
+                format!(
+                    " @filter(lt(hodei.catalog.outbox.occurred_at, \"{at}\") OR (eq(hodei.catalog.outbox.occurred_at, \"{at}\") AND lt(hodei.catalog.outbox.key, {})))",
+                    dql_string(&cursor.event_id),
+                )
+            })
+            .unwrap_or_default();
+        let query = format!(
+            "{{ hist(func: eq(hodei.catalog.outbox.tenant, {}), orderdesc: hodei.catalog.outbox.occurred_at, first: {fetch}){filter} {{ {OUTBOX_FIELDS} }} }}",
+            dql_string(tenant),
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(the_audit_error)?;
+        let nodes = response
+            .json
+            .get("hist")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut entries: Vec<AuditEntry> = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            let row = OutboxRow::from_node(node).map_err(the_audit_error)?;
+            entries.push(row.the_entry());
+        }
+        // The graph orders by the instant; the identifier tie-break of
+        // the port is applied here, over the page, so the order the
+        // caller walks is the total order the cursor names.
+        entries.sort_by(|left, right| {
+            right
+                .event
+                .timestamp
+                .cmp(&left.event.timestamp)
+                .then_with(|| right.event.event_id.cmp(&left.event.event_id))
+        });
+        if let Some(cursor) = &after {
+            entries.retain(|entry| {
+                entry.event.timestamp < cursor.occurred_at
+                    || (entry.event.timestamp == cursor.occurred_at
+                        && entry.event.event_id < cursor.event_id)
+            });
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(HistoryPage { entries, has_more })
     }
 }
 

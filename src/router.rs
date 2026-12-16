@@ -2217,6 +2217,19 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // refuses without saying what it holds is a mystery, not a
         // contract. Only the caller's own ledger is readable.
         .route("/account/usage", get(crate::handlers::quota::get_usage))
+        // The durable audit history of the verified caller's own
+        // account and the state of the audit delivery source: both
+        // read the outbox the delivery worker drains, and both answer
+        // unavailable — never an invented empty — where a deployment
+        // wired none. No parameter names another account.
+        .route(
+            "/audit/events",
+            get(crate::handlers::audit_events::list_audit_events),
+        )
+        .route(
+            "/observability/sources",
+            get(crate::handlers::audit_events::list_audit_sources),
+        )
         // The Hodei view of a descriptor of the MCP registry (HSP-372):
         // the document, its digest and the verdict of the registry about
         // the packages it points at. The dialect of the contract lives in

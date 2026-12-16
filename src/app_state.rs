@@ -171,6 +171,17 @@ pub struct AppState {
     /// the risk does not grant on them.
     pub(crate) risk_facts: Arc<dyn hodei_risk_storage::subject_risk::RiskFactsReader>,
     pub(crate) audit_sink: Arc<dyn AuditSink>,
+    /// The durable audit outbox, when the deployment wired one.
+    ///
+    /// It is the same handle the delivery worker drains: the read of
+    /// the stated history and the delivery that carries it look at one
+    /// store, so what the history says and what the worker does cannot
+    /// disagree about which events there are. Optional, and
+    /// fail-closed: a deployment without it answers that the audit
+    /// history is not available, and not that there is none -- the
+    /// diagnostic sink of [`Self::audit_sink`] is a log line, never a
+    /// history to read back.
+    pub(crate) audit_outbox: Option<Arc<dyn hodei_audit::AuditOutbox>>,
     /// The catalog: repositories, assets, versions and references.
     ///
     /// They are optional because a deployment can serve the administrative
@@ -502,6 +513,7 @@ impl AppState {
             receipt_limits: crate::execution_receipt::ReceiptLimits::default(),
             risk_facts: Arc::new(crate::risk_facts::UnmeasuredRiskFacts),
             audit_sink,
+            audit_outbox: None,
             catalog_reader: None,
             catalog_writer: None,
             catalog_search: None,
@@ -610,6 +622,7 @@ impl AppState {
             receipt_limits: crate::execution_receipt::ReceiptLimits::default(),
             risk_facts: Arc::new(crate::risk_facts::UnmeasuredRiskFacts),
             audit_sink,
+            audit_outbox: None,
             catalog_reader: None,
             catalog_writer: None,
             catalog_search: None,
@@ -822,6 +835,20 @@ impl AppState {
     /// Inject an audit sink (tracing by default).
     pub fn with_audit_sink(mut self, audit_sink: Arc<dyn AuditSink>) -> Self {
         self.audit_sink = audit_sink;
+        self
+    }
+
+    /// Inject the durable audit outbox the composition already drains.
+    ///
+    /// The handle is the composition's own: whoever wires the delivery
+    /// worker hands the same Arc here, so the history read and the
+    /// delivery look at one store. A state built without it keeps the
+    /// audit surface closed with an honest unavailable.
+    pub fn with_audit_outbox(
+        mut self,
+        audit_outbox: Arc<dyn hodei_audit::AuditOutbox>,
+    ) -> Self {
+        self.audit_outbox = Some(audit_outbox);
         self
     }
 

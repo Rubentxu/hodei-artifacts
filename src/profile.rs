@@ -525,6 +525,10 @@ pub async fn assemble_graph_profile(
     let outbox = Arc::new(hodei_catalog_storage::DgraphAuditOutbox::new(Arc::clone(
         &client,
     )));
+    // The same handle the worker drains is the one the audit history
+    // reads: one store, so what the history says and what the delivery
+    // does cannot disagree about which events there are.
+    let audit_outbox_handle = outbox.clone();
     let dispatcher = hodei_audit::AuditDispatcher::new(
         outbox.clone(),
         Arc::new(hodei_audit::TracingAuditSink),
@@ -579,6 +583,7 @@ pub async fn assemble_graph_profile(
         };
 
     let state = state
+        .with_audit_outbox(audit_outbox_handle)
         .with_catalog(reader, writer)
         .with_catalog_search(searcher)
         .with_apt_snapshot_store(catalog.clone())
