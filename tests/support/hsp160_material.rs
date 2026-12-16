@@ -158,6 +158,7 @@ fn hsp160_policy() -> PassportPolicy {
         pinned_issuer: Some("registry.example".to_string()),
         builder_identity_proven: true,
         hermetic_declared_complete: true,
+        isolated_platform_established: true,
     }
 }
 
