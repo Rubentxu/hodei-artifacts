@@ -125,6 +125,61 @@ class FrontendAndInstallerSelectionTests(unittest.TestCase):
             self.assertEqual(gates["frontend:type-check"]["kind"], "frontend")
             self.assertNotIn("scripts:installer", gates)
 
+    def test_served_openapi_contract_selects_type_check_only(self):
+        # AUD16-10/HSP-503: the generated TypeScript types are checked
+        # against docs/openapi/served.json (frontend check:api-types), so
+        # a change to that contract alone selects the type-check gate in
+        # addition to the contract gate -- without the frontend test suite.
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = _plan_for(Path(tmp), ["docs/openapi/served.json"])
+            gates = {gate["gate"]: gate for gate in plan["gates"]}
+            self.assertEqual(gates["openapi"]["command"], "bash scripts/check-openapi.sh")
+            self.assertEqual(
+                gates["frontend:type-check"]["command"],
+                "cd frontend && npm run type-check",
+            )
+            self.assertEqual(gates["frontend:type-check"]["kind"], "frontend")
+            self.assertNotIn("frontend", gates)
+            self.assertEqual(plan["execution_mode"], "selective")
+            # The type-check receipt answers for the contract it reads.
+            self.assertEqual(
+                set(planner._gate_input_paths(gates["frontend:type-check"], tmp, {})),
+                {"frontend", "docs/openapi/served.json"},
+            )
+            self.assertEqual(
+                set(planner._gate_input_paths(gates["openapi"], tmp, {})),
+                {"docs/openapi", "scripts/check-openapi.sh"},
+            )
+
+    def test_unrelated_change_selects_neither_frontend_nor_full_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = _plan_for(Path(tmp), ["crates/kernel/src/lib.rs"])
+            gates = {gate["gate"] for gate in plan["gates"]}
+            self.assertNotIn("frontend", gates)
+            self.assertNotIn("frontend:type-check", gates)
+            self.assertNotIn("openapi", gates)
+            self.assertEqual(plan["execution_mode"], "selective")
+            affected = {crate["name"] for crate in plan["affected_crates"]}
+            self.assertEqual(affected, {"kernel", "hodei-artifacts-api"})
+
+    def test_served_contract_selection_uses_real_workspace_metadata(self):
+        # Real cargo metadata and the real frontend/package.json of this
+        # workspace: served.json is the input check:api-types declares.
+        self.assertIn(
+            "docs/openapi/served.json",
+            planner.frontend_type_check_contract_inputs(str(REPO_ROOT)),
+        )
+        meta = planner.load_metadata(str(REPO_ROOT))
+        with mock.patch.object(planner, "load_metadata", return_value=meta):
+            plan = planner.build_plan(
+                _make_args(REPO_ROOT), ["docs/openapi/served.json"]
+            )
+        gates = {gate["gate"] for gate in plan["gates"]}
+        self.assertIn("openapi", gates)
+        self.assertIn("frontend:type-check", gates)
+        self.assertNotIn("frontend", gates)
+        self.assertEqual(plan["execution_mode"], "selective")
+
     def test_installer_inputs_select_one_gate_without_weakening_escalation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
