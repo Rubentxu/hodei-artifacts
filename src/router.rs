@@ -2239,10 +2239,12 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // declared. No parameter names another account, and there is
         // no traversal of the registry: the snapshot reads the exact
         // triple or answers an honest empty.
-        // Within the account (HSP-498): with a Cedar bundle wired it
-        // requires `ReadRepository` on the account's synthetic
-        // repository resource, decided before the registry snapshot;
-        // without a bundle the tenant contract applies.
+        // Within the account (HSP-498, HSP-508): with a Cedar bundle wired it
+        // requires `ReadRepository` on the catalog repository descriptor
+        // resolved for this account (real HRN with region and trusted
+        // `namespace`/`tags` scope, via `execute_repository`), decided
+        // before the registry snapshot; without a bundle the tenant
+        // contract applies.
         .route(
             "/observability/artifact-usage",
             get(crate::handlers::artifact_usage::get_artifact_usage),
