@@ -12,9 +12,12 @@
 //! produce in production (covered by HSP-475 and the knowledge
 //! vertical): an admitted `DeploymentObservation` record whose
 //! content the blob store carries, and the asserted `DeployedAs`
-//! change set the projector emits for it — relation supported by
-//! the record identity, exactly as `EvidenceGraphProjector`
-//! builds it. This suite proves the read side over those real
+//! change set the projector emits for it — the evidence node
+//! named by the content digest and the relation supported by
+//! that same digest, exactly as the acceptance and
+//! `EvidenceGraphProjector` build it (the record identity is
+//! the derived `evd-...` name; the support is the digest).
+//! This suite proves the read side over those real
 //! stores through the real router: observed with digest, instant
 //! and TTL; expired declared expired, never withdrawn; withdrawn
 //! out of the observed list; no configured inventory never
@@ -53,7 +56,7 @@ use hodei_evidence::domain::standards::deployment_observation::{
     DeploymentObservationState, DeploymentOwner, DigestProvenance,
 };
 use hodei_evidence::ports::EvidenceStore;
-use hodei_evidence::{ContentDigest, GraphWriter};
+use hodei_evidence::{ContentDigest, GraphWriter, evidence_hrn};
 use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore};
 use hodei_hub::blob::{BlobStore, FileBlobStore};
 use kernel::Hrn;
@@ -373,8 +376,12 @@ fn observation(
 
 /// Admits one observation the way the pipeline holds it and asserts
 /// its `DeployedAs` edge the way the projector writes it. Returns
-/// the record identity sustaining the edge.
-async fn seed(mount: &Mount, observation: &DeploymentObservation) -> EvidenceId {
+/// the record identity and the content digest: the acceptance
+/// names the support of a relation with the digest of the
+/// evidence that said it (and the projector writes the evidence
+/// node under that same digest), never with the derived record
+/// identity.
+async fn seed(mount: &Mount, observation: &DeploymentObservation) -> (EvidenceId, ContentDigest) {
     let subject = the_subject();
     let deployment = deployment_hrn(&observation.name);
     let bytes = observation.canonical_bytes();
@@ -396,7 +403,7 @@ async fn seed(mount: &Mount, observation: &DeploymentObservation) -> EvidenceId 
     )
     .producer(Producer::new("connector", "k8s-deployment-collector").with_version("9.9"))
     .source(SourceRef::by_external_id(observation.source_external_id()))
-    .content(ContentRef::by_digest(digest))
+    .content(ContentRef::by_digest(digest.clone()))
     .observed_at(observation.last_seen_at)
     .valid_from(observation.first_seen_at)
     .valid_to(observation.expires_at)
@@ -409,7 +416,14 @@ async fn seed(mount: &Mount, observation: &DeploymentObservation) -> EvidenceId 
         .await
         .expect("the evidence is stored");
     let now = Utc::now();
+    let support = EvidenceId::new(digest.to_string());
     let changes = GraphChangeSet::empty()
+        .with_node(GraphNode::new(
+            evidence_hrn(&subject, &support),
+            subject.clone(),
+            NodeKind::Evidence,
+            now,
+        ))
         .with_node(GraphNode::new(
             subject.clone(),
             subject.clone(),
@@ -427,7 +441,7 @@ async fn seed(mount: &Mount, observation: &DeploymentObservation) -> EvidenceId 
             subject.clone(),
             deployment,
             subject,
-            evidence_id.clone(),
+            support,
             observation.last_seen_at,
         ));
     mount
@@ -435,17 +449,17 @@ async fn seed(mount: &Mount, observation: &DeploymentObservation) -> EvidenceId 
         .apply(changes)
         .await
         .expect("the edge is asserted");
-    evidence_id
+    (evidence_id, digest)
 }
 
-async fn withdraw(mount: &Mount, deployment: &Hrn, support: &EvidenceId) {
+async fn withdraw(mount: &Mount, deployment: &Hrn, support: &ContentDigest) {
     let subject = the_subject();
     let changes = GraphChangeSet::empty().with_withdrawal(GraphRelationWithdrawal::new(
         RelationType::DeployedAs,
         subject.clone(),
         deployment.clone(),
         subject,
-        support.clone(),
+        EvidenceId::new(support.to_string()),
         Utc::now(),
     ));
     mount
@@ -519,7 +533,7 @@ async fn the_admitted_observations_project_over_the_real_stores() {
         now - chrono::Duration::seconds(60),
         now + chrono::Duration::seconds(600),
     );
-    let live_support = seed(&mount, &live).await;
+    let (live_record, live_digest) = seed(&mount, &live).await;
     let (status, body) = get(&mount.app, &subject, "alice").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["observation_count"], json!(1), "{body}");
@@ -556,7 +570,7 @@ async fn the_admitted_observations_project_over_the_real_stores() {
     );
     assert_eq!(
         entry["evidence_id"],
-        json!(live_support.to_string()),
+        json!(live_record.to_string()),
         "{body}"
     );
     assert_eq!(body["coverage"], json!("complete"), "{body}");
@@ -589,7 +603,7 @@ async fn the_admitted_observations_project_over_the_real_stores() {
 
     // Withdrawing the live support removes its entry; the expired
     // one stays, declared expired.
-    withdraw(&mount, &deployment_hrn("controller"), &live_support).await;
+    withdraw(&mount, &deployment_hrn("controller"), &live_digest).await;
     let (status, body) = get(&mount.app, &subject, "alice").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["observation_count"], json!(1), "{body}");
