@@ -1497,7 +1497,7 @@ pipeline {
                 // is `auto`. Per-phase compile/execution and NOT_RUN metrics
                 // are merged from `.pipeline-phases.jsonl` when present, and
                 // the unified delivery verdict refuses accreditation if any
-                // mandatory guarantee ended as NOT_RUN or FAILED.
+                // mandatory guarantee ended as NOT_RUN, BLOCKED or FAILED.
                 sh(
                     "python3 scripts/test-cost-history.py record " +
                         "--source-type pipeline " +
@@ -1514,6 +1514,18 @@ pipeline {
                 archiveArtifacts(
                     artifacts = "$pipelineReportsDir/index.html",
                     allowEmptyArchive = false,
+                )
+                // The verdict and the per-phase log travel with the report.
+                // Both tolerate absence (allowEmptyArchive = true, the same
+                // defensive criterion as the e2e evidence above): this stage
+                // must not break because a run died before writing them.
+                archiveArtifacts(
+                    artifacts = "$pipelineReportsDir/delivery-verdict.json",
+                    allowEmptyArchive = true,
+                )
+                archiveArtifacts(
+                    artifacts = "$pipelineReportsDir/.pipeline-phases.jsonl",
+                    allowEmptyArchive = true,
                 )
                 sh(
                     "python3 scripts/test-cost-history.py enforce-verdict " +
