@@ -619,6 +619,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mcp/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Las herramientas MCP del contrato servido: tools/list y tools/call por JSON-RPC 2.0
+         * @description The credential comes first: the envelope of an anonymous caller is
+         *     never read. The media type is the JSON one, like every other JSON
+         *     operation of the plane. What follows is the protocol: a body that does
+         *     not parse is a parse error, a body that parses but does not address
+         *     this surface is an invalid request, and the two methods this surface
+         *     serves answer with a result or with the real failure of the house.
+         */
+        post: operations["mcp_tools"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/metrics": {
         parameters: {
             query?: never;
@@ -8718,6 +8743,77 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": Record<string, never>;
+                };
+            };
+        };
+    };
+    mcp_tools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description El sobre JSON-RPC 2.0 de la respuesta: tools/list entrega el catálogo derivado del contrato servido (cada tool nombrada por el operationId de la operación que ejecuta, con su esquema de entrada y su anotación readOnlyHint); tools/call ejecuta la operación delegada con la credencial de quien llama y contesta con el resultado real o con el fallo real de la casa marcado isError, con el estado y la correlación en _meta. Los errores del protocolo (sobre ilegible, método desconocido, herramienta desconocida, parámetros que el contrato no declara) viajan como objeto error de JSON-RPC con su código. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description La petición era una notificación JSON-RPC (sin id): no hay respuesta que dar a quien no pidió una. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación corre antes de leer el sobre JSON-RPC, igual que en el resto de la superficie; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; el endpoint habla JSON-RPC sobre application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El verificador de credenciales no respondió; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
                 };
             };
         };

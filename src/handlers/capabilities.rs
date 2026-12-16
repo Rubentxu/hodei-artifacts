@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 79 operations the served contract announces. The Cedar
+/// The gates of the 80 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -1462,6 +1462,19 @@ static GATES: &[OperationGate] = &[
         Some("investigation_api_enabled"),
         &[],
         None,
+        None,
+        None,
+    ),
+    gate(
+        "mcp_tools",
+        Surface::Tenant,
+        None,
+        None,
+        None,
+        &[],
+        Some(
+            "the JSON-RPC endpoint serves tools/list and tools/call; the decision for a call is the gate of the delegated operation, which the actions entries of those operations describe",
+        ),
         None,
         None,
     ),

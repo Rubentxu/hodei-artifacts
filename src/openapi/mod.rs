@@ -42,6 +42,7 @@ use utoipa::OpenApi;
         (name = "repositories", description = "Account-scoped repository registry reads and creation"),
         (name = "catalog-repositories", description = "Account-scoped catalog repository discovery and the declared configuration of one of them"),
         (name = "mcp-mirror-review", description = "La cola administrativa de revisión del espejo MCP: los descriptores pendientes y su detalle completo para la inspección previa a la decisión"),
+        (name = "mcp-tools", description = "El endpoint JSON-RPC 2.0 de las herramientas MCP: tools/list deriva el catálogo de lectura, investigación y simulación del contrato servido, y tools/call ejecuta la operación delegada con la credencial de quien llama; las anotaciones orientan y la autorización la decide el gate del handler al que se delega"),
         (name = "capabilities", description = "Authenticated deployment discovery, not resource authorization"),
         (name = "account-usage", description = "Observaciones autenticadas de la cuenta del solicitante"),
         (name = "metrics", description = "Approximate process-local data-plane observations"),
@@ -169,6 +170,12 @@ use utoipa::OpenApi;
 
         // The catalog search
         crate::handlers::search::get_search,
+
+        // The JSON-RPC 2.0 endpoint of the MCP tools: one operation that
+        // lists and calls the read, investigation and simulation
+        // operations of this same contract, delegated to their own
+        // handlers behind the caller's credential
+        crate::handlers::mcp_tools::tools,
 
         // The review queue of the mirror of the upstream MCP registry
         crate::handlers::mcp_mirror::list_descriptors,
