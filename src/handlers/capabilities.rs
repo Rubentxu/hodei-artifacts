@@ -910,7 +910,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 83 operations the served contract announces. The Cedar
+/// The gates of the 84 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -1022,6 +1022,12 @@ static GATES: &[OperationGate] = &[
     // the answer is the retained windows of one triple, bounded by the
     // registry retention itself, so no page_max is declared.
     gate("get_artifact_usage", Surface::Tenant, None, None, None, &[], None, None, None),
+    // The contextual risk assessment: the handler asks for the
+    // credential and reads only a subject of the caller's own account
+    // (another account's subject answers unmeasured, its tenant never
+    // read), like the usage ledger above; no Cedar action is asked,
+    // and the read decides nothing.
+    gate("get_risk_assessment", Surface::Tenant, None, None, None, &[], None, None, None),
     gate(
         "list_repositories",
         Surface::Tenant,

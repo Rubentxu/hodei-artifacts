@@ -2052,6 +2052,32 @@
         ],
         "type": "object"
       },
+      "CodeReachabilityDimensionView": {
+        "description": "The code reachability dimension of the report, projected for the\nwire. No code analyser is wired in this cut, so the dimension\nalways answers `unknown`: no analysis observed the subject, and\nneither direction is claimed.",
+        "properties": {
+          "coverage": {
+            "description": "How much of the question the reading covered: `complete`,\n`partial` or `unmeasured`.",
+            "type": "string"
+          },
+          "coverage_missing": {
+            "description": "What a partial reading left out, in the producer's own words;\nempty when the coverage is not partial.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "The state of the measurement: `measured`, `partial` or\n`unknown`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "coverage",
+          "coverage_missing"
+        ],
+        "type": "object"
+      },
       "ConfigurationView": {
         "description": "The configuration of a repository, as the console reads it back.\n\nThe settings are the **redacted** view of the effective configuration: the\nkeys that name a credential are there — so the reader sees that a secret\nis configured — and their values never are. The version is the token the\neditor carries back on its conditional write.",
         "properties": {
@@ -2831,6 +2857,80 @@
         "required": [
           "deleted_hrn",
           "message"
+        ],
+        "type": "object"
+      },
+      "DependencyDimensionView": {
+        "description": "The dependency dimension of the report, projected for the wire.\n\nThe counts exist only when the state sustains them: `measured` and\n`partial` carry the counts the view verified, `unknown` carries\n`null` — the absence of a measurement is not a zero. The projection\nre-applies the gate itself instead of trusting the producer's\n`Option`s, so a count can never travel under an `unknown` state.",
+        "properties": {
+          "advisories": {
+            "description": "The advisories that reach the subject, named, when measured;\nempty when the state is `unknown`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "coverage": {
+            "description": "How much of the question the reading covered: `complete`,\n`partial` or `unmeasured`.",
+            "type": "string"
+          },
+          "coverage_missing": {
+            "description": "What a partial reading left out, in the producer's own words;\nempty when the coverage is not partial.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "critical_known": {
+            "description": "The critical advisories the graph knows of the subject,\nreachable or not, from the subject facts beside the report;\n`null` when nothing was measured — an unmeasured reading's\nzero is a placeholder, never presented as a count.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "criticals": {
+            "description": "The critical advisories the dependency paths bring, when the\nview measured them; `null` when the state is `unknown`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ledger_version": {
+            "description": "The version of the ledger the answer is complete up to, when\nmeasured; `null` when the state is `unknown`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reaching": {
+            "description": "The advisories that reach the subject at all, when measured;\n`null` when the state is `unknown`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "The state of the measurement: `measured`, `partial` or\n`unknown`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "criticals",
+          "reaching",
+          "critical_known",
+          "advisories",
+          "ledger_version",
+          "coverage",
+          "coverage_missing"
         ],
         "type": "object"
       },
@@ -4118,6 +4218,40 @@
           "source_revision",
           "subject_digest",
           "finished_at"
+        ],
+        "type": "object"
+      },
+      "ExposureDimensionView": {
+        "description": "The exposure dimension of the report, projected for the wire. No\nVEX acceptance is read in this cut, so the dimension always answers\n`unknown` with a `null` observed exposure: not known is never\ndressed as `not_exposed`.",
+        "properties": {
+          "coverage": {
+            "description": "How much of the question the reading covered: `complete`,\n`partial` or `unmeasured`.",
+            "type": "string"
+          },
+          "coverage_missing": {
+            "description": "What a partial reading left out, in the producer's own words;\nempty when the coverage is not partial.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "observed": {
+            "description": "What the in-force statements say: `exposed`, `not_exposed`, or\n`null` when nothing is in force and the exposure is unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "The state of the measurement: `measured`, `partial` or\n`unknown`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "observed",
+          "coverage",
+          "coverage_missing"
         ],
         "type": "object"
       },
@@ -8702,6 +8836,57 @@
         ],
         "type": "object"
       },
+      "RiskAssessmentView": {
+        "description": "The contextual risk assessment of one subject of the caller's own\naccount: the three dimensions separated, each with its state, its\ncoverage and its counts only where the state sustains them.",
+        "properties": {
+          "account": {
+            "description": "The account taken from the verified principal, never from\nrequest parameters.",
+            "type": "string"
+          },
+          "artifact_hrn": {
+            "description": "The subject assessed, as the canonical HRN it was asked by.",
+            "type": "string"
+          },
+          "code_reachability": {
+            "$ref": "#/components/schemas/CodeReachabilityDimensionView",
+            "description": "What code analyses observed. Always `unknown` in this cut: no\nanalyser is wired."
+          },
+          "dependency": {
+            "$ref": "#/components/schemas/DependencyDimensionView",
+            "description": "What the dependency graph says reaches the subject."
+          },
+          "exposure": {
+            "$ref": "#/components/schemas/ExposureDimensionView",
+            "description": "What the in-force statements say about exposure. Always\n`unknown` in this cut: no acceptance is read."
+          },
+          "generated_at": {
+            "description": "When this assessment was read, RFC 3339.",
+            "type": "string"
+          },
+          "reasons": {
+            "description": "The facts and motives of the result, in the report's attention\norder.",
+            "items": {
+              "$ref": "#/components/schemas/RiskReasonView"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The version of the contextual risk contract the report speaks.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "artifact_hrn",
+          "version",
+          "generated_at",
+          "dependency",
+          "code_reachability",
+          "exposure",
+          "reasons"
+        ],
+        "type": "object"
+      },
       "RiskBaselineView": {
         "description": "The risk baseline the answer was measured against.\n\nIt comes from the SAME reader and the SAME translation the promotion\ndecision uses. `exposure` is always `UNKNOWN` on this baseline and\n`vex_accepted` is always `0`: that is what the legacy translation\nsays, and an exposure nobody measured is not invented here. A world\nnobody measured carries `established: false` and version `0` -- never\nan established zero by absence.",
         "properties": {
@@ -8745,6 +8930,24 @@
           "vex_accepted",
           "established",
           "risk_version"
+        ],
+        "type": "object"
+      },
+      "RiskReasonView": {
+        "description": "One reason of the report: the dimension it speaks about and the\nwords that say what happened there.",
+        "properties": {
+          "detail": {
+            "description": "The words of the reason.",
+            "type": "string"
+          },
+          "dimension": {
+            "description": "The dimension the reason is about: `dependency`,\n`code_reachability` or `exposure`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dimension",
+          "detail"
         ],
         "type": "object"
       },
@@ -10469,7 +10672,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 83 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 84 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -16694,6 +16897,85 @@
         ]
       }
     },
+    "/api/v1/risk/assessments": {
+      "get": {
+        "description": "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `artifact_hrn` es obligatorio y se valida con la gramática HRN de la casa: ausente, vacío o malformado responde 400 con la forma de la casa. La lectura es solo lectura: publica la valoración contextual ya medida (las tres dimensiones separadas, cada una con su estado `measured`, `partial` o `unknown` y su cobertura) y no toca ninguna decisión de política: la promoción, la reacción y la simulación siguen decidiendo con la traducción heredada, exactamente como antes. Los contadores de la dimensión de dependencia (`criticals`, `reaching`, `critical_known`, la lista de advisories y la versión del ledger) solo viajan cuando el estado los sostiene: con estado `unknown` son `null`, porque la ausencia de medición no es un cero; `critical_known` (los críticos que el grafo conoce del sujeto, lleguen o no por camino) viaja `null` siempre que no se midió nada. Alcanzabilidad de código y exposición no tienen productor cableado en este corte: ningún análisis de código observa al sujeto y ninguna declaración VEX se lee, así que ambas dimensiones responden siempre `unknown` con la exposición observada en `null`; desconocido jamás se presenta como `not_exposed` ni como inalcanzable. Un sujeto de otra cuenta, inexistente o nunca medido responde la misma valoración desconocida honesta, sin oráculo de existencia: su tenant jamás se lee. Donde no se cableó grafo de riesgo, el lector responde no medido y la valoración lo dice en las tres dimensiones.",
+        "operationId": "get_risk_assessment",
+        "parameters": [
+          {
+            "description": "The artifact subject to assess, as a canonical HRN. Required:\nabsent, empty or malformed is a 400. A well-formed HRN of\nanother account is not refused: it reads as unmeasured.",
+            "in": "query",
+            "name": "artifact_hrn",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RiskAssessmentView"
+                }
+              }
+            },
+            "description": "La valoración contextual del sujeto pedido en la cuenta del solicitante: las tres dimensiones con su estado y cobertura declarados y los contadores solo cuando el estado los sostiene; desconocido honesto para el sujeto ajeno, inexistente o no medido."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Falta `artifact_hrn`, viene vacío o no es un HRN canónico; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; texto plano de la superficie compartida.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El lector de hechos de riesgo no respondió, o el verificador de credenciales no respondió; texto plano de la superficie compartida."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Consultar la valoración contextual de riesgo de un artefacto de la cuenta del solicitante",
+        "tags": [
+          "risk"
+        ]
+      }
+    },
     "/api/v1/schemas/build": {
       "post": {
         "description": "This endpoint builds a Cedar schema from all currently registered\nentity and action types.\n\n# Arguments\n\n* `state` - Application state containing use cases\n* `request` - Build schema request parameters\n\n# Returns\n\nA JSON response with the build result or an error",
@@ -18443,6 +18725,10 @@
     {
       "description": "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa; y el uso de transferencias ya registrado en proceso por cuenta, repositorio y digest, con su cobertura parcial declarada",
       "name": "observability"
+    },
+    {
+      "description": "La valoración contextual de riesgo por lectura: las tres dimensiones separadas de lo medido sobre un sujeto de la cuenta del solicitante, con lo no medido siempre desconocido declarado y los contadores solo cuando el estado los sostiene; esta lectura no decide ninguna promoción ni toca la traducción heredada",
+      "name": "risk"
     }
   ]
 }

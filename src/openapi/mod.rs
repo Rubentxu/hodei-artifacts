@@ -60,7 +60,8 @@ use utoipa::OpenApi;
         (name = "simulation", description = "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real"),
         (name = "reactions", description = "Los efectos del ciclo reactivo y las operaciones reanudables: su estado consultable por identidad durable, la reevaluación selectiva de la confianza con su selección explicada"),
         (name = "audit", description = "El historial durable de auditoría de la cuenta del solicitante: lo que el catálogo asentó en el outbox dentro de su transacción, con su estado de entrega real y su cursor; el rastro diagnóstico best-effort no es historial"),
-        (name = "observability", description = "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa; y el uso de transferencias ya registrado en proceso por cuenta, repositorio y digest, con su cobertura parcial declarada")
+        (name = "observability", description = "El estado de las fuentes: la cola real del outbox de auditoría (espera y lag) y heartbeat/checkpoint declarados desconocidos cuando ningún productor los estampa; y el uso de transferencias ya registrado en proceso por cuenta, repositorio y digest, con su cobertura parcial declarada"),
+        (name = "risk", description = "La valoración contextual de riesgo por lectura: las tres dimensiones separadas de lo medido sobre un sujeto de la cuenta del solicitante, con lo no medido siempre desconocido declarado y los contadores solo cuando el estado los sostiene; esta lectura no decide ninguna promoción ni toca la traducción heredada")
     ),
     paths(
         // Health endpoints
@@ -85,6 +86,7 @@ use utoipa::OpenApi;
         crate::handlers::audit_events::list_audit_events,
         crate::handlers::audit_events::list_audit_sources,
         crate::handlers::artifact_usage::get_artifact_usage,
+        crate::handlers::risk_assessments::get_risk_assessment,
 
         // The knowledge surface: the original evidence with its
         // traceability, the bounded query over the projected graph and
@@ -260,6 +262,11 @@ use utoipa::OpenApi;
             crate::handlers::artifact_usage::ArtifactUsageView,
             crate::handlers::artifact_usage::ArtifactUsageWindowView,
             crate::handlers::artifact_usage::ArtifactUsageTotalsView,
+            crate::handlers::risk_assessments::RiskAssessmentView,
+            crate::handlers::risk_assessments::DependencyDimensionView,
+            crate::handlers::risk_assessments::CodeReachabilityDimensionView,
+            crate::handlers::risk_assessments::ExposureDimensionView,
+            crate::handlers::risk_assessments::RiskReasonView,
             hodei_investigator::report::InvestigationReport,
             hodei_investigator::report::Finding,
             hodei_investigator::report::FindingKind,

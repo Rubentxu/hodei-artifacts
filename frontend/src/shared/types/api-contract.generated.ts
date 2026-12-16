@@ -1370,6 +1370,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/risk/assessments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consultar la valoración contextual de riesgo de un artefacto de la cuenta del solicitante
+         * @description Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra: uno inventado en la consulta no redirige la lectura. `artifact_hrn` es obligatorio y se valida con la gramática HRN de la casa: ausente, vacío o malformado responde 400 con la forma de la casa. La lectura es solo lectura: publica la valoración contextual ya medida (las tres dimensiones separadas, cada una con su estado `measured`, `partial` o `unknown` y su cobertura) y no toca ninguna decisión de política: la promoción, la reacción y la simulación siguen decidiendo con la traducción heredada, exactamente como antes. Los contadores de la dimensión de dependencia (`criticals`, `reaching`, `critical_known`, la lista de advisories y la versión del ledger) solo viajan cuando el estado los sostiene: con estado `unknown` son `null`, porque la ausencia de medición no es un cero; `critical_known` (los críticos que el grafo conoce del sujeto, lleguen o no por camino) viaja `null` siempre que no se midió nada. Alcanzabilidad de código y exposición no tienen productor cableado en este corte: ningún análisis de código observa al sujeto y ninguna declaración VEX se lee, así que ambas dimensiones responden siempre `unknown` con la exposición observada en `null`; desconocido jamás se presenta como `not_exposed` ni como inalcanzable. Un sujeto de otra cuenta, inexistente o nunca medido responde la misma valoración desconocida honesta, sin oráculo de existencia: su tenant jamás se lee. Donde no se cableó grafo de riesgo, el lector responde no medido y la valoración lo dice en las tres dimensiones.
+         */
+        get: operations["get_risk_assessment"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/schemas/build": {
         parameters: {
             query?: never;
@@ -2764,6 +2784,29 @@ export interface components {
             text?: string | null;
         };
         /**
+         * @description The code reachability dimension of the report, projected for the
+         *     wire. No code analyser is wired in this cut, so the dimension
+         *     always answers `unknown`: no analysis observed the subject, and
+         *     neither direction is claimed.
+         */
+        CodeReachabilityDimensionView: {
+            /**
+             * @description How much of the question the reading covered: `complete`,
+             *     `partial` or `unmeasured`.
+             */
+            coverage: string;
+            /**
+             * @description What a partial reading left out, in the producer's own words;
+             *     empty when the coverage is not partial.
+             */
+            coverage_missing: string[];
+            /**
+             * @description The state of the measurement: `measured`, `partial` or
+             *     `unknown`.
+             */
+            state: string;
+        };
+        /**
          * @description The configuration of a repository, as the console reads it back.
          *
          *     The settings are the **redacted** view of the effective configuration: the
@@ -3155,6 +3198,63 @@ export interface components {
         DeletePolicyResponse: {
             deleted_hrn: string;
             message: string;
+        };
+        /**
+         * @description The dependency dimension of the report, projected for the wire.
+         *
+         *     The counts exist only when the state sustains them: `measured` and
+         *     `partial` carry the counts the view verified, `unknown` carries
+         *     `null` — the absence of a measurement is not a zero. The projection
+         *     re-applies the gate itself instead of trusting the producer's
+         *     `Option`s, so a count can never travel under an `unknown` state.
+         */
+        DependencyDimensionView: {
+            /**
+             * @description The advisories that reach the subject, named, when measured;
+             *     empty when the state is `unknown`.
+             */
+            advisories: string[];
+            /**
+             * @description How much of the question the reading covered: `complete`,
+             *     `partial` or `unmeasured`.
+             */
+            coverage: string;
+            /**
+             * @description What a partial reading left out, in the producer's own words;
+             *     empty when the coverage is not partial.
+             */
+            coverage_missing: string[];
+            /**
+             * Format: int32
+             * @description The critical advisories the graph knows of the subject,
+             *     reachable or not, from the subject facts beside the report;
+             *     `null` when nothing was measured — an unmeasured reading's
+             *     zero is a placeholder, never presented as a count.
+             */
+            critical_known: number | null;
+            /**
+             * Format: int32
+             * @description The critical advisories the dependency paths bring, when the
+             *     view measured them; `null` when the state is `unknown`.
+             */
+            criticals: number | null;
+            /**
+             * Format: int64
+             * @description The version of the ledger the answer is complete up to, when
+             *     measured; `null` when the state is `unknown`.
+             */
+            ledger_version: number | null;
+            /**
+             * Format: int32
+             * @description The advisories that reach the subject at all, when measured;
+             *     `null` when the state is `unknown`.
+             */
+            reaching: number | null;
+            /**
+             * @description The state of the measurement: `measured`, `partial` or
+             *     `unknown`.
+             */
+            state: string;
         };
         /**
          * @description The state of one dependency the active profile requires
@@ -3639,6 +3739,34 @@ export interface components {
             source_revision: string;
             /** @description The digest of the artifact the run produced, `sha256:<64 hex>`. */
             subject_digest: string;
+        };
+        /**
+         * @description The exposure dimension of the report, projected for the wire. No
+         *     VEX acceptance is read in this cut, so the dimension always answers
+         *     `unknown` with a `null` observed exposure: not known is never
+         *     dressed as `not_exposed`.
+         */
+        ExposureDimensionView: {
+            /**
+             * @description How much of the question the reading covered: `complete`,
+             *     `partial` or `unmeasured`.
+             */
+            coverage: string;
+            /**
+             * @description What a partial reading left out, in the producer's own words;
+             *     empty when the coverage is not partial.
+             */
+            coverage_missing: string[];
+            /**
+             * @description What the in-force statements say: `exposed`, `not_exposed`, or
+             *     `null` when nothing is in force and the exposure is unknown.
+             */
+            observed: string | null;
+            /**
+             * @description The state of the measurement: `measured`, `partial` or
+             *     `unknown`.
+             */
+            state: string;
         };
         /** @description Why a failed effect failed. */
         FailureView: {
@@ -5739,6 +5867,41 @@ export interface components {
             revoked: number;
         };
         /**
+         * @description The contextual risk assessment of one subject of the caller's own
+         *     account: the three dimensions separated, each with its state, its
+         *     coverage and its counts only where the state sustains them.
+         */
+        RiskAssessmentView: {
+            /**
+             * @description The account taken from the verified principal, never from
+             *     request parameters.
+             */
+            account: string;
+            /** @description The subject assessed, as the canonical HRN it was asked by. */
+            artifact_hrn: string;
+            /**
+             * @description What code analyses observed. Always `unknown` in this cut: no
+             *     analyser is wired.
+             */
+            code_reachability: components["schemas"]["CodeReachabilityDimensionView"];
+            /** @description What the dependency graph says reaches the subject. */
+            dependency: components["schemas"]["DependencyDimensionView"];
+            /**
+             * @description What the in-force statements say about exposure. Always
+             *     `unknown` in this cut: no acceptance is read.
+             */
+            exposure: components["schemas"]["ExposureDimensionView"];
+            /** @description When this assessment was read, RFC 3339. */
+            generated_at: string;
+            /**
+             * @description The facts and motives of the result, in the report's attention
+             *     order.
+             */
+            reasons: components["schemas"]["RiskReasonView"][];
+            /** @description The version of the contextual risk contract the report speaks. */
+            version: string;
+        };
+        /**
          * @description The risk baseline the answer was measured against.
          *
          *     It comes from the SAME reader and the SAME translation the promotion
@@ -5779,6 +5942,19 @@ export interface components {
              * @description The accepted VEX statements the baseline counts.
              */
             vex_accepted: number;
+        };
+        /**
+         * @description One reason of the report: the dimension it speaks about and the
+         *     words that say what happened there.
+         */
+        RiskReasonView: {
+            /** @description The words of the reason. */
+            detail: string;
+            /**
+             * @description The dimension the reason is about: `dependency`,
+             *     `code_reachability` or `exposure`.
+             */
+            dimension: string;
         };
         /**
          * @description The rollback of the head to an older revision. Like every activation
@@ -11465,6 +11641,62 @@ export interface operations {
                 };
                 content: {
                     "text/plain": string;
+                };
+            };
+        };
+    };
+    get_risk_assessment: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The artifact subject to assess, as a canonical HRN. Required:
+                 *     absent, empty or malformed is a 400. A well-formed HRN of
+                 *     another account is not refused: it reads as unmeasured.
+                 */
+                artifact_hrn?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La valoración contextual del sujeto pedido en la cuenta del solicitante: las tres dimensiones con su estado y cobertura declarados y los contadores solo cuando el estado los sostiene; desconocido honesto para el sujeto ajeno, inexistente o no medido. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskAssessmentView"];
+                };
+            };
+            /** @description Falta `artifact_hrn`, viene vacío o no es un HRN canónico; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; texto plano de la superficie compartida. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El lector de hechos de riesgo no respondió, o el verificador de credenciales no respondió; texto plano de la superficie compartida. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
                 };
             };
         };

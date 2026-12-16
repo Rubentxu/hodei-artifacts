@@ -484,6 +484,14 @@ pipeline {
                                     // otra cuenta ve su vacio honesto con la
                                     // cobertura declarada.
                                     "--test hsp457_5_artifact_usage",
+                                    // HSP-457.5: la valoracion contextual de
+                                    // riesgo por lectura sobre el router real,
+                                    // en memoria: lo no medido desconocido en
+                                    // las tres dimensiones con contadores null,
+                                    // lo medido solo en dependencia, el sujeto
+                                    // ajeno sin lectura de su tenant, y jamas
+                                    // una exposicion inventada.
+                                    "--test hsp457_5_risk_assessments",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
