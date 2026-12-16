@@ -732,7 +732,7 @@ curl -fsSI "https://$HOST/"                   # la consola web, mismo origen
 curl -fsS "https://$HOST/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
 # esperado: 1.0.0  (la versión del contrato que sirve la imagen fijada
-# desde HSP-493.7, construida desde origin/main fbc4a88; la imagen
+# desde HSP-493.7 (origin/main fbc4a88 mas el arreglo de modos f931461); la imagen
 # 0.7.0 anterior servía 2.1.0, verificado en vivo en DPL-04)
 
 kubectl logs -n "$NS" deploy/hodei-hodei-artifacts -c api --tail=100
