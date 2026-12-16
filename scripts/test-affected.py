@@ -179,6 +179,10 @@ CODE_DIRECTORIES = ("src", "tests", "benches", "examples")
 OPENAPI_GATE = "openapi"
 FRONTEND_GATE = "frontend"
 FRONTEND_TYPES_GATE = "frontend:type-check"
+# The served OpenAPI contract is an input of the TypeScript consumer:
+# frontend/package.json `check:api-types` (invoked by `type-check`) reads
+# ../docs/openapi/served.json and compares the generated types against it.
+OPENAPI_SERVED_JSON = "docs/openapi/served.json"
 INSTALLER_GATE = "scripts:installer"
 # These are the release inputs exercised by the offline installer shell suite.
 INSTALLER_INPUTS = frozenset({
@@ -190,6 +194,34 @@ CI_SUITES_GATE = "ci_suites"
 COMPOSE_GATE = "compose-smoke"
 HELM_GATE = "helm-chart"
 SCRIPTS_GATE = "scripts:python"
+
+
+def frontend_type_check_contract_inputs(root):
+    """Repo-relative contract inputs the frontend type-check gate reads.
+
+    The TypeScript consumer depends on the served OpenAPI contract:
+    frontend/package.json `check:api-types` (invoked by `type-check`)
+    reads ../docs/openapi/served.json and compares the generated types
+    against it. The inputs are derived from that real package.json when
+    present, so the selector follows the declared dependency instead of
+    duplicating it silently; the served contract is always included,
+    because with package.json absent or unreadable (fixtures) the unsafe
+    direction would be to under-select the cheap type-check.
+    """
+    inputs = {OPENAPI_SERVED_JSON}
+    try:
+        with open(
+            os.path.join(root, "frontend", "package.json"), encoding="utf-8"
+        ) as handle:
+            scripts = json.load(handle).get("scripts") or {}
+    except (OSError, ValueError):
+        return frozenset(inputs)
+    for script_name in ("check:api-types", "generate:api-types"):
+        for token in str(scripts.get(script_name) or "").split():
+            if token.startswith("../") and token.endswith(".json"):
+                normalized = os.path.normpath(os.path.join("frontend", token))
+                inputs.add(normalized.replace(os.sep, "/"))
+    return frozenset(inputs)
 
 # The gate that ties the fixture of the console to the truth of the backend.
 CONSOLE_FIXTURE_GATE = "hsp385_console_fixture"
@@ -1887,6 +1919,24 @@ def build_plan(args, files):
             "el contrato de la API cambio: el gate comprueba que valida y que el bundle "
             "versionado esta en sincronia",
         )
+    # The TypeScript types are generated from the served contract, so a
+    # change to that contract alone must also select the type-check gate
+    # (AUD16-10/HSP-503) -- without selecting the frontend test suite,
+    # which does not read the contract.
+    contract_inputs = frontend_type_check_contract_inputs(root)
+    changed_contract_inputs = sorted(
+        path for path in files if _strip_dot_slash(path) in contract_inputs
+    )
+    if changed_contract_inputs:
+        add_gate(
+            FRONTEND_TYPES_GATE,
+            "frontend",
+            None,
+            "cd frontend && npm run type-check",
+            "the served OpenAPI contract changed ("
+            + ", ".join(changed_contract_inputs)
+            + "): the generated TypeScript types must still match it",
+        )
     if "frontend" in cause_names:
         add_gate(
             FRONTEND_GATE,
@@ -2273,8 +2323,12 @@ def _gate_input_paths(gate, root, by_name):
                 if name.endswith(".py")
             )
         return rels
-    if kind == "frontend" or gate_name == FRONTEND_GATE:
+    if kind == "frontend" or gate_name in (FRONTEND_GATE, FRONTEND_TYPES_GATE):
         rels.append("frontend")
+        if gate_name == FRONTEND_TYPES_GATE:
+            # The type-check gate reads the served contract from outside
+            # frontend/ (check:api-types): its receipt must answer for it.
+            rels.extend(sorted(frontend_type_check_contract_inputs(root)))
         return rels
     if kind == "compose" or gate_name == COMPOSE_GATE:
         scripts_dir = os.path.join(root, "scripts")
