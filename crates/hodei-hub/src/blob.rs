@@ -288,6 +288,21 @@ pub trait BlobReadSession: Send {
         ReadOrigin::Unknown
     }
 
+    /// Reports that bytes this session served failed authentication at
+    /// the layer above: a complete block did not check against its
+    /// sealed evidence.
+    ///
+    /// The verifying layer calls this BEFORE [`Self::close`] and keeps
+    /// the session pinned until then: the report invalidates the
+    /// served copy for FUTURE reads; it never switches the source of
+    /// the read in progress, and the rejected block is never handed
+    /// out. The default is a plain transport's answer: it owns no
+    /// copy, so it has nothing to invalidate. A session that serves a
+    /// copy owned by a cache overrides this to evict that copy.
+    /// Reporting is idempotent and is not an error: `close` keeps its
+    /// own verdict.
+    fn report_corruption(&mut self) {}
+
     /// The next part of the interval, or `None` when it is exhausted.
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError>;
 

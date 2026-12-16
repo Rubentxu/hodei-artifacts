@@ -30,7 +30,9 @@
 //! - Manifest windows use one pinned range, including on cache hits, and
 //!   authenticate complete blocks themselves without hashing the whole
 //!   entry first. Corruption after pinning is an explicit block error,
-//!   never a silent switch of source or admission of a fragment.
+//!   never a silent switch of source or admission of a fragment; the
+//!   verdict is reported to the pinned session, which evicts the entry
+//!   so the NEXT request repopulates it from the source.
 //!
 //! # What is cached, and what is NEVER cached
 //!
@@ -970,6 +972,59 @@ impl BlobReadSession for SelfHealingSession {
         self.inner.bytes_read()
     }
 
+    fn report_corruption(&mut self) {
+        self.core.the_evict(&self.value);
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
+/// A manifest hit pinned over the cache's own copy.
+///
+/// The manifest reader authenticates complete blocks itself and is
+/// the only layer that learns a block is corrupt; this wrapper is
+/// how that verdict reaches the copy's owner. Reporting evicts the
+/// entry for future reads while the pinned session keeps serving
+/// the read in progress until it closes: no source switch, and the
+/// rejected block is never handed out by the reader above. A local
+/// read failure evicts as well, like the self-healing session: a
+/// copy that cannot be served whole is not a copy to keep.
+struct PinnedCacheSession {
+    inner: CachedFileSession,
+    value: String,
+    core: Arc<CacheCore>,
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for PinnedCacheSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    fn read_origin(&self) -> crate::blob::ReadOrigin {
+        self.inner.read_origin()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        match self.inner.next_chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(error) => {
+                self.core.the_evict(&self.value);
+                Err(error)
+            }
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    fn report_corruption(&mut self) {
+        self.core.the_evict(&self.value);
+    }
+
     async fn close(&mut self) -> Result<(), BlobError> {
         self.inner.close().await
     }
@@ -990,6 +1045,9 @@ impl BlobReadSession for CacheMissSession {
     }
     fn bytes_read(&self) -> u64 {
         self.0.bytes_read()
+    }
+    fn report_corruption(&mut self) {
+        self.0.report_corruption();
     }
     async fn close(&mut self) -> Result<(), BlobError> {
         self.0.close().await
@@ -1094,6 +1152,10 @@ impl BlobReadSession for PullThroughSession {
 
     fn bytes_read(&self) -> u64 {
         self.inner.bytes_read()
+    }
+
+    fn report_corruption(&mut self) {
+        self.inner.report_corruption();
     }
 
     async fn close(&mut self) -> Result<(), BlobError> {
@@ -1884,7 +1946,14 @@ impl BlobStore for HotBlobCache {
             {
                 Ok(session) => {
                     self.core.the_touch(&digest.value, false);
-                    return Ok(Some(Box::new(session)));
+                    // The pinned hit reports a corrupt block to its
+                    // owner: the entry dies for future reads here,
+                    // while the read in progress keeps its source.
+                    return Ok(Some(Box::new(PinnedCacheSession {
+                        inner: session,
+                        value: digest.value.clone(),
+                        core: Arc::clone(&self.core),
+                    })));
                 }
                 Err(error @ BlobError::LengthMismatch { .. }) => return Err(error),
                 Err(_) => self.core.the_evict(&digest.value),

@@ -548,7 +548,14 @@ impl VerifiedBlockStream {
             })?;
         if sealed != expected {
             // The block does not check: the stream fails and NOT ONE
-            // byte of it is ever handed out.
+            // byte of it is ever handed out. The session is told why
+            // before it closes: whoever owns the served copy
+            // invalidates it for future reads, while this stream
+            // stays pinned to the same source until the close. No
+            // source switch, no recovery inside this response.
+            if let Some(session) = self.session.as_mut() {
+                session.report_corruption();
+            }
             return Err(IntegrityManifestError::BlockCorrupted { index });
         }
         // The returned block owns its allocation. Allocate the next buffer
@@ -779,6 +786,9 @@ impl VerifiedWindowStream {
                 })?;
             if sealed != expected {
                 self.failed = true;
+                // The per-block session is already closed; the report
+                // still reaches its owner before it is dropped.
+                session.report_corruption();
                 return Err(IntegrityManifestError::BlockCorrupted { index });
             }
             bytes::Bytes::from_owner(ReservedBlock {
