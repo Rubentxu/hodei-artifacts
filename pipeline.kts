@@ -513,6 +513,10 @@ pipeline {
                                     // oraculo); la proyeccion completa vive en el
                                     // modulo y en la IT contra Dgraph.
                                     "--test hsp457_5_runtime_observations",
+                                    // HSP-498: tenant observability reads gated per identity by a
+                                    // wired Cedar authorizer, over the real router with in-memory
+                                    // doubles; no container and no shared state, so it runs fast.
+                                    "--test hsp498_observability_cedar",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
@@ -629,6 +633,11 @@ pipeline {
                         // La cuota durable de una cuenta: una autoridad para los bytes
                         // almacenados, compartida por las replicas y viva tras el reinicio.
                         "--test hsp439_quota_durable_it",
+                        // HSP-497: the CAS commit and the durable quota charge reconcile
+                        // through a digest-keyed receipt; gated on HODEI_GRAPH_IT_ENDPOINT
+                        // and skipped visibly (exit 0) when it is not set, like the rest
+                        // of this lane.
+                        "--test hsp497_quota_cas_dgraph_it",
                         "--test hsp199_dgraph_frontier_it",
                         "--test hsp200_dgraph_bounded_it",
                         "--test hsp201_sessions_dgraph_it",
