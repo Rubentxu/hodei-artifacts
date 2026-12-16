@@ -197,6 +197,30 @@ if err=$(helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.sec
 else
   check "dgraph: a non-CIDR guardian whitelist fails the render" "$(grep -q 'semicolon separated list of IPs or CIDRs' <<<"$err" && echo ok || echo no)"
 fi
+# --- Dgraph live-boot contract (DPL-04): the Alpha scratch must land on
+# the tmp volume (its default "t" is relative to the read-only
+# rootfs) and --my must not come from the hostname binary, which
+# cannot load in the image under the pod security context. ---
+zero_args=$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-zero") | .spec.template.spec.containers[0].args[0]')
+alpha_args=$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')
+check "dgraph: the alpha declares --tmp on the tmp volume and each role reads /etc/hostname in its --my (no hostname binary in either)" "$(grep -q -- '--tmp=/tmp/dgraph-tmp' <<<"$alpha_args" && grep -qF -- '--my=$(cat /etc/hostname)' <<<"$zero_args" && grep -qF -- '--my=$(cat /etc/hostname)' <<<"$alpha_args" && ! grep -qF '$(hostname)' <<<"$zero_args" && ! grep -qF '$(hostname)' <<<"$alpha_args" && echo ok || echo no)"
+# --- Runtime JWT secret gating (DPL-04): a lone JWT secret trips the
+# product's fail-closed production-auth validator at boot, so the
+# chart renders it only inside the complete security bundle. ---
+rtsec=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime)
+check "runtime: the JWT secret is not rendered without the production-auth bundle (signer still renders)" "$([ -z "$(envof "$rtsec" HODEI_SECURITY__AUTH_JWT_SECRET)" ] && [ -n "$(envof "$rtsec" HODEI_METADATA_SIGNER_ARMOR)" ] && echo ok || echo no)"
+rtbundle=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json)
+check "runtime: a complete production-auth bundle renders the JWT secret and the four bundle variables" "$([ -n "$(envof "$rtbundle" HODEI_SECURITY__AUTH_JWT_SECRET)" ] && [ "$(envval "$rtbundle" HODEI_SECURITY__AUTH_ISSUER)" = https://issuer.example ] && [ "$(envval "$rtbundle" HODEI_SECURITY__AUTH_AUDIENCE)" = hodei-artifacts ] && [ "$(envval "$rtbundle" HODEI_SECURITY__AUTHORIZATION_POLICY_PATH)" = /etc/hodei/policies.cedar ] && [ "$(envval "$rtbundle" HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH)" = /etc/hodei/schema.json ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example 2>&1 >/dev/null); then
+  check "runtime: a partial production-auth bundle fails the render" no
+else
+  check "runtime: a partial production-auth bundle fails the render" "$(grep -q 'full production-auth bundle' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json 2>&1 >/dev/null); then
+  check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" no
+else
+  check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" "$(grep -q 'declared production-auth bundle requires secrets.existingSecret' <<<"$err" && echo ok || echo no)"
+fi
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
 check "removed profile rocksdb-garage fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=rocksdb-garage)" = no ] && echo ok || echo no)"

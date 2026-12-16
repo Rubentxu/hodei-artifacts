@@ -184,6 +184,16 @@
         "metadataSignerKey": {"type": "string"}
       }
     },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authIssuer": {"type": "string"},
+        "authAudience": {"type": "string"},
+        "authorizationPolicyPath": {"type": "string"},
+        "authorizationSchemaPath": {"type": "string"}
+      }
+    },
     "signing": {
       "type": "object",
       "additionalProperties": false,

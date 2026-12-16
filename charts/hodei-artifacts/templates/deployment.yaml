@@ -46,6 +46,24 @@ would only be discovered on a full disk, so the render refuses it. */}}
 {{- if not (regexMatch "^/" (trim (toString .Values.verifiedSpool.path))) -}}
 {{- fail (printf "verifiedSpool.path %q must be an absolute path: it is the mount point of the spool inside the container and the value the product reads as HODEI_CONTENT__VERIFIED_SPOOL_PATH" (toString .Values.verifiedSpool.path)) -}}
 {{- end -}}
+{{- /* The production-auth bundle (values.yaml `security`): all four
+values or none. The product config validator refuses to boot with a
+partial bundle — including the previously rendered case of a lone
+JWT secret from secrets.existingSecret, which crashed every API pod
+of a runbook install (verified live in DPL-04) — so the JWT secret
+renders only inside a complete bundle, and a partial declaration
+fails here at render time instead. */}}
+{{- $sec := .Values.security -}}
+{{- $bundleDeclared := 0 -}}
+{{- range list $sec.authIssuer $sec.authAudience $sec.authorizationPolicyPath $sec.authorizationSchemaPath -}}
+{{- if . }}{{- $bundleDeclared = add $bundleDeclared 1 }}{{- end -}}
+{{- end -}}
+{{- if and (gt $bundleDeclared 0) (lt $bundleDeclared 4) -}}
+{{- fail "security: declare the full production-auth bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath and security.authorizationSchemaPath together) or none of them: the product refuses to boot with a partial bundle, and the JWT secret is only rendered inside a complete one" -}}
+{{- end -}}
+{{- if and (eq $bundleDeclared 4) (not .Values.secrets.existingSecret) -}}
+{{- fail "security: the declared production-auth bundle requires secrets.existingSecret (the JWT secret source, key secrets.jwtSecretKey): declare it or drop the bundle" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -297,12 +315,28 @@ spec:
               value: {{ join "," . | quote }}
             {{- end }}
             {{- if .Values.secrets.existingSecret }}
+            {{- /* The JWT secret renders only inside the complete
+            production-auth bundle (declared at the top of this
+            template): alone it trips the product's fail-closed
+            config validator and no pod boots. The policy/schema
+            files at the declared paths are mounted by the operator
+            via extraVolumes/extraVolumeMounts. */}}
+            {{- if eq $bundleDeclared 4 }}
             - name: HODEI_SECURITY__AUTH_JWT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecret }}
                   key: {{ .Values.secrets.jwtSecretKey }}
                   optional: true
+            - name: HODEI_SECURITY__AUTH_ISSUER
+              value: {{ $sec.authIssuer | quote }}
+            - name: HODEI_SECURITY__AUTH_AUDIENCE
+              value: {{ $sec.authAudience | quote }}
+            - name: HODEI_SECURITY__AUTHORIZATION_POLICY_PATH
+              value: {{ $sec.authorizationPolicyPath | quote }}
+            - name: HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH
+              value: {{ $sec.authorizationSchemaPath | quote }}
+            {{- end }}
             - name: HODEI_METADATA_SIGNER_ARMOR
               valueFrom:
                 secretKeyRef:
