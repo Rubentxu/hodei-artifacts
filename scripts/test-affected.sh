@@ -902,6 +902,15 @@ classify_cargo_outcome() {
     return 0
 }
 
+# A log declares a skip when it holds an explicit marker line. Exit 0 with
+# such a line is a visible omission, never a PASS -- the same omission
+# policy the full-mode classifier applies (HSP-495): cargo #[ignore]
+# counts are the toolchain's optional omissions, but an explicit
+# NOT_RUN/SKIPPED/SKIP marker downgrades even a mixed run.
+log_declares_skip() {
+    grep -Eq '^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)' "$1" 2>/dev/null
+}
+
 # Evaluate target-scoped precondition of a cargo test gate using the planner's
 # declared target requirements. Never scans root tests/ for a non-root package
 # or pure --lib target, and checks HODEI_REQUIRE_IT=1 from the environment
@@ -1362,7 +1371,13 @@ run_gate() {
         run_step "${execution_command}" "${log}"
         exit_code="${STEP_EXIT}"
         duration="${STEP_MS}"
-        if [ "${exit_code}" -eq 0 ]; then
+        if [ "${exit_code}" -eq 0 ] && log_declares_skip "${log}"; then
+            # Exit 0 declaring SKIPPED/NOT_RUN is a visible omission,
+            # never a PASS (HSP-495), matching the full-mode classifier.
+            status="NOT_RUN"
+            note="$(grep -m1 -E '^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)' "${log}"); log: ${log}"
+            append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+        elif [ "${exit_code}" -eq 0 ]; then
             status="PASS"
             note="log: ${log}"
             append_phase_file "${phase_file}" "${gate}" "${phase}" PASS "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
@@ -1385,7 +1400,10 @@ run_gate() {
     fi
 
     if [ -z "${status}" ]; then
-        if [ "${exit_code}" -eq 0 ]; then
+        if [ "${exit_code}" -eq 0 ] && log_declares_skip "${log}"; then
+            status="NOT_RUN"
+            note="$(grep -m1 -E '^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)' "${log}"); log: ${log}"
+        elif [ "${exit_code}" -eq 0 ]; then
             status="PASS"
             note="log: ${log}"
         elif [ "${exit_code}" -eq 77 ]; then

@@ -453,17 +453,66 @@ def _parse_output_counts(text: str) -> tuple[int, int, int, int, list[str]]:
     return (passed, failed, ignored, explicit_skips, failure_lines)
 
 
-def _parse_cargo_log_counts(log_path: Path) -> tuple[int, int, int, list[str]]:
+def _classify_command_outcome(
+    exit_code: int,
+    passed: int,
+    failed: int,
+    ignored: int,
+    explicit_skips: int,
+    skip_from_file: bool,
+) -> tuple[str, int]:
+    """Classify one executed command under the shared omission policy (HSP-495).
+
+    The same policy applies in full mode (here) and selective mode
+    (`scripts/test-affected.sh` + the planner's `check-omissions`), so both
+    produce the same verdict for the same executed evidence:
+
+    - exit 77 with a declared skip (skip status file or an explicit
+      marker in the output) is NOT_RUN; a bare exit 77 is BLOCKED (the
+      command was attempted and the environment prevented it).
+    - Any other non-zero exit is FAILED, and a log claiming failures
+      under exit 0 is a contradiction: FAILED, never accredited.
+    - Exit 0 with a skip status file or any explicit
+      `NOT_RUN:`/`SKIPPED`/`SKIP:` marker is NOT_RUN -- even when some
+      tests passed (a mixture of success and omission never accredits a
+      mandatory guarantee). Whether an optional guarantee may still
+      accredit delivery is the verdict helper's decision, not this
+      classifier's.
+    - Exit 0 with no executed test and only cargo `ignored` counts is
+      NOT_RUN: nothing ran.
+    - Exit 0 with executed tests and only cargo `ignored` counts is
+      PASSED: those counts are `#[ignore]` attributes the toolchain
+      itself declared in the binary, so they are optional omissions.
+      They stay visible in the NOT_RUN counters; they never count as
+      executed guarantees. Selective mode additionally verifies each
+      ignored name against the toolchain declaration; full mode has no
+      plan to verify against and trusts cargo's own count. Explicit
+      markers are never optional under this bullet.
+    """
+    not_run_count = ignored + explicit_skips
+    if exit_code == 77:
+        if skip_from_file or explicit_skips > 0:
+            return "NOT_RUN", max(1, not_run_count)
+        return "BLOCKED", not_run_count
+    if exit_code != 0 or failed > 0:
+        return "FAILED", not_run_count
+    if skip_from_file or explicit_skips > 0:
+        return "NOT_RUN", max(1, not_run_count)
+    if passed == 0 and ignored > 0:
+        return "NOT_RUN", max(1, not_run_count)
+    return "PASSED", not_run_count
+
+
+def _parse_cargo_log_counts(log_path: Path) -> tuple[int, int, int, int, list[str]]:
     if not log_path.is_file():
-        return (0, 0, 0, [])
+        return (0, 0, 0, 0, [])
     try:
         text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return (0, 0, 0, [])
+        return (0, 0, 0, 0, [])
 
     passed, failed, ignored, explicit_skips, failure_lines = _parse_output_counts(text)
-    not_run = ignored + explicit_skips
-    return (passed, failed, not_run, failure_lines)
+    return (passed, failed, ignored, explicit_skips, failure_lines)
 
 
 def build_run_from_test_affected(
@@ -544,12 +593,19 @@ def build_run_from_test_affected(
         if logs_dir is not None:
             safe_gate = gate_name.replace(":", "_")
             log_file = logs_dir / f"{safe_gate}.log"
-            log_passed, log_failed, log_not_run, log_failures = _parse_cargo_log_counts(log_file)
+            log_passed, log_failed, log_ignored, log_explicit, log_failures = _parse_cargo_log_counts(log_file)
+            log_not_run = log_ignored + log_explicit
             total_passed += log_passed
             total_failed += log_failed
             total_ignored += log_not_run
-            # A skip-only exit-0 run must never be counted as a silent PASS.
-            if status == "PASSED" and log_passed == 0 and log_failed == 0 and log_not_run > 0:
+            # Same omission policy as the full-mode classifier
+            # (_classify_command_outcome): an explicit marker downgrades a
+            # PASS even when other tests passed (mixture), an ignored-only
+            # run executed nothing, and failures claimed under a PASS are a
+            # contradiction. Cargo `ignored` alone never downgrades.
+            if status == "PASSED" and log_failed > 0:
+                status = "FAILED"
+            elif status == "PASSED" and (log_explicit > 0 or (log_passed == 0 and log_not_run > 0)):
                 status = "NOT_RUN"
 
         gate_counts[status] = gate_counts.get(status, 0) + 1
@@ -568,8 +624,8 @@ def build_run_from_test_affected(
             for item in measured:
                 item_phase = _normalize_phase(str(item.get("phase", "execution")))
                 item_status = _normalize_status(str(item.get("status", "NOT_RUN")))
-                if item_phase == "execution" and status == "NOT_RUN" and item_status == "PASSED":
-                    item_status = "NOT_RUN"
+                if item_phase == "execution" and status in ("NOT_RUN", "FAILED") and item_status == "PASSED":
+                    item_status = status
                 phases.append(
                     _make_phase(
                         name=item_phase,
@@ -906,24 +962,9 @@ def measure_command(
     combined = "".join(chunks)
     passed, failed, ignored, explicit_skips, failure_lines = _parse_output_counts(combined)
     skip_from_file = _skip_status_file_is_not_run(skip_status_file)
-    not_run_count = ignored + explicit_skips
-
-    if exit_code == 77:
-        # Exit 77 with a declared skip (skip status file or a skip marker in
-        # the output) is a deliberate NOT_RUN. A bare exit 77 means the
-        # command was attempted and the environment prevented it: BLOCKED.
-        if skip_from_file or explicit_skips > 0:
-            status = "NOT_RUN"
-            not_run_count = max(1, not_run_count)
-        else:
-            status = "BLOCKED"
-    elif exit_code != 0:
-        status = "FAILED"
-    elif skip_from_file or ((ignored > 0 or explicit_skips > 0) and passed == 0 and failed == 0):
-        status = "NOT_RUN"
-        not_run_count = max(1, not_run_count)
-    else:
-        status = "PASSED"
+    status, not_run_count = _classify_command_outcome(
+        exit_code, passed, failed, ignored, explicit_skips, skip_from_file
+    )
 
     verdict = evaluate_delivery_verdict(
         [{"name": stage, "status": status, "mandatory": mandatory}],
@@ -1793,15 +1834,21 @@ def cmd_measure(args: argparse.Namespace) -> int:
     )
     _append_recorded_phase(phases_path, record)
     record_status = record.get("status")
+    result_code = exit_code
     if strict_delivery and record_status in ("NOT_RUN", "BLOCKED") and mandatory:
         print(
             f"{record_status}: mandatory guarantee '{args.stage}' did not execute and refuses delivery accreditation",
             file=sys.stderr,
         )
-        return exit_code if exit_code != 0 else 1
-    if args.allow_not_run_exit and exit_code == 77 and not strict_delivery:
-        return 0
-    return exit_code
+        result_code = exit_code if exit_code != 0 else 1
+    elif args.allow_not_run_exit and exit_code == 77 and not strict_delivery:
+        result_code = 0
+    if result_code != 0:
+        # This failure stops the pipeline before the report stage: archive
+        # the final verdict in this run root now (HSP-495), keeping the
+        # original exit code and streamed output untouched.
+        _finalize_failed_run(root, phases_path)
+    return result_code
 
 
 def _frontend_not_run(root: Path, reason: str, *, record: bool = True) -> int:
@@ -1815,6 +1862,9 @@ def _frontend_not_run(root: Path, reason: str, *, record: bool = True) -> int:
     )
     record["failure_summary"] = reason
     _append_recorded_phase(root / PHASES_LOG_NAME, record)
+    # Returning 77 stops the pipeline before the report stage: archive
+    # this run's final verdict here too (HSP-495).
+    _finalize_failed_run(root, root / PHASES_LOG_NAME)
     return 77
 
 
@@ -1908,6 +1958,7 @@ if [ "$5" = unit ]; then npm test; else npm run type-check; fi
                 )
                 failure["failure_summary"] = reason
                 _append_recorded_phase(reports / PHASES_LOG_NAME, failure)
+                _finalize_failed_run(reports, reports / PHASES_LOG_NAME)
             return 1
         return result.returncode
     finally:
@@ -1935,6 +1986,67 @@ def cmd_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _finalize_failed_run(root: Path, phases_path: Path) -> None:
+    """Archive the phases so far and the final verdict in this run root (HSP-495).
+
+    PipelineK has no post/finally hook: when a stage fails, the report
+    stage never runs and the run root would keep its phases without any
+    final verdict. The execution owner -- the `measure` wrapper that ran
+    the failing command, or the frontend sandbox gate -- therefore
+    finalizes here, before returning the original exit code. The
+    original (already streamed) error output is untouched, the stamp is
+    consumed exactly as `record` consumes it, and the phases file stays
+    as evidence for this run root only. This helper never raises and
+    never changes the caller's exit code.
+    """
+    try:
+        phases = _read_recorded_phases(phases_path)
+        if not phases:
+            return
+        stamp_path = root / STAMP_NAME
+        stamp = _read_stamp(stamp_path) if stamp_path.exists() else None
+        args = argparse.Namespace(
+            commit=str((stamp or {}).get("sha") or ""),
+            branch=str((stamp or {}).get("branch") or ""),
+            now_ms=None,
+            recorded_at=None,
+            stage="pipeline",
+            phase="execution",
+            suite=str((stamp or {}).get("suite") or "pipeline:full"),
+            status="FAILED",
+            skip_status_file="",
+            duration_ms=0,
+            cpu_user_ms=UNKNOWN,
+            cpu_sys_ms=UNKNOWN,
+            cpu_pct=UNKNOWN,
+            max_rss_kib=UNKNOWN,
+            limits=UNKNOWN,
+            passed=None,
+            failed=None,
+            not_run=None,
+            exit_code=None,
+            failure_summary=(
+                "the pipeline stopped before the report stage; "
+                "final verdict archived by the failing execution (HSP-495)"
+            ),
+        )
+        run = build_run_from_pipeline_args(args, stamp=stamp, recorded_phases=phases)
+        _write_run(run, root, root, render=False)
+        verdict = run.get("delivery_verdict")
+        if isinstance(verdict, dict):
+            (root / "delivery-verdict.json").write_text(
+                json.dumps(sanitize_value(verdict), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        if stamp_path.exists():
+            stamp_path.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(
+            f"warning: could not archive final verdict in {redact_text(str(root))}: {error}",
+            file=sys.stderr,
+        )
+
+
 def cmd_pipeline_start(args: argparse.Namespace) -> int:
     """Write the start stamp; a stamp left by a run that never finished is recorded as FAILED."""
     try:
@@ -1955,7 +2067,7 @@ def cmd_pipeline_start(args: argparse.Namespace) -> int:
         abandoned.status = "FAILED"
         abandoned.stage = "pipeline"
         abandoned.phase = "execution"
-        abandoned.suite = args.suite or "pipeline:full"
+        abandoned.suite = str(previous.get("suite") or args.suite or "pipeline:full")
         abandoned.duration_ms = 0
         abandoned.recorded_at = _iso_from_ms(int(previous["started_at_ms"]))
         abandoned.exit_code = None
@@ -1988,7 +2100,15 @@ def cmd_pipeline_start(args: argparse.Namespace) -> int:
     phases_path.unlink(missing_ok=True)
     git_info = _git_info_from_cwd()
     stamp_path.write_text(
-        json.dumps({"started_at_ms": _now_ms(args), "sha": git_info["sha"], "branch": git_info["branch"]}) + "\n",
+        json.dumps(
+            {
+                "started_at_ms": _now_ms(args),
+                "sha": git_info["sha"],
+                "branch": git_info["branch"],
+                "suite": args.suite or "pipeline:full",
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     print(f"started: {stamp_path}")

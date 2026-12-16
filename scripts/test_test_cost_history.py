@@ -1899,8 +1899,13 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
             )
             self.assertEqual(rec.returncode, 0, rec.stderr)
 
-            run_file = next((reports / "runs").glob("*.json"))
-            run = json.loads(run_file.read_text(encoding="utf-8"))
+            # The exit-77 measure above finalizes its own failed run record
+            # (HSP-495), so select this run deterministically by its stamp.
+            run_candidates = [
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in (reports / "runs").glob("*.json")
+            ]
+            run = next(r for r in run_candidates if r["recorded_at"] == "2026-12-01T10:00:00Z")
             self.assertEqual(tch.validate_run(run), [])
 
             by_stage = {p["stage"]: p for p in run["phases"]}
@@ -1922,14 +1927,17 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
             # archive; pipeline-start removes it at the next run start.
             self.assertTrue((reports / ".pipeline-phases.jsonl").exists())
 
-            # Summary subcommand outputs p50/p95 and CPU/RSS per phase.
+            # Summary subcommand outputs p50/p95 and CPU/RSS per phase. Two
+            # runs are archived here: the record above and the failed run
+            # finalized by the exit-77 measure itself (HSP-495), which
+            # carries the same phases up to that measure.
             summary_proc = self._cli(["summary", "--out-dir", str(reports)], root)
             self.assertEqual(summary_proc.returncode, 0, summary_proc.stderr)
             summary = json.loads(summary_proc.stdout)
-            self.assertEqual(summary["runs"], 1)
-            self.assertEqual(summary["phase_metrics"]["compile"]["samples"], 1)
-            self.assertEqual(summary["phase_metrics"]["execution"]["samples"], 1)
-            self.assertEqual(summary["phase_metrics"]["execution"]["not_run"], 3)
+            self.assertEqual(summary["runs"], 2)
+            self.assertEqual(summary["phase_metrics"]["compile"]["samples"], 2)
+            self.assertEqual(summary["phase_metrics"]["execution"]["samples"], 2)
+            self.assertEqual(summary["phase_metrics"]["execution"]["not_run"], 6)
             self.assertIsNotNone(summary["phase_metrics"]["compile"]["p50_ms"])
             self.assertIsNotNone(summary["phase_metrics"]["compile"]["p95_ms"])
 
@@ -2623,6 +2631,225 @@ class UnifiedDeliveryVerdictTests(unittest.TestCase):
         self.assertIn('artifacts = "$pipelineReportsDir/delivery-verdict.json"', report_stage)
         self.assertIn('artifacts = "$pipelineReportsDir/.pipeline-phases.jsonl"', report_stage)
         self.assertIn("allowEmptyArchive = true", report_stage)
+
+
+class Aud1602OmissionPolicyTests(unittest.TestCase):
+    """HSP-495 (AUD16-02): one omission policy for full and selective modes."""
+
+    def _measure(self, code, *, mandatory=True, strict=False, skip_file=None):
+        return tch.measure_command(
+            [sys.executable, "-c", code],
+            stage="probe",
+            phase="execution",
+            skip_status_file=skip_file,
+            stream_output=False,
+            mandatory=mandatory,
+            strict_delivery=strict,
+        )
+
+    def test_success_blocked_and_declared_77_keep_their_status(self):
+        _, record = self._measure(
+            "print('test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured')"
+        )
+        self.assertEqual(record["status"], "PASSED")
+
+        _, record = self._measure("import sys; sys.exit(77)")
+        self.assertEqual(record["status"], "BLOCKED")
+        self.assertEqual(record["delivery_verdict"]["result"], "BLOCKED")
+        self.assertEqual(record["delivery_verdict"]["mandatory_blocked"], ["probe"])
+        self.assertFalse(record["delivery_verdict"]["accredited"])
+
+        _, record = self._measure(
+            "import sys; print('NOT_RUN: no podman'); sys.exit(77)"
+        )
+        self.assertEqual(record["status"], "NOT_RUN")
+
+    def test_mixture_of_pass_and_explicit_skip_is_never_pass(self):
+        # The AUD16-02 defect: exit 0, some tests passed, and an explicit
+        # SKIPPED/NOT_RUN marker in the same output. A mandatory guarantee
+        # in this state must not be accredited.
+        for marker in ("SKIPPED: gate env absent", "NOT_RUN: endpoint absent"):
+            with self.subTest(marker=marker):
+                _, record = self._measure(
+                    f"print('{marker}'); "
+                    "print('test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured')"
+                )
+                self.assertEqual(record["status"], "NOT_RUN")
+                verdict = record["delivery_verdict"]
+                self.assertEqual(verdict["result"], "NOT_RUN")
+                self.assertEqual(verdict["mandatory_not_run"], ["probe"])
+                self.assertFalse(verdict["accredited"])
+                self.assertEqual(record["counts"]["PASSED"], 4)
+                self.assertGreaterEqual(record["counts"]["NOT_RUN"], 2)
+
+    def test_optional_marker_is_legitimate_but_cargo_ignores_are_the_optional_policy(self):
+        # An explicit marker on an optional guarantee: recorded NOT_RUN,
+        # legitimate omission, delivery of the rest still accredited.
+        exit_code, record = self._measure(
+            "print('SKIPPED: optional lab absent')", mandatory=False
+        )
+        self.assertEqual(record["status"], "NOT_RUN")
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(record["delivery_verdict"]["optional_not_run"], ["probe"])
+        self.assertTrue(record["delivery_verdict"]["accredited"])
+
+        # Cargo `ignored` counts are #[ignore] attributes the toolchain
+        # itself declared: optional omissions, visible in the counters,
+        # never a downgrade of an otherwise executed run (HSP-495 policy).
+        _, record = self._measure(
+            "print('test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured')"
+        )
+        self.assertEqual(record["status"], "PASSED")
+        self.assertEqual(record["counts"], {"PASSED": 7, "FAILED": 0, "NOT_RUN": 2})
+
+        # ...but ignored-only executed nothing at all.
+        _, record = self._measure(
+            "print('test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured')"
+        )
+        self.assertEqual(record["status"], "NOT_RUN")
+
+    def test_selective_builder_applies_the_same_mixture_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "g.log").write_text(
+                "SKIPPED: gate env absent\n"
+                "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured\n",
+                encoding="utf-8",
+            )
+            (logs / "h.log").write_text(
+                "test result: ok. 4 passed; 0 failed; 2 ignored; 0 measured\n",
+                encoding="utf-8",
+            )
+            rpt = root / "report.json"
+            rpt.write_text(
+                json.dumps(
+                    {
+                        "mode": "run",
+                        "repository": {"commit": "1234567", "branch": "feat", "base": {"commit": "0"}},
+                        "affected_crates": [{"name": "g"}, {"name": "h"}],
+                        "gates": [
+                            {
+                                "gate": "g",
+                                "kind": "test",
+                                "status": "PASS",
+                                "duration_ms": 10,
+                                "exit_code": 0,
+                                "phases": [{"phase": "execution", "status": "PASS", "duration_ms": 10}],
+                            },
+                            {
+                                "gate": "h",
+                                "kind": "test",
+                                "status": "PASS",
+                                "duration_ms": 10,
+                                "exit_code": 0,
+                                "phases": [{"phase": "execution", "status": "PASS", "duration_ms": 10}],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run = tch.build_run_from_test_affected(
+                rpt, logs_dir=logs, recorded_at="2026-12-01T11:00:00Z"
+            )
+            # g: mixture (passed + explicit marker) downgrades to NOT_RUN.
+            # h: passed + cargo ignored only stays PASSED (optional policy).
+            self.assertEqual(run["gate_counts"], {"PASSED": 1, "FAILED": 0, "NOT_RUN": 1})
+            self.assertEqual(run["delivery_verdict"]["mandatory_not_run"], ["g"])
+            self.assertFalse(run["delivery_verdict"]["accredited"])
+            by_stage = {p["stage"]: p["status"] for p in run["phases"] if p["name"] == "execution"}
+            self.assertEqual(by_stage["g"], "NOT_RUN")
+            self.assertEqual(by_stage["h"], "PASSED")
+
+    def test_failure_before_report_archives_verdict_in_own_root_and_next_run_is_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def cli(args, cwd):
+                return subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), *args],
+                    capture_output=True,
+                    text=True,
+                    cwd=cwd,
+                )
+
+            reports1 = root / "target" / "pipeline-runs" / "run1" / "target" / "reports"
+            reports2 = root / "target" / "pipeline-runs" / "run2" / "target" / "reports"
+            reports1.mkdir(parents=True)
+            reports2.mkdir(parents=True)
+
+            self.assertEqual(
+                cli(["pipeline-start", "--out-dir", str(reports1), "--suite", "pipeline:full"], root).returncode, 0
+            )
+            ok = cli(
+                [
+                    "measure", "--out-dir", str(reports1), "--stage", "controlled-ok",
+                    "--phase", "execution", "--", sys.executable, "-c", "print('ok phase')",
+                ],
+                root,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertFalse((reports1 / "delivery-verdict.json").exists())
+
+            fail = cli(
+                [
+                    "measure", "--out-dir", str(reports1), "--stage", "controlled-fail",
+                    "--phase", "execution", "--", sys.executable, "-c",
+                    "print('ORIGINAL-ERROR-MARKER'); raise SystemExit(3)",
+                ],
+                root,
+            )
+            # The failing execution owner archives phases + final verdict in
+            # THIS run root before returning the original exit code/output.
+            self.assertEqual(fail.returncode, 3)
+            self.assertIn("ORIGINAL-ERROR-MARKER", fail.stdout)
+            verdict_path = reports1 / "delivery-verdict.json"
+            self.assertTrue(verdict_path.is_file())
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+            self.assertEqual(verdict["result"], "FAIL")
+            self.assertEqual(verdict["failed"], ["controlled-fail"])
+            self.assertFalse(verdict["accredited"])
+            phases = [
+                json.loads(line)
+                for line in (reports1 / ".pipeline-phases.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([p["stage"] for p in phases], ["controlled-ok", "controlled-fail"])
+            self.assertEqual(phases[-1]["status"], "FAILED")
+            archived = list((reports1 / "runs").glob("*.json"))
+            self.assertEqual(len(archived), 1)
+            archived_run = json.loads(archived[0].read_text(encoding="utf-8"))
+            self.assertEqual(archived_run["delivery_verdict"]["result"], "FAIL")
+            self.assertTrue(archived_run["commit"]["sha"])
+
+            enf = cli(
+                ["enforce-verdict", "--out-dir", str(reports1), "--input", str(verdict_path)], root
+            )
+            self.assertEqual(enf.returncode, 1)
+
+            # The next run starts isolated: nothing archived leaks into it.
+            self.assertEqual(
+                cli(["pipeline-start", "--out-dir", str(reports2), "--suite", "pipeline:full"], root).returncode, 0
+            )
+            self.assertFalse((reports2 / "delivery-verdict.json").exists())
+            self.assertFalse((reports2 / ".pipeline-phases.jsonl").exists())
+            self.assertFalse((reports2 / "runs").exists())
+
+    def test_pipeline_and_hsp472_declare_the_visible_skip_classification(self):
+        repo = Path(__file__).resolve().parent.parent
+        pipeline = (repo / "pipeline.kts").read_text(encoding="utf-8")
+        # Cargo tests run with --show-output so a gated test's SKIPPED
+        # marker reaches the classifier instead of being captured away.
+        self.assertIn("--show-output", pipeline)
+        self.assertIn('command.startsWith("cargo test")', pipeline)
+        self.assertIn("_finalize_failed_run", pipeline)
+
+        it_source = (repo / "tests" / "hsp472_audit_outbox_it.rs").read_text(encoding="utf-8")
+        self.assertIn("SKIPPED: set {GATE}=1", it_source)
+        self.assertIn("record a visible", it_source)
+        self.assertIn("NOT_RUN", it_source)
 
 
 if __name__ == "__main__":

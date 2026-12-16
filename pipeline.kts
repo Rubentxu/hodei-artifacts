@@ -100,7 +100,18 @@ fun measureCmd(
     scriptPath: String = "scripts/test-cost-history.py",
 ): String {
     val skipFlag = if (skipStatusFile != null) " --skip-status-file '$skipStatusFile'" else ""
-    return "env HODEI_UAT_RUN_ID='$uatRunId' HODEI_UAT_ROOT='$uatRunRoot' CARGO_TARGET_DIR='$pipelineCargoDir' python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag -- $command"
+    // A gated test that prints SKIPPED and returns early must leave its
+    // marker in the measured output: without --show-output cargo captures
+    // the output of passing tests, the classifier sees a plain pass, and
+    // the omission is invisible (HSP-495). Compile-only (--no-run)
+    // commands execute no tests, so they get no libtest argument.
+    val effectiveCommand =
+        if (command.startsWith("cargo test") && !command.contains("--no-run") && !command.contains("--show-output")) {
+            if (command.contains(" -- ")) "$command --show-output" else "$command -- --show-output"
+        } else {
+            command
+        }
+    return "env HODEI_UAT_RUN_ID='$uatRunId' HODEI_UAT_ROOT='$uatRunRoot' CARGO_TARGET_DIR='$pipelineCargoDir' python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag -- $effectiveCommand"
 }
 
 // La variante que necesita el entorno: el comando se ejecuta con `bash -c`, y
@@ -148,10 +159,12 @@ val uatEnv = listOf("HODEI_UAT_RUN_ID=$uatRunId", "HODEI_UAT_ROOT=$uatRunRoot")
 pipeline {
     stages {
         // The history needs a real start: this stamp is where the duration
-        // of the whole run is read from. A stamp still here at the start of
-        // the next run means the previous run never reached the report
-        // stage, and it is recorded as FAILED (the installed PipelineK has
-        // no `post {}` to run a finalizer on failure).
+        // of the whole run is read from. The installed PipelineK has no
+        // `post {}` finalizer on failure, so a measured command that stops
+        // the pipeline archives phases and final verdict in this run root
+        // itself (see `_finalize_failed_run`); a stamp still here at the
+        // start of the next run means a failure outside any measured
+        // command, and it is recorded as FAILED.
         stage("start (test cost history)") {
             withEnv(uatEnv) {
                 timestamps {
@@ -813,7 +826,7 @@ pipeline {
                         measureShellCmd(
                             "integration (dgraph):packslip",
                             "execution",
-                            "bash scripts/packslip-lab.sh \"${packslipToolchain}\" || code=\$?; if [ \"\${code:-0}\" = 2 ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
+                            "bash scripts/packslip-lab.sh \"${packslipToolchain}\" || code=\$?; if [ \"\${code:-0}\" = 2 ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1 --show-output",
                             skipStatusFile = "$uatRunRoot/packslip-it-status.txt",
                         )
                     )
@@ -1444,7 +1457,7 @@ pipeline {
                     sh(
                         "env CARGO_TARGET_DIR='$pipelineCargoDir' python3 scripts/test-cost-history.py measure --out-dir $pipelineReportsDir " +
                             "--stage 'e2e (real clients and conformance)' --phase execution " +
-                            "--shell 'cargo test --workspace --test oci_e2e_contract -- --test-threads=1 " +
+                            "--shell 'cargo test --workspace --test oci_e2e_contract -- --test-threads=1 --show-output " +
                             "> \"\$HODEI_UAT_ROOT/oci-e2e.log\" 2>&1; echo \$? > \"\$HODEI_UAT_ROOT/oci-e2e.status\"'"
                     )
                     sh("cat \"\$HODEI_UAT_ROOT/oci-e2e.log\"")
