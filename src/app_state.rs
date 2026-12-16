@@ -844,10 +844,7 @@ impl AppState {
     /// worker hands the same Arc here, so the history read and the
     /// delivery look at one store. A state built without it keeps the
     /// audit surface closed with an honest unavailable.
-    pub fn with_audit_outbox(
-        mut self,
-        audit_outbox: Arc<dyn hodei_audit::AuditOutbox>,
-    ) -> Self {
+    pub fn with_audit_outbox(mut self, audit_outbox: Arc<dyn hodei_audit::AuditOutbox>) -> Self {
         self.audit_outbox = Some(audit_outbox);
         self
     }

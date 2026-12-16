@@ -18,9 +18,7 @@ use hodei_artifacts_api::authorization::AuthorizerPort;
 use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::{AppConfig, router::build_router};
 use hodei_audit::outbox::HistoryCursor;
-use hodei_audit::{
-    AuditContext, AuditEvent, AuditOutbox, AuditResult, InMemoryAuditOutbox,
-};
+use hodei_audit::{AuditContext, AuditEvent, AuditOutbox, AuditResult, InMemoryAuditOutbox};
 use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
@@ -107,9 +105,11 @@ impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyA
         hodei_iam::features::create_policy::dto::CreatedPolicy,
         hodei_iam::features::create_policy::error::CreatePolicyError,
     > {
-        Err(hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
-            "stub".into(),
-        ))
+        Err(
+            hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                "stub".into(),
+            ),
+        )
     }
 }
 
@@ -122,9 +122,7 @@ impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter 
         hodei_iam::features::get_policy::dto::PolicyView,
         hodei_iam::features::get_policy::error::GetPolicyError,
     > {
-        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
-            "stub".into(),
-        ))
+        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound("stub".into()))
     }
 }
 
@@ -137,12 +135,14 @@ impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapt
         hodei_iam::features::list_policies::dto::ListPoliciesResponse,
         hodei_iam::features::list_policies::error::ListPoliciesError,
     > {
-        Ok(hodei_iam::features::list_policies::dto::ListPoliciesResponse {
-            policies: vec![],
-            total_count: 0,
-            has_next_page: false,
-            has_previous_page: false,
-        })
+        Ok(
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                policies: vec![],
+                total_count: 0,
+                has_next_page: false,
+                has_previous_page: false,
+            },
+        )
     }
 }
 
@@ -155,9 +155,11 @@ impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyA
         hodei_iam::features::update_policy::dto::PolicyView,
         hodei_iam::features::update_policy::error::UpdatePolicyError,
     > {
-        Err(hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
-            "stub".into(),
-        ))
+        Err(
+            hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
     }
 }
 
@@ -185,19 +187,22 @@ impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for Stu
 }
 
 fn permit_all() -> Arc<dyn AuthorizerPort> {
-    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(Arc::new(
-        CedarAuthorizer::from_policies_unchecked(
-            "permit(principal, action, resource);",
-            Entities::empty(),
-            Arc::new(HrnCedarMapper),
-        )
-        .expect("the authorizer of the test"),
-    )))
+    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
+        Arc::new(
+            CedarAuthorizer::from_policies_unchecked(
+                "permit(principal, action, resource);",
+                Entities::empty(),
+                Arc::new(HrnCedarMapper),
+            )
+            .expect("the authorizer of the test"),
+        ),
+    ))
 }
 
 /// The router of the test, with the outbox it is told to run (or none).
 fn the_router(outbox: Option<Arc<InMemoryAuditOutbox>>) -> axum::Router {
-    let root = CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
     let mut state = AppState::from_composition_root("test".to_string(), root)
         .with_authorization(permit_all())
         .with_authenticator(Arc::new(TestAuthenticator));
@@ -233,23 +238,54 @@ fn at(seconds: i64) -> DateTime<Utc> {
 /// globex: pending newest, claimed in the middle, delivered oldest.
 async fn the_seeded_outbox() -> Arc<InMemoryAuditOutbox> {
     let outbox = Arc::new(InMemoryAuditOutbox::empty());
-    outbox.put_pending(&the_event("e-pending", ACME, at(30))).await.expect("put");
-    outbox.put_pending(&the_event("e-claimed", ACME, at(20))).await.expect("put");
-    outbox.put_pending(&the_event("e-delivered", ACME, at(10))).await.expect("put");
-    outbox.put_pending(&the_event("e-foreign", GLOBEX, at(40))).await.expect("put");
+    outbox
+        .put_pending(&the_event("e-pending", ACME, at(30)))
+        .await
+        .expect("put");
+    outbox
+        .put_pending(&the_event("e-claimed", ACME, at(20)))
+        .await
+        .expect("put");
+    outbox
+        .put_pending(&the_event("e-delivered", ACME, at(10)))
+        .await
+        .expect("put");
+    outbox
+        .put_pending(&the_event("e-foreign", GLOBEX, at(40)))
+        .await
+        .expect("put");
     let until = at(20) + chrono::Duration::minutes(5);
-    outbox.claim("e-claimed", "worker-1", until, at(20)).await.expect("claim").expect("claimed");
-    outbox.claim("e-delivered", "worker-1", until, at(20)).await.expect("claim").expect("claimed");
-    outbox.mark_delivered("e-delivered", "worker-1", at(21)).await.expect("delivered");
+    outbox
+        .claim("e-claimed", "worker-1", until, at(20))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    outbox
+        .claim("e-delivered", "worker-1", until, at(20))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    outbox
+        .mark_delivered("e-delivered", "worker-1", at(21))
+        .await
+        .expect("delivered");
     outbox
 }
 
-async fn get(router: &axum::Router, path: &str, token: Option<&str>) -> (StatusCode, Value, String) {
+async fn get(
+    router: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+) -> (StatusCode, Value, String) {
     let mut builder = Request::builder().method("GET").uri(path);
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    let response = router.clone().oneshot(builder.body(Body::empty()).expect("request")).await.expect("the router answers");
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).expect("request"))
+        .await
+        .expect("the router answers");
     let status = response.status();
     let challenge = response
         .headers()
@@ -257,7 +293,9 @@ async fn get(router: &axum::Router, path: &str, token: Option<&str>) -> (StatusC
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
     let text = String::from_utf8(bytes.to_vec()).expect("utf8");
     let value = serde_json::from_str(&text).unwrap_or(Value::Null);
     (status, value, challenge)
@@ -269,14 +307,35 @@ async fn the_history_is_only_the_callers_and_a_claim_is_not_a_delivery() {
     let (status, body, _) = get(&router, "/api/v1/audit/events", Some("alice")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let events = body["events"].as_array().expect("the events");
-    let ids: Vec<&str> = events.iter().map(|e| e["event_id"].as_str().expect("id")).collect();
-    assert_eq!(ids, vec!["e-pending", "e-claimed", "e-delivered"], "newest first, own account only");
-    let states: Vec<&str> = events.iter().map(|e| e["delivery_state"].as_str().expect("state")).collect();
-    assert_eq!(states, vec!["pending", "claimed", "delivered"], "claimed is read as claimed, never as delivered");
+    let ids: Vec<&str> = events
+        .iter()
+        .map(|e| e["event_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["e-pending", "e-claimed", "e-delivered"],
+        "newest first, own account only"
+    );
+    let states: Vec<&str> = events
+        .iter()
+        .map(|e| e["delivery_state"].as_str().expect("state"))
+        .collect();
+    assert_eq!(
+        states,
+        vec!["pending", "claimed", "delivered"],
+        "claimed is read as claimed, never as delivered"
+    );
     assert_eq!(body["coverage"], json!("durable_outbox"));
-    assert_eq!(body["retention"], json!("none_applied"), "the absent retention is declared, not invented");
+    assert_eq!(
+        body["retention"],
+        json!("none_applied"),
+        "the absent retention is declared, not invented"
+    );
     assert!(body["next_cursor"].is_null(), "the walk ends here");
-    assert!(!format!("{body}").contains("e-foreign"), "the foreign event is not even named");
+    assert!(
+        !format!("{body}").contains("e-foreign"),
+        "the foreign event is not even named"
+    );
     assert!(events.iter().all(|e| e["tenant"] == json!(ACME)));
 }
 
@@ -285,20 +344,51 @@ async fn the_cursor_walks_the_history_and_a_bad_one_is_refused() {
     let router = the_router(Some(the_seeded_outbox().await));
     let (status, first, _) = get(&router, "/api/v1/audit/events?limit=2", Some("alice")).await;
     assert_eq!(status, StatusCode::OK, "body: {first}");
-    let first_ids: Vec<&str> = first["events"].as_array().expect("events").iter().map(|e| e["event_id"].as_str().expect("id")).collect();
+    let first_ids: Vec<&str> = first["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|e| e["event_id"].as_str().expect("id"))
+        .collect();
     assert_eq!(first_ids, vec!["e-pending", "e-claimed"]);
-    let cursor = first["next_cursor"].as_str().expect("the walk continues").to_string();
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("the walk continues")
+        .to_string();
 
-    let (status, second, _) = get(&router, &format!("/api/v1/audit/events?limit=2&cursor={cursor}"), Some("alice")).await;
+    let (status, second, _) = get(
+        &router,
+        &format!("/api/v1/audit/events?limit=2&cursor={cursor}"),
+        Some("alice"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {second}");
-    let second_ids: Vec<&str> = second["events"].as_array().expect("events").iter().map(|e| e["event_id"].as_str().expect("id")).collect();
+    let second_ids: Vec<&str> = second["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|e| e["event_id"].as_str().expect("id"))
+        .collect();
     assert_eq!(second_ids, vec!["e-delivered"]);
     assert!(second["next_cursor"].is_null());
 
-    let (status, refused, _) = get(&router, "/api/v1/audit/events?cursor=not-a-cursor", Some("alice")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a cursor that does not decode is refused: {refused}");
+    let (status, refused, _) = get(
+        &router,
+        "/api/v1/audit/events?cursor=not-a-cursor",
+        Some("alice"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a cursor that does not decode is refused: {refused}"
+    );
     let (status, refused, _) = get(&router, "/api/v1/audit/events?limit=0", Some("alice")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a zero limit is refused: {refused}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a zero limit is refused: {refused}"
+    );
 }
 
 #[tokio::test]
@@ -306,7 +396,12 @@ async fn bob_sees_his_own_history_and_not_alices() {
     let router = the_router(Some(the_seeded_outbox().await));
     let (status, body, _) = get(&router, "/api/v1/audit/events", Some("bob")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    let ids: Vec<&str> = body["events"].as_array().expect("events").iter().map(|e| e["event_id"].as_str().expect("id")).collect();
+    let ids: Vec<&str> = body["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|e| e["event_id"].as_str().expect("id"))
+        .collect();
     assert_eq!(ids, vec!["e-foreign"]);
 }
 
@@ -314,17 +409,31 @@ async fn bob_sees_his_own_history_and_not_alices() {
 async fn the_sources_say_unknown_where_nobody_stamps_a_signal() {
     let outbox = Arc::new(InMemoryAuditOutbox::empty());
     let waiting_since = Utc::now() - chrono::Duration::seconds(120);
-    outbox.put_pending(&the_event("e-waiting", ACME, waiting_since)).await.expect("put");
+    outbox
+        .put_pending(&the_event("e-waiting", ACME, waiting_since))
+        .await
+        .expect("put");
     let router = the_router(Some(outbox));
     let (status, body, _) = get(&router, "/api/v1/observability/sources", Some("alice")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let source = &body["sources"][0];
     assert_eq!(source["name"], json!("audit_delivery"));
-    assert!(source["heartbeat_at"].is_null(), "no heartbeat producer: unknown declared, never a healthy instant");
-    assert!(source["checkpoint"].is_null(), "no checkpoint producer: unknown declared");
+    assert!(
+        source["heartbeat_at"].is_null(),
+        "no heartbeat producer: unknown declared, never a healthy instant"
+    );
+    assert!(
+        source["checkpoint"].is_null(),
+        "no checkpoint producer: unknown declared"
+    );
     assert_eq!(source["waiting"], json!(1));
-    let lag = source["lag_secs"].as_i64().expect("the real lag of the waiting event");
-    assert!((60..3600).contains(&lag), "the lag is the age of the oldest waiting event: {lag}");
+    let lag = source["lag_secs"]
+        .as_i64()
+        .expect("the real lag of the waiting event");
+    assert!(
+        (60..3600).contains(&lag),
+        "the lag is the age of the oldest waiting event: {lag}"
+    );
 }
 
 #[tokio::test]
@@ -349,13 +458,26 @@ async fn the_cursor_round_trips_through_the_port_read() {
     // The port-level walk behind the HTTP cursor, with a shared instant:
     // the identifier tie-break keeps the walk total.
     let outbox = InMemoryAuditOutbox::empty();
-    outbox.put_pending(&the_event("e-a", ACME, at(10))).await.expect("put");
-    outbox.put_pending(&the_event("e-b", ACME, at(10))).await.expect("put");
+    outbox
+        .put_pending(&the_event("e-a", ACME, at(10)))
+        .await
+        .expect("put");
+    outbox
+        .put_pending(&the_event("e-b", ACME, at(10)))
+        .await
+        .expect("put");
     let first = outbox.history(ACME, None, 1).await.expect("history");
     assert_eq!(first.entries[0].event.event_id, "e-b");
     let last = &first.entries[0];
     let page = outbox
-        .history(ACME, Some(HistoryCursor { occurred_at: last.event.timestamp, event_id: last.event.event_id.clone() }), 10)
+        .history(
+            ACME,
+            Some(HistoryCursor {
+                occurred_at: last.event.timestamp,
+                event_id: last.event.event_id.clone(),
+            }),
+            10,
+        )
         .await
         .expect("history");
     assert_eq!(page.entries.len(), 1);

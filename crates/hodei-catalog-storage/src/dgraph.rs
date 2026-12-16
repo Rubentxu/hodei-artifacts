@@ -36,11 +36,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
+use hodei_audit::outbox::{HistoryCursor, HistoryPage};
 use hodei_audit::{
     AuditContext, AuditEntry, AuditError, AuditEvent, AuditOutbox, AuditResult, EntryState,
     OutboxQueue,
 };
-use hodei_audit::outbox::{HistoryCursor, HistoryPage};
 use hodei_catalog::search::{
     RepositoryAttribute, SearchHit, SearchPage, SearchQuery, parse_search_cursor,
 };

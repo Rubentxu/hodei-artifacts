@@ -722,15 +722,9 @@ mod tests {
                 .expect("put");
         }
 
-        let full = outbox
-            .pending(the_moment(), 100)
-            .await
-            .expect("pending");
+        let full = outbox.pending(the_moment(), 100).await.expect("pending");
         assert_eq!(full.len(), 3);
-        let page = outbox
-            .pending(the_moment(), 2)
-            .await
-            .expect("pending");
+        let page = outbox.pending(the_moment(), 2).await.expect("pending");
         assert_eq!(page.len(), 2, "the page stops at the budget");
         assert_eq!(page[0].event.event_id, "e-1");
         assert_eq!(page[1].event.event_id, "e-2");
@@ -783,7 +777,12 @@ mod tests {
         // An event held under a live lease is not part of the waiting queue:
         // it is claimed, and its claim has not died.
         outbox
-            .claim("e-2", "worker-1", the_moment() + chrono::Duration::minutes(1), the_moment())
+            .claim(
+                "e-2",
+                "worker-1",
+                the_moment() + chrono::Duration::minutes(1),
+                the_moment(),
+            )
             .await
             .expect("claim");
         let queue = outbox.queue(the_moment()).await.expect("queue");
@@ -815,7 +814,11 @@ mod tests {
             .expect("put");
 
         let page = outbox.history("acme", None, 10).await.expect("history");
-        let ids: Vec<&str> = page.entries.iter().map(|entry| entry.event.event_id.as_str()).collect();
+        let ids: Vec<&str> = page
+            .entries
+            .iter()
+            .map(|entry| entry.event.event_id.as_str())
+            .collect();
         assert_eq!(ids, vec!["e-mine"], "the foreign event is not in the page");
         assert!(!page.has_more);
     }
@@ -823,13 +826,26 @@ mod tests {
     #[tokio::test]
     async fn the_history_walks_newest_first_without_repeating_or_skipping() {
         let outbox = InMemoryAuditOutbox::empty();
-        outbox.put_pending(&the_event_at("e-1", "acme", 10)).await.expect("put");
-        outbox.put_pending(&the_event_at("e-2", "acme", 30)).await.expect("put");
-        outbox.put_pending(&the_event_at("e-3", "acme", 20)).await.expect("put");
+        outbox
+            .put_pending(&the_event_at("e-1", "acme", 10))
+            .await
+            .expect("put");
+        outbox
+            .put_pending(&the_event_at("e-2", "acme", 30))
+            .await
+            .expect("put");
+        outbox
+            .put_pending(&the_event_at("e-3", "acme", 20))
+            .await
+            .expect("put");
 
         let first = outbox.history("acme", None, 2).await.expect("history");
         assert!(first.has_more);
-        let first_ids: Vec<&str> = first.entries.iter().map(|entry| entry.event.event_id.as_str()).collect();
+        let first_ids: Vec<&str> = first
+            .entries
+            .iter()
+            .map(|entry| entry.event.event_id.as_str())
+            .collect();
         assert_eq!(first_ids, vec!["e-2", "e-3"]);
 
         let last = first.entries.last().expect("the page has a last entry");
@@ -837,10 +853,21 @@ mod tests {
             occurred_at: last.event.timestamp,
             event_id: last.event.event_id.clone(),
         };
-        let second = outbox.history("acme", Some(cursor), 2).await.expect("history");
+        let second = outbox
+            .history("acme", Some(cursor), 2)
+            .await
+            .expect("history");
         assert!(!second.has_more);
-        let second_ids: Vec<&str> = second.entries.iter().map(|entry| entry.event.event_id.as_str()).collect();
-        assert_eq!(second_ids, vec!["e-1"], "the walk continues where the page ended");
+        let second_ids: Vec<&str> = second
+            .entries
+            .iter()
+            .map(|entry| entry.event.event_id.as_str())
+            .collect();
+        assert_eq!(
+            second_ids,
+            vec!["e-1"],
+            "the walk continues where the page ended"
+        );
     }
 
     #[tokio::test]
@@ -848,7 +875,10 @@ mod tests {
         let outbox = InMemoryAuditOutbox::empty();
         outbox.put_pending(&the_event("e-1")).await.expect("put");
         let until = the_moment() + chrono::Duration::minutes(1);
-        outbox.claim("e-1", "worker-1", until, the_moment()).await.expect("claim");
+        outbox
+            .claim("e-1", "worker-1", until, the_moment())
+            .await
+            .expect("claim");
 
         let page = outbox.history("acme", None, 10).await.expect("history");
         assert_eq!(page.entries.len(), 1);

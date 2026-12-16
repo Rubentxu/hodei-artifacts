@@ -41,8 +41,8 @@ use axum::{
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, SecondsFormat, Utc};
-use hodei_audit::outbox::HistoryCursor;
 use hodei_audit::AuditEntry;
+use hodei_audit::outbox::HistoryCursor;
 
 use crate::app_state::AppState;
 use crate::handlers::{Authentication, error_body, the_context};
@@ -154,9 +154,7 @@ impl From<&AuditEntry> for AuditEventView {
             actor: event.context.actor.clone(),
             tenant: event.context.tenant.clone(),
             correlation_id: event.context.correlation_id.clone(),
-            occurred_at: event
-                .timestamp
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
+            occurred_at: event.timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
             action: event.action.clone(),
             resource: event.resource.clone(),
             digest: event.digest.clone(),
@@ -164,9 +162,9 @@ impl From<&AuditEntry> for AuditEventView {
             delivery_state: entry.state.as_str().to_string(),
             attempts: entry.attempts,
             last_error: entry.last_error.clone(),
-            delivered_at: entry.delivered_at.map(|at| {
-                at.to_rfc3339_opts(SecondsFormat::Millis, true)
-            }),
+            delivered_at: entry
+                .delivered_at
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true)),
         }
     }
 }
@@ -217,7 +215,10 @@ pub async fn list_audit_events(
     Query(query): Query<AuditEventsQuery>,
 ) -> Result<Json<AuditEventsPage>, AuditApiError> {
     let context = the_context(&state, &headers).await?;
-    let outbox = state.audit_outbox.as_ref().ok_or(AuditApiError::Unavailable)?;
+    let outbox = state
+        .audit_outbox
+        .as_ref()
+        .ok_or(AuditApiError::Unavailable)?;
     let limit = match query.limit {
         None => DEFAULT_LIMIT,
         Some(0) => {
@@ -315,7 +316,10 @@ pub async fn list_audit_sources(
     headers: HeaderMap,
 ) -> Result<Json<AuditSourcesView>, AuditApiError> {
     let _context = the_context(&state, &headers).await?;
-    let outbox = state.audit_outbox.as_ref().ok_or(AuditApiError::Unavailable)?;
+    let outbox = state
+        .audit_outbox
+        .as_ref()
+        .ok_or(AuditApiError::Unavailable)?;
     let queue = outbox
         .queue(Utc::now())
         .await
@@ -347,14 +351,9 @@ fn encode_cursor(event_id: &str, occurred_at: DateTime<Utc>) -> String {
 /// is not an instant and an identifier, is refused: restarting the
 /// walk in silence would present the first page as the continuation.
 fn decode_cursor(cursor: &str) -> Result<HistoryCursor, AuditApiError> {
-    let refuse = || {
-        AuditApiError::BadRequest(
-            "the cursor does not continue this history".to_string(),
-        )
-    };
-    let plain = URL_SAFE_NO_PAD
-        .decode(cursor)
-        .map_err(|_| refuse())?;
+    let refuse =
+        || AuditApiError::BadRequest("the cursor does not continue this history".to_string());
+    let plain = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| refuse())?;
     let text = String::from_utf8(plain).map_err(|_| refuse())?;
     let (millis, event_id) = text.split_once('|').ok_or_else(refuse)?;
     let millis: i64 = millis.parse().map_err(|_| refuse())?;

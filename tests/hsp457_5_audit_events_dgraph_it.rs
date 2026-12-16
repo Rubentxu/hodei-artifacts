@@ -88,9 +88,7 @@ fn the_event(run: &str, account: &str, name: &str) -> AuditEvent {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_durable_history_pages_one_accounts_states_without_the_other() {
     if std::env::var(GATE).as_deref() != Ok("1") {
-        eprintln!(
-            "SKIPPED: set {GATE}=1 to run the durable history walk on its own podman lab"
-        );
+        eprintln!("SKIPPED: set {GATE}=1 to run the durable history walk on its own podman lab");
         return;
     }
     let run = nonce();
@@ -147,7 +145,10 @@ async fn the_durable_history_pages_one_accounts_states_without_the_other() {
         .history(&account_one, None, 2)
         .await
         .expect("the history answers");
-    assert!(first.has_more, "three stated facts do not fit one page of two");
+    assert!(
+        first.has_more,
+        "three stated facts do not fit one page of two"
+    );
     let first_ids: Vec<&str> = first
         .entries
         .iter()
@@ -194,7 +195,10 @@ async fn the_durable_history_pages_one_accounts_states_without_the_other() {
     // The queue behind the sources read: the pending fact and the live
     // claim are not both waiting — the claim's lease has not died.
     let queue = outbox.queue(Utc::now()).await.expect("the queue answers");
-    assert_eq!(queue.waiting, 2, "the two pending facts wait; the claimed one does not");
+    assert_eq!(
+        queue.waiting, 2,
+        "the two pending facts wait; the claimed one does not"
+    );
 
     // The lab is returned at rest, like the 472 walk: what the walk
     // started is stopped before the ownership contract reclaims it.
