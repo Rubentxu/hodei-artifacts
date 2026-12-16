@@ -381,6 +381,18 @@ mismo que el del chart: **el despliegue en vivo es DPL-04 y aún no
 se ha ejecutado**; aquí se documenta y se prueba el render, no se
 declara instalado nada.
 
+> **Tráfico interno en claro: supuesto explícito de esta topología.**
+> En este perfil, la API habla con el Alpha de Dgraph sin TLS
+> (`graph.tls.enabled: false`) y con Garage por S3 también sin TLS
+> (`s3.tls: false`): ambas rutas viajan **en claro dentro del
+> clúster**. Esta instalación asume una **red interna confiable**,
+> y el supuesto se agrava si la `NetworkPolicy` opt-in del chart
+> queda apagada, como ocurre por defecto en este fichero. Si ese
+> supuesto no vale para tu clúster, no instales este perfil tal
+> cual: la alternativa soportada es un **Alpha externo con TLS y
+> CA** (`graph.tls` con `caConfigMap`), descrita en el apartado
+> «[TLS hacia Dgraph](#tls-hacia-dgraph)».
+
 ### Qué instala `values-production.yaml`
 
 | Pieza | Declaración | Por qué |
@@ -452,19 +464,23 @@ segundo nombre válido en ningún sitio):
 | `hodei-runtime` | `Opaque` | `auth-jwt-secret`, `metadata-signer-armor` | Secreto JWT y firmante de metadatos, ambos `optional: true` |
 | `artifacts-tls` | `kubernetes.io/tls` | `tls.crt`, `tls.key` | El Ingress (`ingress.tls[].secretName`) |
 
-**CA de Dgraph: en esta topología no se crea ninguna.** Con
-`dgraph.enabled: true` el chart no configura TLS en su Alpha
-(`templates/dgraph.yaml` no declara certificados ni flags TLS) y
-`values-production.yaml` pone `graph.tls.enabled: false`, así que
-el volumen `dgraph-ca` ni siquiera se renderiza. La CA solo entra
-si se apunta a un Alpha **externo** con TLS
-(`graph.tls.caConfigMap` con la clave `ca.crt`, como documenta el
-apartado «TLS hacia Dgraph» más abajo): no es el caso de cliente
-de este fichero y no hay que crear ese ConfigMap para instalarlo.
+**CA de Dgraph: en esta topología no se crea ninguna, porque el
+Alpha interno viaja en claro.** Con `dgraph.enabled: true` el
+chart no configura TLS en su Alpha (`templates/dgraph.yaml` no
+declara certificados ni flags TLS) y `values-production.yaml`
+pone `graph.tls.enabled: false`, así que el volumen `dgraph-ca`
+ni siquiera se renderiza. Esa ausencia es la cara visible del
+aviso de tráfico interno en claro al principio de esta sección:
+si tu red interna no es confiable, este perfil no es el tuyo y
+la CA deja de ser opcional: usa un Alpha **externo** con TLS
+(`graph.tls.caConfigMap` con la clave `ca.crt`, como documenta
+el apartado «TLS hacia Dgraph» más abajo).
 
 Generación para laboratorio (valores fuertes y desechables; en
 producción, los mismos comandos con valores custodiados en el
-gestor de secretos del operador — nunca en el repo):
+gestor de secretos del operador — nunca en el repo; la excepción
+es la contraseña ACL, que arranca con el valor por defecto de
+Dgraph y se rota tras instalar, paso 5 de la instalación):
 
 ```bash
 export NS=hodei-artifacts
@@ -492,16 +508,18 @@ kubectl create secret generic hodei-garage -n "$NS" \
   --from-literal=admin-token="$(openssl rand -base64 32)"
 
 # 4) ACL de Dgraph: HMAC del Alpha (>= 32 bytes) y contraseña de la
-#    cuenta de servicio (userid `groot` por defecto en el chart).
-#    Esta contraseña debe ser la vigente de esa cuenta en el Alpha:
-#    el chart no crea cuentas; el flujo de cuentas ACL está en
-#    deploy/dgraph/README.md y su prueba en vivo llega con DPL-04.
+#    cuenta de servicio (userid `groot`, namespace 0 por defecto en
+#    el chart). Un Alpha fresco nace con la contraseña por defecto
+#    de Dgraph para `groot` (`password`): el chart no crea cuentas
+#    ni fija contraseñas, así que este Secret arranca con ese valor
+#    por defecto para que la API pueda hacer su primer login, y la
+#    contraseña se rota justo después de instalar (paso 5 de
+#    «Instalación paso a paso»). Un valor aleatorio aquí sin rotar
+#    el Alpha detrás dejaría a la API sin login ACL.
 kubectl create secret generic hodei-dgraph-acl -n "$NS" \
   --from-literal=hmac-secret="$(openssl rand -hex 32)"
-GROOT_PW="$(openssl rand -base64 32)"
 kubectl create secret generic hodei-dgraph-credentials -n "$NS" \
-  --from-literal=password="$GROOT_PW"
-unset GROOT_PW   # guardar ese valor solo donde decida el operador
+  --from-literal=password="password"   # defecto de Dgraph: solo bootstrap, rotar tras instalar
 
 # 5) Runtime opcional (optional: true en la plantilla, ver el
 #    troubleshooting): el secreto JWT se genera aquí; la armadura
@@ -594,6 +612,65 @@ los comandos de arriba no escriben los secretos en disco.
    clave existen. La primera instalación tarda lo que tarden el
    aprovisionamiento de volúmenes, Dgraph y ese layout.
 
+5. **Rota la contraseña de `groot` en el Alpha y reinicia la API
+   con la nueva.** Hasta aquí, la contraseña vigente en el Alpha
+   es el valor por defecto público de Dgraph (`password`): la
+   instalación no se da por buena ni se entrega con ese valor en
+   pie. Hazlo en la misma ventana de instalación, antes de dar
+   el servicio por operativo:
+
+   ```bash
+   # 5a) Rotar en el Alpha. El canal verificado en la imagen
+   #     fijada del chart (docker.io/dgraph/dgraph:v25.5.1@sha256:f7459f39…)
+   #     es su CLI ACL: el subcomando `mod` («modify a user's
+   #     password») con los flags `--user`, `--new_password` y
+   #     `--guardian-creds user=…;password=…;namespace=…`, tal
+   #     como los imprime `dgraph acl mod --help` en esa imagen.
+   #     No se documenta ninguna mutación GraphQL de rotación:
+   #     no hay nombre verificado para ella en esta imagen.
+   #     Se ejecuta dentro del pod del Alpha (la imagen lleva el
+   #     binario y su IP de pod está en la whitelist del guardian;
+   #     desde tu máquina el login ACL no entra en rango):
+   kubectl exec -it -n "$NS" hodei-hodei-artifacts-dgraph-alpha-0 -- \
+     dgraph acl mod --user groot --new_password \
+     --guardian-creds "user=groot;password=password;namespace=0"
+   # (-it: el CLI pide la contraseña nueva por el terminal; no
+   #  va en argv. La contraseña actual sí va en --guardian-creds,
+   #  con el formato de la ayuda: en esta primera rotación es el
+   #  valor por defecto ya público.)
+   ```
+
+   Con otro nombre de release, el pod del Alpha es
+   `<release>-hodei-artifacts-dgraph-alpha-0` (derívalo con
+   `kubectl get pods -n "$NS"`). Después, lleva la contraseña
+   rotada al Secret que consume la API y reinicia sus pods: la
+   variable llega por `secretKeyRef`, así que sin reinicio el
+   pod sigue con la contraseña vieja en memoria.
+
+   ```bash
+   # 5b) Actualizar el Secret (sin imprimir el valor) y reiniciar:
+   kubectl create secret generic hodei-dgraph-credentials -n "$NS" \
+     --from-literal=password="<contraseña rotada>" \
+     --dry-run=client -o yaml | kubectl apply -f -
+   kubectl rollout restart deployment/hodei-hodei-artifacts -n "$NS"
+   kubectl rollout status deployment/hodei-hodei-artifacts -n "$NS" --timeout=300s
+   ```
+
+   La verificación de la sección siguiente
+   (`/health/ready`) confirma el login ya con la contraseña
+   rotada. Si la rotación falla, no dejes la instalación en pie
+   con el valor por defecto: para la API (`kubectl scale
+   deployment/hodei-hodei-artifacts -n "$NS" --replicas=0`) y
+   repite el paso hasta cerrarlo. El riesgo, acotado pero real
+   mientras dure la ventana, es que quien alcance el Alpha
+   desde el rango de la whitelist entre como `groot` con una
+   contraseña pública; el Service del Alpha es interno y sin
+   ruta por el Ingress, y el login del guardian solo acepta los
+   rangos declarados en `dgraph.securityWhitelist`. Los nombres
+   de subcomando y flags salen de la ayuda de la imagen fijada;
+   el ejercicio completo en un clúster real sigue siendo
+   DPL-04, como el resto de esta sección.
+
 ### Verificación tras la instalación
 
 ```bash
@@ -638,7 +715,7 @@ de datos probado. Dicho eso, el procedimiento con Helm es:
 # 1) Resolver el digest nuevo del registro (nunca fijar a ojo) y
 #    editar SOLO image.digest en tu copia de valores. Ejemplo con
 #    la sesión gh del operador (token+manifiesto vía curl):
-REG_TOKEN=$(curl -sS -u "Rubentxu:$(gh auth token)" \
+REG_TOKEN=$(curl -sS -u "$(gh api user --jq .login):$(gh auth token)" \
   "https://ghcr.io/token?service=ghcr.io&scope=repository:rubentxu/hodei-artifacts-api:pull" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
 curl -sS -I -H "Authorization: Bearer $REG_TOKEN" \
@@ -752,7 +829,10 @@ Garage ya exponen:
 # la whitelist ACL) se hace login del guardian (POST /login con
 # userid/password; la respuesta trae data.accessJWT) y la mutación
 # de backup con la cabecera X-Dgraph-AccessToken. La contraseña se
-# lee del Secret a una variable local y no se imprime:
+# lee del Secret a una variable local y no se imprime: es la
+# contraseña vigente de `groot`, la rotada en el paso 5 de la
+# instalación (con el valor por defecto solo si ese paso quedó
+# sin cerrar):
 ALPHA_SVC=hodei-hodei-artifacts-dgraph-alpha
 GROOT_PW=$(kubectl get secret hodei-dgraph-credentials -n "$NS" \
   -o jsonpath='{.data.password}' | base64 -d)
@@ -1000,8 +1080,11 @@ echo "SC=$SC PODCIDR=$PODCIDR"   # en microk8s la SC suele llamarse microk8s-hos
 
 # 2) Secretos: los mismos seis de la sección de producción
 #    (hodei-image-pull, hodei-s3, hodei-garage, hodei-dgraph-acl,
-#    hodei-dgraph-credentials, hodei-runtime) con openssl, más el
-#    séptimo, el TLS autofirmado del laboratorio para el host nip.io:
+#    hodei-dgraph-credentials, hodei-runtime) con openssl —salvo
+#    la contraseña ACL, que nace con el valor por defecto de
+#    Dgraph y se rota igual que en producción (pasos 4 y 5)—,
+#    más el séptimo, el TLS autofirmado del laboratorio para el
+#    host nip.io:
 openssl req -x509 -newkey rsa:2048 -nodes \
   -keyout /tmp/hodei-lab.key -out /tmp/hodei-lab.crt -days 365 \
   -subj "/CN=$HOST_LAB" -addext "subjectAltName=DNS:$HOST_LAB"
