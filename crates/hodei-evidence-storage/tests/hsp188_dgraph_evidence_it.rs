@@ -101,6 +101,7 @@ fn envelope(external_id: &str, bytes: &[u8]) -> IngestionEnvelope {
         relation_claim: None,
         observed_at: chrono::Utc::now(),
         valid_from: None,
+        valid_to: None,
         verification: EvidenceVerification::verified("sha256"),
         normalization: Normalization::new("pipelinek", "1.0.0"),
         correlation_id: Some("hsp188-it".to_owned()),

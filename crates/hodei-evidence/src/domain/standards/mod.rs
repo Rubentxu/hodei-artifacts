@@ -20,6 +20,7 @@
 //! normalized into facts, and the document itself is never rewritten.
 
 pub mod attestation;
+pub mod deployment_observation;
 pub mod identity;
 pub mod sbom;
 
@@ -27,6 +28,11 @@ pub use attestation::{
     Attestation, AttestationStatement, AttestationSubject, AttestationVerification, DsseEnvelope,
     DsseSignature, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_TYPE, SLSA_PROVENANCE_PREDICATE_TYPE,
     SignatureFailure, SlsaProvenance,
+};
+pub use deployment_observation::{
+    DEPLOYMENT_OBSERVATION_SCHEMA, DEPLOYMENT_OBSERVATION_SCHEMA_VERSION, DeploymentObservation,
+    DeploymentObservationError, DeploymentObservationState, DeploymentOwner, DigestProvenance,
+    digest_from_image_id, parse_sha256_digest, pinned_digest, provenance_for,
 };
 pub use identity::{
     CANONICALIZATION_VERSION, ExternalIdentity, IdentityNamespace, MappingConfidence,

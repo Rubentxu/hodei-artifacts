@@ -64,6 +64,10 @@ pub use domain::graph::{
 };
 pub use domain::idempotency::{IdempotencyKey, Redelivery};
 pub use domain::ingestion::{IngestionEnvelope, IngestionOutcome, RejectionReason};
+pub use domain::standards::deployment_observation::{
+    DEPLOYMENT_OBSERVATION_SCHEMA, DEPLOYMENT_OBSERVATION_SCHEMA_VERSION, DeploymentObservation,
+    DeploymentObservationError, DeploymentObservationState, DeploymentOwner, DigestProvenance,
+};
 pub use domain::read_set::{ReadKind, ReadSet, ReadStamp};
 pub use domain::version::{SchemaVersion, Upcaster, Upcasters, VersionError};
 pub use ports::graph::{

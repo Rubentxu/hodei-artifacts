@@ -285,6 +285,138 @@ fn p6_a_superseded_event_without_a_claim_projects_nothing() {
     );
 }
 
+/// P7 (HSP-475) The two-step withdrawal of a deployment claim: an
+/// accepted `withdrawn` observation revises the previous observation
+/// and temporarily supports the same relation; a superseded event
+/// then withdraws the withdrawal's own support. Applied in order,
+/// the net is a relation with no support — and both steps are in
+/// the history that produced them.
+#[test]
+fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
+    let projector = EvidenceGraphProjector::new();
+    let deployment =
+        Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:deployment/lab/apps/Deployment/web")
+            .expect("an HRN");
+    let claim = RelationClaim {
+        relation: RelationType::DeployedAs,
+        from: artifact(),
+        to: deployment.clone(),
+        from_kind: NodeKind::Artifact,
+        to_kind: NodeKind::Deployment,
+    };
+    // The identities the acceptance derives: the support is named by
+    // the content digest, the record by its derived identity, whose
+    // last segment is that digest.
+    let observed_digest = format!("sha256:{}", "a".repeat(64));
+    let withdrawn_digest = format!("sha256:{}", "b".repeat(64));
+    let observed_record = EvidenceId::new(format!(
+        "evd-deployment_observation-k8s-deployment-collector-k8s:lab/apps/Deployment/web#web@{short}-{observed_digest}",
+        short = "a".repeat(12)
+    ));
+    let withdrawn_record = EvidenceId::new(format!(
+        "evd-deployment_observation-k8s-deployment-collector-k8s:lab/apps/Deployment/web#web@{short}-{withdrawn_digest}",
+        short = "a".repeat(12)
+    ));
+    let accepted = |event_id: &str,
+                    support: &str,
+                    supersedes: Option<EvidenceId>|
+     -> EventEnvelope {
+        let payload = EvidencePayload {
+            evidence_id: EvidenceId::new(support),
+            tenant_hrn: account(),
+            content_digest: support.to_string(),
+            supersedes,
+            relation_claim: Some(claim.clone()),
+        };
+        EventEnvelope::builder(
+            EventId::new(event_id),
+            account(),
+            EventType::EvidenceAccepted,
+        )
+        .stream("tenant-acme", 0)
+        .occurred_at(moment())
+        .recorded_at(moment())
+        .typed_payload(payload)
+        .expect("the payload serializes")
+        .build()
+    };
+
+    // Step 0: the observation supports DeployedAs.
+    let first = projector
+        .project(&accepted("evt-obs", &observed_digest, None))
+        .expect("the observation projects");
+    assert_eq!(first.relations.len(), 1);
+    assert!(first.withdrawals.is_empty());
+
+    // Step 1: the withdrawn observation revises it — the changeset
+    // supports the same relation with the withdrawal and withdraws
+    // the previous support in the same step.
+    let second = projector
+        .project(&accepted(
+            "evt-wd",
+            &withdrawn_digest,
+            Some(observed_record.clone()),
+        ))
+        .expect("the withdrawal projects");
+    assert_eq!(second.relations.len(), 1, "the withdrawal carries the old claim");
+    assert_eq!(second.withdrawals.len(), 1);
+    assert_eq!(
+        second.withdrawals[0].evidence_id,
+        EvidenceId::new(&observed_digest),
+        "the revision withdraws the observed support"
+    );
+
+    // Step 2: the superseded event withdraws the withdrawal's support.
+    let superseded_payload = EvidencePayload {
+        evidence_id: EvidenceId::new(&withdrawn_digest),
+        tenant_hrn: account(),
+        content_digest: withdrawn_digest.clone(),
+        supersedes: Some(withdrawn_record),
+        relation_claim: Some(claim.clone()),
+    };
+    let third_event = EventEnvelope::builder(
+        EventId::new("evt-wd-superseded"),
+        account(),
+        EventType::EvidenceSuperseded,
+    )
+    .stream("tenant-acme", 2)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(superseded_payload)
+    .expect("the payload serializes")
+    .build();
+    let third = projector.project(&third_event).expect("the superseded projects");
+    assert_eq!(third.relations.len(), 0, "nothing is re-asserted");
+    assert_eq!(third.withdrawals.len(), 1);
+    assert_eq!(
+        third.withdrawals[0].evidence_id,
+        EvidenceId::new(&withdrawn_digest),
+        "the withdrawn support is the withdrawal's own"
+    );
+
+    // Applied in order, no support of the relation remains.
+    let mut supports: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for changes in [&first, &second, &third] {
+        for relation in &changes.relations {
+            supports.insert((
+                relation.identity(),
+                relation.evidence_id.to_string(),
+            ));
+        }
+        for withdrawal in &changes.withdrawals {
+            supports.remove(&(
+                withdrawal.identity(),
+                withdrawal.evidence_id.to_string(),
+            ));
+        }
+    }
+    assert!(
+        supports.is_empty(),
+        "the net of the two steps is a relation without support: {supports:?}"
+    );
+}
+
 /// The payload shape the acceptance writes for a REVISION: the support is
 /// named with the content digest of the new statement, and the evidence the
 /// revision replaces is named with the derived identity of the previous
