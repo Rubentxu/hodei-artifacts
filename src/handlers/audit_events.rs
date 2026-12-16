@@ -199,7 +199,7 @@ pub struct AuditEventsPage {
     path = "/api/v1/audit/events",
     tag = "audit",
     summary = "Consultar el historial durable de auditoría de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página. La retención declarada es ninguna: el outbox no purga.",
+    description = "Requiere una credencial Bearer verificada; la cuenta procede del principal verificado y no hay parámetro para nombrar otra. Lee el outbox durable que el catálogo escribe en su transacción (no el rastro diagnóstico best-effort de la superficie HTTP): cada entrada con su estado real (`pending`, `claimed` o `delivered`; claimed jamás se presenta como entregado), intentos y último error. La paginación es por cursor opaco, de más nuevo a más viejo, acotada a 100 por página, sin repetir ni saltar entradas aunque muchas compartan el mismo instante: el grupo del instante del borde se lee entero antes de cortar, y un grupo mayor que la cota declarada de 10000 se rechaza en vez de caminarlo saltando filas. La retención declarada es ninguna: el outbox no purga.",
     security(("bearer_auth" = [])),
     params(AuditEventsQuery),
     responses(
@@ -298,24 +298,32 @@ pub struct AuditSourcesView {
 /// no producer stamps yet — heartbeat and checkpoint — `null`,
 /// unknown declared. An empty queue reads as a real zero waiting and
 /// a `null` lag, never as a lag of zero.
+///
+/// These are counts of the **whole deployment**, not of one account:
+/// any verified principal who could read them would learn the queue
+/// of every account. The route therefore lives on the administrative
+/// surface, behind the same gate as the process metrics and the
+/// operation consultation (the configuration switch, the credential
+/// and the `AccessAdminApi` Cedar decision on the route's resource),
+/// and this handler asks for nothing of its own: the gate already
+/// proved who is calling and that it may operate the deployment.
 #[utoipa::path(
     get,
     path = "/api/v1/observability/sources",
     tag = "observability",
     summary = "Consultar el estado de la fuente de auditoría",
-    description = "Requiere una credencial Bearer verificada. Lee la cola real del outbox durable: eventos en espera, edad del más viejo (el lag) y peor número de intentos, como conteos del deployment sin ninguna entrada. Heartbeat y checkpoint no tienen productor todavía: se declaran `null` (desconocido), nunca como señal sana. Sin eventos en espera el lag es `null` y el conteo es el cero real de la cola vacía.",
+    description = "Requiere la superficie administrativa habilitada, una credencial Bearer verificada y el permiso Cedar de la ruta sobre su recurso administrativo. Lee la cola real del outbox durable: eventos en espera, edad del más viejo (el lag) y peor número de intentos, como conteos del deployment sin ninguna entrada. Heartbeat y checkpoint no tienen productor todavía: se declaran `null` (desconocido), nunca como señal sana. Sin eventos en espera el lag es `null` y el conteo es el cero real de la cola vacía.",
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "La fuente de auditoría con su lag real desde la cola del outbox y heartbeat/checkpoint declarados desconocidos.", body = AuditSourcesView, content_type = "application/json"),
-        (status = 401, description = "Credencial ausente o inválida; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 401, description = "Credencial ausente o inválida: la puerta administrativa de la ruta la produce antes de que el handler decida nada; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La superficie administrativa está deshabilitada, no tiene autenticador/autorizador configurados, o el permiso Cedar de la ruta no fue concedido; texto plano de la puerta administrativa.", body = String, content_type = "text/plain; charset=utf-8"),
         (status = 503, description = "El outbox durable no está cableado en este deployment o el almacén no respondió; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8")
     )
 )]
 pub async fn list_audit_sources(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<AuditSourcesView>, AuditApiError> {
-    let _context = the_context(&state, &headers).await?;
     let outbox = state
         .audit_outbox
         .as_ref()
@@ -342,8 +350,17 @@ pub async fn list_audit_sources(
 /// entry of a page, base64url without padding. Opaque to the caller —
 /// it carries no account, and bringing one back only continues the
 /// walk of the caller's own history.
+///
+/// The instant travels at the **full precision of the port timestamp**
+/// (nanoseconds, behind the `n` marker that names the unit): rounding
+/// it to milliseconds here would name a different instant than the
+/// entry holds, and every entry between that millisecond and the real
+/// instant would fall out of the walk — skipped, never repeated.
 fn encode_cursor(event_id: &str, occurred_at: DateTime<Utc>) -> String {
-    let plain = format!("{}|{}", occurred_at.timestamp_millis(), event_id);
+    let nanos = occurred_at
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| occurred_at.timestamp_millis().saturating_mul(1_000_000));
+    let plain = format!("n{nanos}|{event_id}");
     URL_SAFE_NO_PAD.encode(plain.as_bytes())
 }
 
@@ -355,9 +372,17 @@ fn decode_cursor(cursor: &str) -> Result<HistoryCursor, AuditApiError> {
         || AuditApiError::BadRequest("the cursor does not continue this history".to_string());
     let plain = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| refuse())?;
     let text = String::from_utf8(plain).map_err(|_| refuse())?;
-    let (millis, event_id) = text.split_once('|').ok_or_else(refuse)?;
-    let millis: i64 = millis.parse().map_err(|_| refuse())?;
-    let occurred_at = DateTime::from_timestamp_millis(millis).ok_or_else(refuse)?;
+    let (nanos, event_id) = text.split_once('|').ok_or_else(refuse)?;
+    let nanos: i64 = nanos
+        .strip_prefix('n')
+        .ok_or_else(refuse)?
+        .parse()
+        .map_err(|_| refuse())?;
+    let occurred_at = DateTime::from_timestamp(
+        nanos.div_euclid(1_000_000_000),
+        u32::try_from(nanos.rem_euclid(1_000_000_000)).map_err(|_| refuse())?,
+    )
+    .ok_or_else(refuse)?;
     if event_id.is_empty() {
         return Err(refuse());
     }

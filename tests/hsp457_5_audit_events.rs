@@ -199,12 +199,36 @@ fn permit_all() -> Arc<dyn AuthorizerPort> {
     ))
 }
 
+/// An authorizer that grants the administrative surface to the acme
+/// account's alice only, on the exact resource the gate derives for
+/// the sources route: every other principal is refused by default.
+fn admin_alice_only() -> Arc<dyn AuthorizerPort> {
+    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
+        Arc::new(
+            CedarAuthorizer::from_policies_unchecked(
+                r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-observability-sources");"#,
+                Entities::empty(),
+                Arc::new(HrnCedarMapper),
+            )
+            .expect("the authorizer of the test"),
+        ),
+    ))
+}
+
 /// The router of the test, with the outbox it is told to run (or none).
 fn the_router(outbox: Option<Arc<InMemoryAuditOutbox>>) -> axum::Router {
+    the_router_with_authorizer(outbox, permit_all())
+}
+
+/// The router of the test, under the authorizer it is told to run.
+fn the_router_with_authorizer(
+    outbox: Option<Arc<InMemoryAuditOutbox>>,
+    authorizer: Arc<dyn AuthorizerPort>,
+) -> axum::Router {
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
     let mut state = AppState::from_composition_root("test".to_string(), root)
-        .with_authorization(permit_all())
+        .with_authorization(authorizer)
         .with_authenticator(Arc::new(TestAuthenticator));
     if let Some(outbox) = outbox {
         state = state.with_audit_outbox(outbox);
@@ -451,6 +475,93 @@ async fn an_anonymous_caller_is_refused_with_the_challenge() {
     let (status, _, challenge) = get(&router, "/api/v1/audit/events", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(challenge, "Bearer");
+}
+
+/// The sources are deployment-wide counts, so they live on the
+/// administrative surface like the process metrics: a verified
+/// principal without the route's Cedar permission is refused, the
+/// permitted one reads them, and the caller's own history stays a
+/// tenant read under the very same authorizer.
+#[tokio::test]
+async fn the_sources_are_administrative_and_the_history_stays_the_callers() {
+    let router = the_router_with_authorizer(Some(the_seeded_outbox().await), admin_alice_only());
+
+    let (status, refused, _) = get(&router, "/api/v1/observability/sources", Some("bob")).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a principal without the administrative permission does not read deployment counts: {refused}"
+    );
+    let (status, anonymous, _) = get(&router, "/api/v1/observability/sources", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {anonymous}");
+
+    let (status, body, _) = get(&router, "/api/v1/observability/sources", Some("alice")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["sources"][0]["name"], json!("audit_delivery"));
+
+    let (status, body, _) = get(&router, "/api/v1/audit/events", Some("bob")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let ids: Vec<&str> = body["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|e| e["event_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["e-foreign"],
+        "the history remains the caller's own tenant read"
+    );
+}
+
+/// The HTTP cursor carries the port timestamp at full precision:
+/// events that share a millisecond but differ below it are walked in
+/// their instant order, with nothing skipped and nothing repeated.
+#[tokio::test]
+async fn the_http_walk_keeps_events_that_share_a_millisecond() {
+    let outbox = Arc::new(InMemoryAuditOutbox::empty());
+    // One millisecond, three distinct sub-millisecond instants; the
+    // identifiers are dealt against the instant order on purpose.
+    let newest = DateTime::from_timestamp(1_700_000_000, 123_300_000).expect("the moment");
+    let middle = DateTime::from_timestamp(1_700_000_000, 123_200_000).expect("the moment");
+    let oldest = DateTime::from_timestamp(1_700_000_000, 123_100_000).expect("the moment");
+    outbox
+        .put_pending(&the_event("e-1", ACME, newest))
+        .await
+        .expect("put");
+    outbox
+        .put_pending(&the_event("e-9", ACME, middle))
+        .await
+        .expect("put");
+    outbox
+        .put_pending(&the_event("e-5", ACME, oldest))
+        .await
+        .expect("put");
+    let router = the_router(Some(outbox));
+
+    let mut walked: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let path = match &cursor {
+            None => "/api/v1/audit/events?limit=1".to_string(),
+            Some(cursor) => format!("/api/v1/audit/events?limit=1&cursor={cursor}"),
+        };
+        let (status, body, _) = get(&router, &path, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        for event in body["events"].as_array().expect("events") {
+            walked.push(event["event_id"].as_str().expect("id").to_string());
+        }
+        cursor = body["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cursor.is_none(), "the walk terminates");
+    assert_eq!(
+        walked,
+        vec!["e-1".to_string(), "e-9".to_string(), "e-5".to_string()],
+        "newest sub-millisecond first, nothing skipped, nothing repeated"
+    );
 }
 
 #[tokio::test]
