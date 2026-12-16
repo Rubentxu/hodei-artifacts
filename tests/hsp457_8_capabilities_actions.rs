@@ -582,8 +582,8 @@ async fn every_operation_of_the_served_contract_is_announced_exactly_once() {
     let operations = the_contract_operations();
     assert_eq!(
         operations.len(),
-        79,
-        "the served contract carries 79 operations; the pin holds"
+        80,
+        "the served contract carries 80 operations; the pin holds"
     );
     assert_eq!(
         actions.len(),
@@ -1104,7 +1104,7 @@ async fn the_declared_body_bounds_are_the_ones_the_wire_enforces() {
     // body and declares none.
     assert_eq!(
         probed,
-        46,
+        47,
         "the probe swept every declared bound of the contract"
     );
 }
