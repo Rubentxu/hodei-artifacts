@@ -8,6 +8,26 @@
   </head>
   <body>
     <div id="root"></div>
+    <div id="hodei-boot-fallback" hidden role="alert" style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:1rem 1.25rem;border:1px solid #b91c1c;border-radius:.5rem">
+      <h1>La consola no se pudo cargar</h1>
+      <p>El código de la interfaz no llegó o no pudo ejecutarse, por eso la página está en blanco. Pulsa Reintentar para volver a cargarla; si el problema continúa, avisa al equipo que administra el servicio.</p>
+      <button type="button" onclick="window.location.reload()">Reintentar</button>
+    </div>
+    <noscript>
+      <div style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:1rem 1.25rem;border:1px solid #b91c1c;border-radius:.5rem">
+        <h1>La consola necesita JavaScript</h1>
+        <p>Activa JavaScript en el navegador y recarga la página para usar la consola.</p>
+      </div>
+    </noscript>
+    <script>
+      window.setTimeout(function () {
+        var root = document.getElementById('root');
+        var notice = document.getElementById('hodei-boot-fallback');
+        if (root && root.childElementCount === 0 && notice) {
+          notice.hidden = false;
+        }
+      }, 8000);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
