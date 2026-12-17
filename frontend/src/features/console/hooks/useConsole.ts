@@ -332,13 +332,7 @@ export const usePutTrustedPublisher = (name: string) => {
   const refresh = useTrustedPublishersRefresh(name);
   const mutation = useMutation({
     onMutate: captureMutationSession,
-    mutationFn: ({
-      id,
-      body,
-    }: {
-      id: string;
-      body: PublisherSpecBody;
-    }) =>
+    mutationFn: ({ id, body }: { id: string; body: PublisherSpecBody }) =>
       runGuardedMutation(signal =>
         api.putTrustedPublisher(name, id, body, signal)
       ),

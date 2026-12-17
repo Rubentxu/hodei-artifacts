@@ -1,12 +1,17 @@
 /**
- * The management of a repository from its own card (HSP-525).
+ * The management of a repository from its own card (HSP-525), and the
+ * trusted publishers that live in the same card (HSP-527).
  *
  * The card is the single door of the repository: the current
  * configuration is read before it is edited, the editable fields are
  * the ones the PATCH contract accepts (tags, admission, freeze), every
  * other served setting is shown read-only with its reason, and a save
  * is only claimed after the re-read confirms it. A refusal (403) shows
- * its motive and stops offering the refused action.
+ * its motive and stops offering the refused action. The trusted
+ * publishers are read from their own registry and shown exactly as
+ * served — the contract carries no validity field, so none is shown —
+ * and registering or removing one is confirmed before it is sent and
+ * claimed only from the re-read.
  */
 
 import { http, HttpResponse } from 'msw';
@@ -64,6 +69,23 @@ const storedConfiguration = (
   ...overrides,
 });
 
+/** A served trusted publisher the fake registry keeps and mutates. */
+const storedPublisher = (
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> => ({
+  id: 'ci-release',
+  account: 'acct-1',
+  repository: 'releases',
+  issuer: 'https://token.actions.githubusercontent.com',
+  audience: 'hodei',
+  jwks_url: 'https://token.actions.githubusercontent.com/.well-known/jwks.json',
+  subject: 'repo:owner/repo:ref:refs/tags/v1',
+  claims: { ref: 'refs/heads/main' },
+  created_by: 'user-1',
+  created_at: '2026-12-17T09:00:00Z',
+  ...overrides,
+});
+
 const renderRepositories = async (repositories: RepositorySummary[]) => {
   server.use(
     http.get('/api/v1/catalog/repositories', () =>
@@ -74,6 +96,9 @@ const renderRepositories = async (repositories: RepositorySummary[]) => {
         formats: [{ name: 'raw', modes: ['hosted'] }],
         public_base_url: 'https://artifacts.example.com',
       })
+    ),
+    http.get('/api/v1/trusted-publishers/:repository', () =>
+      HttpResponse.json([])
     )
   );
   const user = userEvent.setup();
@@ -102,6 +127,37 @@ const openManage = async (
     })
   );
   return card;
+};
+
+/** Fills the publisher registration form with one exact OIDC binding. */
+const fillPublisherForm = async (
+  user: ReturnType<typeof userEvent.setup>,
+  card: HTMLElement,
+  overrides: { id?: string; claims?: string } = {}
+) => {
+  await user.type(
+    within(card).getByLabelText(/Publisher ID/),
+    overrides.id ?? 'ci-release'
+  );
+  await user.type(
+    within(card).getByLabelText(/^Issuer$/),
+    'https://token.actions.githubusercontent.com'
+  );
+  await user.type(within(card).getByLabelText(/^Audience$/), 'hodei');
+  await user.type(
+    within(card).getByLabelText(/JWKS URL/),
+    'https://token.actions.githubusercontent.com/.well-known/jwks.json'
+  );
+  await user.type(
+    within(card).getByLabelText(/^Subject$/),
+    'repo:owner/repo:ref:refs/tags/v1'
+  );
+  if (overrides.claims) {
+    await user.type(
+      within(card).getByLabelText(/Pinned claims/),
+      overrides.claims
+    );
+  }
 };
 
 describe('repository management from the card', () => {
@@ -155,16 +211,23 @@ describe('repository management from the card', () => {
       )
     ).toBeInTheDocument();
 
-    // The declared hole for trusted publishers (HSP-527): present, and
-    // no publisher action is offered yet.
+    // The trusted publishers (HSP-527) live in this same card: the
+    // empty registry is said, and the registration form is offered.
     expect(
       within(card).getByRole('heading', { name: 'Trusted publishers' })
     ).toBeInTheDocument();
     expect(
-      within(card).getByText(/will live in this same card/)
+      within(card).getByText(/No trusted publisher is registered/)
     ).toBeInTheDocument();
     expect(
-      within(card).queryByRole('button', { name: /publisher/i })
+      within(card).queryByText(/will live in this same card/)
+    ).not.toBeInTheDocument();
+    expect(within(card).getByLabelText(/Publisher ID/)).toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    ).toBeDisabled();
+    expect(
+      within(card).queryByRole('button', { name: /Remove publisher/ })
     ).not.toBeInTheDocument();
   });
 
@@ -568,5 +631,425 @@ describe('repository management from the card', () => {
     expect(
       within(card).getByText(/Configuration version 9/)
     ).toBeInTheDocument();
+  });
+
+  it('lists the trusted publishers exactly as the contract serves them, without inventing a validity', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json([
+          storedPublisher(),
+          storedPublisher({
+            id: 'nightly',
+            account: 'acct-2',
+            issuer: 'https://gitlab.example.org',
+            audience: 'gitlab-aud',
+            jwks_url: 'https://gitlab.example.org/.well-known/jwks.json',
+            claims: undefined,
+            subject: 'repo:owner/repo:workflow:nightly',
+            created_by: 'user-2',
+            created_at: '2026-12-16T09:00:00Z',
+          }),
+        ])
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+
+    // Every served field of the first publisher is readable in the card.
+    expect(await within(card).findByText('ci-release')).toBeInTheDocument();
+    expect(
+      within(card).getByText('https://token.actions.githubusercontent.com')
+    ).toBeInTheDocument();
+    expect(within(card).getByText('hodei')).toBeInTheDocument();
+    expect(
+      within(card).getByText(
+        'https://token.actions.githubusercontent.com/.well-known/jwks.json'
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByText('repo:owner/repo:ref:refs/tags/v1')
+    ).toBeInTheDocument();
+    expect(within(card).getByText('ref=refs/heads/main')).toBeInTheDocument();
+    expect(within(card).getByText('acct-1')).toBeInTheDocument();
+    expect(within(card).getAllByText('releases').length).toBeGreaterThan(0);
+    expect(within(card).getByText('user-1')).toBeInTheDocument();
+    expect(within(card).getByText('2026-12-17T09:00:00Z')).toBeInTheDocument();
+
+    // The second publisher declares no pinned claims, and no row says so
+    // as an invented claim: exactly one pinned-claims value is shown.
+    expect(within(card).getByText('nightly')).toBeInTheDocument();
+    expect(within(card).getAllByText('ref=refs/heads/main')).toHaveLength(1);
+
+    // The contract carries no validity or expiry for a publisher, so
+    // the card shows none: registration time is never validity.
+    expect(within(card).queryByText(/expir/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText(/valid until/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText(/vigenc/i)).not.toBeInTheDocument();
+  });
+
+  it('registers a publisher with an explicit confirmation and claims it only from the re-read', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const registry: Record<string, unknown>[] = [];
+    let putBody: Record<string, unknown> | null = null;
+    let putParams: Record<string, string> | null = null;
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json(registry)
+      ),
+      http.put(
+        '/api/v1/trusted-publishers/:repository/:id',
+        async ({ params, request }) => {
+          putParams = params as Record<string, string>;
+          putBody = (await request.json()) as Record<string, unknown>;
+          const record = storedPublisher({
+            id: params.id,
+            issuer: putBody.issuer,
+            audience: putBody.audience,
+            jwks_url: putBody.jwks_url,
+            subject: putBody.subject,
+            claims: putBody.claims,
+          });
+          registry.push(record);
+          return HttpResponse.json(record);
+        }
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText(/No trusted publisher is registered/);
+    await fillPublisherForm(user, card, { claims: 'ref=refs/heads/main' });
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+
+    // The confirmation names the binding before anything is sent.
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText(/will let the identity with issuer/)
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('repo:owner/repo:ref:refs/tags/v1')
+    ).toBeInTheDocument();
+    expect(putBody).toBeNull();
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    await waitFor(() => expect(putBody).not.toBeNull());
+    expect(putParams).toEqual({ repository: 'releases', id: 'ci-release' });
+    expect(putBody).toEqual({
+      issuer: 'https://token.actions.githubusercontent.com',
+      audience: 'hodei',
+      jwks_url:
+        'https://token.actions.githubusercontent.com/.well-known/jwks.json',
+      subject: 'repo:owner/repo:ref:refs/tags/v1',
+      claims: { ref: 'refs/heads/main' },
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    expect(
+      await within(card).findByText(
+        /Publisher registered\. The trusted publishers were re-read/
+      )
+    ).toBeInTheDocument();
+    expect(within(card).getByText('ci-release')).toBeInTheDocument();
+    // The confirmed form is cleared: the binding now lives in the list.
+    expect(within(card).getByLabelText(/Publisher ID/)).toHaveValue('');
+  });
+
+  it('does not claim a registration that the re-read contradicts', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json([])
+      ),
+      // The PUT answers 200 with the stored binding, but the registry
+      // does not move: the re-read must win.
+      http.put(
+        '/api/v1/trusted-publishers/:repository/:id',
+        async ({ params, request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(storedPublisher({ id: params.id, ...body }));
+        }
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText(/No trusted publisher is registered/);
+    await fillPublisherForm(user, card);
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    expect(
+      await within(card).findByText(/does not show the change/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByText(/Publisher registered\. The/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByText(/No trusted publisher is registered/)
+    ).toBeInTheDocument();
+  });
+
+  it('removes a publisher after a confirmation that names the consequence, and it is gone on re-read', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const registry: Record<string, unknown>[] = [storedPublisher()];
+    let deleteParams: Record<string, string> | null = null;
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json(registry)
+      ),
+      http.delete(
+        '/api/v1/trusted-publishers/:repository/:id',
+        ({ params }) => {
+          deleteParams = params as Record<string, string>;
+          const index = registry.findIndex(p => p.id === params.id);
+          if (index >= 0) registry.splice(index, 1);
+          return new HttpResponse(null, { status: 204 });
+        }
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText('ci-release');
+    await user.click(
+      within(card).getByRole('button', { name: 'Remove publisher ci-release' })
+    );
+
+    // The confirmation names who loses the ability to publish, and
+    // nothing is sent before it is confirmed.
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText(/will no longer be able to publish/)
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getAllByText(
+        /https:\/\/token\.actions\.githubusercontent\.com/
+      ).length
+    ).toBeGreaterThan(0);
+    expect(
+      within(dialog).getByText('repo:owner/repo:ref:refs/tags/v1')
+    ).toBeInTheDocument();
+    expect(deleteParams).toBeNull();
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Remove publisher' })
+    );
+
+    await waitFor(() => expect(deleteParams).not.toBeNull());
+    expect(deleteParams).toEqual({
+      repository: 'releases',
+      id: 'ci-release',
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    expect(
+      await within(card).findByText(
+        /Publisher removed\. The trusted publishers were re-read/
+      )
+    ).toBeInTheDocument();
+    // A confirmed removal leaves no trace on the re-read list.
+    await waitFor(() =>
+      expect(within(card).queryByText('ci-release')).not.toBeInTheDocument()
+    );
+    expect(
+      within(card).getByText(/No trusted publisher is registered/)
+    ).toBeInTheDocument();
+  });
+
+  it('does not claim a removal that the re-read contradicts', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json([storedPublisher()])
+      ),
+      // The DELETE answers 204, but the registry still holds the
+      // publisher: the re-read must win over the answer.
+      http.delete(
+        '/api/v1/trusted-publishers/:repository/:id',
+        () => new HttpResponse(null, { status: 204 })
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText('ci-release');
+    await user.click(
+      within(card).getByRole('button', { name: 'Remove publisher ci-release' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Remove publisher' })
+    );
+
+    expect(
+      await within(card).findByText(/does not show the change/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByText(/Publisher removed\. The/)
+    ).not.toBeInTheDocument();
+    expect(within(card).getByText('ci-release')).toBeInTheDocument();
+  });
+
+  it('shows the refusal motive without a form when the publishers cannot be read', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.text('forbidden', { status: 403 })
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    expect(await within(card).findByRole('alert')).toHaveTextContent(
+      'You are not allowed to do this'
+    );
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: 'Register publisher' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('stops offering registration after a 403 on register, until the card is reopened', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.put('/api/v1/trusted-publishers/:repository/:id', () =>
+        HttpResponse.text('forbidden', { status: 403 })
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText(/No trusted publisher is registered/);
+    await fillPublisherForm(user, card);
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'You are not allowed to do this'
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    // The refused action is no longer offered as operative.
+    expect(
+      within(card).queryByRole('button', { name: 'Register publisher' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(within(card).getByText(/not offered/i)).toBeInTheDocument();
+
+    // Closing and reopening the management offers it again.
+    await user.click(
+      within(card).getByRole('button', { name: /Manage repository releases/ })
+    );
+    await user.click(
+      within(card).getByRole('button', { name: /Manage repository releases/ })
+    );
+    expect(
+      await within(card).findByLabelText(/Publisher ID/)
+    ).toBeInTheDocument();
+  });
+
+  it('stops offering removal after a 403 on remove', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json([storedPublisher()])
+      ),
+      http.delete('/api/v1/trusted-publishers/:repository/:id', () =>
+        HttpResponse.text('forbidden', { status: 403 })
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText('ci-release');
+    await user.click(
+      within(card).getByRole('button', { name: 'Remove publisher ci-release' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Remove publisher' })
+    );
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'You are not allowed to do this'
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    expect(
+      within(card).queryByRole('button', { name: /Remove publisher/ })
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: 'Register publisher' })
+    ).not.toBeInTheDocument();
+    expect(within(card).getByText(/not offered/i)).toBeInTheDocument();
+    // The re-read list itself stays visible: reading was not refused.
+    expect(within(card).getByText('ci-release')).toBeInTheDocument();
+  });
+
+  it('does not list or offer publishers on a repository the registry does not serve', async () => {
+    const user = await renderRepositories([NPM_PROXY]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/npmjs-proxy/configuration', () =>
+        HttpResponse.json(
+          storedConfiguration({
+            repository: 'npmjs-proxy',
+            settings: {
+              proxy: {
+                upstream: {
+                  id: 'npmjs-proxy',
+                  url: 'https://registry.npmjs.org/',
+                },
+              },
+            },
+          })
+        )
+      )
+    );
+
+    const card = await openManage(user, 'npmjs-proxy');
+    expect(
+      await within(card).findByText(/only served on raw and Maven 2/i)
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: 'Register publisher' })
+    ).not.toBeInTheDocument();
   });
 });

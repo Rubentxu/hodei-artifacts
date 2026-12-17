@@ -10,9 +10,10 @@
  * `tags` and `admission` through the configuration PATCH, and the
  * publication freeze through its dedicated operations. Every other
  * served setting is shown read-only with that reason, never hidden.
- * Trusted publishers will live in this same card when they land
- * (HSP-527); until then the section declares the hole and offers no
- * publisher action.
+ * The trusted publishers of the repository live in this same card
+ * (HSP-527): who may publish here is read from its own registry, and
+ * registering or removing a publisher is confirmed and then judged
+ * against a re-read, like every other write of the card.
  *
  * A refusal is a motive, not a dead button: when the service refuses
  * a change with a permission failure, the refused action stops being
@@ -29,16 +30,21 @@ import { Spinner } from '@/components/ui/Spinner';
 import { failureOf } from '../api/errors';
 import type {
   PatchRepositoryConfigurationBody,
+  PublisherSpecBody,
   RepositoryAdmissionDeclaration,
   RepositoryConfiguration,
   RepositoryFreezeDeclaration,
   RepositorySummary,
+  TrustedPublisher,
 } from '../api/types';
 import {
+  useDeleteTrustedPublisher,
   useFreezeRepository,
   usePatchRepositoryConfiguration,
+  usePutTrustedPublisher,
   useReleaseRepositoryFreeze,
   useRepositoryConfiguration,
+  useTrustedPublishers,
 } from '../hooks/useConsole';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FailureNotice } from './FailureNotice';
@@ -197,6 +203,76 @@ const SCOPE_CONSEQUENCES: Record<string, string> = {
 const sameJson = (left: unknown, right: unknown): boolean =>
   JSON.stringify(left) === JSON.stringify(right);
 
+/** The pinned claims of one publisher, absent read as none declared. */
+const claimsOf = (
+  claims: TrustedPublisher['claims'] | PublisherSpecBody['claims']
+): Record<string, string> => claims ?? {};
+
+/** Whether two pinned-claim maps declare exactly the same claims. */
+const sameClaims = (
+  left: Record<string, string>,
+  right: Record<string, string>
+): boolean =>
+  sameJson(
+    Object.fromEntries(
+      Object.entries(left).sort(([a], [b]) => a.localeCompare(b))
+    ),
+    Object.fromEntries(
+      Object.entries(right).sort(([a], [b]) => a.localeCompare(b))
+    )
+  );
+
+/**
+ * The pinned claims of the claims input, one `name=value` per line,
+ * or the reason the input does not read as claims.
+ */
+const parseClaimsInput = (
+  value: string
+): { claims: Record<string, string>; error: string | null } => {
+  const claims: Record<string, string> = {};
+  for (const rawLine of value.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const separator = line.indexOf('=');
+    const name = separator > 0 ? line.slice(0, separator).trim() : '';
+    const claimValue = separator > 0 ? line.slice(separator + 1).trim() : '';
+    if (!name || !claimValue) {
+      return {
+        claims,
+        error: `The pinned claim line "${line}" is not name=value.`,
+      };
+    }
+    if (name in claims) {
+      return { claims, error: `The pinned claim "${name}" is declared twice.` };
+    }
+    claims[name] = claimValue;
+  }
+  if (Object.keys(claims).length > 8) {
+    return { claims, error: 'At most 8 pinned claims can be declared.' };
+  }
+  return { claims, error: null };
+};
+
+/** An identifier as the publisher registry accepts one, in the path. */
+const PUBLISHER_ID = /^[A-Za-z0-9._-]+$/;
+
+/** Whether a re-read list shows the binding a registration intended. */
+const publisherRegistered = (
+  served: readonly TrustedPublisher[],
+  id: string,
+  spec: PublisherSpecBody
+): boolean => {
+  const found = served.find(publisher => publisher.id === id);
+  return (
+    found !== undefined &&
+    found.issuer === spec.issuer &&
+    found.audience === spec.audience &&
+    found.jwks_url === spec.jwks_url &&
+    found.subject === spec.subject &&
+    sameClaims(claimsOf(found.claims), claimsOf(spec.claims))
+  );
+};
+
 /** A served setting value, as text: scalars plainly, structures as JSON. */
 const ServedValue = ({ value }: { value: unknown }) => {
   if (value === null || typeof value !== 'object') {
@@ -241,6 +317,16 @@ export const RepositoryManageSection = ({
   const patch = usePatchRepositoryConfiguration(repository.name);
   const freeze = useFreezeRepository(repository.name);
   const release = useReleaseRepositoryFreeze(repository.name);
+  // The registry only serves raw and Maven 2 repositories; on any other
+  // format it answers absence, so the section says so instead of asking.
+  const publishersEligible =
+    repository.format === 'raw' || repository.format === 'maven2';
+  const publishers = useTrustedPublishers(
+    repository.name,
+    open && publishersEligible
+  );
+  const putPublisher = usePutTrustedPublisher(repository.name);
+  const removePublisher = useDeleteTrustedPublisher(repository.name);
 
   const [tagsInput, setTagsInput] = useState('');
   const [requireIntegrity, setRequireIntegrity] = useState(false);
@@ -265,6 +351,20 @@ export const RepositoryManageSection = ({
   const [freezing, setFreezing] = useState(false);
   const [releasing, setReleasing] = useState(false);
   const [removingAdmission, setRemovingAdmission] = useState(false);
+
+  const [publisherId, setPublisherId] = useState('');
+  const [publisherIssuer, setPublisherIssuer] = useState('');
+  const [publisherAudience, setPublisherAudience] = useState('');
+  const [publisherJwksUrl, setPublisherJwksUrl] = useState('');
+  const [publisherSubject, setPublisherSubject] = useState('');
+  const [publisherClaims, setPublisherClaims] = useState('');
+  const [confirmingPublisher, setConfirmingPublisher] = useState(false);
+  const [removingPublisher, setRemovingPublisher] =
+    useState<TrustedPublisher | null>(null);
+  const [publishersOutcome, setPublishersOutcome] = useState<Outcome | null>(
+    null
+  );
+  const [publishersDenied, setPublishersDenied] = useState(false);
 
   // The version the forms were last synced from. A re-read that moves
   // the version re-syncs the forms: what is served wins over what was
@@ -520,12 +620,105 @@ export const RepositoryManageSection = ({
     }
   };
 
+  /**
+   * Re-reads the trusted publishers after an accepted write and settles
+   * what may be claimed: the re-read registry is the truth the outcome
+   * is judged against, exactly as with the configuration above.
+   */
+  const settlePublishers = async (
+    matches: (fresh: readonly TrustedPublisher[]) => boolean,
+    savedMessage: string,
+    subject: string
+  ): Promise<Outcome> => {
+    const fresh = await publishers.refetch();
+    if (fresh.isError || !fresh.data) {
+      return {
+        kind: 'unconfirmed',
+        message: `${subject} was answered by the service, but the trusted publishers could not be re-read, so its new state is not claimed here.`,
+      };
+    }
+    if (matches(fresh.data)) {
+      return { kind: 'saved', message: savedMessage };
+    }
+    return {
+      kind: 'unconfirmed',
+      message: `${subject} was answered by the service, but re-reading the trusted publishers does not show the change. What is shown is the re-read state; the change is not claimed as saved.`,
+    };
+  };
+
+  /** The publisher binding the registration form currently describes. */
+  const intendedPublisher = (): PublisherSpecBody => {
+    const { claims } = parseClaimsInput(publisherClaims);
+    return {
+      issuer: publisherIssuer.trim(),
+      audience: publisherAudience.trim(),
+      jwks_url: publisherJwksUrl.trim(),
+      subject: publisherSubject.trim(),
+      ...(Object.keys(claims).length > 0 ? { claims } : {}),
+    };
+  };
+
+  /** Clears the registration form, once a re-read confirmed the binding. */
+  const clearPublisherForm = () => {
+    setPublisherId('');
+    setPublisherIssuer('');
+    setPublisherAudience('');
+    setPublisherJwksUrl('');
+    setPublisherSubject('');
+    setPublisherClaims('');
+  };
+
+  const confirmRegisterPublisher = async () => {
+    const id = publisherId.trim();
+    const spec = intendedPublisher();
+    setPublishersOutcome(null);
+    putPublisher.reset();
+    removePublisher.reset();
+    try {
+      await putPublisher.mutateAsync({ id, body: spec });
+      const outcome = await settlePublishers(
+        fresh => publisherRegistered(fresh, id, spec),
+        'Publisher registered. The trusted publishers were re-read and confirm the binding.',
+        'The publisher registration'
+      );
+      setPublishersOutcome(outcome);
+      setConfirmingPublisher(false);
+      if (outcome.kind === 'saved') clearPublisherForm();
+    } catch (error) {
+      if (failureOf(error).kind === 'permission') setPublishersDenied(true);
+      // The dialog stays open and shows the failure, as the other
+      // confirmations of the console do.
+    }
+  };
+
+  const confirmRemovePublisher = async () => {
+    const target = removingPublisher;
+    if (!target) return;
+    setPublishersOutcome(null);
+    removePublisher.reset();
+    putPublisher.reset();
+    try {
+      await removePublisher.mutateAsync(target.id);
+      const outcome = await settlePublishers(
+        fresh => !fresh.some(publisher => publisher.id === target.id),
+        'Publisher removed. The trusted publishers were re-read and confirm it is gone.',
+        'The publisher removal'
+      );
+      setPublishersOutcome(outcome);
+      setRemovingPublisher(null);
+    } catch (error) {
+      if (failureOf(error).kind === 'permission') setPublishersDenied(true);
+    }
+  };
+
   /** Closing the management forgets refusals and outcomes of this opening. */
   const toggleOpen = () => {
     if (open) {
       patch.reset();
       freeze.reset();
       release.reset();
+      putPublisher.reset();
+      removePublisher.reset();
       setTagsOutcome(null);
       setAdmissionOutcome(null);
       setFreezeOutcome(null);
@@ -535,6 +728,10 @@ export const RepositoryManageSection = ({
       setFreezing(false);
       setReleasing(false);
       setRemovingAdmission(false);
+      setPublishersOutcome(null);
+      setPublishersDenied(false);
+      setConfirmingPublisher(false);
+      setRemovingPublisher(null);
     }
     setOpen(current => !current);
   };
@@ -542,6 +739,19 @@ export const RepositoryManageSection = ({
   const freezeEligible =
     repository.mode === 'hosted' &&
     (repository.format === 'raw' || repository.format === 'npm');
+
+  const publisherClaimsParsed = parseClaimsInput(publisherClaims);
+  const publisherFormProblem =
+    publisherId.trim().length === 0
+      ? 'A publisher ID is required.'
+      : publisherId.trim().length > 64 || !PUBLISHER_ID.test(publisherId.trim())
+        ? 'The publisher ID must be 1 to 64 characters: letters, digits, dot, underscore or hyphen.'
+        : publisherIssuer.trim().length === 0 ||
+            publisherAudience.trim().length === 0 ||
+            publisherJwksUrl.trim().length === 0 ||
+            publisherSubject.trim().length === 0
+          ? 'Issuer, audience, JWKS URL and subject are all required.'
+          : publisherClaimsParsed.error;
 
   const parsedTags = parseTagsInput(tagsInput);
   const tagsUnchanged = sameJson(parsedTags, currentTags ?? []);
@@ -1080,26 +1290,304 @@ export const RepositoryManageSection = ({
                   </dl>
                 )}
               </section>
-
-              <section
-                aria-labelledby={`publishers-${repository.name}`}
-                className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-4"
-              >
-                <h3
-                  id={`publishers-${repository.name}`}
-                  className="text-sm font-semibold text-[var(--hodei-text)]"
-                >
-                  Trusted publishers
-                </h3>
-                <p className="text-xs text-[var(--hodei-text-muted)]">
-                  Trusted publisher management will live in this same card when
-                  it lands (HSP-527), with the same confirmation and refusal
-                  pattern. Until then no trusted publisher action is offered
-                  here.
-                </p>
-              </section>
             </>
           ) : null}
+
+          <section
+            aria-labelledby={`publishers-${repository.name}`}
+            className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-4"
+          >
+            <h3
+              id={`publishers-${repository.name}`}
+              className="text-sm font-semibold text-[var(--hodei-text)]"
+            >
+              Trusted publishers
+            </h3>
+            <p className="text-xs text-[var(--hodei-text-muted)]">
+              Who can publish in {repository.name} without long-lived
+              credentials: each publisher binds one exact OIDC identity to this
+              repository, exactly as the registry serves it.
+            </p>
+            {!publishersEligible ? (
+              <p className="text-xs text-[var(--hodei-text-muted)]">
+                Trusted publishers are only served on raw and Maven 2
+                repositories; this repository is {repository.format}/
+                {repository.mode}, so no trusted publisher is listed or offered
+                here.
+              </p>
+            ) : publishers.isLoading ? (
+              <div
+                className="flex items-center gap-2 text-sm text-[var(--hodei-text-muted)]"
+                role="status"
+              >
+                <Spinner />
+                <span>Loading the trusted publishers…</span>
+              </div>
+            ) : publishers.error ? (
+              <FailureNotice failure={failureOf(publishers.error)} />
+            ) : publishers.data ? (
+              <>
+                <OutcomeNotice outcome={publishersOutcome} />
+                {publishersDenied && (
+                  <div className="flex flex-col gap-2">
+                    <FailureNotice
+                      failure={
+                        (putPublisher.error ?? removePublisher.error)
+                          ? failureOf(
+                              putPublisher.error ?? removePublisher.error
+                            )
+                          : {
+                              kind: 'permission',
+                              message: 'You are not allowed to do this.',
+                            }
+                      }
+                    />
+                    <p className="text-xs text-[var(--hodei-text-muted)]">
+                      Registering and removing publishers is not offered while
+                      the service refuses it.
+                    </p>
+                  </div>
+                )}
+                {publishers.data.length === 0 ? (
+                  <p className="text-xs text-[var(--hodei-text-muted)]">
+                    No trusted publisher is registered for this repository.
+                  </p>
+                ) : (
+                  <ul className="flex flex-col gap-3">
+                    {publishers.data.map(publisher => (
+                      <li
+                        key={publisher.id}
+                        className="flex flex-col gap-2 rounded-md border border-[var(--hodei-border)] p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-sm font-semibold text-[var(--hodei-text)]">
+                            {publisher.id}
+                          </p>
+                          {!publishersDenied && (
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="sm"
+                              aria-label={`Remove publisher ${publisher.id}`}
+                              onClick={() => {
+                                setRemovingPublisher(publisher);
+                                removePublisher.reset();
+                              }}
+                            >
+                              Remove publisher
+                            </Button>
+                          )}
+                        </div>
+                        <dl className="flex flex-col gap-1 text-xs">
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Issuer{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.issuer}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Audience{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.audience}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Subject{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.subject}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              JWKS URL{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.jwks_url}
+                            </dd>
+                          </div>
+                          {Object.entries(claimsOf(publisher.claims)).length >
+                            0 && (
+                            <div>
+                              <dt className="inline font-medium text-[var(--hodei-text)]">
+                                Pinned claims{' '}
+                              </dt>
+                              <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                                {Object.entries(claimsOf(publisher.claims))
+                                  .map(([name, value]) => `${name}=${value}`)
+                                  .join(', ')}
+                              </dd>
+                            </div>
+                          )}
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Account{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.account}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Repository{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.repository}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Registered by{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.created_by}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="inline font-medium text-[var(--hodei-text)]">
+                              Created at{' '}
+                            </dt>
+                            <dd className="inline break-words text-[var(--hodei-text-muted)]">
+                              {publisher.created_at}
+                            </dd>
+                          </div>
+                        </dl>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {!publishersDenied && (
+                  <div className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-3">
+                    <h4 className="text-sm font-medium text-[var(--hodei-text)]">
+                      Register a publisher
+                    </h4>
+                    <p className="text-xs text-[var(--hodei-text-muted)]">
+                      The binding is registered under the ID below; using an
+                      existing ID replaces its binding.
+                    </p>
+                    <Input
+                      label="Publisher ID"
+                      value={publisherId}
+                      onChange={event => {
+                        setPublisherId(event.target.value);
+                        setPublishersOutcome(null);
+                      }}
+                      placeholder="ci-release"
+                      helperText="1 to 64 characters: letters, digits, dot, underscore or hyphen."
+                      disabled={
+                        putPublisher.isPending || removePublisher.isPending
+                      }
+                    />
+                    <Input
+                      label="Issuer"
+                      value={publisherIssuer}
+                      onChange={event => {
+                        setPublisherIssuer(event.target.value);
+                        setPublishersOutcome(null);
+                      }}
+                      placeholder="https://token.actions.githubusercontent.com"
+                      helperText="The exact iss the token must carry."
+                      disabled={
+                        putPublisher.isPending || removePublisher.isPending
+                      }
+                    />
+                    <Input
+                      label="Audience"
+                      value={publisherAudience}
+                      onChange={event => {
+                        setPublisherAudience(event.target.value);
+                        setPublishersOutcome(null);
+                      }}
+                      placeholder="hodei"
+                      helperText="The exact aud the token must carry."
+                      disabled={
+                        putPublisher.isPending || removePublisher.isPending
+                      }
+                    />
+                    <Input
+                      label="JWKS URL"
+                      value={publisherJwksUrl}
+                      onChange={event => {
+                        setPublisherJwksUrl(event.target.value);
+                        setPublishersOutcome(null);
+                      }}
+                      placeholder="https://token.actions.githubusercontent.com/.well-known/jwks.json"
+                      helperText="Where the issuer keys are fetched from, through the egress of the service."
+                      disabled={
+                        putPublisher.isPending || removePublisher.isPending
+                      }
+                    />
+                    <Input
+                      label="Subject"
+                      value={publisherSubject}
+                      onChange={event => {
+                        setPublisherSubject(event.target.value);
+                        setPublishersOutcome(null);
+                      }}
+                      placeholder="repo:owner/repo:ref:refs/tags/v1"
+                      helperText="The exact sub the token must carry."
+                      disabled={
+                        putPublisher.isPending || removePublisher.isPending
+                      }
+                    />
+                    <div className="flex flex-col gap-1">
+                      <label
+                        htmlFor={`publisher-claims-${repository.name}`}
+                        className="text-sm font-medium text-[var(--hodei-text)]"
+                      >
+                        Pinned claims (optional)
+                      </label>
+                      <textarea
+                        id={`publisher-claims-${repository.name}`}
+                        value={publisherClaims}
+                        onChange={event => {
+                          setPublisherClaims(event.target.value);
+                          setPublishersOutcome(null);
+                        }}
+                        rows={3}
+                        placeholder="ref=refs/heads/main"
+                        className="block w-full rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)] px-3 py-2 text-sm text-[var(--hodei-text)] shadow-sm disabled:bg-[var(--hodei-surface-muted)] disabled:text-[var(--hodei-text-muted)]"
+                        disabled={
+                          putPublisher.isPending || removePublisher.isPending
+                        }
+                      />
+                      <p className="text-xs text-[var(--hodei-text-muted)]">
+                        One per line as name=value: further claims the token
+                        must carry with exactly these values. Empty: none.
+                      </p>
+                    </div>
+                    {publisherFormProblem && (
+                      <p className="text-xs text-[var(--hodei-warning-text)]">
+                        {publisherFormProblem}
+                      </p>
+                    )}
+                    <div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          setConfirmingPublisher(true);
+                          putPublisher.reset();
+                        }}
+                        disabled={
+                          publisherFormProblem !== null ||
+                          putPublisher.isPending ||
+                          removePublisher.isPending
+                        }
+                      >
+                        Register publisher
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : null}
+          </section>
         </div>
       )}
 
@@ -1214,6 +1702,127 @@ export const RepositoryManageSection = ({
         <div className="flex flex-col gap-3">
           {patch.error && patchTarget === 'removeAdmission' && (
             <FailureNotice failure={failureOf(patch.error)} />
+          )}
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={confirmingPublisher}
+        title={`Register publisher in ${repository.name}`}
+        description={`Registering this publisher will let the identity with issuer ${publisherIssuer.trim()} and subject ${publisherSubject.trim()} publish in ${repository.name}.`}
+        confirmLabel="Register publisher"
+        pending={putPublisher.isPending}
+        onClose={() => {
+          if (putPublisher.isPending) return;
+          setConfirmingPublisher(false);
+          putPublisher.reset();
+        }}
+        onConfirm={confirmRegisterPublisher}
+      >
+        <div className="flex flex-col gap-3">
+          <dl className="grid gap-2 rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface-muted)] p-3 text-sm">
+            <div>
+              <dt className="inline text-[var(--hodei-text-muted)]">
+                Publisher ID{' '}
+              </dt>
+              <dd className="inline font-medium">{publisherId.trim()}</dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--hodei-text-muted)]">Issuer </dt>
+              <dd className="inline font-medium">{publisherIssuer.trim()}</dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--hodei-text-muted)]">
+                Audience{' '}
+              </dt>
+              <dd className="inline font-medium">{publisherAudience.trim()}</dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--hodei-text-muted)]">
+                JWKS URL{' '}
+              </dt>
+              <dd className="inline font-medium">{publisherJwksUrl.trim()}</dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--hodei-text-muted)]">
+                Subject{' '}
+              </dt>
+              <dd className="inline font-medium">{publisherSubject.trim()}</dd>
+            </div>
+            {Object.keys(intendedPublisher().claims ?? {}).length > 0 && (
+              <div>
+                <dt className="inline text-[var(--hodei-text-muted)]">
+                  Pinned claims{' '}
+                </dt>
+                <dd className="inline font-medium">
+                  {Object.entries(intendedPublisher().claims ?? {})
+                    .map(([name, value]) => `${name}=${value}`)
+                    .join(', ')}
+                </dd>
+              </div>
+            )}
+          </dl>
+          {putPublisher.error && (
+            <FailureNotice failure={failureOf(putPublisher.error)} />
+          )}
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={removingPublisher !== null}
+        title="Remove trusted publisher"
+        description={
+          removingPublisher
+            ? `Removing this publisher means the identity with issuer ${removingPublisher.issuer} and subject ${removingPublisher.subject} will no longer be able to publish in ${repository.name}: publications presenting that token will be refused.`
+            : ''
+        }
+        confirmLabel="Remove publisher"
+        destructive
+        pending={removePublisher.isPending}
+        onClose={() => {
+          if (removePublisher.isPending) return;
+          setRemovingPublisher(null);
+          removePublisher.reset();
+        }}
+        onConfirm={confirmRemovePublisher}
+      >
+        <div className="flex flex-col gap-3">
+          {removingPublisher && (
+            <dl className="grid gap-2 rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface-muted)] p-3 text-sm">
+              <div>
+                <dt className="inline text-[var(--hodei-text-muted)]">
+                  Publisher ID{' '}
+                </dt>
+                <dd className="inline font-medium">{removingPublisher.id}</dd>
+              </div>
+              <div>
+                <dt className="inline text-[var(--hodei-text-muted)]">
+                  Issuer{' '}
+                </dt>
+                <dd className="inline font-medium">
+                  {removingPublisher.issuer}
+                </dd>
+              </div>
+              <div>
+                <dt className="inline text-[var(--hodei-text-muted)]">
+                  Subject{' '}
+                </dt>
+                <dd className="inline font-medium">
+                  {removingPublisher.subject}
+                </dd>
+              </div>
+              <div>
+                <dt className="inline text-[var(--hodei-text-muted)]">
+                  Audience{' '}
+                </dt>
+                <dd className="inline font-medium">
+                  {removingPublisher.audience}
+                </dd>
+              </div>
+            </dl>
+          )}
+          {removePublisher.error && (
+            <FailureNotice failure={failureOf(removePublisher.error)} />
           )}
         </div>
       </ConfirmDialog>
