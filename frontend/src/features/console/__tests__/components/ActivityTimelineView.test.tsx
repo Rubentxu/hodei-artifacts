@@ -498,12 +498,12 @@ describe('ActivityTimelineView', () => {
 
     expect(
       await screen.findByText(
-        'Reading your account audit history requires a permission this credential does not have.'
+        'Reading your account audit history requires the Investigate permission on its audit-history resource.'
       )
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        'Reading the audit delivery sources requires an operator permission this credential does not have.'
+        'Reading the audit delivery sources requires the AccessAdminApi permission on the administrative surface.'
       )
     ).toBeInTheDocument();
     const alerts = screen.getAllByRole('alert');
@@ -557,5 +557,119 @@ describe('ActivityTimelineView', () => {
     expect(
       within(document.body).queryByText('Two criticals reach it')
     ).not.toBeInTheDocument();
+  });
+
+  it('a same-session denial on refetch hides cached audit and source content', async () => {
+    let denied = false;
+    server.use(
+      http.get('/api/v1/audit/events', () =>
+        denied
+          ? HttpResponse.json(
+              { error: 'permission', message: 'SECRET-EVENT-MARKER' },
+              { status: 403 }
+            )
+          : HttpResponse.json(pageOf([auditEvent({})], null))
+      ),
+      http.get('/api/v1/observability/sources', () =>
+        denied
+          ? HttpResponse.json(
+              { error: 'permission', message: 'SECRET-SOURCE-MARKER' },
+              { status: 403 }
+            )
+          : HttpResponse.json(sourcesView)
+      )
+    );
+
+    const { queryClient } = renderView();
+    const entriesBefore = await screen.findAllByTestId('activity-entry');
+    expect(entriesBefore).toHaveLength(1);
+    expect(entriesBefore[0]).toHaveTextContent('artifact.promote');
+    expect(
+      screen.getByText('the durable outbox history of this account')
+    ).toBeInTheDocument();
+    expect(await screen.findByTestId('audit-source')).toBeInTheDocument();
+
+    denied = true;
+    void queryClient.refetchQueries();
+
+    expect(
+      await screen.findByText(
+        'Reading your account audit history requires the Investigate permission on its audit-history resource.'
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Reading the audit delivery sources requires the AccessAdminApi permission on the administrative surface.'
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('activity-entry')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('audit-source')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('the durable outbox history of this account')
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('no retention: entries are not purged')
+    ).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('artifact.promote');
+    expect(document.body.textContent).not.toContain('SECRET-EVENT-MARKER');
+    expect(document.body.textContent).not.toContain('SECRET-SOURCE-MARKER');
+  });
+
+  it('a same-session denial on refetch hides cached runtime and usage coverage while permitted kinds compose', async () => {
+    let scopedDenied = false;
+    server.use(
+      http.get('/api/v1/audit/events', () =>
+        HttpResponse.json(pageOf([auditEvent({})], null))
+      ),
+      http.get('/api/v1/observability/sources', () =>
+        HttpResponse.json(sourcesView)
+      ),
+      http.get('/api/v1/risk/assessments', () => HttpResponse.json(riskView)),
+      http.get('/api/v1/runtime/observations', () =>
+        scopedDenied
+          ? HttpResponse.json(
+              { error: 'permission', message: 'SECRET-RUNTIME-MARKER' },
+              { status: 403 }
+            )
+          : HttpResponse.json(runtimeView)
+      ),
+      http.get('/api/v1/observability/artifact-usage', () =>
+        scopedDenied
+          ? HttpResponse.json(
+              { error: 'permission', message: 'SECRET-USAGE-MARKER' },
+              { status: 403 }
+            )
+          : HttpResponse.json(usageView)
+      )
+    );
+
+    const { queryClient } = renderView(scope);
+    await waitFor(() => {
+      expect(screen.getAllByTestId('activity-entry')).toHaveLength(4);
+    });
+    expect(screen.getByText(/Runtime coverage:/)).toBeInTheDocument();
+    expect(screen.getByText(/Usage coverage:/)).toBeInTheDocument();
+
+    scopedDenied = true;
+    void queryClient.refetchQueries();
+
+    expect(
+      await screen.findByText(
+        'Reading the runtime observations of this artifact requires the Investigate permission on it.'
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Reading the usage of this artifact requires the ReadRepository permission on its repository.'
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Runtime coverage:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Usage coverage:/)).not.toBeInTheDocument();
+    expect(screen.queryByText('web · app')).not.toBeInTheDocument();
+    expect(screen.queryByText('Artifact usage window')).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('SECRET-RUNTIME-MARKER');
+    expect(document.body.textContent).not.toContain('SECRET-USAGE-MARKER');
+    // The permitted reads keep composing the line without the denied ones.
+    expect(entryKinds()).toEqual(['risk', 'audit']);
   });
 });

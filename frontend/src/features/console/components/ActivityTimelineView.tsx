@@ -362,7 +362,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {audit.error && (
             <SourceFailure
               failure={failureOf(audit.error)}
-              permissionSentence="Reading your account audit history requires a permission this credential does not have."
+              permissionSentence="Reading your account audit history requires the Investigate permission on its audit-history resource."
               onRetry={() => {
                 void audit.refetch();
               }}
@@ -405,7 +405,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
             </div>
           )}
 
-          {runtime.data && (
+          {!runtime.error && runtime.data && (
             <div className="text-xs text-gray-600">
               <p>
                 Runtime coverage: {runtime.data.coverage}
@@ -417,7 +417,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
               ))}
             </div>
           )}
-          {usage.data && (
+          {!usage.error && usage.data && (
             <div className="text-xs text-gray-600">
               <p>
                 Usage coverage: {usage.data.coverage}. {usage.data.completion}
@@ -504,7 +504,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
             </p>
           )}
 
-          {lastAuditPage && (
+          {!audit.error && lastAuditPage && (
             <div className="text-xs text-gray-600">
               <p>{lastAuditPage.coverage}</p>
               <p>{lastAuditPage.retention}</p>
@@ -537,69 +537,74 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {sources.error && (
             <SourceFailure
               failure={failureOf(sources.error)}
-              permissionSentence="Reading the audit delivery sources requires an operator permission this credential does not have."
+              permissionSentence="Reading the audit delivery sources requires the AccessAdminApi permission on the administrative surface."
               onRetry={() => {
                 void sources.refetch();
               }}
             />
           )}
 
-          {sources.data && sources.data.sources.length === 0 && (
-            <p className="text-sm text-gray-600" role="status">
-              No audit delivery sources are declared by this deployment.
-            </p>
-          )}
+          {!sources.error &&
+            sources.data &&
+            sources.data.sources.length === 0 && (
+              <p className="text-sm text-gray-600" role="status">
+                No audit delivery sources are declared by this deployment.
+              </p>
+            )}
 
-          {sources.data?.sources.map(source => (
-            <div
-              key={source.name}
-              data-testid="audit-source"
-              className="rounded-md border border-gray-200 bg-white px-4 py-3"
-            >
-              <div className="flex flex-wrap items-baseline gap-x-3">
-                <h3 className="font-medium text-gray-900">{source.name}</h3>
+          {!sources.error &&
+            sources.data?.sources.map(source => (
+              <div
+                key={source.name}
+                data-testid="audit-source"
+                className="rounded-md border border-gray-200 bg-white px-4 py-3"
+              >
+                <div className="flex flex-wrap items-baseline gap-x-3">
+                  <h3 className="font-medium text-gray-900">{source.name}</h3>
+                </div>
+                <p className="mt-1 text-xs text-gray-600">{source.scope}</p>
+                <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+                  <div className="flex gap-2">
+                    <dt className="shrink-0 text-gray-500">Status</dt>
+                    <dd className="font-medium text-gray-900">
+                      {source.status}
+                    </dd>
+                  </div>
+                  <div className="flex gap-2">
+                    <dt className="shrink-0 text-gray-500">Waiting</dt>
+                    <dd className="font-medium text-gray-900">
+                      {source.waiting}
+                    </dd>
+                  </div>
+                  <div className="flex gap-2">
+                    <dt className="shrink-0 text-gray-500">Lag</dt>
+                    <dd className="font-medium text-gray-900">
+                      {source.lag_secs === null
+                        ? 'Nothing waiting: no lag'
+                        : `${source.lag_secs}s`}
+                    </dd>
+                  </div>
+                  <div className="flex gap-2">
+                    <dt className="shrink-0 text-gray-500">Max attempts</dt>
+                    <dd className="font-medium text-gray-900">
+                      {source.max_attempts}
+                    </dd>
+                  </div>
+                  <div className="flex gap-2">
+                    <dt className="shrink-0 text-gray-500">Heartbeat</dt>
+                    <dd className="font-medium text-gray-900">
+                      {source.heartbeat_at ?? 'Not stamped yet: unknown'}
+                    </dd>
+                  </div>
+                  <div className="flex gap-2">
+                    <dt className="shrink-0 text-gray-500">Checkpoint</dt>
+                    <dd className="font-medium text-gray-900">
+                      {source.checkpoint ?? 'Not stamped yet: unknown'}
+                    </dd>
+                  </div>
+                </dl>
               </div>
-              <p className="mt-1 text-xs text-gray-600">{source.scope}</p>
-              <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
-                <div className="flex gap-2">
-                  <dt className="shrink-0 text-gray-500">Status</dt>
-                  <dd className="font-medium text-gray-900">{source.status}</dd>
-                </div>
-                <div className="flex gap-2">
-                  <dt className="shrink-0 text-gray-500">Waiting</dt>
-                  <dd className="font-medium text-gray-900">
-                    {source.waiting}
-                  </dd>
-                </div>
-                <div className="flex gap-2">
-                  <dt className="shrink-0 text-gray-500">Lag</dt>
-                  <dd className="font-medium text-gray-900">
-                    {source.lag_secs === null
-                      ? 'Nothing waiting: no lag'
-                      : `${source.lag_secs}s`}
-                  </dd>
-                </div>
-                <div className="flex gap-2">
-                  <dt className="shrink-0 text-gray-500">Max attempts</dt>
-                  <dd className="font-medium text-gray-900">
-                    {source.max_attempts}
-                  </dd>
-                </div>
-                <div className="flex gap-2">
-                  <dt className="shrink-0 text-gray-500">Heartbeat</dt>
-                  <dd className="font-medium text-gray-900">
-                    {source.heartbeat_at ?? 'Not stamped yet: unknown'}
-                  </dd>
-                </div>
-                <div className="flex gap-2">
-                  <dt className="shrink-0 text-gray-500">Checkpoint</dt>
-                  <dd className="font-medium text-gray-900">
-                    {source.checkpoint ?? 'Not stamped yet: unknown'}
-                  </dd>
-                </div>
-              </dl>
-            </div>
-          ))}
+            ))}
         </div>
       </section>
     </div>
