@@ -62,7 +62,7 @@ export const AccountUsageSummary = () => {
               <dd className="mt-1 font-medium text-[var(--hodei-text)]">
                 {formatSize(usage.data.stored_bytes)} /{' '}
                 {usage.data.limits.max_stored_bytes_per_account === null
-                  ? 'Unlimited / Not configured'
+                  ? 'No limit configured'
                   : formatSize(usage.data.limits.max_stored_bytes_per_account)}
               </dd>
             </div>
@@ -71,7 +71,7 @@ export const AccountUsageSummary = () => {
               <dd className="mt-1 font-medium text-[var(--hodei-text)]">
                 {usage.data.active_uploads} /{' '}
                 {usage.data.limits.max_concurrent_uploads_per_account ??
-                  'Unlimited / Not configured'}
+                  'No limit configured'}
               </dd>
             </div>
           </dl>
