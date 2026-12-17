@@ -63,6 +63,8 @@ export const WebMcpTools = () => {
     deploymentFeatures: {
       tokenManagement: 'pending',
       profileManagement: 'pending',
+      investigations: 'pending',
+      trustedPublishers: 'pending',
     },
   });
   signalsRef.current = {
@@ -70,6 +72,8 @@ export const WebMcpTools = () => {
     deploymentFeatures: {
       tokenManagement: featureAvailability('tokenManagement'),
       profileManagement: featureAvailability('profileManagement'),
+      investigations: featureAvailability('investigations'),
+      trustedPublishers: featureAvailability('trustedPublishers'),
     },
   };
 

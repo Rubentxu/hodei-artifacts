@@ -39,7 +39,11 @@
  * profile-management feature that no page backs.
  */
 
-export type DeploymentFeature = 'tokenManagement' | 'profileManagement';
+export type DeploymentFeature =
+  | 'tokenManagement'
+  | 'profileManagement'
+  | 'investigations'
+  | 'trustedPublishers';
 
 export type DeploymentFeatureAvailability =
   | 'available'
@@ -55,6 +59,8 @@ const DEPLOYMENT_KEYS: Record<DeploymentFeature, readonly string[]> = {
     'tokens',
   ],
   profileManagement: ['profile_management', 'user_profile', 'profile'],
+  investigations: ['investigations', 'investigation'],
+  trustedPublishers: ['trusted_publishers', 'trusted_publisher', 'publishers'],
 };
 
 /**
@@ -91,6 +97,12 @@ const identityDeclaresFeature = (
   const words = wordsOf(identity);
   if (feature === 'profileManagement') {
     return words.includes('profile');
+  }
+  if (feature === 'investigations') {
+    return words.includes('investigations') || words.includes('investigation');
+  }
+  if (feature === 'trustedPublishers') {
+    return words.includes('trusted') && words.includes('publishers');
   }
   return (
     words.includes('tokens') ||
@@ -175,4 +187,27 @@ export const deploymentFeatureAvailability = (
     return 'available';
   }
   return 'unavailable';
+};
+
+/**
+ * Why the deployment declares `feature` unavailable, when it declares
+ * a reason. Only an explicit deployment flag carries one; without a
+ * flag there is nothing of the feature's own to quote, and the caller
+ * says the motive in its own words instead of inventing one.
+ */
+export const deploymentFeatureReason = (
+  capabilities: unknown,
+  feature: DeploymentFeature
+): string | undefined => {
+  if (!isRecord(capabilities) || !isRecord(capabilities.deployment)) {
+    return undefined;
+  }
+  for (const key of DEPLOYMENT_KEYS[feature]) {
+    const flag = capabilities.deployment[key];
+    if (isRecord(flag) && flag.available === false) {
+      const reason = flag.reason;
+      if (typeof reason === 'string' && reason.trim() !== '') return reason;
+    }
+  }
+  return undefined;
 };

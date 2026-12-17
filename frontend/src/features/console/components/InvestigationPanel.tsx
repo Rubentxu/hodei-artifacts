@@ -20,7 +20,8 @@ import { Input } from '@/components/ui/Input';
 
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { resolveCitation } from '../api/consoleApi';
-import { failureOf } from '../api/errors';
+import { availabilityOfFailure, failureOf } from '../api/errors';
+import { deploymentFeatureReason } from '../lib/deploymentFeatures';
 import type {
   CitationRequest,
   CitationView,
@@ -30,7 +31,13 @@ import type {
   InvestigationFreshnessStatus,
   InvestigationVerificationStatus,
 } from '../api/types';
-import { useInvestigate, useInvestigateFreshness } from '../hooks/useConsole';
+import {
+  useCapabilities,
+  useDeploymentFeature,
+  useInvestigate,
+  useInvestigateFreshness,
+} from '../hooks/useConsole';
+import { AvailabilityNotice } from './AvailabilityNotice';
 import { FailureNotice } from './FailureNotice';
 
 /** Maximum question length accepted by the investigation contract. */
@@ -104,6 +111,17 @@ const FreshnessDetails = ({
   failure: ReturnType<typeof failureOf> | null;
 }) => {
   if (failure !== null) {
+    if (availabilityOfFailure(failure) === 'unknown') {
+      return (
+        <AvailabilityNotice
+          state="unknown"
+          title="Freshness availability could not be confirmed"
+          motive={`The service answered ${failure.status ?? 'an error'} without declaring the investigation service unavailable. That answer alone does not prove the service is disabled.`}
+          nextStep="Check that this deployment enables artifact investigations. The existing investigation report is preserved above, and its freshness remains unverified."
+          testId="investigation-freshness-unknown"
+        />
+      );
+    }
     return (
       <div className="flex flex-col gap-2">
         <FailureNotice failure={failure} />
@@ -187,6 +205,22 @@ const SUPPORT_COPY: Record<CitationView['support_state'], string> = {
     'Unknown: current relationship support could not be established. This document does not establish that it still supports the conclusion.',
 };
 
+/** What a failed citation read says, told apart by availability. */
+const citationErrorText = (failure: ReturnType<typeof failureOf>): string => {
+  switch (availabilityOfFailure(failure)) {
+    case 'denied':
+      return 'Access to this evidence was not granted.';
+    case 'absence':
+      return 'This evidence was not found under your account.';
+    case 'unknown':
+      return 'Availability of the evidence service could not be confirmed.';
+    case 'transient':
+      return 'This evidence could not be read right now.';
+    default:
+      return 'Evidence is unavailable.';
+  }
+};
+
 /** The viewer is remounted for each request and session, discarding late answers. */
 const CitationViewer = ({ request, close }: {
   request: CitationRequest;
@@ -214,7 +248,7 @@ const CitationViewer = ({ request, close }: {
       {!view && !error && <p role="status">Loading authorized evidence…</p>}
       {error !== null && <div role="alert">
         <FailureNotice failure={failureOf(error)} />
-        <p>Evidence is unavailable or access was not granted. No foreign evidence is disclosed. If the revision changed, investigate again.</p>
+        <p>{citationErrorText(failureOf(error))} No foreign evidence is disclosed. If the revision changed, investigate again.</p>
       </div>}
       {view && <>
         <p className="break-all font-mono">{view.evidence_id}</p>
@@ -247,6 +281,92 @@ const CitationViewer = ({ request, close }: {
   );
 };
 
+/**
+ * What a failed investigation says, told apart by availability.
+ *
+ * A denial, an unconfirmed availability and an absence each get their
+ * own motive and next step; only a transient failure offers a retry,
+ * because only an interruption can heal by asking again. A report
+ * already read stays on screen above every one of these states.
+ */
+const InvestigationFailure = ({
+  failure,
+  hasReport,
+  onRetry,
+  retryPending,
+}: {
+  failure: ReturnType<typeof failureOf>;
+  hasReport: boolean;
+  onRetry: () => void;
+  retryPending: boolean;
+}) => {
+  const availability = availabilityOfFailure(failure);
+  const preserved = hasReport
+    ? ' The report already shown is preserved unchanged.'
+    : '';
+
+  if (availability === 'denied') {
+    return (
+      <AvailabilityNotice
+        state="denied"
+        title="You are not allowed to investigate this artefact"
+        motive={
+          failure.kind === 'unauthenticated'
+            ? 'Your credential is not valid, so the service could not take the investigation.'
+            : 'The service refused the investigation for your account.'
+        }
+        nextStep={
+          failure.kind === 'unauthenticated'
+            ? `Sign in again and investigate this artefact from here.${preserved}`
+            : `Ask an administrator for access to investigate this subject.${preserved} No investigation was run and no result was simulated.`
+        }
+        testId="investigation-denied"
+      />
+    );
+  }
+
+  if (availability === 'unknown') {
+    return (
+      <AvailabilityNotice
+        state="unknown"
+        title="Investigation availability could not be confirmed"
+        motive={`The service answered ${failure.status ?? 'an error'} without declaring artifact investigations unavailable in its capabilities. That answer alone does not prove the service is disabled.`}
+        nextStep={`Check that this deployment enables artifact investigations, or try again once the deployment declares it.${preserved} No results were simulated.`}
+        testId="investigation-unknown"
+      />
+    );
+  }
+
+  if (availability === 'transient') {
+    return (
+      <AvailabilityNotice
+        state="transient"
+        title="The service cannot answer right now"
+        motive={`The investigation could not be completed. No results were simulated.${preserved}`}
+        nextStep="Try again from this artefact; your place is kept."
+        onRetry={onRetry}
+        retryPending={retryPending}
+        testId="investigation-transient"
+      />
+    );
+  }
+
+  if (availability === 'absence') {
+    return (
+      <div className="flex flex-col gap-2">
+        <FailureNotice failure={failure} />
+        <p className="text-sm text-gray-600">
+          No artefact with this subject was found under your account; missing
+          data is not a permission refusal. Open the artefact from the
+          repositories your account can read and investigate it from there.
+        </p>
+      </div>
+    );
+  }
+
+  return <FailureNotice failure={failure} />;
+};
+
 export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {
   const sessionEpoch = useAuthStore(state => state.sessionEpoch);
   return <ScopedInvestigationPanel key={`${sessionEpoch}:${subject}`} subject={subject} />;
@@ -257,15 +377,31 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
   const [question, setQuestion] = useState('');
   const investigation = useInvestigate();
   const freshness = useInvestigateFreshness();
+  // What this deployment declares about investigations, asked before
+  // anything is investigated: a declared absence is explained here and
+  // the operation is never called. Unknown availability (a partial
+  // answer, an older deployment, a capabilities failure) keeps the
+  // panel usable as it was; only the declaration itself closes it.
+  const feature = useDeploymentFeature('investigations');
+  const capabilities = useCapabilities();
+  const featureReason = deploymentFeatureReason(
+    capabilities.data,
+    'investigations'
+  );
 
   const trimmedSubject = subject.trim();
   const trimmedQuestion = question.trim();
   const questionTooLong = question.length > MAX_QUESTION_LENGTH;
+  const serviceDeclared =
+    feature === 'available' || feature === 'unknown';
   const canInvestigate =
-    trimmedSubject.length > 0 && !questionTooLong && !investigation.isPending;
+    trimmedSubject.length > 0 &&
+    !questionTooLong &&
+    !investigation.isPending &&
+    serviceDeclared;
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
+  /** Runs one investigation; a report already read is never cleared by asking again. */
+  const runInvestigation = async () => {
     if (!canInvestigate) return;
     freshness.reset();
     setCitation(null);
@@ -278,6 +414,11 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
     } catch {
       // Failure state is rendered from `investigation.error`.
     }
+  };
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    await runInvestigation();
   };
 
   const failure = investigation.error ? failureOf(investigation.error) : null;
@@ -316,11 +457,31 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
           </span>
         </div>
 
+        {feature === 'pending' && (
+          <p role="status" className="text-xs text-gray-600">
+            Checking what this deployment offers…
+          </p>
+        )}
+
+        {feature === 'unavailable' && (
+          <AvailabilityNotice
+            state="disabled"
+            title="Investigation is not available in this deployment"
+            motive={
+              featureReason ??
+              'This deployment does not declare artifact investigations as available.'
+            }
+            nextStep="Nothing was investigated and no result was simulated. The evidence and provenance already recorded for this artefact remain available above; ask the deployment administrator to enable artifact investigations to use this panel."
+            testId="investigation-service-disabled"
+          />
+        )}
+
         <form onSubmit={handleSubmit} className="flex flex-col gap-3">
           <Input
             label="Question (optional)"
             value={question}
             maxLength={MAX_QUESTION_LENGTH}
+            disabled={!serviceDeclared}
             onChange={event => setQuestion(event.target.value)}
             placeholder="Why is this artefact quarantined, or what evidence supports it?"
             helperText={`${question.length}/${MAX_QUESTION_LENGTH} characters. Optional; without a model, the question remains unanswered.`}
@@ -338,17 +499,13 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
           </div>
         </form>
 
-        {failure !== null && (
-          <div className="flex flex-col gap-2">
-            <FailureNotice failure={failure} />
-            {(failure.kind === 'unavailable' || failure.kind === 'absence') && (
-              <p className="text-sm text-gray-600">
-                Investigation is not available on this deployment (the
-                investigator or model is disabled, or the subject could not be
-                reached). No results were simulated.
-              </p>
-            )}
-          </div>
+        {failure !== null && serviceDeclared && (
+          <InvestigationFailure
+            failure={failure}
+            hasReport={report !== undefined}
+            onRetry={() => void runInvestigation()}
+            retryPending={investigation.isPending}
+          />
         )}
 
         {report && (

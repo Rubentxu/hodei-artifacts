@@ -27,7 +27,8 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Spinner } from '@/components/ui/Spinner';
 
-import { failureOf, theServerMessageOf } from '../api/errors';
+import { availabilityOfFailure, failureOf, theServerMessageOf } from '../api/errors';
+import { deploymentFeatureReason } from '../lib/deploymentFeatures';
 import type { Failure } from '../api/errors';
 import type {
   PatchRepositoryConfigurationBody,
@@ -39,7 +40,9 @@ import type {
   TrustedPublisher,
 } from '../api/types';
 import {
+  useCapabilities,
   useDeleteTrustedPublisher,
+  useDeploymentFeature,
   useFreezeRepository,
   usePatchRepositoryConfiguration,
   usePutTrustedPublisher,
@@ -47,6 +50,7 @@ import {
   useRepositoryConfiguration,
   useTrustedPublishers,
 } from '../hooks/useConsole';
+import { AvailabilityNotice } from './AvailabilityNotice';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FailureNotice } from './FailureNotice';
 
@@ -308,6 +312,80 @@ const publisherRegistrationFailureOf = (error: unknown): Failure => {
   };
 };
 
+/**
+ * What a failed publisher read says, told apart by availability.
+ *
+ * A denial, an unconfirmed availability and an absence each get their
+ * own motive and next step; only a transient failure offers a retry,
+ * because only an interruption can heal by asking again. In every
+ * state here no publisher is registered or removed: the form lives
+ * only behind a successfully read registry.
+ */
+const PublishersFailure = ({
+  failure,
+  onRetry,
+  retryPending,
+}: {
+  failure: Failure;
+  onRetry: () => void;
+  retryPending: boolean;
+}) => {
+  const availability = availabilityOfFailure(failure);
+
+  if (availability === 'unknown') {
+    return (
+      <AvailabilityNotice
+        state="unknown"
+        title="Trusted publisher availability could not be confirmed"
+        motive={`The service answered ${failure.status ?? 'an error'} without declaring trusted publishers unavailable in its capabilities. That answer alone does not prove the service is disabled.`}
+        nextStep="Check that this deployment configures trusted publishers, or open this section again once the deployment declares them. No publisher is listed, registered or removed from here in the meantime."
+        testId="trusted-publishers-unknown"
+      />
+    );
+  }
+
+  if (availability === 'transient') {
+    return (
+      <AvailabilityNotice
+        state="transient"
+        title="The service cannot answer right now"
+        motive="The trusted publishers could not be read."
+        nextStep="Try again; nothing was registered or removed."
+        onRetry={onRetry}
+        retryPending={retryPending}
+        testId="trusted-publishers-transient"
+      />
+    );
+  }
+
+  if (availability === 'denied') {
+    return (
+      <div className="flex flex-col gap-2">
+        <FailureNotice failure={failure} />
+        <p className="text-xs text-[var(--hodei-text-muted)]">
+          {failure.kind === 'unauthenticated'
+            ? 'Sign in again and open the trusted publishers of this repository from here.'
+            : 'Your account may not manage trusted publishers for this repository. Ask an administrator; registering and removing publishers is not offered while the service refuses it.'}
+        </p>
+      </div>
+    );
+  }
+
+  if (availability === 'absence') {
+    return (
+      <div className="flex flex-col gap-2">
+        <FailureNotice failure={failure} />
+        <p className="text-xs text-[var(--hodei-text-muted)]">
+          The repository was not found under your account, or it does not
+          serve trusted publishers. Missing data is not a permission refusal.
+        </p>
+      </div>
+    );
+  }
+
+  return <FailureNotice failure={failure} />;
+};
+
 /** A served setting value, as text: scalars plainly, structures as JSON. */
 const ServedValue = ({ value }: { value: unknown }) => {
   if (value === null || typeof value !== 'object') {
@@ -356,9 +434,23 @@ export const RepositoryManageSection = ({
   // format it answers absence, so the section says so instead of asking.
   const publishersEligible =
     repository.format === 'raw' || repository.format === 'maven2';
+  // What this deployment declares about trusted publishers, asked
+  // before the registry is read: a declared absence is explained in
+  // the section and the registry is never called. Unknown
+  // availability (a partial answer, an older deployment, a
+  // capabilities failure) keeps the section reading as it did; only
+  // the declaration itself closes it.
+  const publishersFeature = useDeploymentFeature('trustedPublishers');
+  const capabilities = useCapabilities();
+  const publishersFeatureReason = deploymentFeatureReason(
+    capabilities.data,
+    'trustedPublishers'
+  );
+  const publishersServiceDeclared =
+    publishersFeature === 'available' || publishersFeature === 'unknown';
   const publishers = useTrustedPublishers(
     repository.name,
-    open && publishersEligible
+    open && publishersEligible && publishersServiceDeclared
   );
   const putPublisher = usePutTrustedPublisher(repository.name);
   const removePublisher = useDeleteTrustedPublisher(repository.name);
@@ -1377,6 +1469,25 @@ export const RepositoryManageSection = ({
                 {repository.mode}, so no trusted publisher is listed or offered
                 here.
               </p>
+            ) : publishersFeature === 'pending' ? (
+              <div
+                className="flex items-center gap-2 text-sm text-[var(--hodei-text-muted)]"
+                role="status"
+              >
+                <Spinner />
+                <span>Checking what this deployment offers…</span>
+              </div>
+            ) : publishersFeature === 'unavailable' ? (
+              <AvailabilityNotice
+                state="disabled"
+                title="Trusted publishers are not available in this deployment"
+                motive={
+                  publishersFeatureReason ??
+                  'This deployment does not declare trusted publishers as available.'
+                }
+                nextStep="No publisher is listed, registered or removed from here while the service is unavailable. The rest of this repository's settings remain usable; ask the deployment administrator to configure trusted publishers to manage them here."
+                testId="trusted-publishers-service-disabled"
+              />
             ) : publishers.isLoading ? (
               <div
                 className="flex items-center gap-2 text-sm text-[var(--hodei-text-muted)]"
@@ -1386,7 +1497,11 @@ export const RepositoryManageSection = ({
                 <span>Loading the trusted publishers…</span>
               </div>
             ) : publishers.error ? (
-              <FailureNotice failure={failureOf(publishers.error)} />
+              <PublishersFailure
+                failure={failureOf(publishers.error)}
+                onRetry={() => void publishers.refetch()}
+                retryPending={publishers.isFetching}
+              />
             ) : publishers.data ? (
               <>
                 <OutcomeNotice outcome={publishersOutcome} />

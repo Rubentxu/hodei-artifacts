@@ -118,6 +118,56 @@ export const failureOf = (error: unknown): Failure => {
 };
 
 /**
+ * What a failure means for the availability of the service behind it.
+ *
+ * The four answers a panel has to tell apart, because each one asks
+ * for a different next step:
+ *
+ * - `denied`: the caller may not do this (permission or credential).
+ * - `unknown`: the service answered 405 or 501 without the
+ *   capabilities contract declaring the service disabled. An isolated
+ *   405 or 501 never proves a configuration cause, so it is unknown
+ *   availability and never "disabled".
+ * - `transient`: the service could not answer right now (503, 504,
+ *   502, 500 or no answer at all). This is the only state a retry can
+ *   solve as an interruption.
+ * - `absence`: there is nothing there under this account. Missing
+ *   data is not missing permission.
+ * - `other`: every remaining kind, told by `FailureNotice` alone.
+ */
+export type FailureAvailability =
+  | 'denied'
+  | 'unknown'
+  | 'transient'
+  | 'absence'
+  | 'other';
+
+/** The availability a failure carries, by status before kind. */
+export const availabilityOfFailure = (
+  failure: Failure
+): FailureAvailability => {
+  if (failure.status === 405 || failure.status === 501) return 'unknown';
+  if (failure.kind === 'permission' || failure.kind === 'unauthenticated') {
+    return 'denied';
+  }
+  if (failure.kind === 'unavailable' || failure.kind === 'indeterminate') {
+    return 'transient';
+  }
+  if (failure.kind === 'absence') return 'absence';
+  return 'other';
+};
+
+/**
+ * Whether retrying this request can solve an interruption.
+ *
+ * Only a transient failure qualifies: a 405 or 501 must never be
+ * retried automatically, because the answer will not change until
+ * the deployment does, and retrying it only repeats the same refusal.
+ */
+export const isTransientFailure = (error: unknown): boolean =>
+  availabilityOfFailure(failureOf(error)) === 'transient';
+
+/**
  * The reasons of a refusal, when the API gave them.
  *
  * A promotion that the trust policy does not allow comes with the reasons

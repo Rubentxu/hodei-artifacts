@@ -45,6 +45,8 @@ const signalsWith = (
   deploymentFeatures: {
     tokenManagement: 'available',
     profileManagement: 'available',
+    investigations: 'available',
+    trustedPublishers: 'available',
   },
   ...overrides,
 });
@@ -182,6 +184,8 @@ describe('console action registry', () => {
           deploymentFeatures: {
             tokenManagement: 'unavailable',
             profileManagement: 'available',
+            investigations: 'available',
+            trustedPublishers: 'available',
           },
         })
       )
@@ -197,6 +201,8 @@ describe('console action registry', () => {
           deploymentFeatures: {
             tokenManagement: 'pending',
             profileManagement: 'available',
+            investigations: 'available',
+            trustedPublishers: 'available',
           },
         })
       ).state
@@ -211,6 +217,8 @@ describe('console action registry', () => {
           deploymentFeatures: {
             tokenManagement: 'unknown',
             profileManagement: 'available',
+            investigations: 'available',
+            trustedPublishers: 'available',
           },
         })
       )
@@ -228,6 +236,8 @@ describe('console action registry', () => {
       deploymentFeatures: {
         tokenManagement: 'unavailable',
         profileManagement: 'unavailable',
+        investigations: 'available',
+        trustedPublishers: 'available',
       },
     });
     expect(resolveActionAvailability(freeze, deniedSignals)).toEqual({

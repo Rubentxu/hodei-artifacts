@@ -1356,7 +1356,11 @@ describe('PackageDetailView', () => {
     expect(screen.getByText('Freshness: Unchecked')).toBeInTheDocument();
     server.use(http.post('/api/v1/investigations/citations', () => HttpResponse.json({ error: status === 403 ? 'permission' : 'conflict', message: 'citation unavailable' }, { status })));
     await user.click(screen.getByRole('button', { name: 'Open evidence opaque/id' }));
-    await screen.findByText(/Evidence is unavailable or access was not granted/);
+    await screen.findByText(
+      status === 403
+        ? /Access to this evidence was not granted\./
+        : /Evidence is unavailable\./
+    );
     expect(screen.queryByText(hostileText)).not.toBeInTheDocument();
     expect(screen.queryByText('scanner: accepted-scanner')).not.toBeInTheDocument();
     view.rerender(<InvestigationPanel subject={subject.replace('example', 'another')} />);
