@@ -111,6 +111,12 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
         .route("/health", get(health_check))
         .route("/health/ready", get(readiness))
         .route("/health/live", get(liveness))
+        // The Prometheus scrape surface (DIST-06 / HSP-541): text
+        // exposition at the root, beside the probes and outside the
+        // gated `/api/v1` nest, so an in-cluster scraper needs no
+        // administrative credential. The detailed snapshot stays at
+        // `/api/v1/metrics` behind the admin gate.
+        .route("/metrics", get(crate::handlers::metrics::prometheus))
         .with_state(app_state.clone());
 
     let mut router = Router::new()

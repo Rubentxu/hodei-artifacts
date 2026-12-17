@@ -651,7 +651,7 @@ check "signing: a ring of two keys keeps the order (index 0 signs)" "$([ "$(q "$
 # (DIST-05), Dgraph
 # retention/limits/liveness/rootfs, API CPU limit and preferred
 # anti-affinity, NetworkPolicy opt-in, Service annotations, and the
-# retired ServiceMonitor (the metrics endpoint is a JSON snapshot) ---
+# ServiceMonitor block below (DIST-06 / HSP-541) ---
 # The schema owns structure (typos, ranges, enums): the typos that used to
 # render silently must now fail naming the offending key.
 if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCountt=3 2>&1 >/dev/null); then
@@ -787,17 +787,47 @@ fi
 check "service: no annotations by default (the Service is unchanged)" "$([ "$(q "$base" 'select(.kind=="Service" and .metadata.name=="t-hodei-artifacts") | .metadata.annotations')" = null ] && echo ok || echo no)"
 svcann=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set 'service.annotations.example\.com/team=sec')
 check "service: declared annotations render on the Service" "$([ "$(q "$svcann" 'select(.kind=="Service" and .metadata.name=="t-hodei-artifacts") | .metadata.annotations."example.com/team"')" = sec ] && echo ok || echo no)"
-# ServiceMonitor retired (goldfish review): /api/v1/metrics returns a
-# JSON Snapshot behind the admin gate (src/handlers/metrics.rs), not
-# Prometheus exposition format, so a scrapeable monitor would fail to
-# parse. The declarations below pin the removal instead of the monitor.
-check "servicemonitor: template and values key removed (the JSON snapshot endpoint is not Prometheus exposition)" "$([ ! -e "$chart/templates/servicemonitor.yaml" ] && [ "$(yq -r '.serviceMonitor' "$chart/values.yaml")" = null ] && echo ok || echo no)"
-if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true 2>&1 >/dev/null); then
-  check "servicemonitor: declaring serviceMonitor now fails by schema (no silent dead key)" no
+# --- Prometheus Operator monitoring (DIST-06 / HSP-541) -------------
+# The ServiceMonitor retired in the HSP-493.2 review returns only now
+# that a scrapeable endpoint exists: the root /metrics exposition
+# (src/handlers/metrics.rs, `prometheus`) in Prometheus text format,
+# distinct from the gated /api/v1/metrics JSON snapshot. Both knobs
+# default off and must render byte-identically to the base; enabled,
+# they render monitoring.coreos.com/v1 objects that REQUIRE the
+# Prometheus Operator CRDs (values-production.yaml declares them off).
+check "monitoring: templates present and both knobs default off in values.yaml" "$([ -e "$chart/templates/servicemonitor.yaml" ] && [ -e "$chart/templates/prometheusrule.yaml" ] && [ "$(yq -r '.serviceMonitor.enabled' "$chart/values.yaml")" = false ] && [ "$(yq -r '.prometheusRule.enabled' "$chart/values.yaml")" = false ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enable=true 2>&1 >/dev/null); then
+  check "monitoring: a typo inside serviceMonitor fails by schema (no silent dead key)" no
 else
-  check "servicemonitor: declaring serviceMonitor now fails by schema (no silent dead key)" "$(grep -q "serviceMonitor" <<<"$err" && echo ok || echo no)"
+  check "monitoring: a typo inside serviceMonitor fails by schema (no silent dead key)" "$(grep -q "serviceMonitor" <<<"$err" && echo ok || echo no)"
 fi
-check "servicemonitor: no ServiceMonitor kind in the default render" "$([ -z "$(q "$base" 'select(.kind=="ServiceMonitor") | .kind')" ] && echo ok || echo no)"
+check "monitoring: no ServiceMonitor or PrometheusRule kind in the default render" "$([ -z "$(q "$base" 'select(.kind=="ServiceMonitor" or .kind=="PrometheusRule") | .kind')" ] && echo ok || echo no)"
+moff=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set serviceMonitor.enabled=false --set prometheusRule.enabled=false)
+check "monitoring: explicitly off renders byte-identical to the default (base) render" "$([ "$moff" = "$base" ] && echo ok || echo no)"
+check "monitoring: values-production.yaml declares both knobs off and its render carries neither kind" "$([ "$(yq -r '.serviceMonitor.enabled' "$prod_file")" = false ] && [ "$(yq -r '.prometheusRule.enabled' "$prod_file")" = false ] && [ -z "$(q "$prod" 'select(.kind=="ServiceMonitor" or .kind=="PrometheusRule") | .kind')" ] && echo ok || echo no)"
+mon=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true --set prometheusRule.enabled=true)
+sm='select(.kind=="ServiceMonitor")'
+pr='select(.kind=="PrometheusRule")'
+svc='select(.kind=="Service" and .metadata.name=="t-hodei-artifacts")'
+check "monitoring: ServiceMonitor renders for this release" "$([ "$(q "$mon" "$sm | .metadata.name")" = t-hodei-artifacts ] && echo ok || echo no)"
+check "monitoring: ServiceMonitor selector equals the rendered Service selector" "$([ -n "$(q "$mon" "$sm | .spec.selector.matchLabels")" ] && [ "$(q "$mon" "$sm | .spec.selector.matchLabels")" = "$(q "$mon" "$svc | .spec.selector")" ] && echo ok || echo no)"
+check "monitoring: ServiceMonitor scrapes the Service http port name at the real /metrics path" "$([ "$(q "$mon" "$sm | .spec.endpoints[0].port")" = "$(q "$mon" "$svc | .spec.ports[0].name")" ] && [ "$(q "$mon" "$sm | .spec.endpoints[0].path")" = /metrics ] && echo ok || echo no)"
+check "monitoring: ServiceMonitor stays in the release namespace and carries the release instance label" "$([ "$(q "$mon" "$sm | .spec.namespaceSelector.matchNames[0]")" = default ] && [ "$(q "$mon" "$sm"' | .metadata.labels."app.kubernetes.io/instance"')" = t ] && echo ok || echo no)"
+check "monitoring: PrometheusRule renders for this release with the chart labels" "$([ "$(q "$mon" "$pr | .metadata.name")" = t-hodei-artifacts ] && [ "$(q "$mon" "$pr"' | .metadata.labels."app.kubernetes.io/instance"')" = t ] && echo ok || echo no)"
+check "monitoring: exactly the three declared alerts render" "$([ "$(q "$mon" "$pr"' | .spec.groups[0].rules | map(.alert) | join(",")')" = "HodeiTargetDown,HodeiS3IntegrityFailures,HodeiProxyUpstreamErrorRatio" ] && echo ok || echo no)"
+check "monitoring: severities are critical, warning, warning" "$([ "$(q "$mon" "$pr"' | .spec.groups[0].rules | map(.labels.severity) | join(",")')" = "critical,warning,warning" ] && echo ok || echo no)"
+exprs=$(q "$mon" "$pr | .spec.groups[0].rules[].expr")
+check "monitoring: every expression references only series the exposition emits (up plus the hodei error counters; no invented HTTP-by-status series)" "$(grep -qF 'up{namespace="default", service="t-hodei-artifacts"}' <<<"$exprs" && grep -q 'hodei_s3_read_route_integrity_failures_total' <<<"$exprs" && grep -q 'hodei_proxy_upstream_errors_total' <<<"$exprs" && grep -q 'hodei_proxy_upstream_requests_total' <<<"$exprs" && ! grep -q 'http_requests' <<<"$exprs" && ! grep -q '5xx' <<<"$exprs" && echo ok || echo no)"
+check "monitoring: every rule carries summary and description annotations" "$([ "$(q "$mon" "$pr"' | .spec.groups[0].rules | map(select(.annotations.summary != null and .annotations.description != null)) | length')" = 3 ] && echo ok || echo no)"
+mon2=$(helm template prodrel "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true --set prometheusRule.enabled=true)
+check "monitoring: names and rule matchers follow the Helm release, not a hardcoded one" "$([ "$(q "$mon2" "$sm | .metadata.name")" = prodrel-hodei-artifacts ] && q "$mon2" "$pr | .spec.groups[0].rules[0].expr" | grep -qF 'service="prodrel-hodei-artifacts"' && echo ok || echo no)"
+smonly=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set serviceMonitor.enabled=true)
+check "monitoring: the knobs are independent (ServiceMonitor without PrometheusRule)" "$([ -n "$(q "$smonly" "$sm | .kind")" ] && [ -z "$(q "$smonly" "$pr | .kind")" ] && echo ok || echo no)"
+# kubeconform has no monitoring.coreos.com schemas in its default
+# registry, so -ignore-missing-schemas skips the two CRDs (declared
+# equivalent validation: the yq parse and expression/label assertions
+# above, plus the Rust exposition tests that pin the emitted series).
+echo "$mon" | kubeconform -strict -summary -ignore-missing-schemas - >/dev/null 2>&1 && check "monitoring: kubeconform accepts the monitoring-on render (CRD kinds skipped as missing schemas)" ok || check "monitoring: kubeconform accepts the monitoring-on render (CRD kinds skipped as missing schemas)" no
 
 # --- helm package is reproducible only with SOURCE_DATE_EPOCH (HSP-269) ---
 # Without it the archive embeds the mtime of every file, so two checkouts differ.
