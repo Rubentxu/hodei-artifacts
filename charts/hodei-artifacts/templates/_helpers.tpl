@@ -86,6 +86,10 @@ profile is the graph one (RUN_MODE=dgraph). The old names fail with the way out.
 {{- printf "%s-dgraph" (include "hodei.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "hodei.cedar.fullname" -}}
+{{- printf "%s-cedar" (include "hodei.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{/* S3 endpoint host:port: explicit value, else in-cluster Garage. */}}
 {{- define "hodei.s3.endpoint" -}}
 {{- if .Values.s3.endpoint -}}

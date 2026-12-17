@@ -241,12 +241,13 @@ secrets:
 # HODEI_SECURITY__AUTH_AUDIENCE, HODEI_SECURITY__AUTHORIZATION_POLICY_PATH
 # and HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH plus the JWT secret
 # from secrets.existingSecret, and requires that Secret. The policy
-# and schema FILES at those paths are the operator's: mount them with
-# extraVolumes/extraVolumeMounts (the chart renders no content for
-# them). Undeclared (the default), nothing renders and the API runs
-# without production auth: the administrative surface stays closed
-# unless the image configuration enables it AND an authenticator is
-# configured (see the runbook).
+# and schema FILES at those paths are the operator's, by one of two
+# ways: mount them with extraVolumes/extraVolumeMounts, or let the
+# chart render and mount them from authorizationBundle below
+# (HSP-533.1). Undeclared (the default), nothing renders and the API
+# runs without production auth: the administrative surface stays
+# closed unless it is enabled here (adminApiEnabled) AND an
+# authenticator is configured.
 #
 # Console trap (HSP-516): with console.enabled (the default) and no
 # bundle, the install is healthy and the console is served, but no
@@ -260,10 +261,40 @@ secrets:
 # keep rendering exactly as before.
 security:
   requireBundleForConsole: false
+  # The administrative-surface switch (HSP-533.1): true renders
+  # HODEI_SECURITY__ADMIN_API_ENABLED=true; false (the default) renders
+  # nothing and the image default (false) governs. Opening the switch
+  # alone grants nothing: the product gate also requires a configured
+  # authenticator/authorizer (the complete bundle above) and a Cedar
+  # permit of Admin::AccessAdminApi for the calling principal on
+  # every admin route.
+  adminApiEnabled: false
   authIssuer: ""
   authAudience: ""
   authorizationPolicyPath: ""
   authorizationSchemaPath: ""
+  # Chart-managed Cedar bundle (HSP-533.1): the operator declares the
+  # bundle content in its OWN values (a literal policies.cedar text
+  # and the literal schema.json text); the chart ships no policy of
+  # its own, so no default content grants anything. With enabled,
+  # the chart renders one ConfigMap (<fullname>-cedar, keys
+  # policies.cedar and schema.json) and mounts each key at the
+  # effective authorization path: authorizationPolicyPath /
+  # authorizationSchemaPath when declared, /etc/hodei/policies.cedar
+  # and /etc/hodei/schema.json otherwise. authIssuer and authAudience
+  # stay required (the product refuses a partial production-auth
+  # bundle). Content declared with enabled false fails the render,
+  # so nothing is silently ignored. Disabled (the default), nothing
+  # renders and the operator's own ConfigMap/Secret mounted through
+  # extraVolumes/extraVolumeMounts remains the way. The schema the
+  # operator declares must cover every action the service authorizes
+  # (src/actions.rs); config/examples/schema.json in the repository
+  # declares all of them, Admin::AccessAdminApi included, while
+  # config/community/schema.json does not declare the Admin namespace.
+  authorizationBundle:
+    enabled: false
+    policiesCedar: ""
+    schemaJson: ""
 
 # Signing keys of the Terraform mirror archive URLs. The secrets live in an
 # existing Secret (never inline): each entry names the key id and the key of the
