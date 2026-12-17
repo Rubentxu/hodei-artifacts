@@ -21,6 +21,10 @@ import { render } from '@/shared/test/test-utils';
 
 import { downloadAsset } from '../../api/consoleApi';
 import { PackageDetailView } from '../../components/PackageDetailView';
+import {
+  QUARANTINED_EXPLANATION,
+  TRUST_EXPLANATIONS,
+} from '../../components/trustLabels';
 import { InvestigationPanel } from '../../components/InvestigationPanel';
 
 /** The digest of the asset. */
@@ -690,6 +694,126 @@ describe('PackageDetailView', () => {
 
     expect(await screen.findByText('Quarantined')).toBeInTheDocument();
     expect(screen.getByText('Trust grant revoked')).toBeInTheDocument();
+    // The refreshed state is narrated with the shared explanation, and
+    // the affordance flips back to promoting.
+    expect(
+      screen.getByText(TRUST_EXPLANATIONS.quarantined)
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Promote/ })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Revoke/ })
+    ).not.toBeInTheDocument();
+  });
+
+  it('names the revocation consequence in the dialog before executing anything', async () => {
+    const user = userEvent.setup();
+    let revoked: unknown = null;
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          trust: {
+            state: 'trusted',
+            decision: {
+              decision_id: 'decision-1',
+              actor: 'hrn:hodei:iam::acme:User/alice',
+              granted_at: '2026-11-17T00:00:00Z',
+            },
+          },
+        })
+      ),
+      http.post('/api/v1/promotions/revoke', async ({ request }) => {
+        revoked = await request.json();
+        return HttpResponse.json({ revoked: 1 });
+      })
+    );
+
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Revoke/ }));
+    const dialog = await screen.findByRole('dialog');
+    // Before confirming, the dialog already says where the content goes
+    // back to, in the same words the rest of the console uses.
+    expect(dialog.textContent).toContain('returns to Quarantined');
+    expect(dialog.textContent).toContain(TRUST_EXPLANATIONS.quarantined);
+    expect(revoked).toBeNull();
+  });
+
+  it('shows a permission denial for revoking in one phrase and revokes nothing', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          trust: {
+            state: 'trusted',
+            decision: {
+              decision_id: 'decision-1',
+              actor: 'hrn:hodei:iam::acme:User/alice',
+              granted_at: '2026-11-17T00:00:00Z',
+            },
+          },
+        })
+      ),
+      http.post('/api/v1/promotions/revoke', () =>
+        HttpResponse.json(
+          { error: 'permission', message: 'forbidden' },
+          { status: 403 }
+        )
+      )
+    );
+
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Revoke/ }));
+    await user.type(
+      screen.getByLabelText('Reason'),
+      'the signature does not hold'
+    );
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Revoke' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'You are not allowed to do this'
+    );
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.queryByText('Trust grant revoked')).not.toBeInTheDocument();
+    expect(screen.getByText('Trusted')).toBeInTheDocument();
+  });
+
+  it('narrates the same quarantined state in the header, the Trust tab and the promote dialog', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    // Header, next to the badge.
+    expect(
+      await screen.findByText(QUARANTINED_EXPLANATION)
+    ).toBeInTheDocument();
+
+    // Trust tab, inside its panel.
+    await user.click(screen.getByRole('tab', { name: 'Trust' }));
+    expect(
+      within(screen.getByRole('tabpanel')).getByText(
+        TRUST_EXPLANATIONS.quarantined
+      )
+    ).toBeInTheDocument();
+
+    // Promote dialog, before anything is granted.
+    await user.click(screen.getByRole('button', { name: /Promote/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain(TRUST_EXPLANATIONS.quarantined);
   });
 
   it('supports revoking by canonical digest when selected', async () => {
