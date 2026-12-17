@@ -253,6 +253,63 @@ if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set s
 else
   check "cedar bundle: a partial production-auth bundle (issuer only) fails naming the remedy" "$(grep -q 'authIssuer and security.authAudience' <<<"$err" && echo ok || echo no)"
 fi
+# --- Goldfish path guards (HSP-533.1): the volume-name guard is not
+# enough, because the apiserver also rejects two mounts on one
+# mountPath and a bundle file nested under/over an operator mount.
+# And a directory-type Cedar path must fail as a Cedar path, before
+# the generic graph-TLS CA overlap guard, naming the Cedar value. ---
+cedar_on=(--set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationBundle.enabled=true --set-file security.authorizationBundle.policiesCedar="$root/config/examples/policies.cedar" --set-file security.authorizationBundle.schemaJson="$root/config/examples/schema.json")
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set extraVolumes[0].name=other --set extraVolumes[0].configMap.name=whatever --set extraVolumeMounts[0].name=other --set extraVolumeMounts[0].mountPath=/etc/hodei/policies.cedar 2>&1 >/dev/null); then
+  check "cedar bundle: an extraVolumeMounts mountPath equal to the effective policy path under another name fails naming the collision" no
+else
+  check "cedar bundle: an extraVolumeMounts mountPath equal to the effective policy path under another name fails naming the collision" "$(grep -q 'collides with the chart-managed Cedar bundle file' <<<"$err" && grep -q '/etc/hodei/policies.cedar' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set extraVolumes[0].name=other --set extraVolumes[0].configMap.name=whatever --set extraVolumeMounts[0].name=other --set extraVolumeMounts[0].mountPath=/etc/hodei/policies.cedar/sub 2>&1 >/dev/null); then
+  check "cedar bundle: an extraVolumeMounts mountPath nested under the effective policy file fails naming the collision" no
+else
+  check "cedar bundle: an extraVolumeMounts mountPath nested under the effective policy file fails naming the collision" "$(grep -q 'collides with the chart-managed Cedar bundle file' <<<"$err" && grep -q '/etc/hodei/policies.cedar/sub' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set extraVolumes[0].name=other --set extraVolumes[0].configMap.name=whatever --set extraVolumeMounts[0].name=other --set extraVolumeMounts[0].mountPath=/etc/hodei 2>&1 >/dev/null); then
+  check "cedar bundle: an extraVolumeMounts mountPath containing the effective bundle files fails naming the collision" no
+else
+  check "cedar bundle: an extraVolumeMounts mountPath containing the effective bundle files fails naming the collision" "$(grep -q 'collides with the chart-managed Cedar bundle file' <<<"$err" && echo ok || echo no)"
+fi
+check "cedar bundle: a disjoint extraVolumeMounts mount beside the bundle files still renders" "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set extraVolumes[0].name=other --set extraVolumes[0].configMap.name=whatever --set extraVolumeMounts[0].name=other --set extraVolumeMounts[0].mountPath=/etc/hodei/policies.cedar-other)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationPolicyPath=/ 2>&1 >/dev/null); then
+  check "cedar bundle: authorizationPolicyPath=/ fails as an unusable Cedar file path, not as a CA overlap" no
+else
+  check "cedar bundle: authorizationPolicyPath=/ fails as an unusable Cedar file path, not as a CA overlap" "$(grep -q 'security.authorizationPolicyPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && ! grep -q 'caCertPath mount directory' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationPolicyPath=/etc/hodei 2>&1 >/dev/null); then
+  check "cedar bundle: a directory authorizationPolicyPath fails as an unusable Cedar file path, not as a CA overlap" no
+else
+  check "cedar bundle: a directory authorizationPolicyPath fails as an unusable Cedar file path, not as a CA overlap" "$(grep -q 'security.authorizationPolicyPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && ! grep -q 'caCertPath mount directory' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationPolicyPath=/srv/cedar --set security.authorizationSchemaPath=/srv/cedar/schema.json 2>&1 >/dev/null); then
+  check "cedar bundle: an authorizationPolicyPath that parents the schema path fails as an unusable Cedar file path" no
+else
+  check "cedar bundle: an authorizationPolicyPath that parents the schema path fails as an unusable Cedar file path" "$(grep -q 'security.authorizationPolicyPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationPolicyPath=/etc/hodei/dgraph 2>&1 >/dev/null); then
+  check "cedar bundle: an authorizationPolicyPath that parents caCertPath fails as an unusable Cedar file path" no
+else
+  check "cedar bundle: an authorizationPolicyPath that parents caCertPath fails as an unusable Cedar file path" "$(grep -q 'security.authorizationPolicyPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && ! grep -q 'caCertPath mount directory' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationSchemaPath=/ 2>&1 >/dev/null); then
+  check "cedar bundle: authorizationSchemaPath=/ fails as an unusable Cedar file path, not as a CA overlap" no
+else
+  check "cedar bundle: authorizationSchemaPath=/ fails as an unusable Cedar file path, not as a CA overlap" "$(grep -q 'security.authorizationSchemaPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && ! grep -q 'caCertPath mount directory' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationSchemaPath=/etc/hodei 2>&1 >/dev/null); then
+  check "cedar bundle: a directory authorizationSchemaPath fails as an unusable Cedar file path, not as a CA overlap" no
+else
+  check "cedar bundle: a directory authorizationSchemaPath fails as an unusable Cedar file path, not as a CA overlap" "$(grep -q 'security.authorizationSchemaPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && ! grep -q 'caCertPath mount directory' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${cedar_on[@]}" --set security.authorizationSchemaPath=/srv/cedar --set security.authorizationPolicyPath=/srv/cedar/policies.cedar 2>&1 >/dev/null); then
+  check "cedar bundle: an authorizationSchemaPath that parents the policy path fails as an unusable Cedar file path" no
+else
+  check "cedar bundle: an authorizationSchemaPath that parents the policy path fails as an unusable Cedar file path" "$(grep -q 'security.authorizationSchemaPath' <<<"$err" && grep -q 'is not a usable file path' <<<"$err" && echo ok || echo no)"
+fi
 check "cedar bundle: config/examples/schema.json declares every action of src/actions.rs (Admin::AccessAdminApi and scope attributes included)" "$(python3 -c '
 import json,re,sys
 root=sys.argv[1]

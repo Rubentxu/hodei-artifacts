@@ -26,7 +26,27 @@ ignored or rendering an empty bundle. */}}
 {{- if not (regexMatch "^/" (toString $effectiveSchemaPath)) -}}
 {{- fail (printf "security.authorizationSchemaPath %q must be an absolute path: it is where the chart mounts the rendered schema.json" (toString $effectiveSchemaPath)) -}}
 {{- end -}}
-{{- if eq $effectivePolicyPath $effectiveSchemaPath -}}
+{{- /* Goldfish (HSP-533.1): each effective Cedar path must be a usable
+file path BEFORE the generic graph-TLS CA overlap guard below, so a
+directory-type Cedar path ("/", or a parent directory of the other
+bundle file or of graph.tls.caCertPath) fails naming the Cedar value
+and its remedy instead of blaming the CA mount. */}}
+{{- $cleanPolicyPath := clean (toString $effectivePolicyPath) -}}
+{{- $cleanSchemaPath := clean (toString $effectiveSchemaPath) -}}
+{{- $cleanCaPath := clean (toString (.Values.graph.tls.caCertPath | default "")) -}}
+{{- if eq $cleanPolicyPath "/" -}}
+{{- fail (printf "security.authorizationPolicyPath %q is not a usable file path: it must name the rendered policies.cedar file itself, not the root directory: set security.authorizationPolicyPath to an absolute file path (for example /etc/hodei/policies.cedar), distinct from security.authorizationSchemaPath and from graph.tls.caCertPath" (toString $effectivePolicyPath)) -}}
+{{- end -}}
+{{- if eq $cleanSchemaPath "/" -}}
+{{- fail (printf "security.authorizationSchemaPath %q is not a usable file path: it must name the rendered schema.json file itself, not the root directory: set security.authorizationSchemaPath to an absolute file path (for example /etc/hodei/schema.json), distinct from security.authorizationPolicyPath and from graph.tls.caCertPath" (toString $effectiveSchemaPath)) -}}
+{{- end -}}
+{{- if or (hasPrefix (printf "%s/" $cleanPolicyPath) $cleanSchemaPath) (hasPrefix (printf "%s/" $cleanPolicyPath) $cleanCaPath) -}}
+{{- fail (printf "security.authorizationPolicyPath %q is not a usable file path: it is a parent directory of security.authorizationSchemaPath %q or of graph.tls.caCertPath %q, and the chart mounts policies.cedar as a single file there: set security.authorizationPolicyPath to a file path of its own outside both (for example /etc/hodei/policies.cedar)" (toString $effectivePolicyPath) (toString $effectiveSchemaPath) (toString .Values.graph.tls.caCertPath)) -}}
+{{- end -}}
+{{- if or (hasPrefix (printf "%s/" $cleanSchemaPath) $cleanPolicyPath) (hasPrefix (printf "%s/" $cleanSchemaPath) $cleanCaPath) -}}
+{{- fail (printf "security.authorizationSchemaPath %q is not a usable file path: it is a parent directory of security.authorizationPolicyPath %q or of graph.tls.caCertPath %q, and the chart mounts schema.json as a single file there: set security.authorizationSchemaPath to a file path of its own outside both (for example /etc/hodei/schema.json)" (toString $effectiveSchemaPath) (toString $effectivePolicyPath) (toString .Values.graph.tls.caCertPath)) -}}
+{{- end -}}
+{{- if eq $cleanPolicyPath $cleanSchemaPath -}}
 {{- fail (printf "security.authorizationPolicyPath and security.authorizationSchemaPath must be distinct paths (both are %q): the chart mounts policies.cedar and schema.json as separate files" (toString $effectivePolicyPath)) -}}
 {{- end -}}
 {{- range .Values.extraVolumes -}}
@@ -37,6 +57,21 @@ ignored or rendering an empty bundle. */}}
 {{- range .Values.extraVolumeMounts -}}
 {{- if eq (get . "name") "cedar-bundle" -}}
 {{- fail "extraVolumeMounts declares a mount named cedar-bundle, which the chart reserves for the chart-managed Cedar bundle: rename the operator mount or disable security.authorizationBundle" -}}
+{{- end -}}
+{{- /* Path guard (goldfish, HSP-533.1): the name guard above is not
+enough, because the apiserver also rejects two mounts on one mountPath
+and a file mount nested under or over a directory mount. Fail when an
+operator mount coincides with, contains, or sits under either
+effective bundle file path, whatever its volume name. */}}
+{{- $extraName := toString (get . "name") -}}
+{{- $extraMountPath := trim (toString (get . "mountPath" | default "")) -}}
+{{- if $extraMountPath -}}
+{{- $extraCleanPath := clean $extraMountPath -}}
+{{- range $bundleFilePath := list $cleanPolicyPath $cleanSchemaPath -}}
+{{- if or (eq $extraCleanPath $bundleFilePath) (eq $extraCleanPath "/") (hasPrefix (printf "%s/" $extraCleanPath) $bundleFilePath) (hasPrefix (printf "%s/" $bundleFilePath) $extraCleanPath) -}}
+{{- fail (printf "extraVolumeMounts mount %q at %q collides with the chart-managed Cedar bundle file at %q: the chart already mounts that file there (security.authorizationBundle), so the operator mount must move to a path disjoint from both effective bundle paths, or disable security.authorizationBundle" $extraName $extraMountPath $bundleFilePath) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
