@@ -217,13 +217,28 @@ fn download_for(format: RepositoryFormat, repository: &str, path: &str) -> Downl
     }
 }
 
+/// Documentation-only mirror of the wire words of the catalog digest scope.
+///
+/// The runtime field is `hodei_catalog::DigestScope`, whose crate declares
+/// no contract schemas; this mirror replicates its serialization exactly
+/// (`global` / `account_partitioned`) so the served schema can name the
+/// closed set instead of a bare string.
+#[derive(Debug, Clone, Copy, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageDigestScope {
+    /// A single blob per digest, shared by all accounts.
+    Global,
+    /// One blob per digest and account.
+    AccountPartitioned,
+}
+
 /// Where the bytes are.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct BlobView {
     /// The digest of the content.
     pub digest: ContentDigest,
     /// The scope it lives in.
-    #[schema(value_type = String)]
+    #[schema(value_type = PackageDigestScope)]
     pub scope: DigestScope,
     /// The bytes it has.
     pub size_bytes: u64,
@@ -272,11 +287,26 @@ pub struct ReferrerView {
     pub subject: ContentDigest,
 }
 
+/// Documentation-only mirror of the wire words of the catalog trust state.
+///
+/// The runtime field is `hodei_catalog::TrustState`, whose crate declares
+/// no contract schemas; this mirror replicates its serialization exactly
+/// (`quarantined` / `trusted`) so the served schema can name the closed
+/// set instead of a bare string.
+#[derive(Debug, Clone, Copy, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageTrustState {
+    /// Admitted, but not promoted: in quarantine.
+    Quarantined,
+    /// Promoted with a trust decision in force.
+    Trusted,
+}
+
 /// What has been decided about the content.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct TrustView {
     /// The trust state in this repository.
-    #[schema(value_type = String)]
+    #[schema(value_type = PackageTrustState)]
     pub state: TrustState,
     /// The decision that grants it, if there is a live one.
     pub decision: Option<DecisionView>,
@@ -299,7 +329,7 @@ pub struct DecisionView {
 /// path is what names the content inside the repository.
 #[utoipa::path(
     get,
-    path = "/api/v1/packages/{repository}/{*path}",
+    path = "/api/v1/packages/{repository}/{path}",
     operation_id = "get_package_detail",
     tag = "packages",
     summary = "Leer el detalle JSON de un paquete del catálogo",
@@ -307,7 +337,7 @@ pub struct DecisionView {
     security(("bearer_auth" = [])),
     params(
         ("repository" = String, Path, description = "Nombre del repositorio dentro de la cuenta del principal verificado."),
-        ("*path" = String, Path, description = "Ruta del asset dentro del repositorio, incluidos los subdirectorios: el comodín terminal conserva cada segmento, por ejemplo `dist/app/file.tar.gz`.")
+        ("path" = String, Path, description = "Ruta del asset dentro del repositorio, incluidos los subdirectorios: captura todos los segmentos restantes sin perder ninguno, por ejemplo `dist/app/file.tar.gz`.")
     ),
     responses(
         (status = 200, description = "El detalle JSON del paquete: metadatos, digest, acciones `download` y `promote`, blob, publicado, linaje, cápsula y confianza viva. Nunca los bytes del artefacto.", body = PackageView, content_type = "application/json"),

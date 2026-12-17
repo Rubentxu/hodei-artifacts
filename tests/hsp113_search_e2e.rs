@@ -1742,7 +1742,7 @@ const SERVED_CONTRACT: &str = include_str!("../docs/openapi/served.json");
 fn the_served_package_fields() -> Vec<String> {
     let document: serde_json::Value =
         serde_json::from_str(SERVED_CONTRACT).expect("the served contract is JSON");
-    let operation = &document["paths"]["/api/v1/packages/{repository}/{*path}"]["get"];
+    let operation = &document["paths"]["/api/v1/packages/{repository}/{path}"]["get"];
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/PackageView",

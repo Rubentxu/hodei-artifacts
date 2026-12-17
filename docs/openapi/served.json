@@ -1438,8 +1438,8 @@
             "description": "The digest of the content."
           },
           "scope": {
-            "description": "The scope it lives in.",
-            "type": "string"
+            "$ref": "#/components/schemas/PackageDigestScope",
+            "description": "The scope it lives in."
           },
           "size_bytes": {
             "description": "The bytes it has.",
@@ -6693,6 +6693,22 @@
         ],
         "type": "object"
       },
+      "PackageDigestScope": {
+        "description": "Documentation-only mirror of the wire words of the catalog digest scope.\n\nThe runtime field is `hodei_catalog::DigestScope`, whose crate declares\nno contract schemas; this mirror replicates its serialization exactly\n(`global` / `account_partitioned`) so the served schema can name the\nclosed set instead of a bare string.",
+        "enum": [
+          "global",
+          "account_partitioned"
+        ],
+        "type": "string"
+      },
+      "PackageTrustState": {
+        "description": "Documentation-only mirror of the wire words of the catalog trust state.\n\nThe runtime field is `hodei_catalog::TrustState`, whose crate declares\nno contract schemas; this mirror replicates its serialization exactly\n(`quarantined` / `trusted`) so the served schema can name the closed\nset instead of a bare string.",
+        "enum": [
+          "quarantined",
+          "trusted"
+        ],
+        "type": "string"
+      },
       "PackageView": {
         "description": "The detail of a package.",
         "properties": {
@@ -10906,8 +10922,8 @@
             ]
           },
           "state": {
-            "description": "The trust state in this repository.",
-            "type": "string"
+            "$ref": "#/components/schemas/PackageTrustState",
+            "description": "The trust state in this repository."
           }
         },
         "required": [
@@ -15417,7 +15433,7 @@
         ]
       }
     },
-    "/api/v1/packages/{repository}/{*path}": {
+    "/api/v1/packages/{repository}/{path}": {
       "get": {
         "description": "Devuelve solo metadatos (`PackageView`): repositorio, ruta, digest, tamaño, la acción de descarga `download`, la previsualización de promoción `promote`, dónde viven los bytes, lo publicado, el linaje, la cápsula de evidencia y la decisión de confianza viva. No sirve los bytes del artefacto: el transporte de contenido va por las superficies de contenido que la propia vista nombra en `download`, y este detalle no es una de ellas. Requiere Bearer verificado; la cuenta viene del principal verificado, nunca de la petición. Cedar decide la lectura del repositorio (acción de descarga sobre el recurso): una denegación responde 403 sin aportar dato alguno del artefacto. Un repositorio ajeno, un asset ausente y un contenido oculto por el canal confiado responden el mismo 404 indistinguible. En un repositorio del canal confiado solo se sirve lo que tiene una concesión viva; lo demás no existe para quien lee. `promote` es una previsualización de la misma evaluación `PromoteAsset` que la promoción hará: gobierna la presentación y no concede nada. La ruta del asset es un comodín terminal: conserva cada segmento y subdirectorio hasta el archivo.",
         "operationId": "get_package_detail",
@@ -15432,9 +15448,9 @@
             }
           },
           {
-            "description": "Ruta del asset dentro del repositorio, incluidos los subdirectorios: el comodín terminal conserva cada segmento, por ejemplo `dist/app/file.tar.gz`.",
+            "description": "Ruta del asset dentro del repositorio, incluidos los subdirectorios: captura todos los segmentos restantes sin perder ninguno, por ejemplo `dist/app/file.tar.gz`.",
             "in": "path",
-            "name": "*path",
+            "name": "path",
             "required": true,
             "schema": {
               "type": "string"

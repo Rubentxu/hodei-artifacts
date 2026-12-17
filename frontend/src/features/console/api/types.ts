@@ -121,49 +121,23 @@ export interface SearchPage {
   results: SearchHit[];
 }
 
-/** Where the bytes are. */
-export interface BlobView {
-  digest: ContentDigest;
-  scope: DigestScope;
-  size_bytes: number;
-  updated_at: string;
-}
+/** Where the bytes are, exactly as the served contract declares it. */
+export type BlobView = components['schemas']['BlobView'];
 
 /** What was published, as it was published. */
-export interface PublishedView {
-  package_name: string;
-  package_version: string;
-  digest: ContentDigest;
-  size_bytes: number;
-  published_at: string;
-}
+export type PublishedView = components['schemas']['PublishedView'];
 
 /** A manifest that hangs from another one. */
-export interface ReferrerView {
-  asset_path: string;
-  digest: ContentDigest;
-  size_bytes: number;
-  subject: ContentDigest;
-}
+export type ReferrerView = components['schemas']['ReferrerView'];
 
 /** The line of the manifests. */
-export interface LineageView {
-  subject: ContentDigest | null;
-  referrers: ReferrerView[];
-}
+export type LineageView = components['schemas']['LineageView'];
 
 /** The decision that grants a content. */
-export interface DecisionView {
-  decision_id: string;
-  actor: string;
-  granted_at: string;
-}
+export type DecisionView = components['schemas']['DecisionView'];
 
 /** What has been decided about the content. */
-export interface TrustView {
-  state: TrustState;
-  decision: DecisionView | null;
-}
+export type TrustView = components['schemas']['TrustView'];
 
 /**
  * One dimension of the trust profile.
@@ -205,14 +179,7 @@ export interface CapsuleView {
 }
 
 /** A server-selected content operation, never an arbitrary URL. */
-export type DownloadAction =
-  | {
-      kind: 'direct';
-      surface: 'repository' | 'npm';
-      repository: string;
-      path: string;
-    }
-  | { kind: 'unavailable'; reason: string };
+export type DownloadAction = components['schemas']['DownloadView'];
 
 /**
  * The promotion the service previews for this principal.
@@ -221,29 +188,18 @@ export type DownloadAction =
  * on the repository, and the answer governs the presentation only. It
  * grants nothing —the promotion still decides when it is asked— and an
  * absent field (a payload without a preview) decides nothing either,
- * so the action keeps its ordinary presentation.
+ * so the action keeps its ordinary presentation. The shape is the one
+ * the served contract declares for the detail operation.
  */
-export type PromoteAction =
-  | { kind: 'available' }
-  | { kind: 'unavailable'; reason: string };
+export type PromoteAction = components['schemas']['PromoteView'];
 
-/** The detail of a package. */
-export interface PackageView {
-  repository: string;
-  asset_path: string;
-  package_name: string;
-  package_version: string;
-  digest: ContentDigest;
-  size_bytes: number;
-  updated_at: string;
-  download: DownloadAction;
-  promote?: PromoteAction;
-  blob: BlobView;
-  published: PublishedView;
-  lineage: LineageView;
-  capsule: CapsuleView;
-  trust: TrustView;
-}
+/**
+ * The detail of a package, exactly as the served contract declares it
+ * (`GET /api/v1/packages/{repository}/{path}`): metadata only, with the
+ * `download` and `promote` actions the detail itself carries. The bytes
+ * travel on the content surfaces `download` names, never on this answer.
+ */
+export type PackageView = components['schemas']['PackageView'];
 
 /** The answer of a promotion. */
 export type PromotionResult = components['schemas']['PromoteResponse'];

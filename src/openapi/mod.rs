@@ -549,6 +549,8 @@ use utoipa::OpenApi;
             crate::handlers::packages::ReferrerView,
             crate::handlers::packages::TrustView,
             crate::handlers::packages::DecisionView,
+            crate::handlers::packages::PackageDigestScope,
+            crate::handlers::packages::PackageTrustState,
             hodei_evidence::ContentDigest,
             hodei_evidence::DigestAlgorithm,
 

@@ -485,7 +485,12 @@ fn route_path(expression: &str, builder: &str) -> String {
 }
 
 /// Converts the legacy `:name` parameter style to the `{name}` style the
-/// derived document uses, so both sides compare equal.
+/// derived document uses, so both sides compare equal. It also drops the
+/// `*` of an axum catch-all (`{*path}`): the router's terminal wildcard
+/// and the contract's plain terminal path parameter name the same
+/// multi-segment capture, because a templating variable cannot carry the
+/// marker (validators refuse it) — the operation description says the
+/// parameter keeps every remaining segment.
 fn normalize_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     let mut chars = path.chars().peekable();
@@ -508,6 +513,9 @@ fn normalize_path(path: &str) -> String {
                 out.push_str(&name);
                 out.push('}');
             }
+        } else if c == '*' && out.ends_with('{') {
+            // The catch-all marker: `{*path}` and `{path}` compare equal.
+            continue;
         } else {
             out.push(c);
         }
@@ -785,9 +793,9 @@ fn the_announced_plan() -> BTreeMap<String, BTreeSet<String>> {
 }
 
 fn declared_unannounced(path: &str, method: &str) -> bool {
-    UNANNOUNCED
-        .iter()
-        .any(|entry| entry.path == path && entry.methods.contains(&method))
+    UNANNOUNCED.iter().any(|entry| {
+        normalize_path(entry.path) == normalize_path(path) && entry.methods.contains(&method)
+    })
 }
 
 #[test]
@@ -862,7 +870,7 @@ fn every_declared_unannounced_route_is_still_served() {
     let plan = the_served_plan();
     let mut stale = Vec::new();
     for entry in UNANNOUNCED {
-        let served = plan.get(entry.path);
+        let served = plan.get(&normalize_path(entry.path));
         let covered = entry
             .methods
             .iter()
@@ -955,7 +963,10 @@ fn the_embedded_contract_is_the_fresh_derivation() {
 /// nested asset path.
 #[test]
 fn the_package_detail_is_announced_as_a_json_metadata_operation() {
-    const PATH: &str = "/api/v1/packages/{repository}/{*path}";
+    // The announced form drops the catch-all marker `normalize_path`
+    // equates with the router's `{*path}`.
+    const PATH: &str = "/api/v1/packages/{repository}/{path}";
+    const ROUTER_PATH: &str = "/api/v1/packages/{repository}/{*path}";
     let announced = the_announced_plan();
     assert!(
         announced
@@ -964,7 +975,7 @@ fn the_package_detail_is_announced_as_a_json_metadata_operation() {
         "the served contract must announce GET {PATH} as a JSON operation"
     );
     assert!(
-        !declared_unannounced(PATH, "get"),
+        !declared_unannounced(ROUTER_PATH, "get"),
         "the package detail must not be declared unannounced: it answers Json<PackageView>, it does not serve bytes"
     );
     for entry in UNANNOUNCED {
@@ -986,7 +997,7 @@ fn the_package_detail_is_announced_as_a_json_metadata_operation() {
     let parameters = operation["parameters"]
         .as_array()
         .expect("the package detail declares its path parameters");
-    for name in ["repository", "*path"] {
+    for name in ["repository", "path"] {
         let parameter = parameters
             .iter()
             .find(|parameter| parameter["name"] == name && parameter["in"] == "path")

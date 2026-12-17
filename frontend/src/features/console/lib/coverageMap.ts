@@ -160,13 +160,16 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
   {
     id: 'search',
     label: 'Artifact search and browse',
-    apiPaths: ['/api/v1/search'],
-    operations: ['GET /api/v1/search'],
+    apiPaths: ['/api/v1/search', '/api/v1/packages/{repository}/{path}'],
+    operations: [
+      'GET /api/v1/search',
+      'GET /api/v1/packages/{repository}/{path}',
+    ],
     treatment: 'in-console',
     link: '/console/browse',
     linkLabel: 'Open Artifacts',
     reason:
-      'The canonical browse screen searches the catalog and opens the detail of an artifact.',
+      'The canonical browse screen searches the catalog and opens the JSON detail of an artifact — repository, path with every segment, digest and the download and promote actions — from the same screen.',
   },
   {
     id: 'promotions',
