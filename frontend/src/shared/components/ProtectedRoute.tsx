@@ -5,7 +5,9 @@ import {
   useAuth,
   useAuthStore,
 } from '@/shared/stores/auth.store';
+import { Badge } from '@/components/ui/Badge';
 import { Spinner } from '@/components/ui/Spinner';
+import { ADMIN_DESTINATIONS } from '@/pages/admin/adminDestinations';
 
 interface ProtectedRouteProps {
   children: ReactNode;
@@ -62,18 +64,42 @@ export const PublicOnly = ({ children }: { children: ReactNode }) => (
  * A 403 is not the end of the session: the principal is signed in, and
  * only the administrative area is closed to it. Nothing here clears the
  * credential and nothing here sends the principal away.
+ *
+ * The refusal also enumerates the sections of the area it closes and
+ * says that each requires an administrator role, so what is behind the
+ * gate can be known without opening it. The list is the static one the
+ * administration page itself declares (`ADMIN_DESTINATIONS`): section
+ * names and their requirement, and no data of any account or principal.
+ * The sections are named, not linked: every one of them would answer
+ * with this same refusal.
  */
 const AdministrativeDenied = () => (
   <div
     role="alert"
     data-testid="administrative-denied"
-    className="mx-auto my-12 max-w-md rounded-lg border border-red-200 bg-red-50 p-6 text-center text-red-900"
+    className="mx-auto my-12 max-w-lg rounded-lg border border-red-200 bg-red-50 p-6 text-red-900"
   >
-    <h1 className="text-lg font-semibold">Access denied</h1>
-    <p className="mt-2 text-sm">
+    <h1 className="text-center text-lg font-semibold">Access denied</h1>
+    <p className="mt-2 text-center text-sm">
       The service refused this principal for the administrative surface (403).
       Your session stays open: only the administration area is closed to you.
     </p>
+    <p className="mt-4 text-sm font-medium">
+      The administration area requires an administrator role. Its sections are:
+    </p>
+    <ul className="mt-2 flex list-none flex-col gap-2">
+      {ADMIN_DESTINATIONS.map(section => (
+        <li
+          key={section.to}
+          className="flex flex-wrap items-center gap-2 text-sm"
+          data-testid={`administrative-section-${section.title}`}
+        >
+          <span className="font-medium">{section.title}</span>
+          <span>{section.description}</span>
+          <Badge variant="warning">Requires administrator</Badge>
+        </li>
+      ))}
+    </ul>
   </div>
 );
 

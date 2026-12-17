@@ -17,6 +17,7 @@
  */
 
 import { http, HttpResponse } from 'msw';
+import { MemoryRouter } from 'react-router-dom';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
@@ -443,7 +444,14 @@ const capabilitiesPayload = (
   };
 };
 
-const renderExplorer = () => render(<CapabilityExplorer />);
+// The explorer now also renders the coverage map, whose rows link to
+// real screens; like the application, the test renders it in a router.
+const renderExplorer = () =>
+  render(
+    <MemoryRouter>
+      <CapabilityExplorer />
+    </MemoryRouter>
+  );
 
 const rowOf = (format: string, mode: string) =>
   screen.getByTestId(`capability-cell-${format}-${mode}`);
@@ -928,5 +936,36 @@ describe('CapabilityExplorer', () => {
       'The service cannot answer right now'
     );
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
+  });
+
+  it('shows the console coverage map below the matrix, and also when the matrix cannot load', async () => {
+    renderExplorer();
+
+    expect(
+      await screen.findByRole('heading', { name: 'Console coverage map' })
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('coverage-summary')).toBeInTheDocument();
+    expect(screen.getByTestId('coverage-audit')).toHaveTextContent('API only');
+    expect(
+      screen.getByRole('link', { name: 'Open Administration' })
+    ).toHaveAttribute('href', '/admin');
+  });
+
+  it('still declares the coverage when the capabilities cannot be loaded', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json(
+          {
+            error: 'unavailable',
+            message: 'the capabilities are not available',
+          },
+          { status: 503 }
+        )
+      )
+    );
+    renderExplorer();
+
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.getByTestId('coverage-summary')).toBeInTheDocument();
   });
 });
