@@ -56,7 +56,7 @@ const actionOf = (id: string): ConsoleAction => {
 };
 
 describe('console action registry', () => {
-  it('gives every routed entry a leaf route that exists in the real router', () => {
+  it('gives every entry with a route a leaf route that exists in the real router', () => {
     const routed = ACTION_REGISTRY.filter(
       action => action.destination.kind === 'route'
     );
@@ -69,12 +69,28 @@ describe('console action registry', () => {
       const leaf = matches![matches!.length - 1];
       expect(leaf.route.path).toBe(to);
     }
-    // No command entry ships yet: every declared destination is a
-    // route the router serves, so the palette never offers a
-    // destination that does not resolve.
-    expect(
-      ACTION_REGISTRY.every(action => action.destination.kind === 'route')
-    ).toBe(true);
+    // Command entries (HSP-531) name their executor and host on a
+    // real route: the palette navigates to that surface instead of
+    // pretending to execute, and the loop above has just checked
+    // that every such host resolves to the router's own leaf. The
+    // pilot's commands are reads gated by plain authentication.
+    const commands = ACTION_REGISTRY.filter(
+      action => action.destination.kind === 'command'
+    );
+    expect(commands.map(action => action.id)).toEqual([
+      'action.artifact.search',
+      'action.artifact.detail',
+      'action.deployment.capabilities',
+      'action.account.usage',
+      'action.artifact.usage',
+    ]);
+    for (const action of commands) {
+      if (action.destination.kind !== 'command') continue;
+      expect(action.destination.commandId.length).toBeGreaterThan(0);
+      expect(action.destination.to).toBeDefined();
+      expect(action.requirement).toEqual({ kind: 'authenticated' });
+      expect(action.navArea).toBeUndefined();
+    }
   });
 
   it('declares every id and title once, with search words', () => {
