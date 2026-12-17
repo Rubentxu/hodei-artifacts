@@ -163,7 +163,9 @@ const RepositoriesPanel = () => {
   }
 
   if (repositories.error) {
-    return <FailureNotice failure={failureOf(repositories.error)} />;
+    return (
+      <FailureNotice failure={failureOf(repositories.error)} headingLevel={2} />
+    );
   }
 
   const list = repositories.data?.repositories ?? [];

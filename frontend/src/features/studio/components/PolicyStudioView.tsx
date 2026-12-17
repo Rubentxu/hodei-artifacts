@@ -216,7 +216,11 @@ export const PolicyStudioView = () => {
     // The gate closed the studio: no editor, no button, no stale data.
     return (
       <div data-testid="policy-studio">
-        <AccessDenied scope="studio" detail={studio.load.failure.message} />
+        <AccessDenied
+          scope="studio"
+          detail={studio.load.failure.message}
+          headingLevel={2}
+        />
       </div>
     );
   }
@@ -224,7 +228,10 @@ export const PolicyStudioView = () => {
     return (
       <div className="flex flex-col gap-3" data-testid="policy-studio">
         <div data-testid="studio-failure">
-          <FailureNotice failure={asConsoleFailure(studio.load.failure)} />
+          <FailureNotice
+            failure={asConsoleFailure(studio.load.failure)}
+            headingLevel={2}
+          />
         </div>
         <div>
           <Button
