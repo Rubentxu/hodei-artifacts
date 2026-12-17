@@ -3,6 +3,7 @@ import { Outlet, useHref, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/layout/Header';
 import { CommandPalette } from '@/features/console/components/CommandPalette';
+import { WebMcpTools } from '@/features/console/components/WebMcpTools';
 import { attachQueryClientSessionIsolation } from '@/shared/lib/react-query';
 import {
   selectPrincipalSessionKey,
@@ -40,6 +41,10 @@ const MainLayout = () => {
           no other. It is additive: the navigation above works
           exactly as it did without it. */}
       <CommandPalette />
+      {/* The WebMCP bridge (HSP-531), likewise in the authenticated
+          layout only: with no page-level agent runtime it renders
+          nothing and asks for nothing. */}
+      <WebMcpTools />
       <main
         id="main-content"
         tabIndex={-1}
