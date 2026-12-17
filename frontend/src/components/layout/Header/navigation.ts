@@ -36,7 +36,8 @@ export function isNavItemActive(
         pathname === '/' ||
         pathname === '/dashboard' ||
         pathname === '/overview' ||
-        pathname === '/console/usage'
+        pathname === '/console/usage' ||
+        pathname.startsWith('/console/activity')
       );
     case 'repositories':
       return pathname.startsWith('/console/repositories');

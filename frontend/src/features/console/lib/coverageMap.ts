@@ -30,10 +30,10 @@
  *   configuration, so a linked screen that disappears fails instead
  *   of leaving a confident dead link.
  *
- * When a derived screen lands (observability, repository management,
- * trusted publishers), its entry flips treatment and gains its link
- * in this file — that edit is the extension point, and the tests
- * above are what keep the flip honest.
+ * When a derived screen lands (repository management, trusted
+ * publishers), its entry flips treatment and gains its link in this
+ * file — that edit is the extension point, and the tests above are
+ * what keep the flip honest.
  */
 
 import type { paths } from '@/shared/types/api-contract.generated';
@@ -258,22 +258,31 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
     id: 'audit',
     label: 'Audit events',
     apiPaths: ['/api/v1/audit/events'],
-    treatment: 'api-only',
-    reason: 'No console screen yet: read your account audit history by API.',
+    treatment: 'in-console',
+    link: '/console/activity',
+    linkLabel: 'Open Activity',
+    reason:
+      'Your account audit history is the spine of the Activity timeline: cursor-paginated, newest first, with client-side time, entity and delivery filters over the loaded entries.',
   },
   {
     id: 'risk',
     label: 'Risk assessments',
     apiPaths: ['/api/v1/risk/assessments'],
-    treatment: 'api-only',
-    reason: 'No console screen yet.',
+    treatment: 'in-console',
+    link: '/console/activity',
+    linkLabel: 'Open Activity from an artifact',
+    reason:
+      'The contract assesses one artifact at a time (the HRN is required), so the assessment joins the Activity line at its generated time when the line is opened scoped from the artifact detail.',
   },
   {
     id: 'runtime',
     label: 'Runtime observations',
     apiPaths: ['/api/v1/runtime/observations'],
-    treatment: 'api-only',
-    reason: 'No console screen yet.',
+    treatment: 'in-console',
+    link: '/console/activity',
+    linkLabel: 'Open Activity from an artifact',
+    reason:
+      'Admitted observations of one artifact (the HRN is required) join the Activity line at their last-seen time when scoped from the artifact detail, with the inventory coverage declared beside them.',
   },
   {
     id: 'observability',
@@ -282,9 +291,11 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
       '/api/v1/observability/sources',
       '/api/v1/observability/artifact-usage',
     ],
-    treatment: 'api-only',
+    treatment: 'in-console',
+    link: '/console/activity',
+    linkLabel: 'Open Activity',
     reason:
-      'No console screen yet. Account usage above is a different operation.',
+      'Delivery sources facet the Activity line as declared queue state (counts only; events carry their own delivery state), and the hourly usage windows of one exact repository/digest join the line when scoped from the artifact detail. Account usage above is a different operation.',
   },
   {
     id: 'knowledge',

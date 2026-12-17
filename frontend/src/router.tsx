@@ -21,6 +21,7 @@ import ConsoleRepositoriesPage from '@/pages/console/ConsoleRepositoriesPage';
 import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
 import ConsolePackagePage from '@/pages/console/ConsolePackagePage';
 import ConsoleAccountUsagePage from '@/pages/console/ConsoleAccountUsagePage';
+import ConsoleActivityPage from '@/pages/console/ConsoleActivityPage';
 import ConsolePolicyStudioPage from '@/pages/console/ConsolePolicyStudioPage';
 
 import { readRuntimeConfig } from '@/shared/lib/runtimeConfig';
@@ -176,6 +177,14 @@ export const routeConfig: RouteObject[] = [
       {
         path: '/console/usage',
         element: <ConsoleAccountUsagePage />,
+      },
+      {
+        // The account activity line: audit history with risk, runtime
+        // and usage joined when scoped to an artifact by query
+        // parameters from its detail. Each read's permission is the
+        // service's to refuse, in place (HSP-524).
+        path: '/console/activity',
+        element: <ConsoleActivityPage />,
       },
       {
         // Policy Studio: edit, validate, simulate and activate a trust policy

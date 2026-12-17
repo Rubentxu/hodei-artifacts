@@ -9,7 +9,12 @@
 
 import { useEffect, useRef } from 'react';
 import axios from 'axios';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 
 import {
   selectPrincipalSessionKey,
@@ -43,6 +48,16 @@ const KEYS = {
     ['console', session, 'package', repository, path] as const,
   repositoryConfiguration: (session: string, name: string) =>
     ['console', session, 'repository-configuration', name] as const,
+  auditEvents: (session: string, limit: number) =>
+    ['console', session, 'audit-events', limit] as const,
+  auditSources: (session: string) =>
+    ['console', session, 'audit-sources'] as const,
+  riskAssessment: (session: string, artifactHrn: string) =>
+    ['console', session, 'risk-assessment', artifactHrn] as const,
+  runtimeObservations: (session: string, artifactHrn: string) =>
+    ['console', session, 'runtime-observations', artifactHrn] as const,
+  artifactUsage: (session: string, repository: string, digest: string) =>
+    ['console', session, 'artifact-usage', repository, digest] as const,
 };
 
 /**
@@ -193,6 +208,66 @@ export const usePackage = (repository: string, path: string) => {
     queryKey: KEYS.package(session, repository, path),
     queryFn: ({ signal }) => api.packageDetail(repository, path, signal),
     enabled: repository.length > 0 && path.length > 0,
+  });
+};
+
+/**
+ * The caller's durable audit history, walked by cursor.
+ *
+ * The cursor is opaque: the walk continues only with the `next_cursor`
+ * the previous page served, and stops where the service serves none.
+ */
+export const useAuditEvents = (limit = 50) => {
+  const session = useConsoleSessionGuard();
+  return useInfiniteQuery({
+    queryKey: KEYS.auditEvents(session, limit),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      api.auditEvents({ limit, cursor: pageParam }, signal),
+    getNextPageParam: lastPage => lastPage.next_cursor ?? undefined,
+  });
+};
+
+/** The state of the audit delivery sources of this deployment. */
+export const useAuditSources = () => {
+  const session = useConsoleSessionGuard();
+  return useQuery({
+    queryKey: KEYS.auditSources(session),
+    queryFn: ({ signal }) => api.auditSources(signal),
+  });
+};
+
+/** The contextual risk assessment of one artifact, when one is scoped. */
+export const useRiskAssessment = (artifactHrn: string, enabled = true) => {
+  const session = useConsoleSessionGuard();
+  return useQuery({
+    queryKey: KEYS.riskAssessment(session, artifactHrn),
+    queryFn: ({ signal }) => api.riskAssessment(artifactHrn, signal),
+    enabled: enabled && artifactHrn.length > 0,
+  });
+};
+
+/** The admitted runtime observations of one artifact, when scoped. */
+export const useRuntimeObservations = (artifactHrn: string, enabled = true) => {
+  const session = useConsoleSessionGuard();
+  return useQuery({
+    queryKey: KEYS.runtimeObservations(session, artifactHrn),
+    queryFn: ({ signal }) => api.runtimeObservations(artifactHrn, signal),
+    enabled: enabled && artifactHrn.length > 0,
+  });
+};
+
+/** The registered use of one exact triple, when repository and digest scope it. */
+export const useArtifactUsage = (
+  repository: string,
+  digest: string,
+  enabled = true
+) => {
+  const session = useConsoleSessionGuard();
+  return useQuery({
+    queryKey: KEYS.artifactUsage(session, repository, digest),
+    queryFn: ({ signal }) => api.artifactUsage(repository, digest, signal),
+    enabled: enabled && repository.length > 0 && digest.length > 0,
   });
 };
 

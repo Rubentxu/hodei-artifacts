@@ -92,11 +92,17 @@ describe('console coverage map', () => {
     expect(promotions.link).toBe('/console/browse');
   });
 
-  it('declares repository configuration, observability and trusted publishers API-only', () => {
+  it('declares repository configuration and trusted publishers API-only', () => {
     expect(areaOf('catalog-configuration').treatment).toBe('api-only');
     expect(areaOf('trusted-publishers').treatment).toBe('api-only');
+  });
+
+  it('declares the observability areas in the console, on the activity line', () => {
     for (const id of ['audit', 'risk', 'runtime', 'observability']) {
-      expect(areaOf(id).treatment).toBe('api-only');
+      const area = areaOf(id);
+      expect(area.treatment).toBe('in-console');
+      if (area.treatment === 'api-only') throw new Error('unreachable');
+      expect(area.link).toBe('/console/activity');
     }
   });
 
