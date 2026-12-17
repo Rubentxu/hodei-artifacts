@@ -12,10 +12,10 @@ const PageHeader: React.FC<PageHeaderProps> = ({
   actions,
 }) => {
   return (
-    <div className="mb-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-3xl font-bold text-[var(--hodei-text)]">
+    <div className="mb-6 min-w-0">
+      <div className="flex min-w-0 items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="break-all text-3xl font-bold text-[var(--hodei-text)]">
             {title}
           </h1>
           {subtitle && (

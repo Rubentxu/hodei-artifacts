@@ -363,16 +363,16 @@ export const PackageDetailView = ({
 
   return (
     <div className="flex flex-col gap-6" data-testid="package-detail">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
           <h2
-            className="text-xl font-semibold text-gray-900"
+            className="break-all text-xl font-semibold text-gray-900"
             data-testid="package-detail-name"
           >
             {asset.package_name || asset.asset_path}
           </h2>
           <p
-            className="text-sm text-gray-600"
+            className="break-all text-sm text-gray-600"
             data-testid="package-detail-location"
           >
             {asset.repository} · {asset.asset_path}

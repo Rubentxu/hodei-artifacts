@@ -8,7 +8,7 @@
  */
 
 import { http, HttpResponse, delay } from 'msw';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   MemoryRouter,
@@ -17,7 +17,7 @@ import {
   useLocation,
   useNavigate,
 } from 'react-router-dom';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
 import ConsolePackagePage from '@/pages/console/ConsolePackagePage';
@@ -1220,5 +1220,227 @@ describe('BrowseView', () => {
     const help = document.getElementById(helpId ?? '');
     expect(help).toHaveTextContent(/prefix optional/i);
     expect(help).toHaveTextContent(/sha256/);
+  });
+
+  describe('identity and narrow widths', () => {
+    const rawDigestValue = 'b'.repeat(64);
+    const rawDigest = `sha256:${rawDigestValue}`;
+    const rawHit = {
+      ...theHit,
+      format: 'raw',
+      asset_path: `blob/${rawDigestValue}`,
+      package_version: rawDigestValue,
+      digest: { algorithm: 'sha256', value: rawDigestValue },
+    };
+
+    const searchReturning = (hits: unknown[]) => {
+      server.use(
+        http.get('/api/v1/search', () =>
+          HttpResponse.json({
+            total: hits.length,
+            more: false,
+            limit: 20,
+            offset: 0,
+            results: hits,
+          })
+        )
+      );
+    };
+
+    const renderBrowse = () =>
+      render(
+        <MemoryRouter initialEntries={['/console/browse']}>
+          <BrowseView />
+        </MemoryRouter>
+      );
+
+    afterEach(() => {
+      document.documentElement.classList.remove('dark');
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: 1024,
+      });
+    });
+
+    it('labels a Raw digest that is the version once, as a digest, with its full value copyable', async () => {
+      const written: string[] = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            written.push(text);
+          },
+        },
+      });
+      searchReturning([rawHit]);
+      renderBrowse();
+
+      const link = await screen.findByRole('link', { name: 'requests' });
+      const row = link.closest('li');
+      expect(row).not.toBeNull();
+      const inRow = within(row as HTMLElement);
+      expect(inRow.getByText('Digest')).toBeInTheDocument();
+      const digestShown = inRow.getByText(rawDigest);
+      expect(digestShown).toHaveAttribute('title', rawDigest);
+      // The bare hex is not also shown, unlabelled, as a version.
+      expect(inRow.queryByText(rawDigestValue)).toBeNull();
+      // Size and trust state in words stay in the card.
+      expect(inRow.getByText('2.0 KiB')).toBeInTheDocument();
+      expect(inRow.getByText('Trusted')).toBeInTheDocument();
+
+      await userEvent.click(
+        inRow.getByRole('button', { name: `Copy digest ${rawDigest}` })
+      );
+      expect(written).toEqual([rawDigest]);
+    });
+
+    it('finds the same Raw result when searching by the copied digest value', async () => {
+      const seenDigests: Array<string | null> = [];
+      server.use(
+        http.get('/api/v1/search', ({ request }) => {
+          const digest = new URL(request.url).searchParams.get('digest');
+          seenDigests.push(digest);
+          const hits = digest === null || digest === rawDigest ? [rawHit] : [];
+          return HttpResponse.json({
+            total: hits.length,
+            more: false,
+            limit: 20,
+            offset: 0,
+            results: hits,
+          });
+        })
+      );
+      renderBrowse();
+      await screen.findByRole('link', { name: 'requests' });
+
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText('Digest'), rawDigest);
+      await user.click(screen.getByTestId('browse-search-button'));
+
+      expect(
+        await screen.findByRole('link', { name: 'requests' })
+      ).toBeInTheDocument();
+      expect(seenDigests).toContain(rawDigest);
+    });
+
+    it('keeps a version different from the digest visible and offers no digest copy', async () => {
+      searchReturning([theHit]);
+      renderBrowse();
+
+      const link = await screen.findByRole('link', { name: 'requests' });
+      const row = link.closest('li') as HTMLElement;
+      expect(within(row).getByText('2.32.3')).toBeInTheDocument();
+      expect(
+        within(row).queryByRole('button', { name: /^Copy digest/ })
+      ).toBeNull();
+    });
+
+    it.each([320, 375, 768, 1280])(
+      'contains a long Raw identity inside the card at %spx width',
+      async width => {
+        Object.defineProperty(window, 'innerWidth', {
+          configurable: true,
+          value: width,
+        });
+        window.dispatchEvent(new Event('resize'));
+        searchReturning([
+          {
+            ...rawHit,
+            package_name: 'a-very-long-package-name-that-keeps-going-and-going',
+            asset_path: `some/very/long/${'path'.repeat(16)}/${rawDigestValue}`,
+          },
+        ]);
+        renderBrowse();
+
+        const link = await screen.findByRole('link', {
+          name: 'a-very-long-package-name-that-keeps-going-and-going',
+        });
+        const row = link.closest('li') as HTMLElement;
+        expect(row.className).toContain('min-w-0');
+        // The identity column may shrink below its content and the
+        // name, context and digest truncate instead of widening.
+        expect(link.parentElement?.className).toContain('min-w-0');
+        expect(link.firstElementChild?.className).toContain('truncate');
+        const context = link.nextElementSibling as HTMLElement;
+        expect(context.className).toContain('truncate');
+        expect(context.textContent).toContain('libs');
+        expect(within(row).getByText(rawDigest).className).toContain(
+          'truncate'
+        );
+        // Size and trust state wrap below instead of pushing out.
+        const meta = row.lastElementChild as HTMLElement;
+        expect(meta.className).toContain('flex-wrap');
+        expect(within(row).getByText('2.0 KiB')).toBeInTheDocument();
+        expect(within(row).getByText('Trusted')).toBeInTheDocument();
+      }
+    );
+
+    it('distinguishes rows with the same package name by their repository context', async () => {
+      searchReturning([
+        theHit,
+        {
+          ...theHit,
+          repository: 'other-repo',
+          asset_path: 'requests/other.tar.gz',
+        },
+      ]);
+      renderBrowse();
+
+      const links = await screen.findAllByRole('link', { name: 'requests' });
+      expect(links).toHaveLength(2);
+      const contexts = links.map(link => {
+        const row = link.closest('li') as HTMLElement;
+        return {
+          href: link.getAttribute('href') ?? '',
+          text: row.textContent ?? '',
+        };
+      });
+      expect(contexts[0]?.href).toContain('/console/packages/libs/');
+      expect(contexts[0]?.text).toContain('libs');
+      expect(contexts[1]?.href).toContain('/console/packages/other-repo/');
+      expect(contexts[1]?.text).toContain('other-repo');
+    });
+
+    it('keeps filter, page and form after a width and theme change', async () => {
+      server.use(
+        http.get('/api/v1/search', ({ request }) => {
+          const offset = Number(
+            new URL(request.url).searchParams.get('offset') ?? '0'
+          );
+          return HttpResponse.json({
+            total: null,
+            more: offset === 0,
+            limit: 20,
+            offset,
+            results: [theHit],
+          });
+        })
+      );
+      render(
+        <MemoryRouter
+          initialEntries={['/console/browse?package=requests&offset=20']}
+        >
+          <BrowseView />
+        </MemoryRouter>
+      );
+
+      await screen.findByRole('link', { name: 'requests' });
+      const pageLabel = screen.getByTestId('browse-pagination-page-label');
+      expect(pageLabel).toHaveTextContent('Page 2');
+      expect(screen.getByLabelText('Package')).toHaveValue('requests');
+
+      document.documentElement.classList.add('dark');
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: 320,
+      });
+      window.dispatchEvent(new Event('resize'));
+
+      expect(pageLabel).toHaveTextContent('Page 2');
+      expect(screen.getByLabelText('Package')).toHaveValue('requests');
+      expect(
+        await screen.findByRole('link', { name: 'requests' })
+      ).toBeInTheDocument();
+    });
   });
 });

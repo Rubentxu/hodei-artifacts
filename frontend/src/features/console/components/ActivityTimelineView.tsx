@@ -212,24 +212,33 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
   ];
 
   return (
-    <div className="flex flex-col gap-8">
+    <div className="flex min-w-0 flex-col gap-8">
       {scoped && (
-        <div className="rounded-md border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-700">
-          <p>
+        <div className="min-w-0 rounded-md border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-700">
+          <p className="min-w-0">
             Scoped to artifact{' '}
-            <span className="font-mono font-semibold text-gray-900">
+            <span
+              className="break-all font-mono font-semibold text-gray-900"
+              title={artifactHrn}
+            >
               {artifactHrn}
             </span>
             {usageScoped && (
               <>
                 {' '}
                 — repository{' '}
-                <span className="font-semibold text-gray-900">
+                <span
+                  className="break-all font-semibold text-gray-900"
+                  title={repository}
+                >
                   {repository}
                 </span>{' '}
-                at <span className="font-mono">{digest}</span>. Audit events are
-                narrowed to this digest; risk, runtime and usage join the same
-                line at their own times.
+                at{' '}
+                <span className="break-all font-mono" title={digest}>
+                  {digest}
+                </span>
+                . Audit events are narrowed to this digest; risk, runtime and
+                usage join the same line at their own times.
               </>
             )}
           </p>
@@ -447,28 +456,34 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
                 key={entry.id}
                 data-testid="activity-entry"
                 data-kind={entry.kind}
-                className="rounded-md border border-gray-200 bg-white px-4 py-3"
+                className="min-w-0 rounded-md border border-gray-200 bg-white px-4 py-3"
               >
-                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
                   <span
-                    className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-semibold text-gray-700"
+                    className="shrink-0 rounded-full bg-gray-100 px-2 py-0.5 text-xs font-semibold text-gray-700"
                     data-testid="activity-entry-kind"
                   >
                     {KIND_LABELS[entry.kind]}
                   </span>
-                  <span className="font-medium text-gray-900">
+                  <span className="min-w-0 break-all font-medium text-gray-900">
                     {entry.title}
                   </span>
-                  <time dateTime={entry.at} className="text-xs text-gray-500">
+                  <time
+                    dateTime={entry.at}
+                    className="shrink-0 text-xs text-gray-500"
+                  >
                     {formatWhen(entry.at)}
                   </time>
                 </div>
-                <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+                <dl className="mt-2 grid min-w-0 gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
                   {entry.facts.map((f, factIndex) => (
-                    <div key={`${f.label}-${factIndex}`} className="flex gap-2">
+                    <div
+                      key={`${f.label}-${factIndex}`}
+                      className="flex min-w-0 gap-2"
+                    >
                       <dt className="shrink-0 text-gray-500">{f.label}</dt>
                       <dd
-                        className="min-w-0 break-words font-medium text-gray-900"
+                        className="min-w-0 break-all font-medium text-gray-900"
                         title={f.value.length > 80 ? f.value : undefined}
                       >
                         {f.value}

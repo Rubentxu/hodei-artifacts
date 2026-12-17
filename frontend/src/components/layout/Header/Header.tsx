@@ -90,8 +90,8 @@ const Header = () => {
       data-testid="app-header"
     >
       <div className="container mx-auto px-4 py-3 sm:px-6">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-6">
+        <div className="flex min-w-0 items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-6">
             <Link
               to="/"
               data-testid="header-home-link"
@@ -108,7 +108,7 @@ const Header = () => {
 
             <nav
               aria-label="Primary navigation"
-              className="hidden md:flex items-center gap-1"
+              className="hidden lg:flex items-center gap-1"
               data-testid="header-nav-desktop"
             >
               {CANONICAL_NAV_ITEMS.map(item => {
@@ -128,7 +128,7 @@ const Header = () => {
             </nav>
           </div>
 
-          <div className="hidden md:flex items-center gap-3">
+          <div className="hidden min-w-0 items-center gap-3 lg:flex">
             <button
               type="button"
               data-testid="header-theme-toggle-desktop"
@@ -144,7 +144,10 @@ const Header = () => {
                 <Moon className="h-4 w-4" aria-hidden="true" />
               )}
             </button>
-            <span className="text-sm text-[var(--hodei-text-muted)]">
+            <span
+              className="min-w-0 truncate text-sm text-[var(--hodei-text-muted)]"
+              title={user?.name ?? 'User'}
+            >
               Welcome, {user?.name ?? 'User'}
             </span>
             {profileOffered && profileAction && routeOf(profileAction) && (
@@ -177,14 +180,14 @@ const Header = () => {
               variant="outline"
               size="sm"
               onClick={handleLogout}
-              className={FOCUS_RING_CLASS}
+              className={`shrink-0 ${FOCUS_RING_CLASS}`}
               data-testid="header-logout"
             >
               Logout
             </Button>
           </div>
 
-          <div className="flex items-center gap-2 md:hidden">
+          <div className="flex items-center gap-2 lg:hidden">
             <button
               type="button"
               data-testid="header-theme-toggle-mobile"
@@ -242,7 +245,7 @@ const Header = () => {
             setMobileMenuOpen(false);
             menuButtonRef.current?.focus();
           }}
-          className="fixed inset-x-0 top-16 m-0 max-h-[calc(100dvh-4rem)] w-full max-w-none overflow-y-auto border-0 bg-transparent p-4 text-[var(--hodei-text)] shadow-none backdrop:bg-black/40 md:hidden"
+          className="fixed inset-x-0 top-16 m-0 max-h-[calc(100dvh-4rem)] w-full max-w-none overflow-y-auto border-0 bg-transparent p-4 text-[var(--hodei-text)] shadow-none backdrop:bg-black/40 lg:hidden"
         >
           <div className="rounded-lg border border-[var(--hodei-border)] bg-[var(--hodei-surface)] p-4 shadow-xl">
             <nav
@@ -299,8 +302,11 @@ const Header = () => {
               )}
             </nav>
 
-            <div className="mt-3 flex items-center justify-between border-t border-[var(--hodei-border)] pt-3">
-              <span className="text-sm text-[var(--hodei-text-muted)]">
+            <div className="mt-3 flex min-w-0 items-center justify-between gap-3 border-t border-[var(--hodei-border)] pt-3">
+              <span
+                className="min-w-0 truncate text-sm text-[var(--hodei-text-muted)]"
+                title={user?.name ?? 'User'}
+              >
                 Welcome, {user?.name ?? 'User'}
               </span>
               <Button
