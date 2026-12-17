@@ -244,8 +244,9 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
               </>
             )}
           </p>
+          {/* WCAG 2.5.8: a 24px minimum touch target height, without enlarging the type. */}
           <Link
-            className="mt-1 inline-block text-[var(--hodei-link)] underline"
+            className="mt-1 inline-flex min-h-6 items-center text-[var(--hodei-link)] underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--hodei-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--hodei-surface)]"
             to="/console/activity"
           >
             View the whole account activity

@@ -94,6 +94,33 @@ describe('Dashboard', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('gives every dashboard link a 24px minimum touch target height', async () => {
+    render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>
+    );
+
+    // WCAG 2.5.8 asks for at least 24 CSS px; jsdom cannot measure
+    // layout, so the contract pinned here is the class pair that the
+    // browser turns into that height (min-h-6 = 1.5rem), the same
+    // pattern the browse results use. Pixel measurement lives in the
+    // Playwright lane.
+    const expected: Array<[string, string]> = [
+      ['IAM access policies', '/settings/policies'],
+      ['View details', '/console/usage'],
+      ['Repositories', '/console/repositories'],
+      ['Browse artifacts', '/console/browse'],
+      ['Account activity', '/console/activity'],
+    ];
+    for (const [name, href] of expected) {
+      const link = screen.getByRole('link', { name });
+      expect(link).toHaveAttribute('href', href);
+      expect(link.classList.contains('min-h-6')).toBe(true);
+      expect(link.classList.contains('inline-flex')).toBe(true);
+    }
+  });
+
   it('does not warn about per-process counters when a durable authority keeps them', async () => {
     server.use(
       http.get('/api/v1/account/usage', () =>

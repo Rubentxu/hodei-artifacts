@@ -3,6 +3,10 @@ import { Card } from '@/components/ui/Card';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { AccountUsageSummary } from '@/features/console/components/AccountUsageSummary';
 
+// WCAG 2.5.8: a 24px minimum touch target height, without enlarging the type.
+const touchLinkClass =
+  'inline-flex min-h-6 items-center text-[var(--hodei-link)] underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--hodei-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--hodei-surface)]';
+
 const Dashboard = () => (
   <div className="space-y-6">
     <PageHeader
@@ -18,7 +22,7 @@ const Dashboard = () => (
       </p>
       <nav aria-label="Access management" className="mt-4">
         <Link
-          className="text-[var(--hodei-link)] underline"
+          className={touchLinkClass}
           to="/settings/policies"
           data-testid="dashboard-access-policies-link"
         >
@@ -38,21 +42,21 @@ const Dashboard = () => (
         className="mt-4 flex flex-wrap gap-4"
       >
         <Link
-          className="text-[var(--hodei-link)] underline"
+          className={touchLinkClass}
           to="/console/repositories"
           data-testid="dashboard-repositories-link"
         >
           Repositories
         </Link>
         <Link
-          className="text-[var(--hodei-link)] underline"
+          className={touchLinkClass}
           to="/console/browse"
           data-testid="dashboard-browse-link"
         >
           Browse artifacts
         </Link>
         <Link
-          className="text-[var(--hodei-link)] underline"
+          className={touchLinkClass}
           to="/console/activity"
           data-testid="dashboard-activity-link"
         >
