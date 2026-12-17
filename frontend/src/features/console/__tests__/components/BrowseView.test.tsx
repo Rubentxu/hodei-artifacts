@@ -171,7 +171,9 @@ describe('BrowseView', () => {
             limit: '20',
           });
           expect(
-            await screen.findByText(`From ${params.get('offset') ?? '0'}`)
+            await screen.findByText(
+              `Page ${Math.floor(Number(params.get('offset') ?? '0') / 20) + 1}`
+            )
           ).toBeInTheDocument();
         }
       );
@@ -576,14 +578,17 @@ describe('BrowseView', () => {
       </MemoryRouter>
     );
 
-    expect(await screen.findByText('From 0')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Page 1 — more after this page')
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Page 1 of/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
     const nextButton = screen.getByRole('button', { name: 'Next' });
     expect(nextButton).toBeEnabled();
 
     await user.click(nextButton);
 
-    expect(await screen.findByText('From 20')).toBeInTheDocument();
+    expect(await screen.findByText('Page 2')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Previous' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
 
@@ -594,6 +599,50 @@ describe('BrowseView', () => {
     for (const params of capturedParams) {
       expect(params).not.toHaveProperty('cursor');
     }
+  });
+
+  it('shows the current page, the total pages and the range when the API counts the total', async () => {
+    const user = userEvent.setup();
+    const hits = (from: number, count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        ...theHit,
+        asset_path: `requests/2.32.3/requests-${from + index}.tar.gz`,
+      }));
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const offset = Number(
+          new URL(request.url).searchParams.get('offset') ?? '0'
+        );
+        return HttpResponse.json({
+          total: 33,
+          more: offset === 0,
+          limit: 20,
+          offset,
+          results: offset === 0 ? hits(0, 20) : hits(20, 13),
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(
+      await screen.findByText('Page 1 of 2 — 1–20 of 33')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
+    const nextButton = screen.getByRole('button', { name: 'Next' });
+    expect(nextButton).toBeEnabled();
+
+    await user.click(nextButton);
+
+    expect(
+      await screen.findByText('Page 2 of 2 — 21–33 of 33')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
   });
 
   it('derives format filter options from capabilities without a hardcoded allowlist', async () => {
