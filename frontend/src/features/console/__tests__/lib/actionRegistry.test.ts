@@ -1,0 +1,246 @@
+/**
+ * The single action registry against the real router and the
+ * availability signals.
+ *
+ * The registry in `../../lib/actionRegistry` is the one definition
+ * the palette, the primary navigation and (after HSP-531) the
+ * WebMCP tools consume, so it is checked against the truths it
+ * must not contradict:
+ * - every routed entry resolves to a leaf route of the real router
+ *   configuration, in the manner `coverageMap.test` checks linked
+ *   areas — a page that disappears fails here instead of leaving
+ *   a confident dead entry that two surfaces would share;
+ * - ids are unique and titles are declared once: the canonical
+ *   navigation derived from the registry is exactly the four
+ *   areas the header has always rendered;
+ * - availability resolves from the real signals only: an
+ *   administrative refusal blocks with its reason, a deployment
+ *   that does not declare a feature blocks with its reason, and
+ *   doubt behaves as the screens behave (the capability gate
+ *   waits, the deployment gate mounts on `unknown`), never as an
+ *   invented permission.
+ */
+
+import { matchRoutes } from 'react-router-dom';
+import { describe, expect, it } from 'vitest';
+
+import { routeConfig } from '@/router';
+
+import {
+  ACTION_REGISTRY,
+  actionById,
+  canonicalNavActions,
+  filterActions,
+  requirementLabel,
+  resolveActionAvailability,
+  routeOf,
+  type ActionAvailabilitySignals,
+  type ConsoleAction,
+} from '../../lib/actionRegistry';
+
+const signalsWith = (
+  overrides: Partial<ActionAvailabilitySignals> = {}
+): ActionAvailabilitySignals => ({
+  administrativeCapability: 'granted',
+  deploymentFeatures: {
+    tokenManagement: 'available',
+    profileManagement: 'available',
+  },
+  ...overrides,
+});
+
+const actionOf = (id: string): ConsoleAction => {
+  const action = actionById(id);
+  expect(action, `action ${id} is declared`).toBeDefined();
+  return action!;
+};
+
+describe('console action registry', () => {
+  it('gives every routed entry a leaf route that exists in the real router', () => {
+    const routed = ACTION_REGISTRY.filter(
+      action => action.destination.kind === 'route'
+    );
+    expect(routed.length).toBeGreaterThan(0);
+    for (const action of ACTION_REGISTRY) {
+      const to = routeOf(action);
+      if (!to) continue;
+      const matches = matchRoutes(routeConfig, to);
+      expect(matches, `${action.id} routes to ${to}`).not.toBeNull();
+      const leaf = matches![matches!.length - 1];
+      expect(leaf.route.path).toBe(to);
+    }
+    // No command entry ships yet: every declared destination is a
+    // route the router serves, so the palette never offers a
+    // destination that does not resolve.
+    expect(
+      ACTION_REGISTRY.every(action => action.destination.kind === 'route')
+    ).toBe(true);
+  });
+
+  it('declares every id and title once, with search words', () => {
+    expect(new Set(ACTION_REGISTRY.map(action => action.id)).size).toBe(
+      ACTION_REGISTRY.length
+    );
+    for (const action of ACTION_REGISTRY) {
+      expect(action.title.length).toBeGreaterThan(0);
+      expect(action.description.length).toBeGreaterThan(0);
+      expect(action.keywords.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('derives exactly the four canonical navigation areas', () => {
+    expect(canonicalNavActions().map(action => action.title)).toEqual([
+      'Overview',
+      'Repositories',
+      'Artifacts',
+      'Administration',
+    ]);
+    expect(canonicalNavActions().map(routeOf)).toEqual([
+      '/',
+      '/console/repositories',
+      '/console/browse',
+      '/admin',
+    ]);
+  });
+
+  it('declares the gated pages with the requirement their gate enforces', () => {
+    expect(actionOf('page.administration').requirement).toEqual({
+      kind: 'administrative',
+    });
+    expect(actionOf('page.users').requirement).toEqual({
+      kind: 'administrative',
+    });
+    expect(actionOf('page.accessPolicies').requirement).toEqual({
+      kind: 'administrative',
+    });
+    expect(actionOf('page.policyStudio').requirement).toEqual({
+      kind: 'administrative',
+    });
+    expect(actionOf('page.apiTokens').requirement).toEqual({
+      kind: 'deploymentFeature',
+      feature: 'tokenManagement',
+    });
+    expect(actionOf('page.profile').requirement).toEqual({
+      kind: 'deploymentFeature',
+      feature: 'profileManagement',
+    });
+    expect(actionOf('page.overview').requirement).toEqual({
+      kind: 'authenticated',
+    });
+  });
+
+  it('blocks an administrative entry the service refused, with its reason', () => {
+    const administration = actionOf('page.administration');
+    expect(
+      resolveActionAvailability(
+        administration,
+        signalsWith({ administrativeCapability: 'denied' })
+      )
+    ).toEqual({ state: 'blocked', reason: 'Requires administrator role' });
+    expect(
+      resolveActionAvailability(
+        administration,
+        signalsWith({ administrativeCapability: 'undetermined' })
+      )
+    ).toEqual({
+      state: 'blocked',
+      reason: 'Administrator access could not be checked',
+    });
+    expect(
+      resolveActionAvailability(
+        administration,
+        signalsWith({ administrativeCapability: 'unknown' })
+      )
+    ).toEqual({ state: 'blocked', reason: 'Requires administrator role' });
+    expect(resolveActionAvailability(administration, signalsWith())).toEqual({
+      state: 'allowed',
+    });
+  });
+
+  it('blocks a feature the deployment does not declare, and waits while pending', () => {
+    const tokens = actionOf('page.apiTokens');
+    expect(
+      resolveActionAvailability(
+        tokens,
+        signalsWith({
+          deploymentFeatures: {
+            tokenManagement: 'unavailable',
+            profileManagement: 'available',
+          },
+        })
+      )
+    ).toEqual({
+      state: 'blocked',
+      reason:
+        'Not available in this deployment (API token management is not declared)',
+    });
+    expect(
+      resolveActionAvailability(
+        tokens,
+        signalsWith({
+          deploymentFeatures: {
+            tokenManagement: 'pending',
+            profileManagement: 'available',
+          },
+        })
+      ).state
+    ).toBe('blocked');
+    // Doubt mounts the page behind CapabilityRequired: the palette
+    // does not block on `unknown`, and does not claim the feature
+    // either — its label keeps saying what is required.
+    expect(
+      resolveActionAvailability(
+        tokens,
+        signalsWith({
+          deploymentFeatures: {
+            tokenManagement: 'unknown',
+            profileManagement: 'available',
+          },
+        })
+      )
+    ).toEqual({ state: 'allowed' });
+    expect(requirementLabel(tokens.requirement)).toBe(
+      'Requires API token management'
+    );
+  });
+
+  it('never blocks a server-decided action on a client signal, and declares the limit', () => {
+    const freeze = actionOf('action.repository.freeze');
+    expect(freeze.requirement.kind).toBe('serverDecided');
+    const deniedSignals = signalsWith({
+      administrativeCapability: 'denied',
+      deploymentFeatures: {
+        tokenManagement: 'unavailable',
+        profileManagement: 'unavailable',
+      },
+    });
+    expect(resolveActionAvailability(freeze, deniedSignals)).toEqual({
+      state: 'allowed',
+    });
+    expect(requirementLabel(freeze.requirement)).toContain('service decides');
+
+    const create = actionOf('action.repository.create');
+    if (create.requirement.kind !== 'serverDecided') {
+      throw new Error('unreachable');
+    }
+    expect(create.requirement.detail).toContain('create repositories');
+  });
+
+  it('finds entries by partial title, keyword and description text', () => {
+    expect(filterActions('freez').map(action => action.id)).toContain(
+      'action.repository.freeze'
+    );
+    expect(filterActions('FREEZE').map(action => action.id)).toContain(
+      'action.repository.freeze'
+    );
+    expect(filterActions('administr').map(action => action.id)).toContain(
+      'page.administration'
+    );
+    expect(filterActions('tok').map(action => action.id)).toContain(
+      'page.apiTokens'
+    );
+    // An empty query is the unfiltered registry, gated included.
+    expect(filterActions('')).toHaveLength(ACTION_REGISTRY.length);
+    expect(filterActions('no-such-page-xyz')).toEqual([]);
+  });
+});

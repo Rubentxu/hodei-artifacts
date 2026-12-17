@@ -6,7 +6,16 @@ import { useTheme } from '@/shared/stores/ui.store';
 import { THEMES } from '@/shared/constants';
 import { Button } from '@/components/ui/Button';
 import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
+import { actionById, routeOf } from '@/features/console/lib/actionRegistry';
 import { CANONICAL_NAV_ITEMS, isNavItemActive } from './navigation';
+
+// The Profile and API Tokens links are registry entries
+// (`page.profile`, `page.apiTokens`): their titles and routes are
+// read from the single registry, never restated here. Whether the
+// entry is offered at all stays governed by the deployment
+// declaration below, exactly as before.
+const profileAction = actionById('page.profile');
+const tokensAction = actionById('page.apiTokens');
 
 const FOCUS_RING_CLASS =
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--hodei-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--hodei-surface)]';
@@ -128,26 +137,30 @@ const Header = () => {
             <span className="text-sm text-[var(--hodei-text-muted)]">
               Welcome, {user?.name ?? 'User'}
             </span>
-            {profileOffered && (
+            {profileOffered && profileAction && routeOf(profileAction) && (
               <Link
-                to="/profile"
+                to={routeOf(profileAction)!}
                 aria-current={
-                  location.pathname === '/profile' ? 'page' : undefined
+                  location.pathname === routeOf(profileAction)
+                    ? 'page'
+                    : undefined
                 }
                 className={`rounded-md px-2 py-1 text-sm text-[var(--hodei-text-muted)] hover:bg-[var(--hodei-surface-muted)] hover:text-[var(--hodei-text)] ${FOCUS_RING_CLASS}`}
               >
-                Profile
+                {profileAction.title}
               </Link>
             )}
-            {tokensOffered && (
+            {tokensOffered && tokensAction && routeOf(tokensAction) && (
               <Link
-                to="/settings/tokens"
+                to={routeOf(tokensAction)!}
                 aria-current={
-                  location.pathname === '/settings/tokens' ? 'page' : undefined
+                  location.pathname === routeOf(tokensAction)
+                    ? 'page'
+                    : undefined
                 }
                 className={`rounded-md px-2 py-1 text-sm text-[var(--hodei-text-muted)] hover:bg-[var(--hodei-surface-muted)] hover:text-[var(--hodei-text)] ${FOCUS_RING_CLASS}`}
               >
-                API Tokens
+                {tokensAction.title}
               </Link>
             )}
             <Button
@@ -230,32 +243,36 @@ const Header = () => {
                   </Link>
                 );
               })}
-              {profileOffered && (
+              {profileOffered && profileAction && routeOf(profileAction) && (
                 <Link
-                  to="/profile"
+                  to={routeOf(profileAction)!}
                   aria-current={
-                    location.pathname === '/profile' ? 'page' : undefined
-                  }
-                  onClick={() => setMobileMenuOpen(false)}
-                  className={navLinkClass(location.pathname === '/profile')}
-                >
-                  Profile
-                </Link>
-              )}
-              {tokensOffered && (
-                <Link
-                  to="/settings/tokens"
-                  aria-current={
-                    location.pathname === '/settings/tokens'
+                    location.pathname === routeOf(profileAction)
                       ? 'page'
                       : undefined
                   }
                   onClick={() => setMobileMenuOpen(false)}
                   className={navLinkClass(
-                    location.pathname === '/settings/tokens'
+                    location.pathname === routeOf(profileAction)
                   )}
                 >
-                  API Tokens
+                  {profileAction.title}
+                </Link>
+              )}
+              {tokensOffered && tokensAction && routeOf(tokensAction) && (
+                <Link
+                  to={routeOf(tokensAction)!}
+                  aria-current={
+                    location.pathname === routeOf(tokensAction)
+                      ? 'page'
+                      : undefined
+                  }
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={navLinkClass(
+                    location.pathname === routeOf(tokensAction)
+                  )}
+                >
+                  {tokensAction.title}
                 </Link>
               )}
             </nav>

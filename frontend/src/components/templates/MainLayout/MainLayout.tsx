@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { Outlet, useHref, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/layout/Header';
+import { CommandPalette } from '@/features/console/components/CommandPalette';
 import { attachQueryClientSessionIsolation } from '@/shared/lib/react-query';
 import {
   selectPrincipalSessionKey,
@@ -34,6 +35,11 @@ const MainLayout = () => {
         Skip to main content
       </a>
       <Header />
+      {/* The command palette (Ctrl-K) lives in the authenticated
+          layout, so it opens from any signed-in screen and from
+          no other. It is additive: the navigation above works
+          exactly as it did without it. */}
+      <CommandPalette />
       <main
         id="main-content"
         tabIndex={-1}

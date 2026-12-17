@@ -1,8 +1,10 @@
-export type CanonicalNavId =
-  | 'overview'
-  | 'repositories'
-  | 'artifacts'
-  | 'administration';
+import {
+  canonicalNavActions,
+  routeOf,
+  type CanonicalAreaId,
+} from '@/features/console/lib/actionRegistry';
+
+export type CanonicalNavId = CanonicalAreaId;
 
 export interface CanonicalNavItem {
   id: CanonicalNavId;
@@ -13,15 +15,18 @@ export interface CanonicalNavItem {
 /**
  * Canonical 4-area product navigation.
  *
- * `Repositories` and `Artifacts` point to the catalog console as the primary
- * experience.
+ * Derived from the single action registry
+ * (`features/console/lib/actionRegistry`): the labels and routes
+ * rendered here are the registry titles and destinations of the
+ * four pages that carry a `navArea`, in registry order. This file
+ * owns only which area a path belongs to (`isNavItemActive`).
  */
-export const CANONICAL_NAV_ITEMS: readonly CanonicalNavItem[] = [
-  { id: 'overview', label: 'Overview', to: '/' },
-  { id: 'repositories', label: 'Repositories', to: '/console/repositories' },
-  { id: 'artifacts', label: 'Artifacts', to: '/console/browse' },
-  { id: 'administration', label: 'Administration', to: '/admin' },
-] as const;
+export const CANONICAL_NAV_ITEMS: readonly CanonicalNavItem[] =
+  canonicalNavActions().map(action => ({
+    id: action.navArea,
+    label: action.title,
+    to: routeOf(action) ?? '/',
+  }));
 
 /**
  * Determines which canonical navigation area corresponds to the current path.

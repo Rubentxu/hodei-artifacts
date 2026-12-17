@@ -1,0 +1,339 @@
+/**
+ * The command palette (Ctrl-K) over the single action registry.
+ *
+ * Only the HTTP boundary is mocked (MSW, as in the browser tests):
+ * the palette reads repositories and artifacts through the same
+ * clients and queries the screens use, and its pages, actions
+ * and requirements come from the real registry.
+ *
+ * What is measured is the contract of the task: it opens with
+ * Ctrl-K from anywhere authenticated, filters by partial text
+ * across pages, repositories and artifacts, moves with the arrow
+ * keys, executes with Enter, closes with Escape returning focus
+ * to where it was, traps focus while open, shows blocked entries
+ * with lock and reason without ever executing them, and leaves
+ * ordinary navigation and typing untouched while closed.
+ */
+
+import { http, HttpResponse } from 'msw';
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { CommandPalette } from '../../components/CommandPalette';
+import { Modal, ModalContent, ModalTitle } from '@/components/ui/Modal';
+import { server } from '@/shared/test/mocks/server';
+import { render } from '@/shared/test/test-utils';
+import { useAuthStore } from '@/shared/stores/auth.store';
+
+/** A repository the catalog list serves. */
+const theRepository = {
+  name: 'libs',
+  format: 'pypi',
+  mode: 'hosted',
+  channel: 'open',
+};
+
+/** An artifact the search serves for the text `libs`. */
+const theHit = {
+  repository: 'libs',
+  format: 'pypi',
+  asset_path: 'requests/2.32.3/requests-2.32.3.tar.gz',
+  package_name: 'requests',
+  package_version: '2.32.3',
+  digest: { algorithm: 'sha256', value: 'a'.repeat(64) },
+  size_bytes: 2048,
+  trust_state: 'trusted',
+  updated_at: '2026-11-17T00:00:00Z',
+};
+
+const capabilitiesHandler = (tokenAvailable: boolean) =>
+  http.get('/api/v1/capabilities', () =>
+    HttpResponse.json({
+      deployment: {
+        token_management: tokenAvailable,
+        profile_management: true,
+      },
+      actions: [],
+      formats: [],
+    })
+  );
+
+const Harness = () => {
+  const location = useLocation();
+  return (
+    <>
+      <output data-testid="palette-location">
+        {location.pathname}
+        {location.search}
+      </output>
+      <button type="button">Focus before palette</button>
+      <input aria-label="Ordinary field" />
+      <CommandPalette />
+      <Routes>
+        <Route path="*" element={<div>Current screen</div>} />
+      </Routes>
+    </>
+  );
+};
+
+const renderPalette = () =>
+  render(
+    <MemoryRouter initialEntries={['/']}>
+      <Harness />
+    </MemoryRouter>
+  );
+
+const openPalette = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.keyboard('{Control>}k{/Control}');
+  return await screen.findByRole('combobox', {
+    name: /Search pages, actions, repositories and artifacts/,
+  });
+};
+
+beforeEach(() => {
+  useAuthStore.setState({
+    administrativeCapability: 'granted',
+    token: 'palette-test-token',
+    isAuthenticated: true,
+  });
+  server.use(
+    capabilitiesHandler(true),
+    http.get('/api/v1/catalog/repositories', () =>
+      HttpResponse.json({ repositories: [theRepository] })
+    ),
+    http.get('/api/v1/search', ({ request }) => {
+      const text = new URL(request.url).searchParams.get('text') ?? '';
+      const matches = text.includes('libs');
+      return HttpResponse.json({
+        total: matches ? 1 : 0,
+        more: false,
+        limit: 8,
+        offset: 0,
+        results: matches ? [theHit] : [],
+      });
+    })
+  );
+});
+
+afterEach(() => {
+  useAuthStore.setState({
+    administrativeCapability: 'unknown',
+    token: null,
+    user: null,
+    isAuthenticated: false,
+  });
+});
+
+describe('CommandPalette', () => {
+  it('opens with Ctrl-K, focuses the search input and traps focus inside', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+
+    const input = await openPalette(user);
+
+    expect(input).toHaveFocus();
+    expect(
+      screen.getByRole('dialog', { name: 'Command palette' })
+    ).toBeInTheDocument();
+    expect(input).toHaveAttribute('aria-expanded', 'true');
+    expect(input).toHaveAttribute('aria-controls', 'command-palette-listbox');
+    expect(
+      screen.getByRole('listbox', { name: 'Command results' })
+    ).toBeInTheDocument();
+
+    await user.tab();
+    const dialog = screen.getByRole('dialog', { name: 'Command palette' });
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it('does not open on plain typing or other shortcuts, and leaves the ordinary field alone', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const field = screen.getByLabelText('Ordinary field');
+
+    await user.click(field);
+    await user.type(field, 'k');
+    expect(field).toHaveValue('k');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.keyboard('{Control>}x{/Control}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('does not open on top of another modal that owns the screen', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <CommandPalette />
+        <Modal open>
+          <ModalContent>
+            <ModalTitle>Ordinary modal</ModalTitle>
+            <input aria-label="Modal field" />
+          </ModalContent>
+        </Modal>
+      </MemoryRouter>
+    );
+    await screen.findByRole('dialog', { name: 'Ordinary modal' });
+
+    await user.keyboard('{Control>}k{/Control}');
+
+    expect(
+      screen.queryByRole('combobox', { name: /Search pages/ })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('dialog', { name: 'Ordinary modal' })
+    ).toBeInTheDocument();
+  });
+
+  it('opens with Ctrl-K from inside an ordinary input', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const field = screen.getByLabelText('Ordinary field');
+
+    await user.click(field);
+    const input = await openPalette(user);
+    expect(input).toHaveFocus();
+  });
+
+  it('closes with Escape and returns focus to the element that had it', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    expect(before).toHaveFocus();
+    await openPalette(user);
+    await user.keyboard('{Escape}');
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('moves with the arrow keys and executes the active page with Enter', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    const repositories = await screen.findByRole('option', {
+      name: /Repositories\. Pages/,
+    });
+    await user.keyboard('{ArrowDown}');
+    expect(input).toHaveAttribute('aria-activedescendant', repositories.id);
+    expect(repositories).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('filters pages and actions by partial text and executes the freeze action surface', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'freez');
+    const freeze = await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+    expect(
+      screen.queryByRole('option', { name: /Overview\. Pages/ })
+    ).not.toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    expect(freeze).toBeDefined();
+  });
+
+  it('shows a refused administrative page blocked with its reason and never executes it', async () => {
+    useAuthStore.setState({ administrativeCapability: 'denied' });
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'administration');
+    const administration = await screen.findByRole('option', {
+      name: /Blocked\. Requires administrator role/,
+    });
+    expect(administration).toHaveAttribute('aria-disabled', 'true');
+    expect(administration).toHaveTextContent('Requires administrator role');
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('palette-location')).toHaveTextContent('/');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await user.click(administration);
+    expect(screen.getByTestId('palette-location')).toHaveTextContent('/');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('shows a page the deployment does not declare blocked with its reason and never executes it', async () => {
+    server.use(capabilitiesHandler(false));
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'tokens');
+    const tokens = await screen.findByRole('option', {
+      name: /API Tokens\. Pages/,
+    });
+    await waitFor(() =>
+      expect(tokens).toHaveTextContent('Not available in this deployment')
+    );
+    expect(tokens).toHaveAttribute('aria-disabled', 'true');
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('palette-location')).toHaveTextContent('/');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('finds repositories and artifacts by partial text and navigates to the artifact detail', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'libs');
+    const repository = await screen.findByRole('option', {
+      name: /libs\. Repositories/,
+    });
+    const artifact = await screen.findByRole('option', {
+      name: /requests\. Artifacts/,
+    });
+    expect(repository).toBeInTheDocument();
+    expect(artifact).toBeInTheDocument();
+
+    await user.keyboard('{ArrowDown}');
+    expect(input).toHaveAttribute('aria-activedescendant', artifact.id);
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz'
+      )
+    );
+  });
+
+  it('says so honestly when nothing matches, instead of failing', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'zzzznope');
+    expect(
+      await screen.findByText(/No results for “zzzznope”/)
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+});
