@@ -458,3 +458,23 @@ networkPolicy:
 # con `--set preflight.enabled=false`.
 preflight:
   enabled: true
+
+# Monitorización con Prometheus Operator (DIST-06, HSP-541): APAGADA
+# en este perfil, declarada para que nadie la encienda por accidente.
+# Los objetos que renderiza (`ServiceMonitor` y `PrometheusRule`,
+# `monitoring.coreos.com/v1`) exigen los CRD del Prometheus Operator
+# presentes en el clúster: activarlos sin el operador rompe la
+# instalación al aplicar, porque el tipo no existe. Solo con el
+# operador instalado tiene sentido encenderlos aquí (o con
+# `--set serviceMonitor.enabled=true --set prometheusRule.enabled=true`
+# sobre este fichero), sabiendo lo que cada uno declara: el
+# ServiceMonitor hace scrape de `/metrics` en el puerto `http` del
+# Service de la API, y las reglas solo usan series que esa exposición
+# emite de verdad (`up` y los contadores de error agregados
+# configurados; no hay contadores HTTP por estado, así que
+# no hay regla de ratio 5xx). El detalle completo está en «Observabilidad
+# con Prometheus Operator» del README del chart.
+serviceMonitor:
+  enabled: false
+prometheusRule:
+  enabled: false

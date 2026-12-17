@@ -1,0 +1,29 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- /* ServiceMonitor (DIST-06 / HSP-541), opt-in via serviceMonitor.enabled.
+REQUIRES the Prometheus Operator CRDs (monitoring.coreos.com/v1) in the
+cluster: without them the apply fails, so both this template and values.yaml
+default it off and values-production.yaml declares it off. It selects the
+API Service of this release (hodei.selectorLabels, the same labels the
+Service carries) in the release namespace and scrapes its named `http`
+port at the root `/metrics` exposition (src/handlers/metrics.rs,
+`prometheus`): Prometheus text format, not the gated JSON snapshot at
+/api/v1/metrics. */}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "hodei.fullname" . }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  selector:
+    matchLabels:
+      {{- include "hodei.selectorLabels" . | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+{{- end }}

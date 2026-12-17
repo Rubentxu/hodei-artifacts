@@ -1,0 +1,50 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- /* PrometheusRule (DIST-06 / HSP-541), opt-in via prometheusRule.enabled.
+REQUIRES the Prometheus Operator CRDs (monitoring.coreos.com/v1) and a
+scrape target for this release (serviceMonitor.enabled, or any scrape
+config carrying the same namespace/service labels): without the CRDs the
+apply fails, so it defaults off everywhere. Every expression touches
+only series the root `/metrics` exposition emits for truth
+(src/handlers/metrics.rs, `render_prometheus`) plus Prometheus' own
+synthetic `up`: there are no HTTP-by-status counters in this process,
+so no 5xx-ratio rule exists to invent. A series a deployment does not
+configure (proxy plane, S3 store) is simply absent and its rule stays
+inactive. */}}
+{{- $svc := include "hodei.fullname" . }}
+{{- $ns := .Release.Namespace }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  groups:
+    - name: hodei-artifacts
+      rules:
+        - alert: HodeiTargetDown
+          expr: 'up{namespace="{{ $ns }}", service="{{ $svc }}"} == 0'
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Hodei Artifacts API scrape target is down"
+            description: "Prometheus has failed to scrape {{ $svc }} in namespace {{ $ns }} (up == 0) for 5 minutes: the /metrics endpoint on the Service http port is unreachable or answering unparseable output. Check the pods, the Service endpoints and any NetworkPolicy allow for the scraper."
+        - alert: HodeiS3IntegrityFailures
+          expr: 'increase(hodei_s3_read_route_integrity_failures_total{namespace="{{ $ns }}", service="{{ $svc }}"}[10m]) > 0'
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Hodei Artifacts S3 read route raised integrity failures"
+            description: "hodei_s3_read_route_integrity_failures_total increased in namespace {{ $ns }}: bytes served from the content store failed their integrity verdict. Until the cause is found, do not trust affected objects served in that window; check the store and the audit trail."
+        - alert: HodeiProxyUpstreamErrorRatio
+          expr: '(sum by (namespace, service) (rate(hodei_proxy_upstream_errors_total{namespace="{{ $ns }}", service="{{ $svc }}"}[5m])) / sum by (namespace, service) (rate(hodei_proxy_upstream_requests_total{namespace="{{ $ns }}", service="{{ $svc }}"}[5m]))) > 0.1 and sum by (namespace, service) (rate(hodei_proxy_upstream_requests_total{namespace="{{ $ns }}", service="{{ $svc }}"}[5m])) > 0'
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Hodei Artifacts proxy upstream errors above 10% of requests"
+            description: "Over 10% of proxy upstream requests have failed for 10 minutes in namespace {{ $ns }} (hodei_proxy_upstream_errors_total / hodei_proxy_upstream_requests_total over 5m). This fires only where a proxy plane is wired; check upstream reachability and egress."
+{{- end }}

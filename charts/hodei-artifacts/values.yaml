@@ -457,12 +457,25 @@ preflight:
     requests: {cpu: 50m, memory: 32Mi}
     limits: {cpu: 200m, memory: 128Mi}
 
-# No ServiceMonitor (retired in the HSP-493.2 review): the only metrics
-# endpoint, /api/v1/metrics (src/handlers/metrics.rs), returns a JSON
-# Snapshot behind the admin API gate, not Prometheus exposition format,
-# so a scrapeable monitor would fail to parse. See README.md,
-# "Observabilidad". The monitor returns when a scrapeable Prometheus
-# endpoint exists.
+# Prometheus Operator monitoring (DIST-06 / HSP-541), OFF by default.
+# Enabling either knob renders monitoring.coreos.com/v1 objects
+# (ServiceMonitor / PrometheusRule) and REQUIRES the Prometheus
+# Operator CRDs in the cluster: without them the install fails at
+# apply time, so values-production.yaml declares both off. The
+# ServiceMonitor selects this release's API Service and scrapes the
+# named `http` port at the root /metrics exposition
+# (src/handlers/metrics.rs, `prometheus`: Prometheus text format with
+# hodei_build_info and the configured aggregate error counters) --
+# not the gated JSON snapshot at /api/v1/metrics, which stays the
+# detailed administrative surface. With both knobs off (the default)
+# nothing renders and installs stay byte-identical. The rules touch
+# only series that exposition emits plus Prometheus' synthetic `up`;
+# there are no HTTP-by-status counters, so no 5xx-ratio rule exists.
+# See README.md, "Observabilidad con Prometheus Operator".
+serviceMonitor:
+  enabled: false
+prometheusRule:
+  enabled: false
 
 # The stateless API renders NO PodDisruptionBudget (HSP-407): the only PDB
 # of this chart belongs to the Garage StatefulSet, under garage.pdb below.

@@ -91,14 +91,17 @@ esquema `https`.
   lo no derivable (p. ej. los endpoints por defecto de AWS). El
   perfil `values-production.yaml` la activa (HSP-533.2): sin un
   CNI que la haga cumplir, esas políticas son inertes.
-- **Observabilidad** (opcional, HSP-493.2): `service.annotations` se
-  renderiza en el Service cuando se declara (por defecto, nada cambia).
-  No hay `ServiceMonitor`: el único endpoint de métricas,
-  `/api/v1/metrics`, devuelve un snapshot JSON (`Snapshot` en
-  `src/handlers/metrics.rs`) tras autenticación administrativa (JWT
-  Bearer más permiso Cedar), no el formato de exposición de Prometheus,
-  así que un scrape estándar fallaría al parsear. Todavía no existe un
-  endpoint Prometheus scrapeable; el monitor volverá cuando exista.
+- **Observabilidad** (opcional, HSP-493.2 / DIST-06): `service.annotations`
+  se renderiza en el Service cuando se declara (por defecto, nada cambia),
+  y con Prometheus Operator presente se pueden activar un `ServiceMonitor`
+  y un `PrometheusRule` opt-in (`serviceMonitor.enabled` /
+  `prometheusRule.enabled`, apagados por defecto y en
+  `values-production.yaml`). El detalle está en la subsección
+  «Observabilidad con Prometheus Operator» (DIST-06, HSP-541). El snapshot
+  detallado sigue siendo el JSON administrativo de `/api/v1/metrics`
+  (JWT Bearer más permiso Cedar, `Snapshot` en `src/handlers/metrics.rs`);
+  el scrape de Prometheus usa la exposición de texto raíz `GET /metrics`,
+  distinta y mínima a propósito.
 - **Schema de values** (`values.schema.json`, HSP-493.2): `helm lint`,
   `template` e `install` validan tipos, rangos y enums de los values, con
   `additionalProperties: false` en el árbol que el chart posee: una errata
@@ -117,6 +120,86 @@ esquema `https`.
   StorageBinding (HSP-404): proveedor, perfil, familia de backend declarada,
   capacidad, retención, redundancia y riesgo de doble replicación, modo de
   credenciales y dueño de cada rol. Solo referencias, nunca valores de secretos.
+
+### Observabilidad con Prometheus Operator (DIST-06, HSP-541)
+
+Dos interruptores opt-in, independientes y **apagados por defecto**
+(también en `values-production.yaml`, que los declara apagados a
+propósito):
+
+- `serviceMonitor.enabled: true` renderiza un `ServiceMonitor`
+  (`monitoring.coreos.com/v1`) que selecciona el Service de la API de
+  esta release por sus etiquetas reales y hace scrape, cada 30 s, del
+  puerto con nombre `http` en el path raíz `/metrics`.
+- `prometheusRule.enabled: true` renderiza un `PrometheusRule` con el
+  grupo `hodei-artifacts` y tres alertas sobre señales que esa
+  exposición emite de verdad (ver abajo).
+
+**Precondición innegociable:** los CRD de `monitoring.coreos.com/v1`
+del Prometheus Operator deben existir en el clúster antes de activar
+cualquiera de los dos. Sin el operador, la instalación falla al
+aplicar porque el tipo no existe; por eso el perfil de producción los
+deja apagados y este chart no instala el operador. Con ambos
+interruptores apagados el render es byte-idéntico al base (la suite
+del chart lo verifica comparando renders).
+
+**Qué se scrapea.** `GET /metrics` en la raíz del Service responde en
+formato de exposición de Prometheus (texto, versión 0.0.4;
+`src/handlers/metrics.rs`, handler `prometheus`). No es el snapshot
+administrativo: `/api/v1/metrics` sigue devolviendo el JSON detallado
+tras JWT Bearer y permiso Cedar, y no se scrapea. La exposición raíz
+es mínima a propósito, porque responde sin credencial —como las
+sondas `/health` que la acompañan— y solo lleva lo seguro de leer en
+el clúster:
+
+- `hodei_build_info{service="hodei-artifacts-api",version="…"} 1`
+  (gauge; la versión ya es pública en `/health`).
+- `hodei_proxy_upstream_requests_total` y
+  `hodei_proxy_upstream_errors_total` (contadores, **solo** si el
+  plano proxy está configurado; si no, la serie no existe).
+- `hodei_s3_read_route_integrity_failures_total` (contador, **solo**
+  si el almacén de contenido es S3; si no, la serie no existe).
+
+Una fuente no configurada no emite serie alguna: la ausencia nunca es
+un cero fabricado. No hay contadores HTTP por estado en este proceso,
+así que **no existe ninguna regla de ratio 5xx**: inventarla sería
+alertar sobre una señal que el endpoint no expone.
+
+**Qué alertas trae** (cada una con `severity`, `summary` y
+`description` de qué la dispara; los matchers llevan el namespace y el
+Service de esta release vía Helm):
+
+- `HodeiTargetDown` (`critical`, 5m): `up == 0` para este
+  target — Prometheus no consigue scrapear `/metrics` o la respuesta
+  no se puede parsear.
+- `HodeiS3IntegrityFailures` (`warning`, 1m):
+  `increase(hodei_s3_read_route_integrity_failures_total[10m]) > 0`
+  — la ruta de lectura S3 levantó veredictos de integridad sobre los
+  bytes servidos.
+- `HodeiProxyUpstreamErrorRatio` (`warning`, 10m): más del 10 % de
+  las peticiones al upstream del proxy fallan en 5m
+  (`hodei_proxy_upstream_errors_total` /
+  `hodei_proxy_upstream_requests_total`, con denominador > 0). Solo
+  puede disparar donde hay plano proxy configurado.
+
+**Cómo apagarlas.** Basta volver a poner el interruptor en `false`
+(por separado: se puede scrapear sin alertas, o tener las reglas sin
+que este chart cree el target, si otro scrape config aporta las
+mismas etiquetas `namespace`/`service`):
+
+```bash
+helm upgrade <release> <chart> \
+  --set serviceMonitor.enabled=false \
+  --set prometheusRule.enabled=false
+```
+
+La suite `scripts/test-helm-chart.sh` cubre ambos modos: apagado
+byte-idéntico, y encendido con el selector, puerto y path del
+`ServiceMonitor` contrastados contra el Service renderizado, las
+expresiones limitadas a las series anteriores y kubeconform aceptando
+el render (los kinds CRD se omiten por no tener schema en su registro
+por defecto; la validación equivalente son esos asserts y los tests
+Rust de la exposición).
 
 ## StorageBinding: el contrato declarativo de almacenamiento (HSP-404)
 
