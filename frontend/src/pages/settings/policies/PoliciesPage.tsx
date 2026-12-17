@@ -34,7 +34,9 @@ const PoliciesPage = () => {
   // after the service has refused this principal with a 403: a form that
   // can only fail is not a form. A failure that is not a refusal (nothing
   // answered, or a 500) proves nothing about permission, so it keeps the
-  // behaviour the page had before.
+  // behaviour the page had before. Assumption: inferring "no permission
+  // to create" from a list 403 is a coarse model versus the gate's
+  // per-method/resource permissions; adopted by task definition.
   const [loaded, setLoaded] = useState(false);
   const [denied, setDenied] = useState(false);
 
@@ -59,9 +61,6 @@ const PoliciesPage = () => {
     try {
       await operation();
     } catch (e) {
-      if (isDenied(e)) {
-        setDenied(true);
-      }
       setError(messageOf(e));
     } finally {
       setBusy(false);
@@ -98,9 +97,6 @@ const PoliciesPage = () => {
       try {
         await refresh();
       } catch (e) {
-        if (isDenied(e)) {
-          setDenied(true);
-        }
         setError(`Saved, but the list could not be refreshed: ${messageOf(e)}`);
       }
     });
@@ -118,9 +114,6 @@ const PoliciesPage = () => {
       try {
         await refresh();
       } catch (e) {
-        if (isDenied(e)) {
-          setDenied(true);
-        }
         setError(
           `Deleted, but the list could not be refreshed: ${messageOf(e)}`
         );

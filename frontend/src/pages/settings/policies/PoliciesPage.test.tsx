@@ -276,6 +276,7 @@ describe('IAM policy route', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Permission denied')
     );
     expect(screen.queryByRole('status')).toBeNull();
-    expect(screen.queryByLabelText('Policy ID')).toBeNull();
+    expect(screen.getByLabelText('Policy ID')).toBeInTheDocument();
+    expect(screen.getByLabelText('Cedar content')).toBeInTheDocument();
   });
 });
