@@ -40,13 +40,30 @@ const NPM_PROXY: RepositorySummary = {
   channel: 'trusted',
 };
 
+/** One previewed configuration action, as the service serves it. */
+type StoredConfigurationAction =
+  | { kind: 'available' }
+  | { kind: 'unavailable'; reason: string };
+
 /** A served configuration the fake server keeps and mutates. */
 interface StoredConfiguration {
   repository: string;
   version: number;
   updated_at: string;
   settings: Record<string, unknown>;
+  actions: {
+    tags: StoredConfigurationAction;
+    admission: StoredConfigurationAction;
+    freeze: StoredConfigurationAction;
+  };
 }
+
+/** Every action previewed available: the fully permitted profile. */
+const allActionsAvailable: StoredConfiguration['actions'] = {
+  tags: { kind: 'available' },
+  admission: { kind: 'available' },
+  freeze: { kind: 'available' },
+};
 
 const storedConfiguration = (
   overrides: Partial<StoredConfiguration> = {}
@@ -66,6 +83,7 @@ const storedConfiguration = (
     },
     trust: { serve: 'trusted' },
   },
+  actions: allActionsAvailable,
   ...overrides,
 });
 
@@ -229,6 +247,246 @@ describe('repository management from the card', () => {
     expect(
       within(card).queryByRole('button', { name: /Remove publisher/ })
     ).not.toBeInTheDocument();
+  });
+
+  it('shows the served values without any form to a read-only profile, with the reason beside each action', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const stored = storedConfiguration({
+      actions: {
+        tags: {
+          kind: 'unavailable',
+          reason: 'Your principal may not change the tags of this repository.',
+        },
+        admission: {
+          kind: 'unavailable',
+          reason:
+            'Your principal may not change the admission of this repository.',
+        },
+        freeze: {
+          kind: 'unavailable',
+          reason: 'Your principal may not freeze or release this repository.',
+        },
+      },
+    });
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(stored)
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+
+    // Reading needs no write permission: every served value is shown.
+    expect(
+      await within(card).findByText(/Current tags: stable/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByText(/Current admission: requires integrity/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByText(/No publication freeze is declared/)
+    ).toBeInTheDocument();
+
+    // No form is offered for any action, each one stays visible
+    // disabled with its own reason beside it —no 403 was provoked.
+    expect(
+      within(card).queryByLabelText(/Tags \(comma-separated\)/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Save tags' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-tags-permission-reason')
+    ).toHaveTextContent(
+      'Your principal may not change the tags of this repository.'
+    );
+    expect(
+      within(card).queryByRole('checkbox', { name: /integrity/ })
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Save admission' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByRole('button', { name: 'Remove admission' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-admission-permission-reason')
+    ).toHaveTextContent(
+      'Your principal may not change the admission of this repository.'
+    );
+    expect(
+      within(card).queryByTestId('repository-manage-freeze-scope')
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Freeze publications' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-freeze-permission-reason')
+    ).toHaveTextContent(
+      'Your principal may not freeze or release this repository.'
+    );
+  });
+
+  it('offers only the freeze to a profile that may only freeze', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const stored = storedConfiguration({
+      actions: {
+        tags: {
+          kind: 'unavailable',
+          reason: 'Your principal may not change the tags of this repository.',
+        },
+        admission: {
+          kind: 'unavailable',
+          reason:
+            'Your principal may not change the admission of this repository.',
+        },
+        freeze: { kind: 'available' },
+      },
+    });
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(stored)
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+
+    await within(card).findByText(/Configuration version 3/);
+    expect(
+      within(card).getByRole('button', { name: 'Save tags' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByRole('button', { name: 'Save admission' })
+    ).toBeDisabled();
+    expect(
+      within(card).queryByTestId('repository-manage-freeze-permission-reason')
+    ).not.toBeInTheDocument();
+
+    // The freeze form is offered and its action can be prepared.
+    await user.type(
+      within(card).getByTestId('repository-manage-freeze-reason'),
+      'release audit'
+    );
+    expect(
+      within(card).getByRole('button', { name: 'Freeze publications' })
+    ).not.toBeDisabled();
+  });
+
+  it('offers only tags and admission to a profile that may not freeze', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const stored = storedConfiguration({
+      actions: {
+        tags: { kind: 'available' },
+        admission: { kind: 'available' },
+        freeze: {
+          kind: 'unavailable',
+          reason: 'Your principal may not freeze or release this repository.',
+        },
+      },
+    });
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(stored)
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+
+    await within(card).findByText(/Configuration version 3/);
+    expect(
+      within(card).getByLabelText(/Tags \(comma-separated\)/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByRole('checkbox', { name: /integrity/ })
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByTestId('repository-manage-freeze-scope')
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Freeze publications' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-freeze-permission-reason')
+    ).toHaveTextContent(
+      'Your principal may not freeze or release this repository.'
+    );
+  });
+
+  it('governs tags and admission independently of each other', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const stored = storedConfiguration({
+      actions: {
+        tags: { kind: 'available' },
+        admission: {
+          kind: 'unavailable',
+          reason:
+            'Your principal may not change the admission of this repository.',
+        },
+        freeze: {
+          kind: 'unavailable',
+          reason: 'Your principal may not freeze or release this repository.',
+        },
+      },
+    });
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(stored)
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+
+    await within(card).findByText(/Configuration version 3/);
+    expect(
+      within(card).getByLabelText(/Tags \(comma-separated\)/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByRole('checkbox', { name: /integrity/ })
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Save admission' })
+    ).toBeDisabled();
+  });
+
+  it('presents every action without authorization when the read carries no conclusive preview', async () => {
+    const user = await renderRepositories([RELEASES]);
+    const withoutActions: Record<string, unknown> = {
+      ...storedConfiguration(),
+    };
+    delete withoutActions.actions;
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(withoutActions)
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+
+    // The values are still read; the absence of a preview is not a permit.
+    expect(
+      await within(card).findByText(/Current tags: stable/)
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByLabelText(/Tags \(comma-separated\)/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: 'Save tags' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-tags-permission-reason')
+    ).toHaveTextContent('Tags change permission could not be checked.');
+    expect(
+      within(card).getByRole('button', { name: 'Save admission' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-admission-permission-reason')
+    ).toHaveTextContent('Admission change permission could not be checked.');
+    expect(
+      within(card).getByRole('button', { name: 'Freeze publications' })
+    ).toBeDisabled();
+    expect(
+      within(card).getByTestId('repository-manage-freeze-permission-reason')
+    ).toHaveTextContent('Freeze permission could not be checked.');
   });
 
   it('saves tags with the read version and claims it only from the re-read', async () => {

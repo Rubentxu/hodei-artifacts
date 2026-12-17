@@ -30,7 +30,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use hodei_authz::{AuthorizationOutcome, VerifiedContext};
+use hodei_authz::{AuthorizationOutcome, IndeterminateReason, VerifiedContext};
 use hodei_catalog::{
     CatalogError, DigestScope, GroupConfig, RepositoryConfig, RepositoryDescriptor,
     RepositoryFormat, RepositoryMode, ServeChannel, UpstreamConfig, repository_hrn,
@@ -671,6 +671,44 @@ pub async fn delete_freeze(
     }))
 }
 
+/// One configuration action available to this principal, or its absence.
+///
+/// A preview of the decision the matching write will take: it governs
+/// how the console presents the action and grants nothing. The write
+/// still evaluates Cedar when it is asked — over the proposed settings
+/// for the section actions of the edit — so a permission changed after
+/// the read is decided by the service, never by this preview.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfigurationActionView {
+    /// This principal may ask for the action.
+    Available,
+    /// No such action may be asked for, with the reason.
+    Unavailable {
+        /// A human-readable explanation.
+        reason: String,
+    },
+}
+
+/// The configuration actions the service previews for this principal,
+/// each one governed on its own: changing the tags, changing the
+/// admission and freezing or releasing the publication freeze are
+/// three presentations that do not imply one another.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ConfigurationActionsView {
+    /// Whether this principal may change the tags: the edit asks for
+    /// `ManageRepositoryConfiguration` and for `ManageRepositoryTags`.
+    pub tags: ConfigurationActionView,
+    /// Whether this principal may change the admission: the edit asks
+    /// for `ManageRepositoryConfiguration` and for
+    /// `ManageRepositoryAdmission`.
+    pub admission: ConfigurationActionView,
+    /// Whether this principal may freeze or release the publication
+    /// freeze: the dedicated operations ask for
+    /// `ManageRepositoryFreeze`.
+    pub freeze: ConfigurationActionView,
+}
+
 /// The configuration of a repository, as the console reads it back.
 ///
 /// The settings are the **redacted** view of the effective configuration: the
@@ -689,6 +727,128 @@ pub struct ConfigurationView {
     /// The effective settings, with the value of every key that names a
     /// credential replaced by the redaction mark.
     pub settings: Value,
+    /// The preview of each configuration action of this principal on
+    /// this repository: it governs the presentation only and grants
+    /// nothing; every write still decides when it is asked.
+    pub actions: ConfigurationActionsView,
+}
+
+/// The preview of one action over the outcomes its write concatenates.
+///
+/// A write that asks for two actions is available only when both
+/// permit; a denial in either is the denied reason, and an outcome
+/// that could not be checked is never presented as a permit.
+fn configuration_action_preview(
+    outcomes: &[AuthorizationOutcome],
+    denied_reason: &str,
+    unchecked_reason: &str,
+) -> ConfigurationActionView {
+    if outcomes
+        .iter()
+        .all(|outcome| matches!(outcome, AuthorizationOutcome::Permit))
+    {
+        return ConfigurationActionView::Available;
+    }
+    if outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, AuthorizationOutcome::Indeterminate(_)))
+    {
+        return ConfigurationActionView::Unavailable {
+            reason: unchecked_reason.to_string(),
+        };
+    }
+    ConfigurationActionView::Unavailable {
+        reason: denied_reason.to_string(),
+    }
+}
+
+/// One evaluation of the preview, as an outcome: an authorizer that
+/// cannot even evaluate answers indeterminate, never a permit.
+async fn the_preview_outcome(
+    state: &AppState,
+    context: &VerifiedContext,
+    action: hodei_authz::ActionId,
+    repository: &RepositoryDescriptor,
+) -> AuthorizationOutcome {
+    match state
+        .authorize_resource
+        .execute_repository(context.clone(), action, repository)
+    {
+        Ok(outcome) => outcome,
+        Err(_) => AuthorizationOutcome::Indeterminate(IndeterminateReason::EvaluationError),
+    }
+}
+
+/// The preview of every configuration action over one repository.
+///
+/// The evaluations are the ones the writes take, asked over the
+/// **stored** settings: the tags and admission actions of the edit are
+/// decided again over the proposed settings when the edit is sent, so
+/// a policy over the proposed tags may still refuse a previewed
+/// change — the write decides, the preview only presents. A preview
+/// is a read: unlike a refused write it is not audited, exactly as
+/// the promotion preview of the package detail is not.
+async fn the_configuration_actions(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+) -> ConfigurationActionsView {
+    let configuration = the_preview_outcome(
+        state,
+        context,
+        crate::actions::manage_repository_configuration(),
+        repository,
+    )
+    .await;
+    // A section of the edit is asked only when the edit itself is
+    // permitted: without that permit the conjunction already fails,
+    // with the motive of the edit or of the unchecked evaluation.
+    let tags = if matches!(configuration, AuthorizationOutcome::Permit) {
+        the_preview_outcome(
+            state,
+            context,
+            crate::actions::manage_repository_tags(),
+            repository,
+        )
+        .await
+    } else {
+        configuration.clone()
+    };
+    let admission = if matches!(configuration, AuthorizationOutcome::Permit) {
+        the_preview_outcome(
+            state,
+            context,
+            crate::actions::manage_repository_admission(),
+            repository,
+        )
+        .await
+    } else {
+        configuration.clone()
+    };
+    let freeze = the_preview_outcome(
+        state,
+        context,
+        crate::actions::manage_repository_freeze(),
+        repository,
+    )
+    .await;
+    ConfigurationActionsView {
+        tags: configuration_action_preview(
+            &[configuration.clone(), tags],
+            "Your principal may not change the tags of this repository.",
+            "Tags change permission could not be checked.",
+        ),
+        admission: configuration_action_preview(
+            &[configuration, admission],
+            "Your principal may not change the admission of this repository.",
+            "Admission change permission could not be checked.",
+        ),
+        freeze: configuration_action_preview(
+            &[freeze],
+            "Your principal may not freeze or release this repository.",
+            "Freeze permission could not be checked.",
+        ),
+    }
 }
 
 /// The value the view shows instead of the value of a key that names a
@@ -952,7 +1112,7 @@ impl AdmissionChange {
     operation_id = "get_catalog_repository_configuration",
     tag = "catalog-repositories",
     summary = "Leer la configuración efectiva y redactada de un repositorio",
-    description = "Requiere Bearer verificado y permiso Cedar ReadRepository sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). La vista es la configuración efectiva con los valores de las claves que nombran una credencial sustituidos por la marca de redacción: se ve que una credencial está declarada, nunca su valor. El encabezado ETag lleva la versión de la configuración, que es la que una edición condicional devuelve en If-Match o en expected_version. El repositorio de otra cuenta se esconde tras el mismo 404 que uno que no existe. Error bodies contain JSON text served as plain text, not application/json.",
+    description = "Requiere Bearer verificado y permiso Cedar ReadRepository sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). La vista es la configuración efectiva con los valores de las claves que nombran una credencial sustituidos por la marca de redacción: se ve que una credencial está declarada, nunca su valor. El campo actions anticipa, por separado para etiquetas, admisión y freeze, si el principal puede pedir cada cambio: es una vista previa que gobierna la presentación y no concede nada, porque cada escritura vuelve a decidir Cedar al recibirla, y una acción que no se pudo comprobar se presenta como no disponible con su motivo. El encabezado ETag lleva la versión de la configuración, que es la que una edición condicional devuelve en If-Match o en expected_version. El repositorio de otra cuenta se esconde tras el mismo 404 que uno que no existe. Error bodies contain JSON text served as plain text, not application/json.",
     security(("bearer_auth" = [])),
     params(("name" = String, Path, description = "El nombre del repositorio dentro de la cuenta verificada.")),
     responses(
@@ -977,11 +1137,13 @@ pub async fn get_configuration(
         })?;
     let correlation = correlation_id(&headers, &state.identity);
     let repository = the_configuration_target(&state, &context, &name, &correlation).await?;
+    let actions = the_configuration_actions(&state, &context, &repository).await;
     let view = ConfigurationView {
         repository: repository.repo_key.clone(),
         version: repository.config.version,
         updated_at: repository.updated_at,
         settings: the_redacted(&repository.config.config_settings),
+        actions,
     };
     let mut response = Json(view).into_response();
     if let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", repository.config.version))
@@ -1236,11 +1398,13 @@ pub async fn patch_configuration(
         AuditResult::Allowed,
         &correlation,
     );
+    let actions = the_configuration_actions(&state, &context, &written).await;
     let view = ConfigurationView {
         repository: written.repo_key.clone(),
         version: written.config.version,
         updated_at: written.updated_at,
         settings: the_redacted(&written.config.config_settings),
+        actions,
     };
     let mut response = Json(view).into_response();
     if let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", written.config.version)) {
@@ -1533,5 +1697,48 @@ fn the_catalog_error(error: CatalogError) -> CatalogRepositoryError {
         CatalogError::Corrupt { .. } => CatalogRepositoryError::Corrupt,
         CatalogError::Unavailable { .. } => CatalogRepositoryError::Unavailable,
         _ => CatalogRepositoryError::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hodei_authz::{DenyReason, IndeterminateReason};
+
+    use super::*;
+
+    #[test]
+    fn configuration_preview_permits_only_when_every_outcome_permits() {
+        let available = configuration_action_preview(
+            &[AuthorizationOutcome::Permit, AuthorizationOutcome::Permit],
+            "may not",
+            "could not be checked",
+        );
+        assert!(
+            matches!(available, ConfigurationActionView::Available),
+            "{available:?}"
+        );
+
+        let denied = configuration_action_preview(
+            &[
+                AuthorizationOutcome::Permit,
+                AuthorizationOutcome::Deny(DenyReason::NoMatchingPolicy),
+            ],
+            "may not change the tags",
+            "could not be checked",
+        );
+        let denied = serde_json::to_value(denied).expect("the preview serializes");
+        assert_eq!(denied["kind"], "unavailable");
+        assert_eq!(denied["reason"], "may not change the tags");
+
+        let undetermined = configuration_action_preview(
+            &[AuthorizationOutcome::Indeterminate(
+                IndeterminateReason::EvaluationError,
+            )],
+            "may not",
+            "could not be checked",
+        );
+        let undetermined = serde_json::to_value(undetermined).expect("the preview serializes");
+        assert_eq!(undetermined["kind"], "unavailable");
+        assert_eq!(undetermined["reason"], "could not be checked");
     }
 }

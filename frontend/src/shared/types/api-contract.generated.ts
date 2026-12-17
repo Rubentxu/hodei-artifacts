@@ -131,7 +131,7 @@ export interface paths {
         };
         /**
          * Leer la configuración efectiva y redactada de un repositorio
-         * @description Requiere Bearer verificado y permiso Cedar ReadRepository sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). La vista es la configuración efectiva con los valores de las claves que nombran una credencial sustituidos por la marca de redacción: se ve que una credencial está declarada, nunca su valor. El encabezado ETag lleva la versión de la configuración, que es la que una edición condicional devuelve en If-Match o en expected_version. El repositorio de otra cuenta se esconde tras el mismo 404 que uno que no existe. Error bodies contain JSON text served as plain text, not application/json.
+         * @description Requiere Bearer verificado y permiso Cedar ReadRepository sobre el repositorio (la denegación y el resultado indeterminado quedan auditados y responden 403). La vista es la configuración efectiva con los valores de las claves que nombran una credencial sustituidos por la marca de redacción: se ve que una credencial está declarada, nunca su valor. El campo actions anticipa, por separado para etiquetas, admisión y freeze, si el principal puede pedir cada cambio: es una vista previa que gobierna la presentación y no concede nada, porque cada escritura vuelve a decidir Cedar al recibirla, y una acción que no se pudo comprobar se presenta como no disponible con su motivo. El encabezado ETag lleva la versión de la configuración, que es la que una edición condicional devuelve en If-Match o en expected_version. El repositorio de otra cuenta se esconde tras el mismo 404 que uno que no existe. Error bodies contain JSON text served as plain text, not application/json.
          */
         get: operations["get_catalog_repository_configuration"];
         put?: never;
@@ -2800,6 +2800,49 @@ export interface components {
             state: string;
         };
         /**
+         * @description One configuration action available to this principal, or its absence.
+         *
+         *     A preview of the decision the matching write will take: it governs
+         *     how the console presents the action and grants nothing. The write
+         *     still evaluates Cedar when it is asked — over the proposed settings
+         *     for the section actions of the edit — so a permission changed after
+         *     the read is decided by the service, never by this preview.
+         */
+        ConfigurationActionView: {
+            /** @enum {string} */
+            kind: "available";
+        } | {
+            /** @enum {string} */
+            kind: "unavailable";
+            /** @description A human-readable explanation. */
+            reason: string;
+        };
+        /**
+         * @description The configuration actions the service previews for this principal,
+         *     each one governed on its own: changing the tags, changing the
+         *     admission and freezing or releasing the publication freeze are
+         *     three presentations that do not imply one another.
+         */
+        ConfigurationActionsView: {
+            /**
+             * @description Whether this principal may change the admission: the edit asks
+             *     for `ManageRepositoryConfiguration` and for
+             *     `ManageRepositoryAdmission`.
+             */
+            admission: components["schemas"]["ConfigurationActionView"];
+            /**
+             * @description Whether this principal may freeze or release the publication
+             *     freeze: the dedicated operations ask for
+             *     `ManageRepositoryFreeze`.
+             */
+            freeze: components["schemas"]["ConfigurationActionView"];
+            /**
+             * @description Whether this principal may change the tags: the edit asks for
+             *     `ManageRepositoryConfiguration` and for `ManageRepositoryTags`.
+             */
+            tags: components["schemas"]["ConfigurationActionView"];
+        };
+        /**
          * @description The configuration of a repository, as the console reads it back.
          *
          *     The settings are the **redacted** view of the effective configuration: the
@@ -2808,6 +2851,12 @@ export interface components {
          *     editor carries back on its conditional write.
          */
         ConfigurationView: {
+            /**
+             * @description The preview of each configuration action of this principal on
+             *     this repository: it governs the presentation only and grants
+             *     nothing; every write still decides when it is asked.
+             */
+            actions: components["schemas"]["ConfigurationActionsView"];
             /** @description The repository, inside the verified account. */
             repository: string;
             /**
