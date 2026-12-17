@@ -25,6 +25,7 @@ import type { DeploymentFeature } from '../lib/deploymentFeatures';
 const FEATURE_LABELS: Record<DeploymentFeature, string> = {
   tokenManagement: 'API token management',
   profileManagement: 'Profile management',
+  userManagement: 'User management',
   investigations: 'Artifact investigations',
   trustedPublishers: 'Trusted publishers',
 };

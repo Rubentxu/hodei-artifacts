@@ -126,6 +126,7 @@ const signalsWith = (
   deploymentFeatures: {
     tokenManagement: 'available',
     profileManagement: 'available',
+    userManagement: 'available',
     investigations: 'available',
     trustedPublishers: 'available',
   },

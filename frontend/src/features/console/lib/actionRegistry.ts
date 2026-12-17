@@ -129,6 +129,7 @@ export const routeOf = (action: ConsoleAction): string | undefined =>
 export const DEPLOYMENT_FEATURE_LABELS: Record<DeploymentFeature, string> = {
   tokenManagement: 'API token management',
   profileManagement: 'Profile management',
+  userManagement: 'User management',
   investigations: 'Artifact investigations',
   trustedPublishers: 'Trusted publishers',
 };
@@ -374,7 +375,7 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     kind: 'page',
     title: 'Administration',
     description:
-      'User Management, Access Policies, Policy Studio and API Tokens.',
+      'Access Policies, Policy Studio and API Tokens, as this deployment offers them.',
     keywords: ['admin', 'administrative hub', 'manage'],
     destination: { kind: 'route', to: '/admin' },
     requirement: { kind: 'administrative' },
@@ -384,10 +385,11 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     id: 'page.users',
     kind: 'page',
     title: 'User Management',
-    description: 'Manage system users, roles, and directory attributes.',
+    description:
+      'Manage system users, roles, and directory attributes, when this deployment offers user management.',
     keywords: ['users', 'identity', 'roles'],
     destination: { kind: 'route', to: '/admin/users' },
-    requirement: { kind: 'administrative' },
+    requirement: { kind: 'deploymentFeature', feature: 'userManagement' },
   },
   {
     id: 'page.accessPolicies',
@@ -396,7 +398,11 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     description: 'Review and manage authorization policies for repositories.',
     keywords: ['iam', 'policies', 'authorization'],
     destination: { kind: 'route', to: '/settings/policies' },
-    requirement: { kind: 'administrative' },
+    requirement: {
+      kind: 'serverDecided',
+      detail:
+        'The service decides whether this principal may manage access policies',
+    },
   },
   {
     id: 'page.policyStudio',
@@ -406,7 +412,11 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
       'Edit, validate, simulate and activate the trust policy that decides promotions.',
     keywords: ['trust policy', 'studio', 'simulate', 'activate', 'validate'],
     destination: { kind: 'route', to: '/console/policy-studio' },
-    requirement: { kind: 'administrative' },
+    requirement: {
+      kind: 'serverDecided',
+      detail:
+        'The service decides whether this principal may use the Policy Studio',
+    },
   },
   {
     id: 'action.repository.create',
@@ -455,9 +465,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     keywords: ['trusted publishers', 'oidc', 'publishing'],
     destination: { kind: 'route', to: '/console/repositories' },
     requirement: {
-      kind: 'serverDecided',
-      detail:
-        'The service decides whether this principal may manage trusted publishers',
+      kind: 'deploymentFeature',
+      feature: 'trustedPublishers',
     },
   },
   {

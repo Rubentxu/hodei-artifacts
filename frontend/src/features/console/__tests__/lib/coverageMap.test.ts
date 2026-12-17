@@ -29,16 +29,36 @@ import { describe, expect, it } from 'vitest';
 
 import { routeConfig } from '@/router';
 
-import { COVERAGE_MAP, countCoverageByTreatment } from '../../lib/coverageMap';
+import {
+  COVERAGE_MAP,
+  countCoverageByTreatment,
+  resolveCoverageAvailability,
+  type CoverageAvailabilitySignals,
+} from '../../lib/coverageMap';
 
-const servedPathsOf = (): string[] => {
+const servedOf = (): {
+  paths: Record<string, Record<string, unknown>>;
+} => {
   // The same document `check:api-types` verifies the generated types
   // against, at the same address relative to the frontend package.
   const servedPath = resolve(process.cwd(), '../docs/openapi/served.json');
-  const served = JSON.parse(readFileSync(servedPath, 'utf8')) as {
-    paths: Record<string, unknown>;
+  return JSON.parse(readFileSync(servedPath, 'utf8')) as {
+    paths: Record<string, Record<string, unknown>>;
   };
-  return Object.keys(served.paths).sort();
+};
+
+const servedPathsOf = (): string[] => Object.keys(servedOf().paths).sort();
+
+const servedOperationsOf = (): string[] => {
+  const methods = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options'];
+  const operations: string[] = [];
+  for (const [path, pathItem] of Object.entries(servedOf().paths)) {
+    for (const method of methods) {
+      if (method in pathItem)
+        operations.push(`${method.toUpperCase()} ${path}`);
+    }
+  }
+  return operations.sort();
 };
 
 const areaOf = (id: string) => {
@@ -160,6 +180,20 @@ describe('console coverage map', () => {
     expect(areaOf('policies').treatment).toBe('api-only');
   });
 
+  it('partitions exactly the operations of the served contract, by method and route', () => {
+    const declared = COVERAGE_MAP.flatMap(area => area.operations);
+    expect(new Set(declared).size).toBe(declared.length);
+    expect([...declared].sort()).toEqual(servedOperationsOf());
+    // Every declared operation names a route its own area declares:
+    // the method layer cannot drift from the path layer.
+    for (const area of COVERAGE_MAP) {
+      for (const operation of area.operations) {
+        const path = operation.slice(operation.indexOf(' ') + 1);
+        expect(area.apiPaths, `${area.id}: ${operation}`).toContain(path);
+      }
+    }
+  });
+
   it('counts every area exactly once', () => {
     const counts = countCoverageByTreatment();
     const total =
@@ -170,5 +204,115 @@ describe('console coverage map', () => {
     expect(new Set(COVERAGE_MAP.map(area => area.id)).size).toBe(
       COVERAGE_MAP.length
     );
+  });
+});
+
+describe('coverage availability resolution', () => {
+  const signalsWith = (
+    overrides: Partial<CoverageAvailabilitySignals> = {}
+  ): CoverageAvailabilitySignals => ({
+    administrativeCapability: 'granted',
+    deploymentFeatures: {
+      investigations: 'available',
+      trustedPublishers: 'available',
+    },
+    ...overrides,
+  });
+
+  it('closes an area its deployment does not offer, whatever the contract announces', () => {
+    const investigations = areaOf('investigations');
+    expect(
+      resolveCoverageAvailability(
+        investigations,
+        signalsWith({
+          deploymentFeatures: { investigations: 'unavailable' },
+        })
+      )
+    ).toEqual({
+      kind: 'cannot-open',
+      note: expect.stringContaining('Not offered by this deployment'),
+    });
+    expect(resolveCoverageAvailability(investigations, signalsWith())).toEqual({
+      kind: 'can-open',
+      note: 'Offered by this deployment (Artifact investigations).',
+    });
+  });
+
+  it('names what is still missing while the deployment declaration has not answered', () => {
+    const publishers = areaOf('trusted-publishers');
+    expect(
+      resolveCoverageAvailability(
+        publishers,
+        signalsWith({
+          deploymentFeatures: { trustedPublishers: 'pending' },
+        })
+      )
+    ).toEqual({
+      kind: 'unconfirmed',
+      invitable: true,
+      note: expect.stringContaining('capabilities answer has not arrived'),
+    });
+    expect(
+      resolveCoverageAvailability(
+        publishers,
+        signalsWith({
+          deploymentFeatures: { trustedPublishers: 'unknown' },
+        })
+      )
+    ).toEqual({
+      kind: 'unconfirmed',
+      invitable: true,
+      note: expect.stringContaining('could not be read'),
+    });
+  });
+
+  it('closes the administration area for a refused account and names the missing check otherwise', () => {
+    const administration = areaOf('administration');
+    expect(
+      resolveCoverageAvailability(
+        administration,
+        signalsWith({ administrativeCapability: 'denied' })
+      ).kind
+    ).toBe('cannot-open');
+    expect(
+      resolveCoverageAvailability(
+        administration,
+        signalsWith({ administrativeCapability: 'undetermined' })
+      )
+    ).toEqual({
+      kind: 'unconfirmed',
+      invitable: false,
+      note: expect.stringContaining('did not answer'),
+    });
+    expect(
+      resolveCoverageAvailability(
+        administration,
+        signalsWith({ administrativeCapability: 'unknown' })
+      ).kind
+    ).toBe('unconfirmed');
+    expect(resolveCoverageAvailability(administration, signalsWith())).toEqual({
+      kind: 'can-open',
+      note: 'Your account is admitted to the administrative surface.',
+    });
+  });
+
+  it('opens server-decided screens with the limit declared, even for a refused admission', () => {
+    for (const id of ['iam-policies', 'iam-evaluate', 'policy-studio']) {
+      expect(
+        resolveCoverageAvailability(
+          areaOf(id),
+          signalsWith({ administrativeCapability: 'denied' })
+        )
+      ).toEqual({
+        kind: 'can-open',
+        note: 'The service decides each operation on this screen for your account; the client cannot know beforehand.',
+      });
+    }
+  });
+
+  it('gives API-only areas no screen to open', () => {
+    expect(resolveCoverageAvailability(areaOf('mcp'), signalsWith())).toEqual({
+      kind: 'no-screen',
+    });
   });
 });

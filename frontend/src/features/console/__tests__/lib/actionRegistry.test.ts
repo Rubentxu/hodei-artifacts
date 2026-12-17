@@ -45,6 +45,7 @@ const signalsWith = (
   deploymentFeatures: {
     tokenManagement: 'available',
     profileManagement: 'available',
+    userManagement: 'available',
     investigations: 'available',
     trustedPublishers: 'available',
   },
@@ -126,13 +127,23 @@ describe('console action registry', () => {
       kind: 'administrative',
     });
     expect(actionOf('page.users').requirement).toEqual({
-      kind: 'administrative',
+      kind: 'deploymentFeature',
+      feature: 'userManagement',
     });
+    // Access Policies and Policy Studio open for any signed-in
+    // principal and are decided in place by the service — the same
+    // behaviour their screens have — so a principal the service
+    // admits to IAM without general administration is never told by
+    // the palette that the door is closed before trying it.
     expect(actionOf('page.accessPolicies').requirement).toEqual({
-      kind: 'administrative',
+      kind: 'serverDecided',
+      detail:
+        'The service decides whether this principal may manage access policies',
     });
     expect(actionOf('page.policyStudio').requirement).toEqual({
-      kind: 'administrative',
+      kind: 'serverDecided',
+      detail:
+        'The service decides whether this principal may use the Policy Studio',
     });
     expect(actionOf('page.apiTokens').requirement).toEqual({
       kind: 'deploymentFeature',
@@ -184,6 +195,7 @@ describe('console action registry', () => {
           deploymentFeatures: {
             tokenManagement: 'unavailable',
             profileManagement: 'available',
+            userManagement: 'available',
             investigations: 'available',
             trustedPublishers: 'available',
           },
@@ -201,6 +213,7 @@ describe('console action registry', () => {
           deploymentFeatures: {
             tokenManagement: 'pending',
             profileManagement: 'available',
+            userManagement: 'available',
             investigations: 'available',
             trustedPublishers: 'available',
           },
@@ -217,6 +230,7 @@ describe('console action registry', () => {
           deploymentFeatures: {
             tokenManagement: 'unknown',
             profileManagement: 'available',
+            userManagement: 'available',
             investigations: 'available',
             trustedPublishers: 'available',
           },
@@ -228,6 +242,51 @@ describe('console action registry', () => {
     );
   });
 
+  it('blocks user management and trusted publishers when the deployment does not declare them', () => {
+    const users = actionOf('page.users');
+    expect(
+      resolveActionAvailability(
+        users,
+        signalsWith({
+          deploymentFeatures: {
+            tokenManagement: 'available',
+            profileManagement: 'available',
+            userManagement: 'unavailable',
+            investigations: 'available',
+            trustedPublishers: 'available',
+          },
+        })
+      )
+    ).toEqual({
+      state: 'blocked',
+      reason:
+        'Not available in this deployment (User management is not declared)',
+    });
+
+    const publishers = actionOf('action.publisher.manage');
+    expect(publishers.requirement).toEqual({
+      kind: 'deploymentFeature',
+      feature: 'trustedPublishers',
+    });
+    expect(
+      resolveActionAvailability(
+        publishers,
+        signalsWith({
+          deploymentFeatures: {
+            tokenManagement: 'available',
+            profileManagement: 'available',
+            userManagement: 'available',
+            investigations: 'available',
+            trustedPublishers: 'unavailable',
+          },
+        })
+      ).state
+    ).toBe('blocked');
+    expect(resolveActionAvailability(publishers, signalsWith())).toEqual({
+      state: 'allowed',
+    });
+  });
+
   it('never blocks a server-decided action on a client signal, and declares the limit', () => {
     const freeze = actionOf('action.repository.freeze');
     expect(freeze.requirement.kind).toBe('serverDecided');
@@ -236,6 +295,7 @@ describe('console action registry', () => {
       deploymentFeatures: {
         tokenManagement: 'unavailable',
         profileManagement: 'unavailable',
+        userManagement: 'unavailable',
         investigations: 'available',
         trustedPublishers: 'available',
       },

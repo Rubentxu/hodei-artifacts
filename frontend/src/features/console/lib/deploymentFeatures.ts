@@ -3,7 +3,8 @@
  * `GET /api/v1/capabilities` and nothing else.
  *
  * Some console surfaces exist only in deployments that offer the
- * underlying operation (API token management, profile management).
+ * underlying operation (API token management, profile management,
+ * user management).
  * The pages behind them say so honestly today, but a page that can
  * only be reached by typing its address and then refuses to do
  * anything is dead weight in the console. So the routing is governed
@@ -42,6 +43,7 @@
 export type DeploymentFeature =
   | 'tokenManagement'
   | 'profileManagement'
+  | 'userManagement'
   | 'investigations'
   | 'trustedPublishers';
 
@@ -59,6 +61,7 @@ const DEPLOYMENT_KEYS: Record<DeploymentFeature, readonly string[]> = {
     'tokens',
   ],
   profileManagement: ['profile_management', 'user_profile', 'profile'],
+  userManagement: ['user_management', 'userManagement'],
   investigations: ['investigations', 'investigation'],
   trustedPublishers: ['trusted_publishers', 'trusted_publisher', 'publishers'],
 };
@@ -97,6 +100,12 @@ const identityDeclaresFeature = (
   const words = wordsOf(identity);
   if (feature === 'profileManagement') {
     return words.includes('profile');
+  }
+  if (feature === 'userManagement') {
+    return (
+      words.includes('users') ||
+      (words.includes('user') && words.includes('management'))
+    );
   }
   if (feature === 'investigations') {
     return words.includes('investigations') || words.includes('investigation');

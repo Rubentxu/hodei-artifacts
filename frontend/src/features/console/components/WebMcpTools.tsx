@@ -63,6 +63,7 @@ export const WebMcpTools = () => {
     deploymentFeatures: {
       tokenManagement: 'pending',
       profileManagement: 'pending',
+      userManagement: 'pending',
       investigations: 'pending',
       trustedPublishers: 'pending',
     },
@@ -72,6 +73,7 @@ export const WebMcpTools = () => {
     deploymentFeatures: {
       tokenManagement: featureAvailability('tokenManagement'),
       profileManagement: featureAvailability('profileManagement'),
+      userManagement: featureAvailability('userManagement'),
       investigations: featureAvailability('investigations'),
       trustedPublishers: featureAvailability('trustedPublishers'),
     },

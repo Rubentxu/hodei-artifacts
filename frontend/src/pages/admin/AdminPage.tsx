@@ -2,15 +2,23 @@ import { Link } from 'react-router-dom';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
 
-import { ADMIN_DESTINATIONS } from './adminDestinations';
+import { ADMIN_DESTINATIONS, type AdminDestination } from './adminDestinations';
 
 const AdminPage = () => {
-  // A destination whose feature this deployment does not declare is
-  // not offered from here either; while the declaration is unknown
+  // A destination whose own feature this deployment does not declare
+  // is not offered from here either; while a declaration is unknown
   // the destinations stay as they were.
   const tokenAvailability = useDeploymentFeature('tokenManagement');
+  const userAvailability = useDeploymentFeature('userManagement');
+  const availabilityOf = (feature: AdminDestination['feature']) => {
+    if (feature === 'tokenManagement') return tokenAvailability;
+    if (feature === 'userManagement') return userAvailability;
+    return 'available';
+  };
   const destinations = ADMIN_DESTINATIONS.filter(
-    item => item.feature === undefined || tokenAvailability !== 'unavailable'
+    item =>
+      item.feature === undefined ||
+      availabilityOf(item.feature) !== 'unavailable'
   );
   return (
     <div className="space-y-6" data-testid="admin-page">
