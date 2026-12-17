@@ -311,6 +311,10 @@ const RELEASE_SHELL_SUITES: &[ShellSuite] = &[
         disposition: Disposition::Run(INFRASTRUCTURE),
     },
     ShellSuite {
+        script: "scripts/test-publish-chart.sh",
+        disposition: Disposition::Run(INFRASTRUCTURE),
+    },
+    ShellSuite {
         script: "scripts/test-console-distribution.sh",
         disposition: Disposition::OutOfScope(
             "it needs podman, an alpha with ACL and the build of the frontend with npm, \

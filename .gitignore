@@ -139,3 +139,5 @@ docs/web-bundles/
 !**/src/bin/
 # The bundle of a release cycle is built in the tree, not versioned in it.
 dist-bundle/
+# The packaged chart and its publication receipt, likewise local output.
+dist-chart/

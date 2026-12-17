@@ -480,6 +480,9 @@ helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/pro
 # Garage gestionado redundante (perfil balanced: 3 réplicas, rf 3, topología y PDB)
 helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/profile-balanced.yaml
 SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # reproducible
+# Sin checkout: el chart publicado se instala por referencia OCI (HSP-537)
+helm install hodei oci://ghcr.io/rubentxu/charts/hodei-artifacts --version 0.7.0
+helm install hodei oci://ghcr.io/rubentxu/charts/hodei-artifacts@sha256:<digest-del-recibo>
 ```
 
 ### La imagen que instala este chart
@@ -593,6 +596,81 @@ attestations ausentes o no acreditables hacen fallar
 semántica previa: un `NOT_RUN` de conformidad o de bundle parcial se
 imprime y la verificación local sale 0.
 
+#### Publicación OCI del chart: del árbol fuente al registro (HSP-537)
+
+El chart también se publica como artefacto OCI, con la versión
+**derivada de `appVersion`** en el empaquetado: `helm package` recibe
+`--version <appVersion> --app-version <appVersion>`, así que el
+archivo publicado lleva `version: 0.7.0` y `appVersion: 0.7.0` sin
+que nadie suba `Chart.yaml` a mano (su `version: 0.3.0` estática
+queda intacta en la fuente y la guarda DIST-03 —`appVersion` igual a
+la versión de Cargo— se lee, nunca se escribe). El empaquetado sigue
+siendo reproducible con `SOURCE_DATE_EPOCH` fijo, igual que probó
+HSP-269 para el paquete sin derivar, y el chart extraído del
+artefacto renderiza igual que el árbol fuente salvo los campos de
+versión del chart (la etiqueta `helm.sh/chart` y el campo `chart` del
+ConfigMap de storage-binding, alimentados por `.Chart.Version`).
+
+```bash
+# 1. Credencial del registro destino: paso manual del operador,
+#    igual que con la imagen (ningún script la lee ni la guarda).
+helm registry login ghcr.io
+
+# 2. Publicar el chart. Destino por defecto, documentado:
+#    ghcr.io/rubentxu/charts (el chart queda en
+#    oci://ghcr.io/rubentxu/charts/hodei-artifacts:0.7.0).
+#    El empaquetado lleva SOURCE_DATE_EPOCH del commit (o el del
+#    entorno) para que reempaquetar el mismo árbol dé los mismos bytes.
+scripts/publish-chart.sh
+
+# 3. El recibo queda en dist-chart/chart-publication.json (sin
+#    firmar, como el de la imagen): trae el digest del manifiesto
+#    OCI que instala el cliente fijado, la referencia
+#    oci://...@sha256:<digest> y el sha256 del paquete .tgz.
+```
+
+`publish-chart.sh` sigue el mismo contrato que `publish-release.sh`:
+el destino se fija con `--registry <prefijo>` o
+`HODEI_CHART_REGISTRY`; antes de empujar resuelve el tag de versión y
+falla cerrada (solo un «no existe» explícito del registro deja
+publicar; un 401, un 5xx o la red caída abortan sin empujar nada); si
+el tag ya existe, descarga los bytes publicados por digest y los
+compara con el paquete local —bytes distintos bajo la misma versión
+se rechazan (etiquetas inmutables), bytes idénticos son un éxito
+idempotente sin volver a empujar—; tras el push re-resuelve el tag y
+comprueba por digest que el registro guarda exactamente el paquete
+construido. Límite aceptado, el mismo que en la imagen: sin bloqueo
+del registro, otro publicador podría mover el tag entre la
+comprobación y el push (ventana TOCTOU); la comprobación posterior lo
+detecta, no lo deshace. Límites honestos: el push a GHCR **no** lo
+ejerce la CI local (sin credenciales; los tags publicados son
+inmutables); el mecanismo queda probado extremo a extremo contra un
+`registry:2` en loopback por `scripts/test-publish-chart.sh`
+(empaque → push → pull por digest → render equivalente → ensayo de
+instalación sin checkout, con los negativos de inmutabilidad y de
+resolución fallida). Lo ejercitado es el pull por `@digest` con
+template e install en dry-run de cliente; instalar por `--version`
+de tag, `helm pull --untar` o con `--wait` son formas estándar de
+helm que aquí no se han ejercitado de extremo a extremo.
+
+El cliente instala por referencia, sin checkout del repo:
+
+```bash
+# Por versión (el tag OCI es la appVersion derivada):
+helm install hodei oci://ghcr.io/rubentxu/charts/hodei-artifacts \
+  --version 0.7.0 -n "$NS" -f values.yaml
+
+# Fijado por digest, como se recomienda en producción (el digest es
+# el de chart-publication.json; helm resuelve el manifiesto por
+# digest igual que por tag):
+helm install hodei oci://ghcr.io/rubentxu/charts/hodei-artifacts@sha256:<digest> \
+  -n "$NS" -f values.yaml
+```
+
+La sección «Instalación en un cliente» usa esta vía como principal;
+la instalación desde el árbol git (`helm install hodei
+charts/hodei-artifacts`) queda como alternativa documentada.
+
 ## Instalación en un cliente
 
 Esta sección es el procedimiento único de instalación en un clúster
@@ -654,6 +732,13 @@ se da por probado en un clúster real (ver «Troubleshooting»).
 - **Helm** (que entienda `helm lint`/`template` con el
   `values.schema.json` del chart) y **kubectl** con acceso al
   namespace destino (`NS=hodei-artifacts` en los comandos).
+- **Sin checkout del repo**: el chart se obtiene por referencia OCI
+  (`helm pull oci://ghcr.io/rubentxu/charts/hodei-artifacts
+  --version <appVersion>` y, para fijar por digest,
+  `@sha256:<digest>`), que deja el chart completo —con su
+  `values-production.yaml`— en el directorio de trabajo. La vía de
+  instalación desde un árbol git queda como alternativa documentada
+  en el paso a paso.
 - **Un controlador de Ingress** que implemente `networking.k8s.io/v1`
   (nginx, Traefik, el del proveedor…). Sin él no hay ruta ni TLS:
   el chart renderiza el objeto `Ingress`, no el controlador.
@@ -806,20 +891,30 @@ los comandos de arriba no escriben los secretos en disco.
 
 ### Instalación paso a paso
 
-1. **Copia los valores y sustituye los placeholders en tu copia**
+1. **Obtén el chart por referencia OCI y copia los valores,
+   sustituyendo los placeholders en tu copia**
    (nunca edites el fichero del repo con el host real si luego lo
    vas a versionar en otro sitio con secretos cerca; las
    sustituciones son las declaraciones del operador que lista la
    cabecera del fichero —host, rango de pods, clase de Ingress y
    certificado si aplican, `storageClass` si la de defecto no
    sirve, y el bundle `security` de su IdP si la consola debe ser
-   usable—):
+   usable—). La versión es la `appVersion` publicada (0.7.0) y el
+   digest, el de `chart-publication.json` de la publicación; la
+   extracción deja el chart —con su `values-production.yaml`— sin
+   necesidad de checkout:
 
    ```bash
-   cp charts/hodei-artifacts/values-production.yaml /ruta/operador/values.yaml
+   helm pull oci://ghcr.io/rubentxu/charts/hodei-artifacts \
+     --version 0.7.0 --untar   # o fijado: .../hodei-artifacts@sha256:<digest>
+   export CHART_DIR="$PWD/hodei-artifacts"
+   cp "$CHART_DIR/values-production.yaml" /ruta/operador/values.yaml
    # Sustituir artifacts.example.com (ingress.hosts y config.publicBaseUrl)
    # y el rango de dgraph.securityWhitelist por el real del clúster.
    ```
+
+   Alternativa desde git: con un checkout del repo, `CHART_DIR` es
+   `charts/hodei-artifacts` y el resto del procedimiento no cambia.
 
    El rango de pods se deriva del clúster, no se adivina: el
    guardian ACL solo acepta logins desde esas IPs/CIDRs y un rango
@@ -847,15 +942,19 @@ los comandos de arriba no escriben los secretos en disco.
    de aplicar; ningún valor secreto puede aparecer):
 
    ```bash
-   helm template hodei charts/hodei-artifacts -n "$NS" \
+   helm template hodei "$CHART_DIR" -n "$NS" \
      -f /ruta/operador/values.yaml > /tmp/hodei-render.yaml
    grep -c 'kind: Secret' /tmp/hodei-render.yaml   # esperado: 0
    ```
 
-4. **Instala**:
+4. **Instala** por referencia OCI (con `CHART_DIR` de git, la
+   alternativa es `helm install hodei "$CHART_DIR"`, igual que
+   antes):
 
    ```bash
-   helm install hodei charts/hodei-artifacts -n "$NS" \
+   # Por versión publicada, o fijado por digest con @sha256:<digest>:
+   helm install hodei oci://ghcr.io/rubentxu/charts/hodei-artifacts \
+     --version 0.7.0 -n "$NS" \
      -f /ruta/operador/values.yaml --wait --timeout 20m
    ```
 
@@ -930,6 +1029,74 @@ los comandos de arriba no escriben los secretos en disco.
    de subcomando y flags salen de la ayuda de la imagen fijada;
    el ejercicio completo en un clúster real sigue siendo
    DPL-04, como el resto de esta sección.
+
+### Espejado a un registro del cliente (imagen y chart)
+
+Para instalaciones sin salida a GHCR, la solución completa —la
+imagen de DIST-01 y este chart— se espeja al registro del cliente y
+se instala desde allí. El chart ya admite el destino sin tocar una
+plantilla: `image.repository` e `image.digest` son sobrescribibles y,
+con digest declarado, el chart instala `<repository>@<digest>` (el
+tag se ignora). Paso a paso, desde la máquina del operador (la única
+que necesita alcanzar ambos registros; el clúster destino solo habla
+después con el registro del cliente):
+
+1. **Imagen al registro del cliente, por digest.** Desde el bundle
+   firmado de la release, la cadena única de DIST-01 publica imagen y
+   attestations en el destino:
+
+   ```bash
+   helm registry login <registro-cliente>   # y el login de podman/oras
+   scripts/publish-release.sh \
+     --registry <registro-cliente>/hodei-artifacts-api dist
+   # El digest publicado queda en dist/publication.json y es el
+   # oci.archive_manifest_digest del manifest firmado: no se mueve.
+   ```
+
+2. **Chart al registro del cliente, por digest.** El mismo
+   procedimiento de publicación, con el prefijo del cliente:
+
+   ```bash
+   scripts/publish-chart.sh --registry <registro-cliente>/charts
+   # El digest del chart queda en dist-chart/chart-publication.json,
+   # junto al sha256 del paquete .tgz publicado.
+   ```
+
+3. **Comprueba el espejo antes de instalar.** Los dos digests son
+   los que llevará la instalación; el tag de versión del chart debe
+   resolver al digest del recibo y el paquete descargado debe ser
+   byte a byte el publicado:
+
+   ```bash
+   oras resolve <registro-cliente>/charts/hodei-artifacts:0.7.0
+   helm pull oci://<registro-cliente>/charts/hodei-artifacts@sha256:<digest-chart> \
+     -d /tmp/espejo && sha256sum /tmp/espejo/*.tgz
+   # esperado: el sha256 package de chart-publication.json
+   ```
+
+4. **Instala desde el espejo**, fijando chart e imagen por digest y
+   apuntando la imagen al registro del cliente (si el espejo es
+   privado, el Secret `hodei-image-pull` se crea contra
+   `<registro-cliente>` en vez de contra GHCR; el resto de Secretos
+   no cambia):
+
+   ```bash
+   helm install hodei \
+     oci://<registro-cliente>/charts/hodei-artifacts@sha256:<digest-chart> \
+     -n "$NS" -f /ruta/operador/values.yaml \
+     --set image.repository=<registro-cliente>/hodei-artifacts-api \
+     --set image.digest=sha256:<digest-imagen> \
+     --wait --timeout 20m
+   ```
+
+Con el espejo verificado, el destino no necesita salida a GHCR: Helm
+resuelve el chart en el registro del cliente (o en la extracción del
+paso 3) y los nodos tiran la imagen de ese mismo registro. Lo que el
+espejo no mueve son las imágenes de terceros que el chart declara
+con digest fijado (Dgraph, Garage y el reconciliador): si el clúster
+tampoco puede alcanzar sus registros públicos, hay que espejarlas
+igual y sobrescribir sus referencias en los valores —eso queda fuera
+de este procedimiento y no se da por hecho en ningún render.
 
 ### Verificación tras la instalación
 
