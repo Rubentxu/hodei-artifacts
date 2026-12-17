@@ -171,6 +171,43 @@ export const resolveValidatedBaseUrl = (
   return null;
 };
 
+/**
+ * Explains, in one sentence, why the recipes may name a different origin
+ * than the one the browser is showing.
+ *
+ * Returns `null` when the recipe origin is exactly the browser origin, so
+ * the common case stays silent. When the configured published origin wins
+ * over a different browser origin (a local tunnel, a development server, a
+ * localhost page), the recipient of a copied recipe needs to know that the
+ * tunnel address is local to this machine and that the recipe destination
+ * is the published one. The note names both origins and never rewrites
+ * either of them.
+ */
+export const recipeOriginNote = (
+  resolved: ValidatedBaseUrl,
+  browserOrigin?: string | null
+): string | null => {
+  const fallbackCandidate =
+    browserOrigin !== undefined
+      ? browserOrigin
+      : typeof window !== 'undefined'
+        ? window.location.origin
+        : null;
+  const browser = validateOrigin(fallbackCandidate);
+  if (!browser || browser.baseUrl === resolved.baseUrl) {
+    return null;
+  }
+  if (resolved.source !== 'configured') {
+    return null;
+  }
+  return (
+    `You opened the console at ${browser.baseUrl}, but recipes point to the ` +
+    `published origin ${resolved.baseUrl}. Run the copied commands from a ` +
+    `machine that can reach ${resolved.authority}: the address in your ` +
+    `browser only works on this machine.`
+  );
+};
+
 /** Narrows an open wire modality to the local recipe vocabulary without dictionary lookup. */
 export const isRepositoryMode = (mode: string): mode is RepositoryMode =>
   mode === 'hosted' || mode === 'proxy' || mode === 'group';
