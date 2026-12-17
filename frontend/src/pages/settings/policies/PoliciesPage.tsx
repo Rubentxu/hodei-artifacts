@@ -3,6 +3,7 @@ import { Card } from '@/components/ui/Card';
 import { PageHeader } from '@/components/layout/PageHeader';
 import {
   iamPolicyService,
+  type IamEvaluationResult,
   type IamPolicySummary,
 } from '@/features/policies/services/policyApi';
 
@@ -10,6 +11,10 @@ const messageOf = (error: unknown) =>
   typeof error === 'object' && error !== null && 'message' in error
     ? String(error.message)
     : 'The service could not complete the request.';
+
+/** A list of policy ids as text, or what to say when there is none. */
+const idsOf = (ids: string[] | undefined) =>
+  ids && ids.length > 0 ? ids.join(', ') : 'None';
 
 // The shared client rejects a refusal as a typed error carrying its HTTP
 // status, so a 403 on the load is the service's own decision about this
@@ -39,6 +44,12 @@ const PoliciesPage = () => {
   // per-method/resource permissions; adopted by task definition.
   const [loaded, setLoaded] = useState(false);
   const [denied, setDenied] = useState(false);
+  const [simPrincipal, setSimPrincipal] = useState('');
+  const [simAction, setSimAction] = useState('');
+  const [simResource, setSimResource] = useState('');
+  const [simResult, setSimResult] = useState<IamEvaluationResult | null>(null);
+  const [simError, setSimError] = useState('');
+  const [simBusy, setSimBusy] = useState(false);
 
   const refresh = useCallback(async () => {
     setPolicies(await iamPolicyService.list());
@@ -119,6 +130,20 @@ const PoliciesPage = () => {
         );
       }
     });
+  // The simulation asks the service for its decision and shows the
+  // answer as it came: nothing is decided in the browser, nothing is
+  // saved and no decision is audited as if it had been enforced.
+  const simulate = (event: FormEvent) => {
+    event.preventDefault();
+    setSimBusy(true);
+    setSimError('');
+    setSimResult(null);
+    void iamPolicyService
+      .evaluate(simPrincipal.trim(), simAction.trim(), simResource.trim())
+      .then(setSimResult)
+      .catch(e => setSimError(messageOf(e)))
+      .finally(() => setSimBusy(false));
+  };
   return (
     <div data-testid="access-policies-page">
       <PageHeader
@@ -156,81 +181,154 @@ const PoliciesPage = () => {
         </ul>
         {denied ? (
           <p>
-            You do not have permission to manage IAM policies, so the policy
-            form is not available.
+            You do not have permission to manage IAM policies, so neither the
+            policy form nor the IAM simulation is available.
           </p>
         ) : loaded ? (
-          <form onSubmit={save} data-testid="access-policy-form">
-            <h3>{hrn ? `Edit ${hrn}` : 'Create IAM policy'}</h3>
-            {!hrn && (
+          <>
+            <form onSubmit={save} data-testid="access-policy-form">
+              <h3>{hrn ? `Edit ${hrn}` : 'Create IAM policy'}</h3>
+              {!hrn && (
+                <label>
+                  Policy ID{' '}
+                  <input
+                    required
+                    value={id}
+                    onChange={e => setId(e.target.value)}
+                    data-testid="access-policy-id-input"
+                  />
+                </label>
+              )}
               <label>
-                Policy ID{' '}
-                <input
-                  required
-                  value={id}
-                  onChange={e => setId(e.target.value)}
-                  data-testid="access-policy-id-input"
-                />
-              </label>
-            )}
-            <label>
-              Cedar content{' '}
-              <textarea
-                required
-                value={content}
-                onChange={e => setContent(e.target.value)}
-                data-testid="access-policy-content-input"
-              />
-            </label>
-            <label>
-              Description{' '}
-              <input
-                value={description}
-                onChange={e => setDescription(e.target.value)}
-                data-testid="access-policy-description-input"
-              />
-            </label>
-            {!hrn && (
-              <label>
-                Attached principal HRNs, one per line{' '}
+                Cedar content{' '}
                 <textarea
-                  value={principals}
-                  onChange={e => setPrincipals(e.target.value)}
-                  data-testid="access-policy-principals-input"
+                  required
+                  value={content}
+                  onChange={e => setContent(e.target.value)}
+                  data-testid="access-policy-content-input"
                 />
               </label>
-            )}
-            {!hrn && (
-              <p>A policy without attached principals does not grant access.</p>
-            )}
-            {hrn && (
-              <p>
-                Attached principals: {principals || 'None'}. The update contract
-                does not change attachments.
-              </p>
-            )}
-            <button
-              disabled={busy}
-              type="submit"
-              data-testid="access-policy-submit"
-            >
-              {hrn ? 'Update' : 'Create'}
-            </button>{' '}
-            {hrn && (
+              <label>
+                Description{' '}
+                <input
+                  value={description}
+                  onChange={e => setDescription(e.target.value)}
+                  data-testid="access-policy-description-input"
+                />
+              </label>
+              {!hrn && (
+                <label>
+                  Attached principal HRNs, one per line{' '}
+                  <textarea
+                    value={principals}
+                    onChange={e => setPrincipals(e.target.value)}
+                    data-testid="access-policy-principals-input"
+                  />
+                </label>
+              )}
+              {!hrn && (
+                <p>
+                  A policy without attached principals does not grant access.
+                </p>
+              )}
+              {hrn && (
+                <p>
+                  Attached principals: {principals || 'None'}. The update
+                  contract does not change attachments.
+                </p>
+              )}
               <button
-                type="button"
-                data-testid="access-policy-cancel"
-                onClick={() => {
-                  setHrn('');
-                  setContent('');
-                  setDescription('');
-                  setPrincipals('');
-                }}
+                disabled={busy}
+                type="submit"
+                data-testid="access-policy-submit"
               >
-                Cancel
-              </button>
-            )}
-          </form>
+                {hrn ? 'Update' : 'Create'}
+              </button>{' '}
+              {hrn && (
+                <button
+                  type="button"
+                  data-testid="access-policy-cancel"
+                  onClick={() => {
+                    setHrn('');
+                    setContent('');
+                    setDescription('');
+                    setPrincipals('');
+                  }}
+                >
+                  Cancel
+                </button>
+              )}
+            </form>
+            <section data-testid="access-policy-simulation">
+              <h3>Simulate an IAM decision</h3>
+              <p>
+                Simulation: this asks the service what it would decide for this
+                principal, action and resource, against the policies attached to
+                that principal. It saves nothing and grants nothing.
+              </p>
+              <form onSubmit={simulate} data-testid="access-policy-sim-form">
+                <label>
+                  Principal HRN{' '}
+                  <input
+                    required
+                    value={simPrincipal}
+                    onChange={e => setSimPrincipal(e.target.value)}
+                    data-testid="access-policy-sim-principal-input"
+                  />
+                </label>
+                <label>
+                  Action{' '}
+                  <input
+                    required
+                    value={simAction}
+                    onChange={e => setSimAction(e.target.value)}
+                    data-testid="access-policy-sim-action-input"
+                  />
+                </label>
+                <label>
+                  Resource HRN{' '}
+                  <input
+                    required
+                    value={simResource}
+                    onChange={e => setSimResource(e.target.value)}
+                    data-testid="access-policy-sim-resource-input"
+                  />
+                </label>
+                <button
+                  disabled={simBusy}
+                  type="submit"
+                  data-testid="access-policy-sim-submit"
+                >
+                  Simulate decision
+                </button>
+              </form>
+              {simError && (
+                <p role="alert" data-testid="access-policy-sim-error">
+                  {simError}
+                </p>
+              )}
+              {simResult && (
+                <div data-testid="access-policy-sim-result">
+                  <p data-testid="access-policy-sim-decision">
+                    Decision: {simResult.decision ? 'Allowed' : 'Denied'}
+                  </p>
+                  <p data-testid="access-policy-sim-reason">
+                    Reason: {simResult.reason}
+                  </p>
+                  <p>
+                    Determining policies:{' '}
+                    {idsOf(simResult.determining_policies)}
+                  </p>
+                  <p>
+                    Policies evaluated: {idsOf(simResult.policy_ids_evaluated)}
+                  </p>
+                  {simResult.schema_version && (
+                    <p>Schema version: {simResult.schema_version}</p>
+                  )}
+                </div>
+              )}
+            </section>
+          </>
         ) : null}
       </Card>
     </div>

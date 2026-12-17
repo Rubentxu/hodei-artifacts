@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { server } from '@/shared/test/mocks/server';
 import PoliciesPage from './PoliciesPage';
 import { iamPolicyService } from '@/features/policies/services/policyApi';
+import type * as policyApiModule from '@/features/policies/services/policyApi';
 
 vi.mock('@/features/policies/services/policyApi', () => ({
   iamPolicyService: {
@@ -12,6 +13,7 @@ vi.mock('@/features/policies/services/policyApi', () => ({
     create: vi.fn(),
     update: vi.fn(),
     delete: vi.fn(),
+    evaluate: vi.fn(),
   },
 }));
 
@@ -257,6 +259,183 @@ describe('IAM policy route', () => {
     expect(alert).toHaveTextContent(message);
     expect(alert.querySelector('img')).toBeNull();
     expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('simulates an IAM decision and shows the answer as it came', async () => {
+    vi.mocked(iamPolicyService.evaluate).mockResolvedValue({
+      decision: true,
+      reason: 'A policy attached to the principal permits this action.',
+      determining_policies: ['sample'],
+      policy_ids_evaluated: ['sample', 'other'],
+      schema_version: 'v1',
+    });
+    render(<PoliciesPage />);
+    fireEvent.change(await screen.findByLabelText('Principal HRN'), {
+      target: { value: 'hrn:hodei:iam::acme:User/alice' },
+    });
+    fireEvent.change(screen.getByLabelText('Action'), {
+      target: { value: 'GetUser' },
+    });
+    fireEvent.change(screen.getByLabelText('Resource HRN'), {
+      target: { value: 'hrn:hodei:iam::acme:User/bob' },
+    });
+    expect(
+      screen.getByText(/saves nothing and grants nothing/)
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Simulate decision' }));
+    expect(iamPolicyService.evaluate).toHaveBeenCalledWith(
+      'hrn:hodei:iam::acme:User/alice',
+      'GetUser',
+      'hrn:hodei:iam::acme:User/bob'
+    );
+    expect(
+      await screen.findByTestId('access-policy-sim-decision')
+    ).toHaveTextContent('Decision: Allowed');
+    expect(screen.getByTestId('access-policy-sim-reason')).toHaveTextContent(
+      'A policy attached to the principal permits this action.'
+    );
+    expect(
+      screen.getByText(/Determining policies: sample/)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Policies evaluated: sample, other/)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Schema version: v1/)).toBeInTheDocument();
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('posts the exact evaluation body and paints a denial from the server', async () => {
+    const actual = await vi.importActual<typeof policyApiModule>(
+      '@/features/policies/services/policyApi'
+    );
+    vi.mocked(iamPolicyService.list).mockImplementation(
+      actual.iamPolicyService.list
+    );
+    vi.mocked(iamPolicyService.evaluate).mockImplementation(
+      actual.iamPolicyService.evaluate
+    );
+    const calls: string[] = [];
+    server.use(
+      http.get('/api/v1/iam/policies', () => {
+        calls.push('list');
+        return HttpResponse.json({
+          policies: [],
+          page_info: { has_next_page: false },
+        });
+      }),
+      http.post('/api/v1/iam/evaluate', async ({ request }) => {
+        expect(await request.json()).toEqual({
+          principal_hrn: 'hrn:hodei:iam::acme:User/alice',
+          action: 'DeleteUser',
+          resource_hrn: 'hrn:hodei:iam::acme:User/bob',
+        });
+        calls.push('evaluate');
+        return HttpResponse.json({
+          decision: false,
+          reason: 'No policy permits this action.',
+          determining_policies: [],
+          policy_ids_evaluated: ['sample'],
+        });
+      })
+    );
+    render(<PoliciesPage />);
+    fireEvent.change(await screen.findByLabelText('Principal HRN'), {
+      target: { value: 'hrn:hodei:iam::acme:User/alice' },
+    });
+    fireEvent.change(screen.getByLabelText('Action'), {
+      target: { value: 'DeleteUser' },
+    });
+    fireEvent.change(screen.getByLabelText('Resource HRN'), {
+      target: { value: 'hrn:hodei:iam::acme:User/bob' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Simulate decision' }));
+    expect(
+      await screen.findByTestId('access-policy-sim-decision')
+    ).toHaveTextContent('Decision: Denied');
+    expect(screen.getByTestId('access-policy-sim-reason')).toHaveTextContent(
+      'No policy permits this action.'
+    );
+    expect(screen.getByText(/Determining policies: None/)).toBeInTheDocument();
+    expect(calls).toEqual(['list', 'evaluate']);
+  });
+
+  it('reports a failed simulation as an error and shows no decision', async () => {
+    const actual = await vi.importActual<typeof policyApiModule>(
+      '@/features/policies/services/policyApi'
+    );
+    vi.mocked(iamPolicyService.list).mockImplementation(
+      actual.iamPolicyService.list
+    );
+    vi.mocked(iamPolicyService.evaluate).mockImplementation(
+      actual.iamPolicyService.evaluate
+    );
+    server.use(
+      http.get('/api/v1/iam/policies', () =>
+        HttpResponse.json({
+          policies: [],
+          page_info: { has_next_page: false },
+        })
+      ),
+      http.post('/api/v1/iam/evaluate', () =>
+        HttpResponse.json(
+          { error: 'Invalid principal HRN format', status: 400 },
+          { status: 400 }
+        )
+      )
+    );
+    render(<PoliciesPage />);
+    fireEvent.change(await screen.findByLabelText('Principal HRN'), {
+      target: { value: 'not-an-hrn' },
+    });
+    fireEvent.change(screen.getByLabelText('Action'), {
+      target: { value: 'GetUser' },
+    });
+    fireEvent.change(screen.getByLabelText('Resource HRN'), {
+      target: { value: 'hrn:hodei:iam::acme:User/bob' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Simulate decision' }));
+    expect(
+      await screen.findByTestId('access-policy-sim-error')
+    ).toHaveTextContent('Invalid principal HRN format');
+    expect(screen.queryByTestId('access-policy-sim-result')).toBeNull();
+    expect(screen.getByLabelText('Principal HRN')).toHaveValue('not-an-hrn');
+  });
+
+  it('offers no simulation form when the load is refused with 403', async () => {
+    const actual = await vi.importActual<typeof policyApiModule>(
+      '@/features/policies/services/policyApi'
+    );
+    vi.mocked(iamPolicyService.list).mockImplementation(
+      actual.iamPolicyService.list
+    );
+    vi.mocked(iamPolicyService.evaluate).mockImplementation(
+      actual.iamPolicyService.evaluate
+    );
+    const calls: string[] = [];
+    server.use(
+      http.get('/api/v1/iam/policies', () => {
+        calls.push('list denied');
+        return HttpResponse.json({ message: 'List denied' }, { status: 403 });
+      }),
+      http.post('/api/v1/iam/evaluate', () => {
+        calls.push('evaluate attempted');
+        return HttpResponse.json(
+          { error: 'Permission denied', status: 403 },
+          { status: 403 }
+        );
+      })
+    );
+    render(<PoliciesPage />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('List denied');
+    expect(screen.queryByTestId('access-policy-simulation')).toBeNull();
+    expect(screen.queryByLabelText('Principal HRN')).toBeNull();
+    expect(screen.queryByLabelText('Action')).toBeNull();
+    expect(screen.queryByLabelText('Resource HRN')).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Simulate decision' })
+    ).toBeNull();
+    expect(calls).toEqual(['list denied']);
+    expect(iamPolicyService.evaluate).not.toHaveBeenCalled();
   });
 
   it('shows refusal without a success message', async () => {
