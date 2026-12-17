@@ -234,9 +234,7 @@ export const filterActions = (
   query: string,
   actions: readonly ConsoleAction[] = ACTION_REGISTRY
 ): ConsoleAction[] => {
-  const matches = actions.filter(action =>
-    actionMatchesQuery(action, query)
-  );
+  const matches = actions.filter(action => actionMatchesQuery(action, query));
   const needle = fold(query);
   if (!needle) return matches;
   const titleTier = (title: string): number => {

@@ -427,9 +427,7 @@ describe('CommandPalette', () => {
 
     // Empty query: the registry order, Overview first.
     const initial = screen.getAllByRole('option');
-    expect(initial[0].getAttribute('aria-label')).toMatch(
-      /^Overview\. Pages/
-    );
+    expect(initial[0].getAttribute('aria-label')).toMatch(/^Overview\. Pages/);
     expect(initial[0]).toHaveAttribute('aria-selected', 'true');
 
     // A query only descriptions/keywords mention keeps it too.
