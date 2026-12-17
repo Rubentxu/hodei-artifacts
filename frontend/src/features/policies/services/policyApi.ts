@@ -19,6 +19,14 @@ interface IamPolicyPage {
   policies: IamPolicySummary[];
   page_info: { has_next_page: boolean };
 }
+/** The decision the service reached for one simulated request. */
+export interface IamEvaluationResult {
+  decision: boolean;
+  reason: string;
+  determining_policies: string[];
+  policy_ids_evaluated: string[];
+  schema_version?: string | null;
+}
 const path = '/iam/policies';
 export const iamPolicyService = {
   list: async (): Promise<IamPolicySummary[]> => {
@@ -57,5 +65,15 @@ export const iamPolicyService = {
   delete: (policy_hrn: string) =>
     apiService.delete<{ deleted_hrn: string }>(`${path}/delete`, {
       data: { policy_hrn },
+    }),
+  // Ask the service what it would decide about a principal, an action
+  // and a resource, against the policies attached to that principal.
+  // The evaluation persists nothing and audits no decision: it is a
+  // question, not an act.
+  evaluate: (principal_hrn: string, action: string, resource_hrn: string) =>
+    apiService.post<IamEvaluationResult>('/iam/evaluate', {
+      principal_hrn,
+      action,
+      resource_hrn,
     }),
 };
