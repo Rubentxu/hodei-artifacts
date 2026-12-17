@@ -96,7 +96,11 @@ const admissionOf = (
     return { current: null, malformed: false };
   }
   const declared = settings.admission;
-  if (typeof declared !== 'object' || declared === null || Array.isArray(declared)) {
+  if (
+    typeof declared !== 'object' ||
+    declared === null ||
+    Array.isArray(declared)
+  ) {
     return { current: null, malformed: true };
   }
   const record = declared as Record<string, unknown>;
@@ -146,7 +150,11 @@ const freezeOf = (
     return { current: null, malformed: false };
   }
   const declared = settings.freeze;
-  if (typeof declared !== 'object' || declared === null || Array.isArray(declared)) {
+  if (
+    typeof declared !== 'object' ||
+    declared === null ||
+    Array.isArray(declared)
+  ) {
     return { current: null, malformed: true };
   }
   const record = declared as Record<string, unknown>;
@@ -247,7 +255,9 @@ export const RepositoryManageSection = ({
 
   const [patchTarget, setPatchTarget] = useState<PatchTarget>('tags');
   const [tagsOutcome, setTagsOutcome] = useState<Outcome | null>(null);
-  const [admissionOutcome, setAdmissionOutcome] = useState<Outcome | null>(null);
+  const [admissionOutcome, setAdmissionOutcome] = useState<Outcome | null>(
+    null
+  );
   const [freezeOutcome, setFreezeOutcome] = useState<Outcome | null>(null);
   const [tagsDenied, setTagsDenied] = useState(false);
   const [admissionDenied, setAdmissionDenied] = useState(false);
@@ -273,7 +283,9 @@ export const RepositoryManageSection = ({
     const servedSettings = settingsOf(served);
     setTagsInput((tagsOf(servedSettings) ?? []).join(', '));
     const servedAdmission = admissionOf(servedSettings).current;
-    setRequireIntegrity(servedAdmission?.required.includes('integrity') ?? false);
+    setRequireIntegrity(
+      servedAdmission?.required.includes('integrity') ?? false
+    );
     setRequireScan(servedAdmission?.required.includes('scan') ?? false);
     setPolicyVersion(servedAdmission?.policy_version ?? '');
     setProviderUrl(servedAdmission?.provider?.url ?? '');
@@ -282,7 +294,9 @@ export const RepositoryManageSection = ({
     const servedFreeze = freezeOf(servedSettings).current;
     setFreezeScope(servedFreeze?.scope === 'existing' ? 'existing' : 'all');
     setFreezeReason(servedFreeze?.reason ?? '');
-    setFreezeUntil(servedFreeze?.until ? toLocalInputValue(servedFreeze.until) : '');
+    setFreezeUntil(
+      servedFreeze?.until ? toLocalInputValue(servedFreeze.until) : ''
+    );
   };
 
   useEffect(() => {
@@ -290,7 +304,6 @@ export const RepositoryManageSection = ({
       syncForms(data);
     }
     // syncForms reads only the served configuration it is handed.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
 
   /**
@@ -368,8 +381,8 @@ export const RepositoryManageSection = ({
       ...(requireIntegrity ? ['integrity'] : []),
       ...(requireScan ? ['scan'] : []),
     ];
-    const providerFields = [providerUrl, providerId, providerVersion].map(value =>
-      value.trim()
+    const providerFields = [providerUrl, providerId, providerVersion].map(
+      value => value.trim()
     );
     return {
       required,
@@ -604,7 +617,10 @@ export const RepositoryManageSection = ({
           aria-label={`Configuration of ${repository.name}`}
         >
           {configuration.isLoading ? (
-            <div className="flex items-center gap-2 text-sm text-[var(--hodei-text-muted)]" role="status">
+            <div
+              className="flex items-center gap-2 text-sm text-[var(--hodei-text-muted)]"
+              role="status"
+            >
               <Spinner />
               <span>Loading the configuration…</span>
             </div>
@@ -617,8 +633,14 @@ export const RepositoryManageSection = ({
                 {data.updated_at}
               </p>
 
-              <section aria-labelledby={`tags-${repository.name}`} className="flex flex-col gap-2">
-                <h3 id={`tags-${repository.name}`} className="text-sm font-semibold text-[var(--hodei-text)]">
+              <section
+                aria-labelledby={`tags-${repository.name}`}
+                className="flex flex-col gap-2"
+              >
+                <h3
+                  id={`tags-${repository.name}`}
+                  className="text-sm font-semibold text-[var(--hodei-text)]"
+                >
                   Tags
                 </h3>
                 <p className="text-xs text-[var(--hodei-text-muted)]">
@@ -648,8 +670,7 @@ export const RepositoryManageSection = ({
                       }
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
-                      Editing tags is not offered while the service refuses
-                      it.
+                      Editing tags is not offered while the service refuses it.
                     </p>
                   </div>
                 ) : (
@@ -701,9 +722,7 @@ export const RepositoryManageSection = ({
                       {admission.current.required.join(', ')}
                     </p>
                     {admission.current.policy_version && (
-                      <p>
-                        Policy version: {admission.current.policy_version}
-                      </p>
+                      <p>Policy version: {admission.current.policy_version}</p>
                     )}
                     {admission.current.provider && (
                       <p>
@@ -716,17 +735,17 @@ export const RepositoryManageSection = ({
                       <p className="text-[var(--hodei-warning-text)]">
                         Also requires:{' '}
                         {admission.current.unknownRequired.join(', ')} — a
-                        requirement the pipeline cannot measure fails
-                        closed. Saving replaces the requirement list with
-                        the checked evidence.
+                        requirement the pipeline cannot measure fails closed.
+                        Saving replaces the requirement list with the checked
+                        evidence.
                       </p>
                     )}
                     {admission.current.budget !== undefined && (
                       <div className="flex flex-col gap-1">
                         <p>
                           Declared budget, read-only here: the editable
-                          declaration carries no budget, so saving applies
-                          the service defaults.
+                          declaration carries no budget, so saving applies the
+                          service defaults.
                         </p>
                         <ServedValue value={admission.current.budget} />
                       </div>
@@ -735,8 +754,8 @@ export const RepositoryManageSection = ({
                 ) : admission.malformed ? (
                   <div className="flex flex-col gap-1">
                     <p className="text-xs text-[var(--hodei-warning-text)]">
-                      The stored admission declaration does not read as
-                      one; saving a new declaration replaces it:
+                      The stored admission declaration does not read as one;
+                      saving a new declaration replaces it:
                     </p>
                     <ServedValue value={settings?.admission} />
                   </div>
@@ -758,8 +777,8 @@ export const RepositoryManageSection = ({
                       }
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
-                      Editing admission is not offered while the service
-                      refuses it.
+                      Editing admission is not offered while the service refuses
+                      it.
                     </p>
                   </div>
                 ) : (
@@ -858,7 +877,7 @@ export const RepositoryManageSection = ({
                       >
                         Save admission
                       </Button>
-                      {(admission.current || admission.malformed) && (
+                      {(admission.current !== null || admission.malformed) && (
                         <Button
                           type="button"
                           variant="destructive"
@@ -908,8 +927,8 @@ export const RepositoryManageSection = ({
                 ) : currentFreeze.malformed ? (
                   <div className="flex flex-col gap-1">
                     <p className="text-xs text-[var(--hodei-warning-text)]">
-                      The stored freeze declaration does not read as one; a
-                      new freeze replaces it:
+                      The stored freeze declaration does not read as one; a new
+                      freeze replaces it:
                     </p>
                     <ServedValue value={settings?.freeze} />
                   </div>
@@ -928,7 +947,7 @@ export const RepositoryManageSection = ({
                   <div className="flex flex-col gap-2">
                     <FailureNotice
                       failure={
-                        freeze.error || release.error
+                        (freeze.error ?? release.error)
                           ? failureOf(freeze.error ?? release.error)
                           : {
                               kind: 'permission',
@@ -937,8 +956,8 @@ export const RepositoryManageSection = ({
                       }
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
-                      Freezing and releasing the freeze are not offered
-                      while the service refuses them.
+                      Freezing and releasing the freeze are not offered while
+                      the service refuses them.
                     </p>
                   </div>
                 ) : (
@@ -949,7 +968,9 @@ export const RepositoryManageSection = ({
                       <select
                         value={freezeScope}
                         onChange={event =>
-                          setFreezeScope(event.target.value as 'all' | 'existing')
+                          setFreezeScope(
+                            event.target.value as 'all' | 'existing'
+                          )
                         }
                         className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] px-3 py-2 text-sm"
                       >
@@ -962,8 +983,7 @@ export const RepositoryManageSection = ({
                       </select>
                     </label>
                     <p className="text-xs text-[var(--hodei-text-muted)]">
-                      Scope {freezeScope}:{' '}
-                      {SCOPE_CONSEQUENCES[freezeScope]}.
+                      Scope {freezeScope}: {SCOPE_CONSEQUENCES[freezeScope]}.
                     </p>
                     <Input
                       label="Reason"
@@ -1029,10 +1049,10 @@ export const RepositoryManageSection = ({
                   Other settings (read-only)
                 </h3>
                 <p className="text-xs text-[var(--hodei-text-muted)]">
-                  The configuration API accepts changes only to tags,
-                  admission and freeze. These settings are shown exactly
-                  as the service serves them — credential values arrive
-                  redacted — and cannot be changed here.
+                  The configuration API accepts changes only to tags, admission
+                  and freeze. These settings are shown exactly as the service
+                  serves them — credential values arrive redacted — and cannot
+                  be changed here.
                 </p>
                 {settings === null ? (
                   <div className="flex flex-col gap-1">
@@ -1072,10 +1092,10 @@ export const RepositoryManageSection = ({
                   Trusted publishers
                 </h3>
                 <p className="text-xs text-[var(--hodei-text-muted)]">
-                  Trusted publisher management will live in this same card
-                  when it lands (HSP-527), with the same confirmation and
-                  refusal pattern. Until then no trusted publisher action
-                  is offered here.
+                  Trusted publisher management will live in this same card when
+                  it lands (HSP-527), with the same confirmation and refusal
+                  pattern. Until then no trusted publisher action is offered
+                  here.
                 </p>
               </section>
             </>
@@ -1116,14 +1136,14 @@ export const RepositoryManageSection = ({
             </div>
             {intendedFreeze().until && (
               <div>
-                <dt className="inline text-[var(--hodei-text-muted)]">Until </dt>
+                <dt className="inline text-[var(--hodei-text-muted)]">
+                  Until{' '}
+                </dt>
                 <dd className="inline font-medium">{intendedFreeze().until}</dd>
               </div>
             )}
           </dl>
-          {freeze.error && (
-            <FailureNotice failure={failureOf(freeze.error)} />
-          )}
+          {freeze.error && <FailureNotice failure={failureOf(freeze.error)} />}
         </div>
       </ConfirmDialog>
 
@@ -1200,5 +1220,3 @@ export const RepositoryManageSection = ({
     </div>
   );
 };
-
-

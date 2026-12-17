@@ -235,13 +235,8 @@ export const useRepositoryConfiguration = (name: string, enabled = true) => {
 const useConfigurationRefresh = (name: string) => {
   const client = useQueryClient();
   return (_data: unknown, _variables: unknown, context: unknown) => {
-    const captured = context as
-      | { epoch: number; session: string }
-      | undefined;
-    if (
-      captured &&
-      useAuthStore.getState().sessionEpoch === captured.epoch
-    ) {
+    const captured = context as { epoch: number; session: string } | undefined;
+    if (captured && useAuthStore.getState().sessionEpoch === captured.epoch) {
       return client.invalidateQueries({
         queryKey: KEYS.repositoryConfiguration(captured.session, name),
       });

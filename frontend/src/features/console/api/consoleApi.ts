@@ -450,7 +450,9 @@ export const resolveCitation = async (
   paths['/api/v1/investigations/citations']['post']['responses'][200]['content']['application/json']
 > => {
   const response = await client.post<CitationView>(
-    '/investigations/citations', body, { signal }
+    '/investigations/citations',
+    body,
+    { signal }
   );
   return response.data;
 };

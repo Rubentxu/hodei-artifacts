@@ -81,7 +81,9 @@ describe('failureOf', () => {
   });
 
   it('says that the service is not there when there was no answer', () => {
-    expect(failureOf(new Error('the network is down')).kind).toBe('unavailable');
+    expect(failureOf(new Error('the network is down')).kind).toBe(
+      'unavailable'
+    );
     expect(failureOf(undefined).kind).toBe('unavailable');
   });
 

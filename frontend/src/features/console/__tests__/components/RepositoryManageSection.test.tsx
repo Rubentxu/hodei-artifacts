@@ -97,7 +97,9 @@ const openManage = async (
 ) => {
   const card = await cardOf(name);
   await user.click(
-    within(card).getByRole('button', { name: new RegExp(`Manage repository ${name}`) })
+    within(card).getByRole('button', {
+      name: new RegExp(`Manage repository ${name}`),
+    })
   );
   return card;
 };
@@ -122,7 +124,9 @@ describe('repository management from the card', () => {
     expect(
       await within(card).findByText(/Configuration version 3/)
     ).toBeInTheDocument();
-    expect(within(card).getByText(/Last written 2026-12-17T10:00:00Z/)).toBeInTheDocument();
+    expect(
+      within(card).getByText(/Last written 2026-12-17T10:00:00Z/)
+    ).toBeInTheDocument();
     expect(within(card).getByLabelText(/Tags \(comma-separated\)/)).toHaveValue(
       'stable'
     );
@@ -193,10 +197,15 @@ describe('repository management from the card', () => {
     await user.click(within(card).getByRole('button', { name: 'Save tags' }));
 
     await waitFor(() => expect(patchBody).not.toBeNull());
-    expect(patchBody).toEqual({ tags: ['beta', 'stable'], expected_version: 3 });
+    expect(patchBody).toEqual({
+      tags: ['beta', 'stable'],
+      expected_version: 3,
+    });
 
     expect(
-      await within(card).findByText(/Tags saved\. The configuration was re-read/)
+      await within(card).findByText(
+        /Tags saved\. The configuration was re-read/
+      )
     ).toBeInTheDocument();
     expect(tags).toHaveValue('beta, stable');
   });
@@ -272,11 +281,11 @@ describe('repository management from the card', () => {
       expected_version: 3,
     });
     expect(
-      await within(card).findByText(/Admission saved\. The configuration was re-read/)
+      await within(card).findByText(
+        /Admission saved\. The configuration was re-read/
+      )
     ).toBeInTheDocument();
-    expect(
-      within(card).getByRole('checkbox', { name: /scan/ })
-    ).toBeChecked();
+    expect(within(card).getByRole('checkbox', { name: /scan/ })).toBeChecked();
   });
 
   it('freezes with an explicit confirmation and reflects the re-read state, then releases', async () => {
@@ -302,19 +311,15 @@ describe('repository management from the card', () => {
           });
         }
       ),
-      http.delete(
-        '/api/v1/catalog/repositories/releases/freeze',
-        () => {
-          const { freeze: _released, ...rest } = stored.settings;
-          stored.settings = rest;
-          stored.version += 1;
-          return HttpResponse.json({
-            repository: 'releases',
-            frozen: false,
-            changed: true,
-          });
-        }
-      )
+      http.delete('/api/v1/catalog/repositories/releases/freeze', () => {
+        delete stored.settings.freeze;
+        stored.version += 1;
+        return HttpResponse.json({
+          repository: 'releases',
+          frozen: false,
+          changed: true,
+        });
+      })
     );
 
     const card = await openManage(user, 'releases');
@@ -340,7 +345,9 @@ describe('repository management from the card', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     expect(
-      await within(card).findByText(/The repository is frozen\. The configuration was re-read/)
+      await within(card).findByText(
+        /The repository is frozen\. The configuration was re-read/
+      )
     ).toBeInTheDocument();
     expect(within(card).getByText(/release audit/)).toBeInTheDocument();
     expect(
@@ -359,7 +366,9 @@ describe('repository management from the card', () => {
     );
 
     expect(
-      await within(card).findByText(/The freeze was released\. The configuration was re-read/)
+      await within(card).findByText(
+        /The freeze was released\. The configuration was re-read/
+      )
     ).toBeInTheDocument();
     expect(
       within(card).getByText(/No publication freeze is declared/)
@@ -377,7 +386,11 @@ describe('repository management from the card', () => {
         HttpResponse.json(stored)
       ),
       http.put('/api/v1/catalog/repositories/releases/freeze', () =>
-        HttpResponse.json({ repository: 'releases', frozen: true, changed: true })
+        HttpResponse.json({
+          repository: 'releases',
+          frozen: true,
+          changed: true,
+        })
       )
     );
 
@@ -397,7 +410,9 @@ describe('repository management from the card', () => {
     expect(
       await within(card).findByText(/does not show the change/)
     ).toBeInTheDocument();
-    expect(within(card).queryByText(/The repository is frozen\./)).not.toBeInTheDocument();
+    expect(
+      within(card).queryByText(/The repository is frozen\./)
+    ).not.toBeInTheDocument();
     expect(
       within(card).getByText(/No publication freeze is declared/)
     ).toBeInTheDocument();
@@ -428,9 +443,9 @@ describe('repository management from the card', () => {
       within(dialog).getByRole('button', { name: 'Freeze publications' })
     );
 
-    expect(
-      await within(dialog).findByRole('alert')
-    ).toHaveTextContent('You are not allowed to do this');
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'You are not allowed to do this'
+    );
 
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
@@ -438,9 +453,7 @@ describe('repository management from the card', () => {
     expect(
       within(card).queryByRole('button', { name: 'Freeze publications' })
     ).not.toBeInTheDocument();
-    expect(
-      within(card).getByText(/not offered/i)
-    ).toBeInTheDocument();
+    expect(within(card).getByText(/not offered/i)).toBeInTheDocument();
   });
 
   it('shows the refusal motive and stops offering the save after a 403 on tags', async () => {
@@ -450,9 +463,8 @@ describe('repository management from the card', () => {
       http.get('/api/v1/catalog/repositories/releases/configuration', () =>
         HttpResponse.json(stored)
       ),
-      http.patch(
-        '/api/v1/catalog/repositories/releases/configuration',
-        () => HttpResponse.text('forbidden', { status: 403 })
+      http.patch('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.text('forbidden', { status: 403 })
       )
     );
 
@@ -473,28 +485,28 @@ describe('repository management from the card', () => {
   it('does not offer freeze on a repository the contract does not admit it for', async () => {
     const user = await renderRepositories([NPM_PROXY]);
     server.use(
-      http.get(
-        '/api/v1/catalog/repositories/npmjs-proxy/configuration',
-        () =>
-          HttpResponse.json(
-            storedConfiguration({
-              repository: 'npmjs-proxy',
-              settings: {
-                proxy: {
-                  upstream: {
-                    id: 'npmjs-proxy',
-                    url: 'https://registry.npmjs.org/',
-                  },
+      http.get('/api/v1/catalog/repositories/npmjs-proxy/configuration', () =>
+        HttpResponse.json(
+          storedConfiguration({
+            repository: 'npmjs-proxy',
+            settings: {
+              proxy: {
+                upstream: {
+                  id: 'npmjs-proxy',
+                  url: 'https://registry.npmjs.org/',
                 },
               },
-            })
-          )
+            },
+          })
+        )
       )
     );
 
     const card = await openManage(user, 'npmjs-proxy');
     expect(
-      await within(card).findByText(/only served on hosted raw and npm repositories/i)
+      await within(card).findByText(
+        /only served on hosted raw and npm repositories/i
+      )
     ).toBeInTheDocument();
     expect(
       within(card).queryByRole('button', { name: 'Freeze publications' })
@@ -553,6 +565,8 @@ describe('repository management from the card', () => {
       /no longer what is stored/i
     );
     await waitFor(() => expect(tags).toHaveValue('moved'));
-    expect(within(card).getByText(/Configuration version 9/)).toBeInTheDocument();
+    expect(
+      within(card).getByText(/Configuration version 9/)
+    ).toBeInTheDocument();
   });
 });

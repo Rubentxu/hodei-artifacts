@@ -129,7 +129,9 @@ export const theReasonsOf = (error: unknown): string[] => {
   if (typeof data !== 'object' || data === null) return [];
   const reasons = (data as { reasons?: unknown }).reasons;
   if (!Array.isArray(reasons)) return [];
-  return reasons.filter((reason): reason is string => typeof reason === 'string');
+  return reasons.filter(
+    (reason): reason is string => typeof reason === 'string'
+  );
 };
 
 /** The precise message the body declares, when it declares a non-blank one. */

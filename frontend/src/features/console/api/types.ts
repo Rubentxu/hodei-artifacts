@@ -238,10 +238,12 @@ export type PromotionResult = components['schemas']['PromoteResponse'];
 export type RevokeResult = components['schemas']['RevokeResponse'];
 
 /** The body of a creation of a repository. */
-export type CreateRepositoryBody = components['schemas']['CreateRepositoryBody'];
+export type CreateRepositoryBody =
+  components['schemas']['CreateRepositoryBody'];
 
 /** The effective configuration of a repository, redacted, as served. */
-export type RepositoryConfiguration = components['schemas']['ConfigurationView'];
+export type RepositoryConfiguration =
+  components['schemas']['ConfigurationView'];
 
 /** The body of an edit of the configuration: tags, admission, freeze and the read version. */
 export type PatchRepositoryConfigurationBody =
