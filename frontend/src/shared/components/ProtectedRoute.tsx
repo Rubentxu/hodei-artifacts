@@ -1,6 +1,10 @@
 import { useEffect, type ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
-import { useAuth, useAuthStore } from '@/shared/stores/auth.store';
+import {
+  rememberReturnTo,
+  useAuth,
+  useAuthStore,
+} from '@/shared/stores/auth.store';
 import { Spinner } from '@/components/ui/Spinner';
 
 interface ProtectedRouteProps {
@@ -27,6 +31,11 @@ export const ProtectedRoute = ({
 
   // Redirect to login if authentication is required but user is not authenticated
   if (requireAuth && !hasActiveSession) {
+    // Remember the destination in the tab storage as well: the navigation
+    // state alone does not survive every way of reaching the sign-in page.
+    rememberReturnTo(
+      `${location.pathname}${location.search}${location.hash}`
+    );
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
@@ -134,6 +143,9 @@ export const AdministrativeRequired = ({
   }
 
   if (!hasActiveSession) {
+    rememberReturnTo(
+      `${location.pathname}${location.search}${location.hash}`
+    );
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 

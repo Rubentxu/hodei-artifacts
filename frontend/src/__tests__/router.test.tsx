@@ -425,6 +425,81 @@ describe('Published browser router', () => {
     }
   });
 
+  it('returns to the original destination after sign-in even when the navigation state did not survive (HSP-513)', async () => {
+    // The shared test setup stubs the tab storage with inert mocks; this
+    // test needs one that actually keeps what the guards remember.
+    const originalSessionStorage = globalThis.sessionStorage;
+    const backing = new Map<string, string>();
+    globalThis.sessionStorage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+      clear: () => {
+        backing.clear();
+      },
+      key: (index: number) => Array.from(backing.keys())[index] ?? null,
+      get length() {
+        return backing.size;
+      },
+    } as Storage;
+    try {
+      act(() => useAuthStore.getState().logout());
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      server.use(
+        http.get('/api/v1/account/usage', () =>
+          HttpResponse.json({ account: 'acme' })
+        )
+      );
+      render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      );
+      await act(async () => {
+        await router.navigate('/console/repositories?sort=name#selected');
+      });
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/login');
+      // Reaching the sign-in page again without navigation state: what
+      // the guard remembered in the tab storage is all that remains.
+      await act(async () => {
+        await router.navigate('/login');
+      });
+      const encode = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString('base64url');
+      const credential = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: 'alice', account: 'acme' })}.signature`;
+      await userEvent.type(screen.getByLabelText('Access token'), credential);
+      await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+      expect(
+        await screen.findByTestId('catalog-repositories-page')
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          window.location.pathname +
+            window.location.search +
+            window.location.hash
+        ).toBe('/portal/tools/console/repositories?sort=name#selected')
+      );
+      // The successful sign-in persisted the session to the tab storage
+      // and consumed the remembered destination.
+      expect(backing.get('hodei-auth-session')).toContain(credential);
+      expect(backing.has('hodei-return-to')).toBe(false);
+    } finally {
+      globalThis.sessionStorage = originalSessionStorage;
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
   it('keeps the native skip link on the current document despite the runtime base', async () => {
     const base = document.createElement('base');
     base.href = '/portal/tools/';

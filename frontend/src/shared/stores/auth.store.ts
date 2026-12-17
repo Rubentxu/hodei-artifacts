@@ -46,10 +46,12 @@ export interface AuthState {
 /**
  * Purges any legacy persisted auth payload from `localStorage`.
  *
- * Identity storage contract (HSP-337): bearer tokens and session credentials
- * are kept strictly in memory by default so long-lived credentials are never
- * persisted in `localStorage`. Calling this on store initialization, login,
- * and logout removes stale entries written by earlier builds.
+ * Identity storage contract (HSP-337, revised by HSP-513): the credential is
+ * never kept in `localStorage`, where it would outlive the tab. It is kept
+ * in `sessionStorage` instead, bounded to the tab: a reload or a direct
+ * link keeps the session, closing the tab ends it. Calling this on store
+ * initialization, login, and logout removes stale entries written by
+ * earlier builds.
  */
 export const purgeLegacyPersistedAuthStorage = (): void => {
   try {
@@ -63,6 +65,145 @@ export const purgeLegacyPersistedAuthStorage = (): void => {
   } catch {
     // Ignore storage access errors in restricted/private browser contexts.
   }
+};
+
+/** The tab-scoped storage, when the browser allows reaching it at all. */
+const tabStorage = (): Storage | undefined => {
+  try {
+    if (typeof globalThis === 'undefined') return undefined;
+    const storage = (globalThis as { sessionStorage?: Storage })
+      .sessionStorage;
+    return storage && typeof storage.getItem === 'function'
+      ? storage
+      : undefined;
+  } catch {
+    // Access itself can throw where storage is blocked: no persistence then.
+    return undefined;
+  }
+};
+
+/** Writes the open session to the tab storage, replacing any previous one. */
+export const persistSession = (user: User | null, token: string): void => {
+  try {
+    tabStorage()?.setItem(
+      STORAGE_KEYS.AUTH_SESSION,
+      JSON.stringify({ user, token })
+    );
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+};
+
+/** Forgets the persisted session: the next reload starts anonymous. */
+export const clearPersistedSession = (): void => {
+  try {
+    tabStorage()?.removeItem(STORAGE_KEYS.AUTH_SESSION);
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+};
+
+/**
+ * The session a previous page load left in the tab storage, when there is
+ * one worth restoring.
+ *
+ * A payload that is not a session --unreadable, or without a credential,
+ * or with a principal that carries no id-- is forgotten instead of being
+ * restored: storage is not an authority, the service still decides on
+ * every call whether the credential is accepted.
+ */
+export const readPersistedSession = (): {
+  user: User | null;
+  token: string;
+} | null => {
+  let raw: string | null | undefined;
+  try {
+    raw = tabStorage()?.getItem(STORAGE_KEYS.AUTH_SESSION);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    clearPersistedSession();
+    return null;
+  }
+
+  const candidate = parsed as { user?: unknown; token?: unknown } | null;
+  const token = candidate?.token;
+  if (typeof token !== 'string' || token.length === 0) {
+    clearPersistedSession();
+    return null;
+  }
+
+  const user = candidate?.user;
+  if (user === null || user === undefined) {
+    return { user: null, token };
+  }
+  if (
+    typeof user !== 'object' ||
+    typeof (user as User).id !== 'string' ||
+    (user as User).id.length === 0
+  ) {
+    clearPersistedSession();
+    return null;
+  }
+  return { user: user as User, token };
+};
+
+/**
+ * Whether a remembered destination is one sign-in may return to: a path of
+ * this console, never the sign-in page itself and never an address elsewhere.
+ */
+const isReturnTo = (path: unknown): path is string => {
+  if (typeof path !== 'string') return false;
+  // The router also matches '/login/' and '/LOGIN' against the sign-in
+  // route, so those spellings are the sign-in page too (HSP-513).
+  const pathname = path.split(/[?#]/)[0].toLowerCase();
+  return (
+    path.startsWith('/') &&
+    !path.startsWith('//') &&
+    pathname !== '/login' &&
+    !pathname.startsWith('/login/')
+  );
+};
+
+/**
+ * Remembers where a protected route was heading when it sent the session
+ * to sign in, so sign-in can return there even when the navigation state
+ * that carried the destination did not survive.
+ */
+export const rememberReturnTo = (path: string): void => {
+  if (!isReturnTo(path)) return;
+  try {
+    tabStorage()?.setItem(STORAGE_KEYS.RETURN_TO, path);
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+};
+
+/** The destination remembered for sign-in, when there is a usable one. */
+export const peekReturnTo = (): string | null => {
+  try {
+    const remembered = tabStorage()?.getItem(STORAGE_KEYS.RETURN_TO);
+    return isReturnTo(remembered) ? remembered : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Reads the remembered destination and forgets it, sign-in having landed. */
+export const consumeReturnTo = (): string | null => {
+  const remembered = peekReturnTo();
+  try {
+    tabStorage()?.removeItem(STORAGE_KEYS.RETURN_TO);
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+  return remembered;
 };
 
 /**
@@ -82,16 +223,23 @@ export const selectPrincipalSessionKey = (
 };
 
 /**
- * Creates a strictly in-memory auth store (no `localStorage` persistence).
+ * Creates the auth store, restoring the session the tab storage kept.
+ *
+ * The restored credential is carried, not trusted: the service still
+ * decides on every call whether it is accepted, and a 401 ends the
+ * restored session like any other. Restoring synchronously is what keeps
+ * a reload or a direct link on its own page instead of bouncing through
+ * the sign-in page first.
  */
 export const createAuthStore = () => {
   purgeLegacyPersistedAuthStorage();
+  const restored = readPersistedSession();
 
   return create<AuthState>()((set, get) => ({
-    // Initial state — strictly in memory, never hydrated from localStorage.
-    user: null,
-    token: null,
-    isAuthenticated: false,
+    // Initial state — restored from the tab storage, never from localStorage.
+    user: restored?.user ?? null,
+    token: restored?.token ?? null,
+    isAuthenticated: Boolean(restored?.token),
     sessionEpoch: 0,
     administrativeCapability: 'unknown',
     isLoading: false,
@@ -100,6 +248,7 @@ export const createAuthStore = () => {
     // Actions
     login: (user, token) => {
       purgeLegacyPersistedAuthStorage();
+      persistSession(user, token);
       set(state => ({
         user,
         token,
@@ -115,6 +264,8 @@ export const createAuthStore = () => {
 
     logout: () => {
       purgeLegacyPersistedAuthStorage();
+      clearPersistedSession();
+      consumeReturnTo();
       set(state => ({
         user: null,
         token: null,
@@ -141,6 +292,10 @@ export const createAuthStore = () => {
             : state.administrativeCapability,
         };
       });
+      // Only a credential can be restored; a user without one is not a
+      // session a reload could bring back.
+      const token = get().token;
+      if (token) persistSession(user, token);
     },
 
     setToken: token => {
@@ -152,6 +307,11 @@ export const createAuthStore = () => {
         administrativeCapability:
           token !== state.token ? 'unknown' : state.administrativeCapability,
       }));
+      if (token) {
+        persistSession(get().user, token);
+      } else {
+        clearPersistedSession();
+      }
     },
 
     probeAdministrativeCapability: async () => {

@@ -5,7 +5,11 @@ import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
 import { Spinner } from '@/components/ui/Spinner';
-import { useAuth } from '@/shared/stores/auth.store';
+import {
+  consumeReturnTo,
+  peekReturnTo,
+  useAuth,
+} from '@/shared/stores/auth.store';
 import {
   SessionRefusalError,
   theUserOf,
@@ -41,9 +45,22 @@ const Login = () => {
   const fromLocation = location.state?.from as
     | { pathname?: string; search?: string; hash?: string }
     | undefined;
-  const from = fromLocation?.pathname
+  // The navigation state carries the destination on the usual path; the
+  // tab storage keeps it when that state did not survive (return-to).
+  const candidate = fromLocation?.pathname
     ? `${fromLocation.pathname}${fromLocation.search ?? ''}${fromLocation.hash ?? ''}`
-    : '/';
+    : peekReturnTo();
+  // The router also matches '/login/' and '/LOGIN' against this page,
+  // so those spellings count as the sign-in page itself (HSP-513).
+  const candidatePathname = candidate?.split(/[?#]/)[0].toLowerCase();
+  const from =
+    candidate &&
+    candidate.startsWith('/') &&
+    !candidate.startsWith('//') &&
+    candidatePathname !== '/login' &&
+    !candidatePathname?.startsWith('/login/')
+      ? candidate
+      : '/';
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -60,6 +77,7 @@ const Login = () => {
       const session = await verifyCredential(credential);
 
       login(theUserOf(session), credential);
+      consumeReturnTo();
       showSuccess('Signed in', 'The service accepted your access token.');
 
       // Redirect to the intended page or home
