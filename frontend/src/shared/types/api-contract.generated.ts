@@ -13,7 +13,7 @@ export interface paths {
         };
         /**
          * Consultar el uso de la cuenta del solicitante
-         * @description Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los contadores superiores de la autoridad configurada o, si no existe, del registro local de regulación de carga. Los contadores de sesión siguen siendo locales al proceso. Los indicadores durable reflejan la presencia de un proveedor, no una verificación independiente de durabilidad física ni garantías de facturación. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.
+         * @description Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los bytes almacenados de la autoridad durable configurada; si no existe, los deriva de la suma de los tamaños de los activos del catálogo de la cuenta, que sobrevive a un reinicio y leen igual todas las réplicas; solo sin autoridad ni catálogo responde con el contador local del proceso. Los bytes en curso y los contadores de sesión siguen siendo locales al proceso salvo autoridad durable. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.
          */
         get: operations["get_usage"];
         put?: never;
@@ -1806,9 +1806,9 @@ export interface components {
         };
         /** @description The selected stored-byte observation and the provider-presence flag. */
         AccountStoredUsage: {
-            /** @description The provider's name, or in-process when no provider is configured. */
+            /** @description The provider's name, 'catalog' for the catalog sum, or in-process when neither is configured. */
             authority: string;
-            /** @description Whether a provider is configured; not independent proof of physical durability. */
+            /** @description Whether the stored-byte observation survives a restart and is shared by every replica. */
             durable: boolean;
             /**
              * Format: int64
@@ -1817,7 +1817,7 @@ export interface components {
             limit: number | null;
             /**
              * Format: int64
-             * @description Stored bytes selected from the provider or the local shaping ledger.
+             * @description Stored bytes selected from the authority, the catalog sum, or the local shaping ledger.
              */
             stored_bytes: number;
         };
@@ -1840,7 +1840,7 @@ export interface components {
             note: string;
             /**
              * Format: int64
-             * @description Stored bytes from the configured authority, or the local shaping ledger.
+             * @description Stored bytes from the durable authority, from the catalog sum when there is none, or from this process's shaping ledger when neither is wired.
              */
             stored_bytes: number;
         };
