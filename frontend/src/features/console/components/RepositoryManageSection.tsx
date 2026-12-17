@@ -18,6 +18,16 @@
  * A refusal is a motive, not a dead button: when the service refuses
  * a change with a permission failure, the refused action stops being
  * offered in this card.
+ *
+ * The configuration read also previews, separately for the tags, the
+ * admission and the freeze, whether this principal may ask for each
+ * change: an action the preview does not permit is presented without
+ * its form, disabled with its reason beside it, and the served values
+ * stay visible —reading never needed the permission to write. The
+ * preview governs the presentation only, as the promotion preview
+ * does: it grants nothing, every write still decides when it is
+ * sent, and a payload without a conclusive preview presents every
+ * action without authorization.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -35,6 +45,7 @@ import {
 import { deploymentFeatureReason } from '../lib/deploymentFeatures';
 import type { Failure } from '../api/errors';
 import type {
+  ConfigurationAction,
   PatchRepositoryConfigurationBody,
   PublisherSpecBody,
   RepositoryAdmissionDeclaration,
@@ -419,6 +430,31 @@ const OutcomeNotice = ({ outcome }: { outcome: Outcome | null }) => {
   );
 };
 
+/**
+ * The reason an action is presented without authorization, or null
+ * when the preview permits it.
+ *
+ * Only an explicit `available` preview permits: an absent preview, a
+ * malformed one or an unavailable one all present the action without
+ * authorization —the unavailable one with the reason the service
+ * served, the others with the unchecked reason—, because the absence
+ * of a conclusive answer is not a permit.
+ */
+const permissionReasonOf = (
+  action: ConfigurationAction | undefined,
+  uncheckedReason: string
+): string | null => {
+  if (action?.kind === 'available') return null;
+  if (
+    action?.kind === 'unavailable' &&
+    typeof action.reason === 'string' &&
+    action.reason.trim().length > 0
+  ) {
+    return action.reason;
+  }
+  return uncheckedReason;
+};
+
 interface RepositoryManageSectionProps {
   repository: RepositorySummary;
 }
@@ -507,6 +543,21 @@ export const RepositoryManageSection = ({
   const currentTags = tagsOf(settings);
   const admission = admissionOf(settings);
   const currentFreeze = freezeOf(settings);
+  // Each action is governed by its own preview, before anything is
+  // edited: a missing or inconclusive preview presents the action
+  // without authorization, never with it.
+  const tagsPermissionReason = permissionReasonOf(
+    data?.actions?.tags,
+    'Tags change permission could not be checked.'
+  );
+  const admissionPermissionReason = permissionReasonOf(
+    data?.actions?.admission,
+    'Admission change permission could not be checked.'
+  );
+  const freezePermissionReason = permissionReasonOf(
+    data?.actions?.freeze,
+    'Freeze permission could not be checked.'
+  );
 
   /** Loads a re-read configuration into the forms, exactly as served. */
   const syncForms = (served: RepositoryConfiguration) => {
@@ -578,7 +629,7 @@ export const RepositoryManageSection = ({
   };
 
   const saveTags = async () => {
-    if (!data) return;
+    if (!data || tagsPermissionReason !== null) return;
     const parsed = parseTagsInput(tagsInput);
     const intended: string[] | null = parsed.length > 0 ? parsed : null;
     const body: PatchRepositoryConfigurationBody = {
@@ -631,7 +682,7 @@ export const RepositoryManageSection = ({
   };
 
   const saveAdmission = async () => {
-    if (!data) return;
+    if (!data || admissionPermissionReason !== null) return;
     const declaration = intendedAdmission();
     setPatchTarget('admission');
     setAdmissionOutcome(null);
@@ -669,7 +720,7 @@ export const RepositoryManageSection = ({
   };
 
   const removeAdmission = async () => {
-    if (!data) return;
+    if (!data || admissionPermissionReason !== null) return;
     setPatchTarget('removeAdmission');
     setAdmissionOutcome(null);
     patch.reset();
@@ -700,7 +751,7 @@ export const RepositoryManageSection = ({
   });
 
   const confirmFreeze = async () => {
-    if (!data) return;
+    if (!data || freezePermissionReason !== null) return;
     const declaration = intendedFreeze();
     setFreezeOutcome(null);
     freeze.reset();
@@ -729,7 +780,7 @@ export const RepositoryManageSection = ({
   };
 
   const confirmRelease = async () => {
-    if (!data) return;
+    if (!data || freezePermissionReason !== null) return;
     setFreezeOutcome(null);
     release.reset();
     freeze.reset();
@@ -1022,6 +1073,27 @@ export const RepositoryManageSection = ({
                       Editing tags is not offered while the service refuses it.
                     </p>
                   </div>
+                ) : tagsPermissionReason ? (
+                  <div className="flex flex-col gap-2">
+                    <div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled
+                        aria-describedby="repository-manage-tags-permission-reason"
+                        data-testid="repository-manage-save-tags"
+                      >
+                        Save tags
+                      </Button>
+                    </div>
+                    <p
+                      id="repository-manage-tags-permission-reason"
+                      className="text-xs text-[var(--hodei-text-muted)]"
+                      data-testid="repository-manage-tags-permission-reason"
+                    >
+                      {tagsPermissionReason}
+                    </p>
+                  </div>
                 ) : (
                   <>
                     {patchFailure && patchTarget === 'tags' && (
@@ -1131,6 +1203,39 @@ export const RepositoryManageSection = ({
                     <p className="text-xs text-[var(--hodei-text-muted)]">
                       Editing admission is not offered while the service refuses
                       it.
+                    </p>
+                  </div>
+                ) : admissionPermissionReason ? (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled
+                        aria-describedby="repository-manage-admission-permission-reason"
+                        data-testid="repository-manage-save-admission"
+                      >
+                        Save admission
+                      </Button>
+                      {(admission.current !== null || admission.malformed) && (
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          disabled
+                          aria-describedby="repository-manage-admission-permission-reason"
+                          data-testid="repository-manage-remove-admission"
+                        >
+                          Remove admission
+                        </Button>
+                      )}
+                    </div>
+                    <p
+                      id="repository-manage-admission-permission-reason"
+                      className="text-xs text-[var(--hodei-text-muted)]"
+                      data-testid="repository-manage-admission-permission-reason"
+                    >
+                      {admissionPermissionReason}
                     </p>
                   </div>
                 ) : (
@@ -1319,6 +1424,39 @@ export const RepositoryManageSection = ({
                     <p className="text-xs text-[var(--hodei-text-muted)]">
                       Freezing and releasing the freeze are not offered while
                       the service refuses them.
+                    </p>
+                  </div>
+                ) : freezePermissionReason ? (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled
+                        aria-describedby="repository-manage-freeze-permission-reason"
+                        data-testid="repository-manage-freeze-button"
+                      >
+                        Freeze publications
+                      </Button>
+                      {currentFreeze.current && (
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          disabled
+                          aria-describedby="repository-manage-freeze-permission-reason"
+                          data-testid="repository-manage-release-freeze-button"
+                        >
+                          Release freeze
+                        </Button>
+                      )}
+                    </div>
+                    <p
+                      id="repository-manage-freeze-permission-reason"
+                      className="text-xs text-[var(--hodei-text-muted)]"
+                      data-testid="repository-manage-freeze-permission-reason"
+                    >
+                      {freezePermissionReason}
                     </p>
                   </div>
                 ) : (

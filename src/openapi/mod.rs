@@ -361,6 +361,8 @@ use utoipa::OpenApi;
             crate::handlers::catalog_repositories::CreateRepositoryBody,
             crate::handlers::catalog_repositories::FreezeView,
             crate::handlers::catalog_repositories::ConfigurationView,
+            crate::handlers::catalog_repositories::ConfigurationActionsView,
+            crate::handlers::catalog_repositories::ConfigurationActionView,
             crate::handlers::catalog_repositories::PatchConfigurationBody,
             crate::handlers::catalog_repositories::AdmissionChange,
             crate::handlers::catalog_repositories::AdmissionProviderChange,

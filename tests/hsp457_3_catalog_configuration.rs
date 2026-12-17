@@ -16,6 +16,10 @@
 //!   expectation is a `412` that names both versions and writes nothing;
 //! - every field the edit names asks for the management action of its
 //!   section, and the edit itself asks for the dedicated action;
+//! - the read **previews** each action separately —tags, admission
+//!   and freeze— with the evaluations its write concatenates, and the
+//!   preview grants nothing: it only governs how the console presents
+//!   the action before anything is edited;
 //! - the **freeze writers that already existed** carry the same expectation:
 //!   a `PUT`/`DELETE` of the publication freeze with a stale `If-Match`
 //!   writes nothing, and a dependency freeze placed or released with a stale
@@ -614,6 +618,32 @@ fn cedar_without_tag_management() -> Arc<dyn AuthorizerPort> {
     )
 }
 
+/// Alice only reads: the view answers and no action is previewed available.
+fn cedar_read_only() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action == Artifacts::Action::"ReadRepository",
+        resource
+    );"#,
+    )
+}
+
+/// Alice only freezes: the freeze action previews available and the
+/// edit sections do not.
+fn cedar_freeze_only() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action in [
+            Artifacts::Action::"ReadRepository",
+            Artifacts::Action::"ManageRepositoryFreeze"
+        ],
+        resource
+    );"#,
+    )
+}
+
 /// Alice reaches nothing of the configuration: the edit is a `403` and the
 /// read is a `403` too.
 fn cedar_without_configuration() -> Arc<dyn AuthorizerPort> {
@@ -829,6 +859,78 @@ async fn the_view_refuses_the_credential_it_cannot_read_and_the_repository_it_ca
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// The actions of the view, read back from one answer.
+fn the_actions_of(body: &str) -> Value {
+    let view: Value = serde_json::from_str(body).expect("the view is a JSON document");
+    view["actions"].clone()
+}
+
+/// The view previews each action independently, with the evaluations
+/// its write concatenates: a full profile sees every action available,
+/// a profile without the tag action loses only the tags, a
+/// freeze-only profile previews only the freeze, and a read-only
+/// profile still reads the view with every action unavailable and
+/// its reason —without anyone having provoked a `403`.
+#[tokio::test]
+async fn the_view_previews_each_configuration_action_independently() {
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let (catalog, inner) = ConfigurationCatalog::shared();
+    seed(&inner, ACCOUNT, "release", json!({ "tags": ["stable"] }));
+
+    let read = |app: axum::Router| async move {
+        let (status, body, _) = the_answer(
+            app,
+            "GET",
+            "/api/v1/catalog/repositories/release/configuration",
+            Some("alice"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        the_actions_of(&body)
+    };
+
+    let actions = read(app_with(cedar(), catalog.clone(), &dir)).await;
+    assert_eq!(actions["tags"]["kind"], "available", "{actions}");
+    assert_eq!(actions["admission"]["kind"], "available", "{actions}");
+    assert_eq!(actions["freeze"]["kind"], "available", "{actions}");
+
+    let actions = read(app_with(
+        cedar_without_tag_management(),
+        catalog.clone(),
+        &dir,
+    ))
+    .await;
+    assert_eq!(actions["tags"]["kind"], "unavailable", "{actions}");
+    assert!(
+        actions["tags"]["reason"]
+            .as_str()
+            .expect("the reason of the tags")
+            .contains("may not change the tags"),
+        "{actions}"
+    );
+    assert_eq!(actions["admission"]["kind"], "available", "{actions}");
+    assert_eq!(actions["freeze"]["kind"], "available", "{actions}");
+
+    let actions = read(app_with(cedar_freeze_only(), catalog.clone(), &dir)).await;
+    assert_eq!(actions["tags"]["kind"], "unavailable", "{actions}");
+    assert_eq!(actions["admission"]["kind"], "unavailable", "{actions}");
+    assert_eq!(actions["freeze"]["kind"], "available", "{actions}");
+
+    let actions = read(app_with(cedar_read_only(), catalog, &dir)).await;
+    for action in ["tags", "admission", "freeze"] {
+        assert_eq!(actions[action]["kind"], "unavailable", "{actions}");
+        assert!(
+            actions[action]["reason"]
+                .as_str()
+                .expect("the reason of the preview")
+                .contains("may not"),
+            "{actions}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

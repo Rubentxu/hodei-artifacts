@@ -259,6 +259,19 @@ export type CreateRepositoryBody =
 export type RepositoryConfiguration =
   components['schemas']['ConfigurationView'];
 
+/**
+ * One configuration action the service previews for this principal.
+ *
+ * A capability preview, as the promotion preview is: the service
+ * evaluated the permission on the repository, and the answer governs
+ * the presentation only. It grants nothing —every write still
+ * decides when it is asked— and an absent preview (a payload without
+ * one) decides nothing either, so the action is presented without
+ * authorization until a conclusive preview replaces it.
+ */
+export type ConfigurationAction =
+  components['schemas']['ConfigurationActionView'];
+
 /** The body of an edit of the configuration: tags, admission, freeze and the read version. */
 export type PatchRepositoryConfigurationBody =
   components['schemas']['PatchConfigurationBody'];
