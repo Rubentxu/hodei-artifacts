@@ -142,8 +142,9 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/settings/policies',
-        // Each IAM operation is authorized separately by the service; a
-        // denied list request must not suppress a separately permitted create.
+        // The route stays open so a refusal is shown in place; the page
+        // itself withholds the policy form when the load is refused (403),
+        // instead of offering an operation that can only fail (HSP-517).
         element: <PoliciesPage />,
       },
       {

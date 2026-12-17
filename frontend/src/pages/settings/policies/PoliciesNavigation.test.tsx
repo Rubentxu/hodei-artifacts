@@ -16,9 +16,9 @@ import { server } from '@/shared/test/mocks/server';
 vi.mock('@/pages/Dashboard', () => ({ Dashboard: () => <div>Overview</div> }));
 const Routes = () => useRoutes(routeConfig);
 
-describe('IAM policy navigation with independent permissions', () => {
+describe('IAM policy navigation without permission', () => {
   afterEach(() => act(() => useAuthStore.getState().logout()));
-  it('navigates from overview when list is denied, creates only after POST succeeds, and keeps admin closed', async () => {
+  it('navigates from overview when list is denied, offers no creation, and keeps admin closed', async () => {
     let creates = 0;
     server.use(
       http.get(
@@ -65,17 +65,14 @@ describe('IAM policy navigation with independent permissions', () => {
     );
     await screen.findByRole('heading', { name: 'Access Policies' });
     expect(await screen.findByRole('alert')).toHaveTextContent('permission');
-    fireEvent.change(screen.getByLabelText('Policy ID'), {
-      target: { value: 'sample' },
-    });
-    fireEvent.change(screen.getByLabelText('Cedar content'), {
-      target: { value: 'permit;' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: /^Create$/ }));
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'IAM policy created'
-    );
-    expect(creates).toBe(1);
+    expect(
+      screen.getByText(/do not have permission to manage IAM policies/)
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText('Policy ID')).toBeNull();
+    expect(screen.queryByLabelText('Cedar content')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Create$/ })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(creates).toBe(0);
     await act(async () => {
       await useAuthStore.getState().probeAdministrativeCapability();
     });

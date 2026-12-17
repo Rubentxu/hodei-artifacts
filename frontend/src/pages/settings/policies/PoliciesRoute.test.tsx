@@ -9,7 +9,7 @@ import {
 import type { ReactElement } from 'react';
 
 describe('IAM policy routing', () => {
-  it('requires a session but does not infer write permission from the list probe', () => {
+  it('requires a session; the page, not the route, withholds creation on refusal', () => {
     const matches = matchRoutes(routeConfig, '/settings/policies')!;
     expect((matches[0].route.element as ReactElement).type).toBe(AuthRequired);
     expect(
