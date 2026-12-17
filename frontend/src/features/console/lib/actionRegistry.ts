@@ -222,12 +222,33 @@ export const actionMatchesQuery = (
     query
   );
 
-/** The entries a partial query finds, in registry order. */
+/**
+ * The entries a partial query finds, ranked by how their title
+ * answers it: exact title first, then a title the query prefixes,
+ * then a title containing it, then the rest — entries a
+ * description or a keyword only mentions. Each tier keeps the
+ * registry order, and an empty query returns the registry as
+ * declared, so a query no title answers changes nothing.
+ */
 export const filterActions = (
   query: string,
   actions: readonly ConsoleAction[] = ACTION_REGISTRY
-): ConsoleAction[] =>
-  actions.filter(action => actionMatchesQuery(action, query));
+): ConsoleAction[] => {
+  const matches = actions.filter(action =>
+    actionMatchesQuery(action, query)
+  );
+  const needle = fold(query);
+  if (!needle) return matches;
+  const titleTier = (title: string): number => {
+    const foldedTitle = fold(title);
+    if (foldedTitle === needle) return 0;
+    if (foldedTitle.startsWith(needle)) return 1;
+    if (foldedTitle.includes(needle)) return 2;
+    return 3;
+  };
+  // Array sort is stable: registry order survives inside a tier.
+  return matches.sort((a, b) => titleTier(a.title) - titleTier(b.title));
+};
 
 /**
  * Every page and action of the console, in reading order: the
