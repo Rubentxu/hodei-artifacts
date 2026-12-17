@@ -157,7 +157,7 @@ describe('the sign-in of the console', () => {
     expect(askedPaths).toEqual(['/api/v1/account/usage']);
   });
 
-  it('keeps the credential in memory and writes nothing to a storage', async () => {
+  it('keeps the credential out of localStorage', async () => {
     const credential = aCredential();
     const storage = globalThis.localStorage.setItem as Mock;
     storage.mockClear();
@@ -189,4 +189,36 @@ describe('the sign-in of the console', () => {
       .filter(value => value.includes(credential));
     expect(written).toEqual([]);
   });
+
+  // The router also matches '/login/' and '/LOGIN' against this page, so
+  // a return-to spelled either way is this page itself and sign-in falls
+  // back to the default destination instead of landing back here (HSP-513).
+  it.each(['/login/', '/LOGIN'])(
+    'falls back to the default destination when the return-to is %s',
+    async returnTo => {
+      server.use(
+        http.get('/api/v1/account/usage', () =>
+          HttpResponse.json({ account: 'acme' })
+        )
+      );
+
+      render(
+        <MemoryRouter
+          initialEntries={[
+            { pathname: '/login', state: { from: { pathname: returnTo } } },
+          ]}
+        >
+          <Login />
+          <WhereAmI />
+        </MemoryRouter>
+      );
+
+      await offer(aCredential());
+
+      await waitFor(() => {
+        expect(useAuthStore.getState().isAuthenticated).toBe(true);
+        expect(screen.getByTestId('pathname').textContent).toBe('/');
+      });
+    }
+  );
 });

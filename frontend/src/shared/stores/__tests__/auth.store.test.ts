@@ -164,6 +164,28 @@ describe('auth store tab-scoped session persistence (HSP-513, ex HSP-337)', () =
     rememberReturnTo('//evil.example/phish');
     rememberReturnTo('console/repositories');
     expect(peekReturnTo()).toBeNull();
+
+    // Spellings the router also matches against the sign-in route are
+    // the sign-in page too (HSP-513): never remembered, never read back.
+    for (const variant of [
+      '/login/',
+      '/LOGIN',
+      '/Login/',
+      '/login?next=/console',
+      '/login#top',
+      '/LOGIN/',
+    ]) {
+      rememberReturnTo(variant);
+      expect(peekReturnTo()).toBeNull();
+      sessionMock.backing.set(STORAGE_KEYS.RETURN_TO, variant);
+      expect(peekReturnTo()).toBeNull();
+      sessionMock.backing.delete(STORAGE_KEYS.RETURN_TO);
+    }
+
+    // A merely similar path is not the sign-in page and is still kept.
+    rememberReturnTo('/login-settings');
+    expect(peekReturnTo()).toBe('/login-settings');
+    expect(consumeReturnTo()).toBe('/login-settings');
   });
 
   it('does not rehydrate legacy tokens stored in localStorage and purges them on initialization', () => {

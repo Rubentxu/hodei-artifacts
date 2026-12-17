@@ -158,13 +158,18 @@ export const readPersistedSession = (): {
  * Whether a remembered destination is one sign-in may return to: a path of
  * this console, never the sign-in page itself and never an address elsewhere.
  */
-const isReturnTo = (path: unknown): path is string =>
-  typeof path === 'string' &&
-  path.startsWith('/') &&
-  !path.startsWith('//') &&
-  path !== '/login' &&
-  !path.startsWith('/login?') &&
-  !path.startsWith('/login#');
+const isReturnTo = (path: unknown): path is string => {
+  if (typeof path !== 'string') return false;
+  // The router also matches '/login/' and '/LOGIN' against the sign-in
+  // route, so those spellings are the sign-in page too (HSP-513).
+  const pathname = path.split(/[?#]/)[0].toLowerCase();
+  return (
+    path.startsWith('/') &&
+    !path.startsWith('//') &&
+    pathname !== '/login' &&
+    !pathname.startsWith('/login/')
+  );
+};
 
 /**
  * Remembers where a protected route was heading when it sent the session

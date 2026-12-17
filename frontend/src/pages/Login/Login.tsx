@@ -50,13 +50,15 @@ const Login = () => {
   const candidate = fromLocation?.pathname
     ? `${fromLocation.pathname}${fromLocation.search ?? ''}${fromLocation.hash ?? ''}`
     : peekReturnTo();
+  // The router also matches '/login/' and '/LOGIN' against this page,
+  // so those spellings count as the sign-in page itself (HSP-513).
+  const candidatePathname = candidate?.split(/[?#]/)[0].toLowerCase();
   const from =
     candidate &&
     candidate.startsWith('/') &&
     !candidate.startsWith('//') &&
-    candidate !== '/login' &&
-    !candidate.startsWith('/login?') &&
-    !candidate.startsWith('/login#')
+    candidatePathname !== '/login' &&
+    !candidatePathname?.startsWith('/login/')
       ? candidate
       : '/';
 
