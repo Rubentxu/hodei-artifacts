@@ -107,6 +107,7 @@ export const CommandPalette = () => {
   );
   const tokenAvailability = useDeploymentFeature('tokenManagement');
   const profileAvailability = useDeploymentFeature('profileManagement');
+  const userAvailability = useDeploymentFeature('userManagement');
   const investigationsAvailability = useDeploymentFeature('investigations');
   const trustedPublishersAvailability =
     useDeploymentFeature('trustedPublishers');
@@ -132,6 +133,7 @@ export const CommandPalette = () => {
       deploymentFeatures: {
         tokenManagement: tokenAvailability,
         profileManagement: profileAvailability,
+        userManagement: userAvailability,
         investigations: investigationsAvailability,
         trustedPublishers: trustedPublishersAvailability,
       },
@@ -140,6 +142,7 @@ export const CommandPalette = () => {
       administrativeCapability,
       tokenAvailability,
       profileAvailability,
+      userAvailability,
       investigationsAvailability,
       trustedPublishersAvailability,
     ]
@@ -178,7 +181,9 @@ export const CommandPalette = () => {
           title: repository.name,
           subtitle: `${repository.format} · ${repository.mode}`,
           requirement: 'Available when signed in',
-          to: '/console/repositories',
+          // The known repository travels with the destination: the
+          // browser opens scoped to it, as a repository result should.
+          to: `/console/browse?repository=${encodeURIComponent(repository.name)}`,
         });
       }
     }

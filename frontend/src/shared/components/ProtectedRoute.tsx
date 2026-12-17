@@ -7,6 +7,8 @@ import {
 } from '@/shared/stores/auth.store';
 import { Badge } from '@/components/ui/Badge';
 import { Spinner } from '@/components/ui/Spinner';
+import { useCapabilities } from '@/features/console/hooks/useConsole';
+import { deploymentFeatureAvailability } from '@/features/console/lib/deploymentFeatures';
 import { ADMIN_DESTINATIONS } from '@/pages/admin/adminDestinations';
 
 interface ProtectedRouteProps {
@@ -35,9 +37,7 @@ export const ProtectedRoute = ({
   if (requireAuth && !hasActiveSession) {
     // Remember the destination in the tab storage as well: the navigation
     // state alone does not survive every way of reaching the sign-in page.
-    rememberReturnTo(
-      `${location.pathname}${location.search}${location.hash}`
-    );
+    rememberReturnTo(`${location.pathname}${location.search}${location.hash}`);
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
@@ -66,42 +66,57 @@ export const PublicOnly = ({ children }: { children: ReactNode }) => (
  * credential and nothing here sends the principal away.
  *
  * The refusal also enumerates the sections of the area it closes and
- * says that each requires an administrator role, so what is behind the
- * gate can be known without opening it. The list is the static one the
+ * says what each one asks of its reader, so what is behind the gate
+ * can be known without opening it. The list is the static one the
  * administration page itself declares (`ADMIN_DESTINATIONS`): section
  * names and their requirement, and no data of any account or principal.
  * The sections are named, not linked: every one of them would answer
- * with this same refusal.
+ * with this same refusal. A section whose deployment feature this
+ * installation does not declare is named with that fact instead of
+ * the administrator badge: even an administrator could not use it
+ * here, and saying otherwise would promise a management that cannot
+ * happen.
  */
-const AdministrativeDenied = () => (
-  <div
-    role="alert"
-    data-testid="administrative-denied"
-    className="mx-auto my-12 max-w-lg rounded-lg border border-red-200 bg-red-50 p-6 text-red-900"
-  >
-    <h1 className="text-center text-lg font-semibold">Access denied</h1>
-    <p className="mt-2 text-center text-sm">
-      The service refused this principal for the administrative surface (403).
-      Your session stays open: only the administration area is closed to you.
-    </p>
-    <p className="mt-4 text-sm font-medium">
-      The administration area requires an administrator role. Its sections are:
-    </p>
-    <ul className="mt-2 flex list-none flex-col gap-2">
-      {ADMIN_DESTINATIONS.map(section => (
-        <li
-          key={section.to}
-          className="flex flex-wrap items-center gap-2 text-sm"
-          data-testid={`administrative-section-${section.title}`}
-        >
-          <span className="font-medium">{section.title}</span>
-          <span>{section.description}</span>
-          <Badge variant="warning">Requires administrator</Badge>
-        </li>
-      ))}
-    </ul>
-  </div>
-);
+const AdministrativeDenied = () => {
+  const capabilities = useCapabilities();
+  const badgeOf = (feature: (typeof ADMIN_DESTINATIONS)[number]['feature']) =>
+    feature !== undefined &&
+    !capabilities.isPending &&
+    !capabilities.error &&
+    deploymentFeatureAvailability(capabilities.data, feature) === 'unavailable'
+      ? 'Not available in this deployment'
+      : 'Requires administrator';
+  return (
+    <div
+      role="alert"
+      data-testid="administrative-denied"
+      className="mx-auto my-12 max-w-lg rounded-lg border border-red-200 bg-red-50 p-6 text-red-900"
+    >
+      <h1 className="text-center text-lg font-semibold">Access denied</h1>
+      <p className="mt-2 text-center text-sm">
+        The service refused this principal for the administrative surface (403).
+        Your session stays open: only the administration area is closed to you.
+      </p>
+      <p className="mt-4 text-sm font-medium">
+        The administration area requires an administrator role. Its sections
+        are:
+      </p>
+      <ul className="mt-2 flex list-none flex-col gap-2">
+        {ADMIN_DESTINATIONS.map(section => (
+          <li
+            key={section.to}
+            className="flex flex-wrap items-center gap-2 text-sm"
+            data-testid={`administrative-section-${section.title}`}
+          >
+            <span className="font-medium">{section.title}</span>
+            <span>{section.description}</span>
+            <Badge variant="warning">{badgeOf(section.feature)}</Badge>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+};
 
 /**
  * The absence of an answer, as the console shows it.
@@ -169,9 +184,7 @@ export const AdministrativeRequired = ({
   }
 
   if (!hasActiveSession) {
-    rememberReturnTo(
-      `${location.pathname}${location.search}${location.hash}`
-    );
+    rememberReturnTo(`${location.pathname}${location.search}${location.hash}`);
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 

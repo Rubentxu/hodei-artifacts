@@ -143,7 +143,9 @@ export const routeConfig: RouteObject[] = [
         handle: { documentTitle: 'User Management' },
         element: (
           <AdministrativeRequired>
-            <UsersPage />
+            <CapabilityRequired feature="userManagement">
+              <UsersPage />
+            </CapabilityRequired>
           </AdministrativeRequired>
         ),
       },
@@ -261,9 +263,7 @@ setApiRedirectHandler(path => {
   const from =
     pathname === path ? location.state?.from : { ...location, pathname };
   if (pathname !== path) {
-    rememberReturnTo(
-      `${pathname}${location.search}${location.hash}`
-    );
+    rememberReturnTo(`${pathname}${location.search}${location.hash}`);
   }
   void router.navigate(path, { replace: true, state: { from } });
 });
