@@ -2,11 +2,14 @@
  * The WebMCP read pilot (HSP-531) against the single registry.
  *
  * No real WebMCP runtime is available in this environment, so the
- * runtime here is a declared test double: `FakeModelContext`
- * stands in for `navigator.modelContext.registerTool` /
- * `unregisterTool` and records what was registered. That is the
- * limit AC5 names — the double proves derivation, execution and
- * denial, not that a shipping browser accepts the tools.
+ * runtime here is a declared test double in the current shape:
+ * `FakeModelContext` stands in for
+ * `document.modelContext.registerTool`, records what was
+ * registered and removes a tool only when the signal it was
+ * registered with aborts — there is no `unregisterTool` to lean
+ * on. That is the limit AC5 names — the double proves derivation,
+ * execution and denial, not that a shipping browser accepts the
+ * tools.
  *
  * What is measured: the tools are derived from `ACTION_REGISTRY`
  * command entries (id, title, description, keywords, requirement)
@@ -41,18 +44,31 @@ import {
   webMcpToolNameOf,
   type WebMcpModelContextLike,
   type WebMcpReadApi,
+  type WebMcpRegisterToolOptions,
   type WebMcpToolDefinition,
   type WebMcpToolsOptions,
 } from '../../lib/webMcp';
 
-/** The declared stand-in for the page WebMCP runtime. */
+/** The declared stand-in for the page WebMCP runtime, current shape. */
 class FakeModelContext implements WebMcpModelContextLike {
   readonly tools = new Map<string, WebMcpToolDefinition>();
-  registerTool(tool: WebMcpToolDefinition): void {
+  readonly signals: AbortSignal[] = [];
+  async registerTool(
+    tool: WebMcpToolDefinition,
+    options?: WebMcpRegisterToolOptions
+  ): Promise<void> {
+    const signal = options?.signal;
+    if (signal) {
+      this.signals.push(signal);
+      signal.addEventListener(
+        'abort',
+        () => {
+          this.tools.delete(tool.name);
+        },
+        { once: true }
+      );
+    }
     this.tools.set(tool.name, tool);
-  }
-  unregisterTool(name: string): void {
-    this.tools.delete(name);
   }
 }
 
@@ -300,6 +316,7 @@ describe('WebMCP read tool execution', () => {
       buildWebMcpReadTools(optionsWith(readApi)),
       'artifact_detail'
     );
+    expect(Object.keys(detail.inputSchema.properties)).toContain('asset_path');
 
     const byPath = await detail.execute({
       repository: 'libs',
@@ -448,7 +465,7 @@ describe('WebMCP denial without leaked content', () => {
 });
 
 describe('WebMCP registration and absence of runtime', () => {
-  it('registers the derived tools on a present runtime and removes them on disposal', () => {
+  it('registers the derived tools on a present runtime and removes them on disposal by abort', () => {
     const context = new FakeModelContext();
     const dispose = registerWebMcpReadTools({
       ...optionsWith(fakeReadApi()),
@@ -456,9 +473,14 @@ describe('WebMCP registration and absence of runtime', () => {
     });
 
     expect([...context.tools.keys()]).toEqual(expectedToolNames);
+    expect(context.signals).toHaveLength(expectedToolNames.length);
+    expect(context.signals.every(signal => !signal.aborted)).toBe(true);
 
     dispose();
+    // The fake has no removal by name: only the aborted batch
+    // signal can have taken the tools out.
     expect(context.tools.size).toBe(0);
+    expect(context.signals.every(signal => signal.aborted)).toBe(true);
 
     // Disposal is idempotent: a second call removes nothing more.
     dispose();
@@ -476,22 +498,24 @@ describe('WebMCP registration and absence of runtime', () => {
     expect(() => dispose()).not.toThrow();
   });
 
-  it('keeps the remaining tools when the runtime refuses one', () => {
+  it('keeps the remaining tools when the runtime rejects one registration', async () => {
     const context = new FakeModelContext();
-    const refusing: WebMcpModelContextLike = {
-      registerTool: tool => {
+    const rejecting: WebMcpModelContextLike = {
+      registerTool: async (tool, registerOptions) => {
         if (tool.name === 'artifact_search') {
           throw new Error('runtime refuses this tool');
         }
-        context.registerTool(tool);
+        return context.registerTool(tool, registerOptions);
       },
-      unregisterTool: name => context.unregisterTool(name),
     };
 
     const dispose = registerWebMcpReadTools({
       ...optionsWith(fakeReadApi()),
-      context: refusing,
+      context: rejecting,
     });
+    // Let the rejection land: it must be absorbed by the
+    // registration, not escape as an unhandled rejection.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
 
     expect([...context.tools.keys()]).toEqual(
       expectedToolNames.filter(name => name !== 'artifact_search')
@@ -500,28 +524,69 @@ describe('WebMCP registration and absence of runtime', () => {
     expect(context.tools.size).toBe(0);
   });
 
+  it('tolerates a legacy runtime: no promise returned, removal by name', () => {
+    const legacyTools = new Map<string, WebMcpToolDefinition>();
+    const legacy = {
+      registerTool: (tool: WebMcpToolDefinition) => {
+        legacyTools.set(tool.name, tool);
+      },
+      unregisterTool: (name: string) => {
+        legacyTools.delete(name);
+      },
+    } as unknown as WebMcpModelContextLike;
+
+    const dispose = registerWebMcpReadTools({
+      ...optionsWith(fakeReadApi()),
+      context: legacy,
+    });
+
+    expect([...legacyTools.keys()]).toEqual(expectedToolNames);
+    dispose();
+    // This runtime ignores the signal: only removal by name could
+    // have taken the tools out.
+    expect(legacyTools.size).toBe(0);
+  });
+
   it('detects absence strictly: no modelContext, no registerTool, no runtime', () => {
     expect(detectWebMcpModelContext({})).toBeUndefined();
+    expect(detectWebMcpModelContext({ document: {} })).toBeUndefined();
     expect(detectWebMcpModelContext({ navigator: {} })).toBeUndefined();
     expect(
-      detectWebMcpModelContext({ navigator: { modelContext: {} } })
+      detectWebMcpModelContext({ document: { modelContext: {} } })
     ).toBeUndefined();
     expect(
       detectWebMcpModelContext({
-        navigator: { modelContext: { registerTool: 'not-a-function' } },
+        document: { modelContext: { registerTool: 'not-a-function' } },
       })
     ).toBeUndefined();
-    const present = { registerTool: () => undefined };
+    const present = { registerTool: async () => undefined };
+    expect(
+      detectWebMcpModelContext({ document: { modelContext: present } })
+    ).toBe(present);
+    // The legacy getter is a fallback for older runtimes only.
     expect(
       detectWebMcpModelContext({ navigator: { modelContext: present } })
     ).toBe(present);
+    const legacy = { registerTool: async () => undefined };
+    expect(
+      detectWebMcpModelContext({
+        document: { modelContext: present },
+        navigator: { modelContext: legacy },
+      })
+    ).toBe(present);
     // A throwing accessor is absence too, never an error to the page.
     const throwing = {
-      get navigator() {
+      get document() {
         throw new Error('denied');
       },
     };
     expect(detectWebMcpModelContext(throwing)).toBeUndefined();
+    const throwingNavigator = {
+      get navigator() {
+        throw new Error('denied');
+      },
+    };
+    expect(detectWebMcpModelContext(throwingNavigator)).toBeUndefined();
   });
 
   it('is a no-op without a runtime: nothing registered, disposal safe', () => {

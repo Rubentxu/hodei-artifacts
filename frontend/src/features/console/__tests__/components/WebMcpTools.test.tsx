@@ -1,9 +1,11 @@
 /**
  * The WebMCP bridge in the authenticated layout (HSP-531).
  *
- * The runtime is again a declared test double standing in for
- * `navigator.modelContext` — no real WebMCP browser is available
- * in this environment. What is measured is the bridge contract:
+ * The runtime is again a declared test double in the current
+ * shape, standing in for `document.modelContext` and removing a
+ * tool only when its registration signal aborts — no real WebMCP
+ * browser is available in this environment. What is measured is
+ * the bridge contract:
  * absent runtime, the component renders and asks for nothing (the
  * ordinary browser); present runtime but signed out, nothing is
  * registered and nothing is asked; present runtime and signed in,
@@ -22,17 +24,25 @@ import { useAuthStore } from '@/shared/stores/auth.store';
 import { WebMcpTools } from '../../components/WebMcpTools';
 import type {
   WebMcpModelContextLike,
+  WebMcpRegisterToolOptions,
   WebMcpToolDefinition,
 } from '../../lib/webMcp';
 
-/** The declared stand-in for the page WebMCP runtime. */
+/** The declared stand-in for the page WebMCP runtime, current shape. */
 class FakeModelContext implements WebMcpModelContextLike {
   readonly tools = new Map<string, WebMcpToolDefinition>();
-  registerTool(tool: WebMcpToolDefinition): void {
+  async registerTool(
+    tool: WebMcpToolDefinition,
+    options?: WebMcpRegisterToolOptions
+  ): Promise<void> {
+    options?.signal?.addEventListener(
+      'abort',
+      () => {
+        this.tools.delete(tool.name);
+      },
+      { once: true }
+    );
     this.tools.set(tool.name, tool);
-  }
-  unregisterTool(name: string): void {
-    this.tools.delete(name);
   }
 }
 
@@ -47,14 +57,14 @@ const expectedToolNames = [
 let capabilitiesCalls = 0;
 
 const installRuntime = (context: FakeModelContext): void => {
-  Object.defineProperty(window.navigator, 'modelContext', {
+  Object.defineProperty(window.document, 'modelContext', {
     value: context,
     configurable: true,
   });
 };
 
 const removeRuntime = (): void => {
-  Reflect.deleteProperty(window.navigator, 'modelContext');
+  Reflect.deleteProperty(window.document, 'modelContext');
 };
 
 const setSession = (signedIn: boolean): void => {

@@ -4,7 +4,8 @@
  * Mounted beside the command palette, it registers the read tools
  * derived in `../lib/webMcp` on the page's WebMCP runtime — and
  * only there. Detection is the first thing it does, a plain
- * synchronous read of `navigator.modelContext`: where no runtime
+ * synchronous read of `document.modelContext` (with the legacy
+ * `navigator.modelContext` fallback): where no runtime
  * exists (every ordinary browser today) this component renders
  * nothing, asks for nothing and registers nothing, so the console
  * is exactly the console it was without it. The capabilities query

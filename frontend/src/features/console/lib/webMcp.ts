@@ -21,13 +21,22 @@
  * API client directly (no new credential, nothing cached by this
  * module: a result lives only in the answer of that one call), and
  * a refusal comes back as a tool error carrying the console's own
- * failure message for its kind — never the error body's data.
+ * failure message for its kind — for a validation refusal, the
+ * server's precise wording for this caller's own request, as the
+ * console already shows it — and the request's correlation id,
+ * which is an identifier of the request, not account data; the
+ * refused body's remaining data never travels back through the
+ * tool, so nothing a denied read might name for another principal
+ * can leak that way.
  *
  * The runtime is feature-detected strictly. The emerging WebMCP
- * surface exposes `navigator.modelContext.registerTool`; where it
- * does not exist (an ordinary browser today) detection finds
- * nothing, registration is a no-op and the console behaves exactly
- * as it did without this module: no call, no element, no error.
+ * surface exposes `document.modelContext.registerTool` (the
+ * `navigator.modelContext` getter it replaced was removed in
+ * Chrome 152, so detection falls back to it only on older
+ * runtimes); where neither exists (an ordinary browser today)
+ * detection finds nothing, registration is a no-op and the
+ * console behaves exactly as it did without this module: no
+ * call, no element, no error.
  * The types below are the minimum this adapter uses, declared
  * locally on purpose: the standard is still emerging and no
  * experimental types package is worth a dependency for five calls.
@@ -98,9 +107,21 @@ export interface WebMcpToolDefinition {
   execute: (input: Record<string, unknown>) => Promise<WebMcpToolResult>;
 }
 
-/** The slice of `navigator.modelContext` this adapter uses. */
+/** Registration options of the current runtime: the batch signal. */
+export interface WebMcpRegisterToolOptions {
+  signal?: AbortSignal;
+}
+
+/** The slice of `document.modelContext` this adapter uses. */
 export interface WebMcpModelContextLike {
-  registerTool: (tool: WebMcpToolDefinition) => unknown;
+  registerTool: (
+    tool: WebMcpToolDefinition,
+    options?: WebMcpRegisterToolOptions
+  ) => Promise<unknown>;
+  /**
+   * Legacy removal by name, kept only as compatibility: current
+   * runtimes removed it (Chrome 148) in favour of the signal.
+   */
   unregisterTool?: (name: string) => unknown;
 }
 
@@ -116,8 +137,11 @@ export const detectWebMcpModelContext = (
 ): WebMcpModelContextLike | undefined => {
   try {
     if (target === null || typeof target !== 'object') return undefined;
-    const context = (target as { navigator?: { modelContext?: unknown } })
-      .navigator?.modelContext;
+    const host = target as {
+      document?: { modelContext?: unknown };
+      navigator?: { modelContext?: unknown };
+    };
+    const context = host.document?.modelContext ?? host.navigator?.modelContext;
     if (context === null || typeof context !== 'object') return undefined;
     const registerTool = (context as { registerTool?: unknown }).registerTool;
     if (typeof registerTool !== 'function') return undefined;
@@ -306,6 +330,9 @@ const READ_COMMAND_BINDINGS: Readonly<Record<string, ReadCommandBinding>> = {
         path: stringProperty(
           'Asset path of the artifact inside the repository.'
         ),
+        asset_path: stringProperty(
+          'Alias of `path`: asset path of the artifact inside the repository.'
+        ),
       },
       required: ['repository', 'path'],
       additionalProperties: false,
@@ -443,9 +470,13 @@ export const buildWebMcpReadTools = (
           if (error instanceof ToolDenial) {
             return toolError(error.message, error.kind);
           }
-          // The console's own failure reading: a refusal keeps its
-          // generic message and never the body's data, so nothing a
-          // denied read might name can travel back through the tool.
+          // The console's own failure reading: a refusal keeps the
+          // message for its kind (the server's precise wording only
+          // for a validation refusal of this caller's own request)
+          // and the correlation id, which is not account data; the
+          // refused body's remaining data never travels back, so
+          // nothing a denied read might name for another principal
+          // can leak through the tool.
           const failure = failureOf(error);
           return toolError(
             failure.message +
@@ -466,8 +497,9 @@ export const buildWebMcpReadTools = (
 export interface RegisterWebMcpReadToolsOptions extends WebMcpToolsOptions {
   /**
    * The context to register on. Omitted means detect it from the
-   * page's `navigator`; `null` means there is none, for callers
-   * that already detected absence and want no second look.
+   * page's `document` (or the legacy `navigator`); `null` means
+   * there is none, for callers that already detected absence and
+   * want no second look.
    */
   context?: WebMcpModelContextLike | null;
 }
@@ -475,12 +507,13 @@ export interface RegisterWebMcpReadToolsOptions extends WebMcpToolsOptions {
 /**
  * Registers the derived read tools on the runtime, when there is
  * one and a session is open, and returns the disposal that removes
- * them again (unregistering by name, or aborting a registration
- * handle the runtime handed back, when it offers no unregister).
+ * them again by aborting the batch's signal (and, on an older
+ * runtime that still offers it, by name).
  *
  * Absence — no runtime, a signed-out page, a runtime that refuses
- * a tool — changes nothing observable: the returned disposal is a
- * no-op or removes only what was registered, and no error escapes.
+ * a tool synchronously or by rejecting its registration promise —
+ * changes nothing observable: the returned disposal is a no-op or
+ * removes only what was registered, and no error escapes.
  */
 export const registerWebMcpReadTools = (
   options: RegisterWebMcpReadToolsOptions
@@ -492,11 +525,22 @@ export const registerWebMcpReadTools = (
   if (!context) return () => undefined;
   if (!options.isSignedIn()) return () => undefined;
 
-  const registered: { name: string; handle: unknown }[] = [];
+  // One controller per batch: aborting it is the current runtime's
+  // removal (Chrome 148 removed `unregisterTool` in its favour).
+  const controller = new AbortController();
+  const registeredNames: string[] = [];
   for (const tool of buildWebMcpReadTools(options)) {
     try {
-      const handle = context.registerTool(tool);
-      registered.push({ name: tool.name, handle });
+      const returned = context.registerTool(tool, {
+        signal: controller.signal,
+      });
+      registeredNames.push(tool.name);
+      // Current runtimes return a promise (Chrome 151): a refusal
+      // lands asynchronously and must neither surface as an
+      // unhandled rejection nor take the batch's other tools, the
+      // registration or the page down with it. `Promise.resolve`
+      // also absorbs the non-promise return of older runtimes.
+      void Promise.resolve(returned).catch(() => undefined);
     } catch {
       // One refused tool must not keep the others, let alone the page.
     }
@@ -506,20 +550,19 @@ export const registerWebMcpReadTools = (
   return () => {
     if (disposed) return;
     disposed = true;
-    for (const entry of registered) {
-      try {
-        if (typeof context.unregisterTool === 'function') {
-          context.unregisterTool(entry.name);
-        } else if (
-          entry.handle !== null &&
-          typeof entry.handle === 'object' &&
-          typeof (entry.handle as { abort?: unknown }).abort === 'function'
-        ) {
-          (entry.handle as { abort: () => void }).abort();
+    try {
+      controller.abort();
+    } catch {
+      // Removal is best-effort; there is nothing else to undo.
+    }
+    // Compatibility only: an older runtime may still remove by name.
+    if (typeof context.unregisterTool === 'function') {
+      for (const name of registeredNames) {
+        try {
+          context.unregisterTool(name);
+        } catch {
+          // A runtime that already forgot the tool has nothing left.
         }
-      } catch {
-        // Disposal is best-effort by name; a runtime that already
-        // forgot the tool has nothing left to remove.
       }
     }
   };
