@@ -11,6 +11,15 @@
  * fact of the request, not of the browser: the address of the console
  * carries what is being searched, so a link to a page of results is a
  * link somebody else can open.
+ *
+ * The digest is the one filter the console reads more leniently than
+ * the API: the rows show the bare hex value, so the bare form is
+ * accepted and always sent in the canonical `algorithm:value` form
+ * the API requires. A partial or malformed digest is refused next to
+ * the field before anything is sent, and a refusal the API still
+ * makes about the digest is shown there too, with the reason the API
+ * gave, instead of the generic notice. The API contract itself does
+ * not change.
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -28,7 +37,10 @@ import type { SearchParams } from '../api/consoleApi';
 import { failureOf } from '../api/errors';
 import type { SearchHit, TrustState } from '../api/types';
 import { useCapabilities, useSearch } from '../hooks/useConsole';
-import { buildPackageDetailPath } from '../lib/packageReference';
+import {
+  buildPackageDetailPath,
+  normalizeDigestFilter,
+} from '../lib/packageReference';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
 
@@ -43,6 +55,48 @@ const MIN_SEARCH_TEXT_LEN = 3;
 
 /** DOM id linking the text search input to its accessible validation alert. */
 const TEXT_ERROR_ID = 'browse-text-error';
+
+/** DOM id linking the digest input to its accessible validation alert. */
+const DIGEST_ERROR_ID = 'browse-digest-error';
+
+/** DOM id linking the digest input to its help text. */
+const DIGEST_HELP_ID = 'browse-digest-help';
+
+/** What a partial or malformed digest filter is missing, said next to the field. */
+const DIGEST_FILTER_MESSAGE =
+  'Enter a full digest: 64 hex (sha256) or 128 hex (sha512), with or without the prefix.';
+
+/**
+ * The reason the API gave for a failed request, when it gave one.
+ *
+ * The search answers a `400` with a JSON body in a text response, so
+ * the body can arrive already parsed or as JSON text; a plain reason
+ * travels as plain text. Only the reason is taken: the kind keeps
+ * travelling through `failureOf` for every other failure.
+ */
+const serverMessageOf = (error: unknown): string | undefined => {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const data = (error as { response?: { data?: unknown } }).response?.data;
+  const fromBody = (body: unknown): string | undefined => {
+    if (typeof body === 'string') {
+      const trimmed = body.trim();
+      if (!trimmed) return undefined;
+      try {
+        return fromBody(JSON.parse(trimmed) as unknown);
+      } catch {
+        return trimmed;
+      }
+    }
+    if (typeof body === 'object' && body !== null) {
+      const message = (body as { message?: unknown }).message;
+      if (typeof message === 'string' && message.trim()) {
+        return message.trim();
+      }
+    }
+    return undefined;
+  };
+  return fromBody(data);
+};
 
 /**
  * Returns true when a trimmed text query is non-empty but shorter than
@@ -109,6 +163,10 @@ export const BrowseView = ({
     params.get('text') ?? params.get('q') ?? params.get('query') ?? '';
   const trimmedUrlText = text.trim();
   const urlTextTooShort = isSearchTextTooShort(text);
+  const urlDigest = normalizeDigestFilter(digest);
+  const urlDigestInvalid = urlDigest.kind === 'invalid';
+  const urlDigestCanonical =
+    urlDigest.kind === 'valid' ? urlDigest.canonical : undefined;
   const offset = parseOffset(params.get('offset'));
 
   const [draft, setDraft] = useState({
@@ -122,6 +180,8 @@ export const BrowseView = ({
   });
   const [textValidationShown, setTextValidationShown] =
     useState(urlTextTooShort);
+  const [digestValidationShown, setDigestValidationShown] =
+    useState(urlDigestInvalid);
 
   // Keep form inputs synchronized with URL search params on back/forward navigation.
   useEffect(() => {
@@ -135,6 +195,7 @@ export const BrowseView = ({
       text,
     });
     setTextValidationShown(isSearchTextTooShort(text));
+    setDigestValidationShown(normalizeDigestFilter(digest).kind === 'invalid');
   }, [effectiveRepository, packageName, version, digest, tag, format, text]);
 
   const attribute = format
@@ -148,7 +209,7 @@ export const BrowseView = ({
       repository: effectiveRepository || undefined,
       package: packageName || undefined,
       version: version || undefined,
-      digest: digest || undefined,
+      digest: urlDigestCanonical,
       tag: tag || undefined,
       attribute,
       text: trimmedUrlText || undefined,
@@ -159,7 +220,7 @@ export const BrowseView = ({
       effectiveRepository,
       packageName,
       version,
-      digest,
+      urlDigestCanonical,
       tag,
       attribute,
       trimmedUrlText,
@@ -186,26 +247,47 @@ export const BrowseView = ({
     return options;
   }, [capabilities.data, draft.format]);
 
-  const search = useSearch(query, !urlTextTooShort);
+  const search = useSearch(query, !urlTextTooShort && !urlDigestInvalid);
 
   const textError =
     textValidationShown && isSearchTextTooShort(draft.text)
       ? `Text search requires at least ${MIN_SEARCH_TEXT_LEN} characters.`
       : undefined;
 
+  const digestClientError =
+    digestValidationShown &&
+    normalizeDigestFilter(draft.digest).kind === 'invalid'
+      ? DIGEST_FILTER_MESSAGE
+      : undefined;
+
+  // A refusal the API still makes about the digest keeps the reason
+  // the API gave, next to the field: the generic notice would lose
+  // exactly the part that says what form is expected.
+  const serverMessage = search.error
+    ? serverMessageOf(search.error)
+    : undefined;
+  const digestServerError =
+    serverMessage && /digest/i.test(serverMessage) ? serverMessage : undefined;
+
+  const digestError = digestClientError ?? digestServerError;
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (isSearchTextTooShort(draft.text)) {
-      setTextValidationShown(true);
+    const textInvalid = isSearchTextTooShort(draft.text);
+    setTextValidationShown(textInvalid);
+    const normalizedDigest = normalizeDigestFilter(draft.digest);
+    setDigestValidationShown(normalizedDigest.kind === 'invalid');
+    if (textInvalid || normalizedDigest.kind === 'invalid') {
       return;
     }
-    setTextValidationShown(false);
     const next = new URLSearchParams();
     const repoValue = lockedRepository ? '' : draft.repository.trim();
     if (repoValue) next.set('repository', repoValue);
     if (draft.package.trim()) next.set('package', draft.package.trim());
     if (draft.version.trim()) next.set('version', draft.version.trim());
-    if (draft.digest.trim()) next.set('digest', draft.digest.trim());
+    if (normalizedDigest.kind === 'valid') {
+      next.set('digest', normalizedDigest.canonical);
+    }
     if (draft.tag.trim()) next.set('tag', draft.tag.trim());
     if (draft.format) next.set('format', draft.format);
     else if (rawAttribute && !rawAttribute.startsWith('format=')) {
@@ -226,6 +308,7 @@ export const BrowseView = ({
       text: '',
     });
     setTextValidationShown(false);
+    setDigestValidationShown(false);
     setParams(new URLSearchParams());
   };
 
@@ -330,14 +413,43 @@ export const BrowseView = ({
               ))}
             </select>
           </div>
-          <Input
-            label="Digest"
-            value={draft.digest}
-            onChange={event =>
-              setDraft({ ...draft, digest: event.target.value })
-            }
-            placeholder="sha256:..."
-          />
+          <div className="w-full">
+            <Input
+              label="Digest"
+              value={draft.digest}
+              variant={digestError ? 'error' : 'default'}
+              aria-invalid={digestError ? 'true' : undefined}
+              aria-describedby={digestError ? DIGEST_ERROR_ID : DIGEST_HELP_ID}
+              onChange={event => {
+                const nextDigest = event.target.value;
+                setDraft({ ...draft, digest: nextDigest });
+                if (
+                  digestValidationShown &&
+                  normalizeDigestFilter(nextDigest).kind !== 'invalid'
+                ) {
+                  setDigestValidationShown(false);
+                }
+              }}
+              placeholder="sha256:... or bare hex"
+            />
+            {digestError ? (
+              <p
+                id={DIGEST_ERROR_ID}
+                role="alert"
+                className="mt-1 text-xs text-[var(--hodei-danger-text)]"
+              >
+                {digestError}
+              </p>
+            ) : (
+              <p
+                id={DIGEST_HELP_ID}
+                className="mt-1 text-xs text-[var(--hodei-text-muted)]"
+              >
+                Full digest: 64 hex (sha256) or 128 hex (sha512); prefix
+                optional.
+              </p>
+            )}
+          </div>
           <Input
             label="Tag"
             value={draft.tag}
@@ -367,7 +479,9 @@ export const BrowseView = ({
         </div>
       )}
 
-      {search.error && <FailureNotice failure={failureOf(search.error)} />}
+      {search.error && !digestServerError && (
+        <FailureNotice failure={failureOf(search.error)} />
+      )}
 
       {/* The page says nothing about how much there is until it has
           asked: a summary that says "0 results" while the search is on

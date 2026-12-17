@@ -30,6 +30,56 @@ export const digestsMatch = (
   return normalized === actual.value.toLowerCase();
 };
 
+/** The result of reading a digest filter as the console accepts it. */
+export type NormalizedDigestFilter =
+  | { kind: 'empty' }
+  | { kind: 'valid'; canonical: string }
+  | { kind: 'invalid' };
+
+const DIGEST_HEX = /^[0-9a-f]+$/;
+
+/**
+ * Reads a digest filter the way it is copied from the catalog.
+ *
+ * The rows show the bare hex value and the API reads `algorithm:value`
+ * (`sha256:<64 hex>`, `sha512:<128 hex>`), so the console accepts both
+ * forms and always sends the canonical prefixed one. The public API
+ * contract does not change: this normalization lives only in the
+ * console, mirroring the server's `with_digest_text` reading. Anything
+ * partial or malformed is `invalid`, never a guess at a longer digest.
+ */
+export const normalizeDigestFilter = (raw: string): NormalizedDigestFilter => {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: 'empty' };
+  const separator = trimmed.indexOf(':');
+  if (separator >= 0) {
+    const algorithm = trimmed.slice(0, separator).trim().toLowerCase();
+    const value = trimmed
+      .slice(separator + 1)
+      .trim()
+      .toLowerCase();
+    const expectedLength =
+      algorithm === 'sha256' ? 64 : algorithm === 'sha512' ? 128 : undefined;
+    if (
+      expectedLength === undefined ||
+      value.length !== expectedLength ||
+      !DIGEST_HEX.test(value)
+    ) {
+      return { kind: 'invalid' };
+    }
+    return { kind: 'valid', canonical: `${algorithm}:${value}` };
+  }
+  const value = trimmed.toLowerCase();
+  if (!DIGEST_HEX.test(value)) return { kind: 'invalid' };
+  if (value.length === 64) {
+    return { kind: 'valid', canonical: `sha256:${value}` };
+  }
+  if (value.length === 128) {
+    return { kind: 'valid', canonical: `sha512:${value}` };
+  }
+  return { kind: 'invalid' };
+};
+
 /**
  * Encodes an asset path segment by segment so slashes remain path separators
  * while special characters (`@scope`, `%2F`, spaces, `+`, etc.) are preserved
