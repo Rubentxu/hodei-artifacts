@@ -22,6 +22,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { CommandPalette } from '../../components/CommandPalette';
+import { Modal, ModalContent, ModalTitle } from '@/components/ui/Modal';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 import { useAuthStore } from '@/shared/stores/auth.store';
@@ -159,6 +160,31 @@ describe('CommandPalette', () => {
 
     await user.keyboard('{Control>}x{/Control}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('does not open on top of another modal that owns the screen', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <CommandPalette />
+        <Modal open>
+          <ModalContent>
+            <ModalTitle>Ordinary modal</ModalTitle>
+            <input aria-label="Modal field" />
+          </ModalContent>
+        </Modal>
+      </MemoryRouter>
+    );
+    await screen.findByRole('dialog', { name: 'Ordinary modal' });
+
+    await user.keyboard('{Control>}k{/Control}');
+
+    expect(
+      screen.queryByRole('combobox', { name: /Search pages/ })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('dialog', { name: 'Ordinary modal' })
+    ).toBeInTheDocument();
   });
 
   it('opens with Ctrl-K from inside an ordinary input', async () => {

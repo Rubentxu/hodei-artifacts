@@ -227,6 +227,10 @@ export const CommandPalette = () => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.ctrlKey || event.altKey || event.metaKey) return;
       if (event.key.toLowerCase() !== 'k') return;
+      // Another modal owns the screen (a confirmation, a form):
+      // the palette does not open on top of it, and the shortcut
+      // is left untouched instead of intercepted.
+      if (document.querySelector('dialog[open], [role="dialog"]')) return;
       event.preventDefault();
       previousFocusRef.current =
         document.activeElement instanceof HTMLElement
