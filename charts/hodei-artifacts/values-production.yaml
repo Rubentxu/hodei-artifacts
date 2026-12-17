@@ -265,6 +265,27 @@ security:
     enabled: false
     policiesCedar: ""
     schemaJson: ""
+  # Secreto de credencial de trusted publishers (OIDC, HSP-534):
+  # cerrado por defecto en este perfil. Declarar
+  # `publisherCredentialSecret.existingSecret` con un Secret
+  # existente del operador —clave `publisher-credential-secret`,
+  # de al menos 32 bytes, siempre por referencia y nunca en
+  # claro en values— renderiza
+  # `HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET` y monta el
+  # intercambio OIDC de trusted publishers, gobernado por el
+  # permiso Cedar `ManageTrustedPublishers` de su bundle. OJO:
+  # con el secreto declarado el arranque exige además el proxy
+  # plane (el egress que obtiene los JWKS de los emisores); sin
+  # él, el producto no arranca, a propósito — una superficie
+  # que solo puede fallar cerrada es un error de despliegue, no
+  # un arranque degradado. Sin declararlo (este perfil), nada
+  # se renderiza y el handler responde 501 «trusted publishers
+  # are not configured»: la superficie queda inerte y honesta.
+  # Es un secreto distinto del JWT de usuario (`secrets`): un
+  # token de usuario nunca vale como credencial de publisher.
+  publisherCredentialSecret:
+    existingSecret: ""
+    key: publisher-credential-secret
 
 # Secret opcional de runtime: `metadata-signer-armor` pasa a
 # HODEI_METADATA_SIGNER_ARMOR con `optional: true` en la plantilla.
