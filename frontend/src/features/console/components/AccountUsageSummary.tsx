@@ -59,7 +59,11 @@ export const AccountUsageSummary = () => {
                 </dd>
               </div>
               <div>
-                <dt className="text-[var(--hodei-text-muted)]">Stored</dt>
+                <dt className="text-[var(--hodei-text-muted)]">
+                  {usage.data.accounting?.durable_storage.durable === false
+                    ? 'Stored in this process'
+                    : 'Stored'}
+                </dt>
                 <dd className="mt-1 font-medium text-[var(--hodei-text)]">
                   {formatSize(usage.data.stored_bytes)} /{' '}
                   {usage.data.limits.max_stored_bytes_per_account === null

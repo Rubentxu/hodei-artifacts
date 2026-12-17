@@ -97,7 +97,11 @@ export const AccountUsageView = () => {
 
             <dl className="grid grid-cols-2 gap-4 text-sm">
               <div>
-                <dt className="text-gray-500">Stored bytes</dt>
+                <dt className="text-gray-500">
+                  {data.accounting?.durable_storage.durable === false
+                    ? 'Stored bytes in this process'
+                    : 'Stored bytes'}
+                </dt>
                 <dd
                   data-testid="stored-bytes-value"
                   className="mt-1 text-lg font-semibold text-gray-900"
