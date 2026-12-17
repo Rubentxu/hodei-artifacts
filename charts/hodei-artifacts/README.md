@@ -1375,7 +1375,8 @@ retención `Retain` de los claims; así se ensayó en DPL-04.
 
 ### Actualización y rollback
 
-Antes de actualizar, **copia** (sección siguiente): sin copia
+Antes de actualizar, **copia** (sección «Copia de seguridad y
+restauración», más abajo): sin copia
 previa no hay red de seguridad, y `docs/community/operations.md`
 §5.2 es explícito en que no existe un procedimiento de rollback
 de datos probado. Dicho eso, el procedimiento con Helm es:
