@@ -2,7 +2,6 @@ import { useEffect } from 'react';
 import { Outlet, useHref, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/layout/Header';
-import { NotificationProvider } from '@/components/providers/NotificationProvider';
 import { attachQueryClientSessionIsolation } from '@/shared/lib/react-query';
 import {
   selectPrincipalSessionKey,
@@ -42,7 +41,8 @@ const MainLayout = () => {
       >
         <Outlet key={session} />
       </main>
-      <NotificationProvider />
+      {/* Notifications render once, from App: a second mount here
+          rendered the same list again after sign-in (HSP-514). */}
     </div>
   );
 };
