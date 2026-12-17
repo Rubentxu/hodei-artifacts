@@ -48,6 +48,7 @@ const MULTIPART_ENVELOPE_SLACK: usize = 256 * 1024;
 pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
     let identity = app_state.identity.clone();
     app_state.content_routes_enabled = config.security.raw_api_enabled;
+    app_state.investigation_api_enabled = config.security.investigation_api_enabled;
     // The administrative surface is closed unless it is explicitly enabled.
     // This service does not authenticate requests yet, so the default must
     // deny before any handler runs.
@@ -56,7 +57,7 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
         admin_gate,
     ));
     let repositories =
-        repository_v1_routes(app_state.clone(), config.security.investigation_api_enabled);
+        repository_v1_routes(app_state.clone(), app_state.investigation_api_enabled);
     let api = admin_api.merge(repositories);
     // The raw content surface is a surface of its own, and it is **not**
     // under `/api/v1`: the administrative API and the endpoint that serves

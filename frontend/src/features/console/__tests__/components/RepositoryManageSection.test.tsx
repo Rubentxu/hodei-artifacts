@@ -1151,4 +1151,245 @@ describe('repository management from the card', () => {
       within(card).queryByRole('button', { name: 'Register publisher' })
     ).not.toBeInTheDocument();
   });
+
+  /** Opens the releases card with the given capabilities and registry answers. */
+  const renderReleasesWithPublishers = async (
+    capabilities: Record<string, unknown>,
+    publishersHandler: Parameters<typeof http.get>[1]
+  ) => {
+    server.use(
+      http.get('/api/v1/catalog/repositories', () =>
+        HttpResponse.json({ repositories: [RELEASES] })
+      ),
+      http.get('/api/v1/capabilities', () => HttpResponse.json(capabilities)),
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', publishersHandler)
+    );
+    const user = userEvent.setup();
+    const view = render(
+      <MemoryRouter>
+        <RepositoriesView />
+      </MemoryRouter>
+    );
+    const card = await openManage(user, 'releases');
+    return { user, card, unmount: view.unmount };
+  };
+
+  const publishersAvailable = {
+    formats: [{ name: 'raw', modes: ['hosted'] }],
+    deployment: { trusted_publishers: { available: true } },
+    actions: [],
+  };
+
+  it('explains declared-disabled trusted publishers before reading and never calls the registry', async () => {
+    let publisherGets = 0;
+    const { card } = await renderReleasesWithPublishers(
+      {
+        formats: [{ name: 'raw', modes: ['hosted'] }],
+        deployment: {
+          trusted_publishers: {
+            available: false,
+            reason: 'trusted publishers are not configured in this deployment',
+          },
+        },
+        actions: [],
+      },
+      () => {
+        publisherGets += 1;
+        return HttpResponse.json(
+          { error: 'unavailable', message: 'not configured' },
+          { status: 501 }
+        );
+      }
+    );
+
+    expect(
+      await within(card).findByTestId('trusted-publishers-service-disabled')
+    ).toHaveTextContent(
+      'trusted publishers are not configured in this deployment'
+    );
+    expect(publisherGets).toBe(0);
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: 'Register publisher' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps a 501 publisher answer unknown: not disabled, no retry offered, no automatic repetition', async () => {
+    let publisherGets = 0;
+    const { card } = await renderReleasesWithPublishers(
+      publishersAvailable,
+      () => {
+        publisherGets += 1;
+        return HttpResponse.json(
+          { error: 'unavailable', message: 'not implemented' },
+          { status: 501 }
+        );
+      }
+    );
+
+    expect(
+      await within(card).findByTestId('trusted-publishers-unknown')
+    ).toHaveTextContent('does not prove the service is disabled');
+    expect(
+      within(card).queryByTestId('trusted-publishers-service-disabled')
+    ).toBeNull();
+    expect(
+      within(card).queryByRole('button', { name: /Try again/ })
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(publisherGets).toBe(1);
+  });
+
+  it('offers no registration when the publisher read is denied, and tells absence apart', async () => {
+    const denied = await renderReleasesWithPublishers(publishersAvailable, () =>
+      HttpResponse.json(
+        { error: 'permission', message: 'denied' },
+        { status: 403 }
+      )
+    );
+    expect(await within(denied.card).findByRole('alert')).toHaveTextContent(
+      'You are not allowed to do this'
+    );
+    expect(
+      within(denied.card).getByText(/may not manage trusted publishers/)
+    ).toBeInTheDocument();
+    expect(
+      within(denied.card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(denied.card).queryByRole('button', { name: /Try again/ })
+    ).not.toBeInTheDocument();
+    denied.unmount();
+
+    const absent = await renderReleasesWithPublishers(publishersAvailable, () =>
+      HttpResponse.json(
+        { error: 'absence', message: 'absent' },
+        { status: 404 }
+      )
+    );
+    expect(await within(absent.card).findByRole('alert')).toHaveTextContent(
+      'There is nothing here'
+    );
+    expect(
+      within(absent.card).getByText(/not a permission refusal/)
+    ).toBeInTheDocument();
+  });
+
+  it('verifies the real empty publisher list when the service is configured', async () => {
+    const { card } = await renderReleasesWithPublishers(
+      publishersAvailable,
+      () => HttpResponse.json([])
+    );
+
+    expect(
+      await within(card).findByText(
+        'No trusted publisher is registered for this repository.'
+      )
+    ).toBeInTheDocument();
+    expect(within(card).getByLabelText(/Publisher ID/)).toBeInTheDocument();
+  });
+
+  it('offers a retry for a transient publisher read failure, and the retry verifies the list', async () => {
+    let publisherGets = 0;
+    const { user, card } = await renderReleasesWithPublishers(
+      publishersAvailable,
+      () => {
+        publisherGets += 1;
+        return publisherGets <= 4
+          ? HttpResponse.json(
+              { error: 'unavailable', message: 'cannot answer' },
+              { status: 503 }
+            )
+          : HttpResponse.json([]);
+      }
+    );
+
+    expect(
+      await within(card).findByTestId(
+        'trusted-publishers-transient',
+        {},
+        { timeout: 15000 }
+      )
+    ).toBeInTheDocument();
+    await user.click(within(card).getByRole('button', { name: /Try again/ }));
+
+    expect(
+      await within(card).findByText(
+        'No trusted publisher is registered for this repository.'
+      )
+    ).toBeInTheDocument();
+    expect(publisherGets).toBe(5);
+  }, 20000);
+
+  it('keeps the publishers already read when the re-read after a registration fails', async () => {
+    const user = await renderRepositories([RELEASES]);
+    let failReads = false;
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        failReads
+          ? HttpResponse.json(
+              { error: 'unavailable', message: 'cannot answer' },
+              { status: 503 }
+            )
+          : HttpResponse.json([storedPublisher()])
+      ),
+      http.put(
+        '/api/v1/trusted-publishers/:repository/:id',
+        async ({ params, request }) => {
+          const putBody = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            storedPublisher({
+              id: params.id,
+              issuer: putBody.issuer,
+              audience: putBody.audience,
+              jwks_url: putBody.jwks_url,
+              subject: putBody.subject,
+              claims: putBody.claims,
+            })
+          );
+        }
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    expect(await within(card).findByText('ci-release')).toBeInTheDocument();
+    await fillPublisherForm(user, card, { id: 'nightly' });
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    // The registration is answered, but every re-read from now on
+    // fails: the settle after the write cannot confirm the new state.
+    failReads = true;
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    expect(
+      await within(card).findByTestId(
+        'trusted-publishers-transient',
+        {},
+        { timeout: 20000 }
+      )
+    ).toBeInTheDocument();
+    // What was already read stays visible beside the notice, and no
+    // write is offered while the registry cannot be re-read.
+    expect(within(card).getByText('ci-release')).toBeInTheDocument();
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /Remove publisher/ })
+    ).not.toBeInTheDocument();
+  }, 30000);
 });

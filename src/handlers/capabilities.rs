@@ -586,6 +586,11 @@ pub(crate) struct DeploymentWiring {
     pub signed_urls: bool,
     pub publishers: bool,
     pub investigation: bool,
+    /// Whether the router mounts the investigation routes. The port
+    /// alone does not make the feature consumable: without the mount
+    /// every call to it answers 404, so the declared availability
+    /// requires both.
+    pub investigation_api_enabled: bool,
     pub content_store: bool,
     pub mcp_mirror: bool,
 }
@@ -604,6 +609,7 @@ impl DeploymentWiring {
             signed_urls: state.signed_urls.is_configured(),
             publishers: state.publishers.is_some(),
             investigation: state.investigation.is_some(),
+            investigation_api_enabled: state.investigation_api_enabled,
             content_store: state.content_store.is_some(),
             mcp_mirror: state.mirror.is_some(),
         }
@@ -799,7 +805,7 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
             "trusted publishers are not configured in this deployment",
         ),
         investigations: DeploymentFeatureCapability::from_flag(
-            wiring.investigation,
+            wiring.investigation && wiring.investigation_api_enabled,
             "artifact investigations are not configured in this deployment",
         ),
         mcp_registry: DeploymentFeatureCapability::from_flag(
@@ -1825,6 +1831,7 @@ mod tests {
             signed_urls: true,
             publishers: true,
             investigation: true,
+            investigation_api_enabled: true,
             content_store: true,
             mcp_mirror: true,
         }
@@ -1868,6 +1875,7 @@ mod tests {
                 signed_urls: true,
                 publishers: true,
                 investigation: true,
+                investigation_api_enabled: true,
                 content_store: missing != "content_store",
                 mcp_mirror: true,
             };
@@ -1932,6 +1940,44 @@ mod tests {
                 "without {missing} the deployment does not mirror"
             );
         }
+    }
+
+    /// Investigations are consumable only when the port is wired **and**
+    /// the router mounts their routes (`investigation_api_enabled`): a
+    /// deployment that wires the port but does not mount the route
+    /// declares them unavailable, instead of promising a route that
+    /// answers 404.
+    #[test]
+    fn investigations_are_available_only_when_wired_and_mounted() {
+        let wired_and_mounted = DeploymentWiring {
+            investigation_api_enabled: true,
+            ..full_wiring()
+        };
+        let caps = capabilities_for_wiring(wired_and_mounted, None, None, None, None);
+        assert!(caps.deployment.investigations.available);
+        assert_eq!(caps.deployment.investigations.reason, None);
+
+        let wired_not_mounted = DeploymentWiring {
+            investigation_api_enabled: false,
+            ..full_wiring()
+        };
+        let caps = capabilities_for_wiring(wired_not_mounted, None, None, None, None);
+        assert!(!caps.deployment.investigations.available);
+        assert_eq!(
+            caps.deployment.investigations.reason,
+            Some("artifact investigations are not configured in this deployment")
+        );
+
+        let mounted_not_wired = DeploymentWiring {
+            investigation: false,
+            ..full_wiring()
+        };
+        let caps = capabilities_for_wiring(mounted_not_wired, None, None, None, None);
+        assert!(!caps.deployment.investigations.available);
+        assert_eq!(
+            caps.deployment.investigations.reason,
+            Some("artifact investigations are not configured in this deployment")
+        );
     }
 
     #[test]

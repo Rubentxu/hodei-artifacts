@@ -129,6 +129,8 @@ export const routeOf = (action: ConsoleAction): string | undefined =>
 export const DEPLOYMENT_FEATURE_LABELS: Record<DeploymentFeature, string> = {
   tokenManagement: 'API token management',
   profileManagement: 'Profile management',
+  investigations: 'Artifact investigations',
+  trustedPublishers: 'Trusted publishers',
 };
 
 /** The requirement of an entry, as a person reads it. */

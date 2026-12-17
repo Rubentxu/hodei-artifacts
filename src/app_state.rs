@@ -352,6 +352,13 @@ pub struct AppState {
     /// that there is nothing to find -- a 404 would be a lie, and an empty
     /// report would be worse.
     pub(crate) investigation: Option<Arc<dyn crate::investigation::InvestigationPort>>,
+    /// Whether the router mounts the investigation routes, with the port
+    /// above. Set only by router construction from
+    /// `security.investigation_api_enabled`, before its handler state is
+    /// cloned: capabilities declare investigations available only when
+    /// the port is wired **and** this switch mounts its routes, so the
+    /// declaration never promises a route the router did not mount.
+    pub(crate) investigation_api_enabled: bool,
     /// The limits of the investigation.
     ///
     /// They are the deployment's, and a request can only narrow them.
@@ -573,6 +580,7 @@ impl AppState {
             admin_authenticator_configured: true,
             admin_authorizer_configured: true,
             investigation: None,
+            investigation_api_enabled: false,
             investigation_limits: crate::config::InvestigationConfig::default(),
             migration_import: crate::config::MigrationImportConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
@@ -677,6 +685,7 @@ impl AppState {
             admin_authenticator_configured: false,
             admin_authorizer_configured: false,
             investigation: None,
+            investigation_api_enabled: false,
             investigation_limits: crate::config::InvestigationConfig::default(),
             migration_import: crate::config::MigrationImportConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),

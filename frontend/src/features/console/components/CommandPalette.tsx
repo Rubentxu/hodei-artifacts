@@ -107,6 +107,9 @@ export const CommandPalette = () => {
   );
   const tokenAvailability = useDeploymentFeature('tokenManagement');
   const profileAvailability = useDeploymentFeature('profileManagement');
+  const investigationsAvailability = useDeploymentFeature('investigations');
+  const trustedPublishersAvailability =
+    useDeploymentFeature('trustedPublishers');
 
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -129,9 +132,17 @@ export const CommandPalette = () => {
       deploymentFeatures: {
         tokenManagement: tokenAvailability,
         profileManagement: profileAvailability,
+        investigations: investigationsAvailability,
+        trustedPublishers: trustedPublishersAvailability,
       },
     }),
-    [administrativeCapability, tokenAvailability, profileAvailability]
+    [
+      administrativeCapability,
+      tokenAvailability,
+      profileAvailability,
+      investigationsAvailability,
+      trustedPublishersAvailability,
+    ]
   );
 
   const items = useMemo<PaletteItem[]>(() => {

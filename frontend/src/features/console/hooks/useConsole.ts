@@ -28,6 +28,7 @@ import type {
   PublisherSpecBody,
   RepositoryFreezeDeclaration,
 } from '../api/types';
+import { isTransientFailure } from '../api/errors';
 import {
   deploymentFeatureAvailability,
   type DeploymentFeature,
@@ -387,6 +388,11 @@ export const useTrustedPublishers = (name: string, enabled = true) => {
     queryKey: KEYS.trustedPublishers(session, name),
     queryFn: ({ signal }) => api.listTrustedPublishers(name, signal),
     enabled: enabled && name.length > 0,
+    // A 405 or 501 is not an interruption: it will not heal by
+    // asking again, and an older deployment answers it on every
+    // retry. Only a transient failure is retried automatically.
+    retry: (failureCount, error) =>
+      failureCount < 3 && isTransientFailure(error),
   });
 };
 
@@ -489,6 +495,11 @@ export const useRevoke = () => {
 export const useInvestigate = () => {
   const mutation = useMutation({
     mutationFn: api.investigate,
+    // Never repeated automatically: a 405 or 501 answers the same
+    // until the deployment changes, and a transient interruption is
+    // retried by the person from the panel, which offers it only for
+    // that state.
+    retry: false,
   });
   useSessionMutationGuard(mutation.reset);
   return mutation;
@@ -498,6 +509,9 @@ export const useInvestigate = () => {
 export const useInvestigateFreshness = () => {
   const mutation = useMutation({
     mutationFn: api.investigateFreshness,
+    // As with the investigation itself: no automatic repetition —
+    // the freshness check button is the retry a person controls.
+    retry: false,
   });
   useSessionMutationGuard(mutation.reset);
   return mutation;
