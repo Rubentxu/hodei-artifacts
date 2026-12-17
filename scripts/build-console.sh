@@ -34,6 +34,12 @@ FRONTEND="$ROOT/frontend"
 DESTINATION="${1:?usage: scripts/build-console.sh <destination-directory> [version]}"
 VERSION="${2:-}"
 
+# The destination is absolutized before the cd to frontend/ below: the
+# rm/mkdir/cp at the end write there, and a relative destination resolved
+# after that cd would land inside frontend/ instead of the caller's cwd.
+# realpath -m is the mechanism lib-release-tree.sh already uses here.
+DESTINATION="$(realpath -m "$DESTINATION")"
+
 if [ ! -f "$FRONTEND/package.json" ]; then
   echo "error: $FRONTEND/package.json is missing; the console cannot be built" >&2
   exit 1

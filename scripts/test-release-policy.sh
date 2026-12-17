@@ -214,4 +214,36 @@ out="$(cd "$REPO" && HODEI_OCI_ARCH=aarch64 OCI_RUST_TARGET=x86_64-unknown-linux
 echo "$out" | grep -q 'targets x86_64 but the release architecture is aarch64' || fail "wrong rejection: $out"
 ok "package-oci.sh rejects an OCI_RUST_TARGET whose architecture differs from the release architecture"
 
+# 12. build-console.sh resolves a relative destination against the caller's
+# working directory, not against frontend/ (HSP-545, DIST-10). The script cds
+# to frontend/ before writing the destination, so the destination must be
+# absolutized first; package-oci.sh passes it a relative
+# <OUT_DIR>/oci-stage/web whenever OUT_DIR is relative (its default is ./dist).
+# The npm build is stubbed: what is under test is where the script writes the
+# build, not how vite produces it.
+mkdir -p "$REPO/frontend/node_modules" "$WORK/bin" "$WORK/caller"
+cp "$ROOT/scripts/build-console.sh" "$REPO/scripts/"
+printf '{}\n' > "$REPO/frontend/package.json"
+cat > "$WORK/bin/npm" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "run" ]; then
+  mkdir -p dist/assets
+  printf '<html>console</html>\n' > dist/index.html
+  printf 'asset\n' > dist/assets/app.js
+fi
+STUB
+chmod +x "$WORK/bin/npm"
+(cd "$WORK/caller" && PATH="$WORK/bin:$PATH" "$REPO/scripts/build-console.sh" rel-out) >"$WORK/build-console-rel.log" 2>&1 \
+  || { cat "$WORK/build-console-rel.log" >&2; fail "build-console.sh failed with a relative destination"; }
+[ -f "$WORK/caller/rel-out/index.html" ] || fail "build-console.sh did not write index.html under the caller's relative destination"
+[ -f "$WORK/caller/rel-out/assets/app.js" ] || fail "build-console.sh did not write the assets under the caller's relative destination"
+[ ! -e "$REPO/frontend/rel-out" ] || fail "build-console.sh wrote the console inside frontend/ instead of the caller's directory"
+ok "build-console.sh resolves a relative destination against the caller's cwd, not frontend/"
+# An absolute destination behaves as it always did.
+out="$(cd "$WORK/caller" && PATH="$WORK/bin:$PATH" "$REPO/scripts/build-console.sh" "$WORK/abs-out" 2>&1)" \
+  || { echo "$out" >&2; fail "build-console.sh failed with an absolute destination"; }
+[ -f "$WORK/abs-out/index.html" ] && [ -f "$WORK/abs-out/assets/app.js" ] \
+  || fail "build-console.sh did not write the console under an absolute destination"
+ok "build-console.sh still writes the console under an absolute destination"
+
 echo "all $PASS checks passed"
