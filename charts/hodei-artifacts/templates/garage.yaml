@@ -34,8 +34,9 @@ declares no HA (goldfish P3-B). */}}
 {{- if and (eq (toString $binding.profile) "lean") (gt (int $g.replicas) 1) }}
 {{- fail (printf "storageBinding.profile=lean declares the light topology: garage.replicas must be 1 (got %d); declare profile balanced for a redundant Garage" (int $g.replicas)) }}
 {{- end }}
-{{- /* The Garage PDB is the only PDB of this chart (the API keeps none,
-HSP-407). With one replica it protects nothing, so it is not rendered. */}}
+{{- /* The Garage PDB guards the write quorum (the API has its own under
+`pdb`, DIST-05). With one replica it protects nothing, so it is not
+rendered — the same rule the API PDB follows. */}}
 {{- if and (ne (toString $g.pdb.enabled) "true") (ne (toString $g.pdb.enabled) "false") }}
 {{- fail (printf "garage.pdb.enabled must be true or false (got %q)" (toString $g.pdb.enabled)) }}
 {{- end }}
@@ -312,7 +313,8 @@ metadata:
 spec:
   # The Garage write quorum of the declared replicationFactor, so a
   # voluntary disruption can never take the redundant level below quorum.
-  # The stateless API keeps no PDB (HSP-407); this is the only one.
+  # The API PDB (templates/pdb.yaml, DIST-05) guards a different thing:
+  # how many API pods may leave voluntarily, never a quorum.
   minAvailable: {{ $pdbMin }}
   selector:
     matchLabels:

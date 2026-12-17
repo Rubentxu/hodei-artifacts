@@ -41,6 +41,41 @@ deployment:
     maxUnavailable: 0
     maxSurge: 1
 
+# PodDisruptionBudget of the API (DIST-05 / HSP-540), following the Garage
+# PDB pattern (garage.pdb below): an opt-in knob, OFF by default so the
+# default render stays byte-identical. values-production.yaml turns it on
+# with maxUnavailable 1: with the production replicaCount 2 exactly one
+# pod may leave voluntarily (a node drain, a rollout) while the other
+# keeps serving — it never blocks the drain. It renders only when there
+# is more than one replica to protect (replicaCount > 1, or an HPA that
+# may scale past one), like the Garage PDB, which renders nothing for a
+# single replica: at replicaCount 1 without an HPA there is nothing to
+# protect and the sole pod must drain freely for maintenance.
+# maxUnavailable must be >= 1: 0 would refuse every voluntary disruption
+# and hang node drains, so the render refuses it.
+pdb:
+  enabled: false
+  maxUnavailable: 1
+
+# HorizontalPodAutoscaler of the API (DIST-05 / HSP-540): opt-in, OFF by
+# default (nothing renders; the render stays byte-identical). On, it
+# renders one autoscaling/v2 HPA on CPU utilization over this Deployment
+# and OWNS the replica count: the Deployment then renders no `replicas`
+# and replicaCount is ignored — minReplicas governs the floor. Under the
+# S3 authorities the API scales horizontally (metadata and the durable
+# stored-bytes quota live in Dgraph, the bytes in S3, and chunked OCI
+# upload sessions resume on any replica from the Dgraph journal; see the
+# chart README, "Escalado horizontal de la API"). Under the filesystem
+# authority (single writer, Recreate strategy) enabling it FAILS the
+# render: scaling there would run several writers against one CAS. The
+# HPA needs a metrics-server in the cluster: without one the object
+# renders but CPU utilization stays unknown and nothing scales.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 80
+
 # Maps to HODEI_<SECTION>__<KEY>; see docs/community/configuration.md.
 config:
   server:
@@ -464,10 +499,9 @@ preflight:
 # "Observabilidad". The monitor returns when a scrapeable Prometheus
 # endpoint exists.
 
-# The stateless API renders NO PodDisruptionBudget (HSP-407): the only PDB
-# of this chart belongs to the Garage StatefulSet, under garage.pdb below.
-# The former dead root `pdb` key was removed with HSP-408 (LST-10); it never
-# had a consumer in any template.
+# The API PodDisruptionBudget lives with replicaCount above (`pdb`, DIST-05):
+# HSP-407 kept the API without one until the horizontal-scaling verification
+# of HSP-540; the Garage PDB below remains the quorum guard of the store.
 
 # In-cluster Garage S3 (optional).
 garage:
@@ -504,9 +538,10 @@ garage:
   # antiAffinity=true fails the render: one owner per scheduling decision.
   antiAffinity: true
   topologySpread: true
-  # PodDisruptionBudget of the Garage StatefulSet (the API keeps none,
-  # HSP-407). It only renders with more than one replica, and the lean
-  # profile allows exactly one (goldfish review): so the PDB exists only
+  # PodDisruptionBudget of the Garage StatefulSet (the API has its own
+  # under `pdb` above, DIST-05). It only renders with more than one
+  # replica, and the lean profile allows exactly one (goldfish review):
+  # so the PDB exists only
   # under balanced. minAvailable defaults to the write quorum of the
   # declared replicationFactor (rf/2 + 1, rounded up); an explicit integer
   # >= 1 wins, but under the balanced profile it may not go BELOW that

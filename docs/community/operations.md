@@ -495,8 +495,10 @@ aquí queda el contrato operativo que ese perfil impone:
   nuevo, así que una actualización no puede abrir dos escritores sobre el
   mismo claim. El precio es una interrupción breve de servicio en cada
   actualización. El chart rechaza declarar `RollingUpdate` bajo este
-  proveedor (falla el render), no renderiza ningún HPA y `replicaCount`
-  mayor que 1 también falla: no conectes un HPA externo a este Deployment.
+  proveedor (falla el render), no renderiza ningún HPA (activar el opt-in
+  `autoscaling.enabled` falla el render bajo este proveedor, DIST-05) y
+  `replicaCount` mayor que 1 también falla: no conectes un HPA externo a
+  este Deployment.
 - **RWO no garantiza exclusividad; RWOP cuando el CSI lo permita.** El modo
   de acceso lo declara el claim del operador. `ReadWriteOnce` (RWO) solo fija
   el volumen a un nodo: no impide dos pods del mismo nodo montándolo. La
@@ -557,8 +559,10 @@ Bajo `balanced`, desactivar la anti-afinidad, la dispersión o el PDB, o
 declarar `replicationFactor` menor que 2, **falla el render** con el motivo:
 anunciar HA con una topología que no la ofrece es la incoherencia que este
 perfil rechaza (el fixture `rojo-balanced-no-topology.yaml` documenta el caso
-que motivó la ficha). El único `PodDisruptionBudget` del chart es el de
-Garage: la API no renderiza ninguno (HSP-407). Y el alcance de la redundancia
+que motivó la ficha). El PDB de Garage guarda el quórum de escritura; la
+API tiene el suyo opt-in (`pdb`, DIST-05: activo en producción con
+`maxUnavailable: 1`) y un HPA opt-in, y ninguno de los dos protege ese
+quórum. Y el alcance de la redundancia
 es solo el almacén de objetos: el Alpha de Dgraph sigue siendo una única
 réplica, así que este chart **no anuncia** alta disponibilidad de todo el
 producto.

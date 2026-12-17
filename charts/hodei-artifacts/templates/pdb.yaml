@@ -1,0 +1,35 @@
+{{- /* API PodDisruptionBudget (DIST-05 / HSP-540), following the Garage
+PDB pattern in garage.yaml: an opt-in knob (pdb.enabled, off by
+default), validated fail-closed here, rendered only when there is
+more than one replica to protect — replicaCount > 1, or an HPA that
+may scale past one. maxUnavailable 1 (the production declaration)
+lets exactly one pod leave voluntarily at a time: a node drain or a
+rollout never waits for a second pod, and at replicaCount 1 without
+an HPA nothing renders, so the sole pod always drains freely for
+maintenance. */}}
+{{- $pdb := .Values.pdb | default dict -}}
+{{- if and (ne (toString ($pdb.enabled | default false)) "true") (ne (toString ($pdb.enabled | default false)) "false") -}}
+{{- fail (printf "pdb.enabled must be true or false (got %q): set pdb.enabled: true to render the API PodDisruptionBudget or false to render none" (toString $pdb.enabled)) -}}
+{{- end -}}
+{{- $pdbEnabled := eq (toString ($pdb.enabled | default false)) "true" -}}
+{{- $maxUnavailable := int ($pdb.maxUnavailable | default 1) -}}
+{{- if and $pdbEnabled (lt $maxUnavailable 1) -}}
+{{- fail (printf "pdb.maxUnavailable (%d) must be at least 1: 0 would refuse every voluntary disruption and hang node drains; declare 1 (one pod may leave at a time) or set pdb.enabled=false" $maxUnavailable) -}}
+{{- end -}}
+{{- $hpaOn := eq (toString ((.Values.autoscaling | default dict).enabled | default false)) "true" -}}
+{{- if and $pdbEnabled (or $hpaOn (gt (int .Values.replicaCount) 1)) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "hodei.fullname" . }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  # Exactly this many API pods may be voluntarily unavailable at once
+  # (production: 1 of 2 — one drains or rolls out, the other serves).
+  maxUnavailable: {{ $maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "hodei.selectorLabels" . | nindent 6 }}
+{{- end }}

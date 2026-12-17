@@ -1,5 +1,9 @@
 {{- $profile := include "hodei.profile" . -}}
 {{- $binding := include "hodei.storage.binding" . | fromJson -}}
+{{- /* HPA opt-in (DIST-05 / HSP-540): when autoscaling.enabled is on, the
+HPA owns the replica count — no `replicas` renders below and
+replicaCount is ignored (minReplicas governs the floor). */}}
+{{- $hpaOn := eq (toString ((.Values.autoscaling | default dict).enabled | default false)) "true" -}}
 {{- /* Chart-managed Cedar bundle (HSP-533.1): the operator declares
 the content in its own values; the effective paths default to
 /etc/hodei/policies.cedar and /etc/hodei/schema.json when the
@@ -189,7 +193,9 @@ metadata:
     hodei.io/profile: {{ $profile }}
     hodei.io/storage-provider: {{ $binding.provider }}
 spec:
+  {{- if not $hpaOn }}
   replicas: {{ include "hodei.replicas" . }}
+  {{- end }}
   # HSP-407: the strategy comes from the storage contract. Under the
   # filesystem authority (one writer) it is Recreate: no rollingUpdate block
   # renders, the old pod ends before the new one starts, so a rollout can
@@ -664,13 +670,14 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- /* Preferred anti-affinity by default (HSP-493.2; precedence in
-      values.yaml): with replicaCount > 1 and no operator-declared
+      values.yaml): with more than one replica (replicaCount > 1, or an
+      HPA that may scale past one, DIST-05) and no operator-declared
       podAntiAffinity, replicas spread softly across nodes — weight 100,
       never required, so a single-node cluster still schedules. An
       operator podAntiAffinity takes over completely and renders verbatim
       below; any other affinity parts are preserved either way. */}}
       {{- $apiAffinity := .Values.affinity | default dict }}
-      {{- if and (gt (int .Values.replicaCount) 1) (not (get $apiAffinity "podAntiAffinity")) }}
+      {{- if and (or $hpaOn (gt (int .Values.replicaCount) 1)) (not (get $apiAffinity "podAntiAffinity")) }}
       {{- $preferredTerm := dict "labelSelector" (dict "matchLabels" (include "hodei.selectorLabels" . | fromYaml)) "topologyKey" "kubernetes.io/hostname" }}
       {{- $apiAffinity = merge (dict "podAntiAffinity" (dict "preferredDuringSchedulingIgnoredDuringExecution" (list (dict "weight" 100 "podAffinityTerm" $preferredTerm)))) $apiAffinity }}
       {{- end }}

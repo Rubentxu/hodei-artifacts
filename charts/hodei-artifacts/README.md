@@ -54,10 +54,13 @@ esquema `https`.
 
 ## Qué renderiza
 
-- **API**: sin estado, sin PVC bajo las autoridades S3; **no** se renderiza
-  `PodDisruptionBudget` para la API (HSP-407): el único PDB del chart es el
-  del StatefulSet de Garage (`garage.pdb`, HSP-408). La clave raíz `pdb`,
-  que nunca tuvo consumo en las plantillas, se retiró con HSP-408. La
+- **API**: sin estado, sin PVC bajo las autoridades S3; su
+  `PodDisruptionBudget` es opt-in (`pdb.enabled`, apagado por defecto;
+  `values-production.yaml` lo activa con `maxUnavailable: 1`, DIST-05) y
+  el del StatefulSet de Garage (`garage.pdb`, HSP-408) sigue guardando el
+  quórum de escritura del almacén. El escalado horizontal (PDB + HPA
+  opt-in) está en [«Escalado horizontal de la API»](#escalado-horizontal-de-la-api-pdb-y-hpa-dist-05hsp-540).
+  La
   estrategia de rollout la decide el contrato de almacenamiento:
   `RollingUpdate` (con `maxUnavailable` 0 y `maxSurge` 1) para S3, `Recreate`
   bajo la autoridad filesystem (perfil Nano, HSP-407). Corre como no-root
@@ -234,9 +237,10 @@ ninguna PVC de CAS. El contrato de la ficha se aplica así:
   en el render). El precio es una interrupción breve de servicio en cada
   upgrade; declarar `RollingUpdate` bajo este proveedor **falla el render**
   con el motivo (fixture
-  `fixtures/invalid-filesystem-strategy-override.yaml`). El chart no
-  renderiza ningún HPA y no debe conectársele uno: `replicaCount` mayor que
-  1 ya falla desde el contrato de HSP-404.
+  `fixtures/invalid-filesystem-strategy-override.yaml`). Activar el HPA
+  (`autoscaling.enabled: true`) bajo este proveedor **falla el render**
+  (DIST-05): escalar abriría un segundo escritor sobre el mismo CAS.
+  `replicaCount` mayor que 1 ya falla desde el contrato de HSP-404.
 - **Fencing: RWOP cuando el CSI lo permita, RWO exige exclusividad
   demostrable.** El modo de acceso lo declara tu claim (el chart no lo
   crea). `ReadWriteOnce` (RWO) **no garantiza** exclusividad de escritor:
@@ -268,6 +272,57 @@ ninguna PVC de CAS. El contrato de la ficha se aplica así:
   el fallo de un nodo. El contrato operativo completo está en
   [`docs/community/operations.md`](../../docs/community/operations.md)
   (sección 7).
+
+## Escalado horizontal de la API: PDB y HPA (DIST-05/HSP-540)
+
+La API escala horizontalmente **bajo las autoridades S3** (Garage
+gestionado o S3 externo), verificado contra el código antes de declarar
+nada: los metadatos y la cuota durable de bytes almacenados viven en
+Dgraph (autoridad compartida, arbitrada por el servidor:
+`src/quota_dgraph.rs`, cableada en `src/bootstrap.rs`), los bytes viven
+en S3, y las sesiones de subida OCI por chunks se reanudan en cualquier
+réplica desde el journal durable de Dgraph (`src/profile.rs`,
+`src/oci/session_journal.rs`). No hay estado propio del proceso que una
+segunda réplica rompa; lo que sí queda **por pod** es shaping y caché
+recomputable, y conviene conocerlo antes de escalar:
+
+| Por pod (se multiplica o se rehace por réplica) | Qué significa al escalar |
+| --- | --- |
+| Shaping de concurrencia de la cuota y presupuestos de subida en memoria (`src/quota.rs`, `src/upload_budget.rs`) | El límite efectivo es el declarado × nº de réplicas: es limitación de forma por proceso, declarada así en el código, no un libro de cuentas |
+| Caché JWKS de trusted publishers (TTL 300 s, single-flight) y su conjunto anti-replay, más el token bucket (`src/publishers/mod.rs`) | Cada pod vuelve a obtener las claves por su cuenta (fail-closed si no las consigue); un `jti` replayado a otro pod no se detecta ahí —el token sigue sujeto a firma y expiración— y la tasa global declarada se multiplica por réplicas |
+| Caché de decisiones de autorización (`src/authorization.rs`) | Un miss recalcula Cedar en el pod; con el bundle montado igual en todos, el resultado es el mismo |
+| Hot cache de contenido (`contentHotCache`, `emptyDir`) y spool de lectura verificada | Un pod nuevo arranca frío y el spool muere con su pod: nunca son autoridad; perderlos es releer de S3, no perder contenido |
+| Métricas (`/api/v1/metrics`) | Son lecturas locales del proceso (`src/handlers/metrics.rs`): agregarlas entre pods es trabajo del observador, no del chart |
+
+- **PDB de la API** (`pdb.enabled` / `pdb.maxUnavailable`, el mismo
+  patrón que `garage.pdb`): apagado por defecto —el render por defecto
+  no cambia— y **activo en `values-production.yaml` con
+  `maxUnavailable: 1`**: con las 2 réplicas de producción, un drenaje de
+  nodo o un despliegue voluntario sacan un pod y el otro sigue
+  sirviendo; el presupuesto nunca bloquea el drenaje. No se renderiza
+  con `replicaCount: 1` sin HPA (nada que proteger, como el PDB de
+  Garage con una réplica): el único pod drena libre en mantenimiento.
+  `maxUnavailable: 0` falla el render: colgaría cada drenaje.
+- **HPA opt-in** (`autoscaling.enabled`, `minReplicas`, `maxReplicas`,
+  `targetCPUUtilizationPercentage`): apagado por defecto y con el
+  render byte-idéntico. Encendido renderiza un
+  `HorizontalPodAutoscaler` (`autoscaling/v2`, CPU) sobre el Deployment
+  de la API y **manda sobre el número de réplicas**: el Deployment no
+  renderiza `replicas` y `replicaCount` se ignora (manda
+  `minReplicas`). Necesita un **metrics-server** en el clúster: sin él
+  el objeto se crea pero la CPU queda `<unknown>` y no se escala nada;
+  no es un error de instalación, es un HPA inerte.
+
+**Cuándo NO activar el HPA:**
+
+- Bajo el proveedor `filesystem` (perfil Nano, un solo escritor):
+  activar `autoscaling.enabled` **falla el render** con el remedio;
+  escalar pondría dos escritores sobre el mismo CAS.
+- Sin metrics-server: no escala, solo añade un objeto que miente en
+  `kubectl get hpa` si nadie mira el estado.
+- Esperando «HA del producto»: el Alpha de Dgraph sigue siendo una
+  réplica y Garage tiene su propio PDB de quórum; el HPA escala la API,
+  no anuncia disponibilidad completa del sistema.
 
 ## Secretos
 
