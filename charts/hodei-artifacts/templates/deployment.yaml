@@ -17,10 +17,12 @@ ignored or rendering an empty bundle. */}}
 reference, like the other subsystem secrets. Declared
 (publisherCredentialSecret.existingSecret set), it renders
 HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET below and the product
-mounts the OIDC exchange — only with the proxy plane, without
-which the product refuses to boot on purpose. Undeclared, nothing
-renders. A declared Secret with an empty key would render a
-broken reference, so it fails here instead. */}}
+mounts the OIDC exchange. The issuers' JWKS are fetched through
+the configured egress (HODEI_PROXY__ALLOWED_HOSTS): the graph
+profile always builds the proxy plane, so with no egress declared
+the refusal is per-request (fail closed), not at boot.
+Undeclared, nothing renders. A declared Secret with an empty key
+would render a broken reference, so it fails here instead. */}}
 {{- $publisherSecret := $sec.publisherCredentialSecret | default dict -}}
 {{- $publisherExistingSecret := trim (toString ($publisherSecret.existingSecret | default "")) -}}
 {{- $publisherKey := trim (toString ($publisherSecret.key | default "")) -}}
@@ -484,9 +486,9 @@ spec:
             then does not mount the OIDC exchange and the handler
             answers 501 honestly. Declared, the secret reaches the
             product as HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET;
-            the exchange still mounts only with the proxy plane
-            (egress for the issuers' JWKS), and the product refuses
-            to boot with a declared secret but no proxy plane. The
+            its issuers' JWKS go through the configured egress
+            (HODEI_PROXY__ALLOWED_HOSTS) and fail closed per
+            request when no egress is declared. The
             Cedar permit ManageTrustedPublishers decides who may
             manage publishers once mounted. */}}
             {{- if $publisherExistingSecret }}

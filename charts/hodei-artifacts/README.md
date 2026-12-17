@@ -314,9 +314,11 @@ el chart renderiza `HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET`
 desde ese Secret y el producto monta el intercambio OIDC, que
 gobierna el permiso Cedar `ManageTrustedPublishers`. Dos
 condiciones que el operador debe conocer antes de declararlo:
-con el secreto declarado el arranque **exige el proxy plane**
-(el egress que obtiene los JWKS de los emisores); sin él, el
-producto no arranca, a propósito. Y sin declararlo no se
+los JWKS de los emisores se obtienen por el egress configurado
+(`HODEI_PROXY__ALLOWED_HOSTS`); el perfil de grafo siempre
+construye el proxy plane, así que sin egress declarado la
+obtención falla cerrada en tiempo de petición, no en el
+arranque. Y sin declararlo no se
 renderiza nada: el handler responde `501` («trusted publishers
 are not configured») y la superficie queda inerte. Es un secreto
 distinto del JWT de usuario a propósito: un token de usuario
@@ -889,6 +891,89 @@ son referencias por nombre, como las que ya lleva
 un fichero temporal, se borra al terminar (p. ej. `shred -u`);
 los comandos de arriba no escriben los secretos en disco.
 
+### Preflight de instalación: fallar pronto, con el remedio en el mensaje
+
+Los secretos los crea el operador a mano, y hasta ahora un olvido
+(un Secret sin crear, una clave ausente) se descubría con el pod de
+la API condenado en bucle, sin otro diagnóstico que `ErrImagePull`
+de volumen o un error de arranque genérico (el caso DPL-04: un
+secreto suelto sin el bundle completo y ningún pod arrancando).
+Con `preflight.enabled: true` —encendido en
+`values-production.yaml`, apagado por defecto en el chart— Helm
+ejecuta un hook `pre-install`/`pre-upgrade` (Job de un solo intento
+y deadline acotado) que, **antes de crear la API**, comprueba
+contra el clúster:
+
+- que cada Secret declarado en tus valores existe en el namespace
+  de la instalación, y
+- que contiene las claves que el despliegue consume de él.
+
+La lista de comprobaciones la genera la plantilla desde los
+valores al renderizar (nunca está escrita a mano en el script):
+`graph.credentials` siempre; el par S3 solo bajo
+`storageBinding.credentialMode: secretRef`; `garage` solo con
+`garage.enabled`; el HMAC de `dgraph` solo con `dgraph.enabled`;
+la clave del firmante siempre que declares
+`secrets.existingSecret`, y la clave JWT solo cuando el bundle de
+autenticación está declarado completo (cuando no lo está, la
+plantilla ni siquiera la inyecta: es el caso DPL-04, ya cubierto
+en el render); la clave de *trusted publishers* solo si la
+declaras; y cada clave de `signing.keys` si declaras
+`signing.existingSecret`. Si el mismo Secret sirve a varios
+consumidores (p. ej. `hodei-runtime` para el firmante, el JWT y
+publishers), la lista une sus claves en una sola comprobación.
+
+Si algo falta, el hook lista **todos** los problemas y el remedio
+de cada uno (el comando de creación orientativo con el nombre y
+las claves declaradas, sin ningún valor), y la instalación aborta
+ahí: nada llega a crearse de la aplicación. Si todo está, el hook
+pasa en silencio tras una línea `preflight OK: verified N declared
+secrets (M keys)…` y la instalación sigue su curso. El Job se
+borra tras pasar; si falla, su pod queda para leer el log con
+`kubectl logs`.
+
+Límites que conviene saber:
+
+- **El hook solo lee nombres de claves, nunca valores.** Pide cada
+  Secret a la API y descarta los valores al parsear; el log jamás
+  contiene un secreto. Por eso tampoco valida el *contenido* (que
+  la clave JWT tenga 32+ bytes, que el formato del id S3 sea el de
+  Garage…): eso sigue siendo responsabilidad de los valores que
+  creas con los comandos de arriba.
+- **No sustituye la creación de los secretos.** Crear los siete
+  (o los que tu perfil declare) sigue siendo el paso previo del
+  operador; el preflight solo convierte el olvido en un error
+  inmediato y accionable en vez de un pod en bucle.
+- **No comprueba** el Secret TLS del Ingress (puede provisionarlo
+  cert-manager de forma asíncrona tras el install), ni
+  `imagePullSecrets` (su ausencia se ve como `ErrImagePull` al
+  tirar de la imagen privada), ni los ConfigMap de CA: ninguno es
+  una referencia `secretKeyRef` del despliegue.
+- **RBAC mínimo y propio:** una ServiceAccount dedicada
+  (`<release>-preflight`, nunca la de la API), un Role con solo
+  `get` sobre los Secret declarados (`resourceNames`, en este
+  namespace) y su RoleBinding. Quedan instalados con la release y
+  Helm los retira en el upgrade/uninstall. Si tu política de red
+  deniega por defecto los pods sin NetworkPolicy propia, el Job
+  necesita además egress al API server: sin él, el hook falla
+  diciendo que no alcanza el clúster, nunca en silencio.
+- **Imagen:** la misma que el reconciliador de Garage
+  (`curlimages/curl`, pin compartido en values): trae shell y
+  `curl`, y el hook habla con el API server con el token del pod.
+  La imagen oficial de `kubectl` no trae shell, así que un Job
+  con script no puede correr en ella sin otra imagen nueva.
+
+En laboratorios efímeros (o si el clúster de destino no permite
+hooks) se salta con el knob, sin tocar ningún otro valor:
+
+```bash
+helm install hodei "$CHART_DIR" -n "$NS" \
+  -f /ruta/operador/values.yaml --set preflight.enabled=false
+```
+
+Con `preflight.enabled: false` la plantilla no renderiza nada y
+el render es byte a byte el de siempre.
+
 ### Instalación paso a paso
 
 1. **Obtén el chart por referencia OCI y copia los valores,
@@ -937,6 +1022,9 @@ los comandos de arriba no escriben los secretos en disco.
 2. **Crea los Secretos** de la sección anterior en el namespace
    (incluido `artifacts-tls`). Si falta uno obligatorio, el pod no
    arranca: Kubernetes no crea referencias colgantes en silencio.
+   Con el perfil de producción, además, el preflight de instalación
+   (sección anterior) lo detecta al instalar, antes de crear la API,
+   y nombra el secreto o la clave que falta con su remedio.
 
 3. **Revisa el render final** contra tu copia (diff humano antes
    de aplicar; ningún valor secreto puede aparecer):
