@@ -1,0 +1,358 @@
+{{- if .Values.preflight.enabled -}}
+{{- /* Install preflight (DIST-07 / HSP-542): a pre-install/pre-upgrade
+hook Job that fails the install BEFORE the API Deployment is created
+when a Secret declared in values is missing in the cluster or lacks a
+key the chart consumes from it. Render-time guards already refuse
+incoherent VALUES (a partial production-auth bundle, a secretRef
+without secretName, ...): this hook covers only what the render
+cannot see, whether the operator actually created each declared
+Secret with its keys (case DPL-04: a loose JWT secret and no pod
+ever started). The check list is generated from the values below,
+one entry per declared Secret with the union of the keys its
+consumers read; no secret value is ever read, the script asks the
+API for key names only. Disabled (the default), this template
+renders nothing and installs stay byte-identical. */}}
+{{- $pf := .Values.preflight -}}
+{{- if lt (int $pf.timeoutSeconds) 1 -}}
+{{- fail (printf "preflight.timeoutSeconds must be >= 1 (got %v): it bounds the hook Job (activeDeadlineSeconds); a zero or negative deadline would be rejected by the API server without naming this value" $pf.timeoutSeconds) -}}
+{{- end -}}
+{{- if not (trim (toString $pf.image.repository)) -}}
+{{- fail "preflight.image.repository is empty: declare the image repository of the preflight Job (the chart default reuses the Garage reconciler pin), or set preflight.enabled=false" -}}
+{{- end -}}
+{{- $binding := include "hodei.storage.binding" . | fromJson -}}
+{{- $pfName := printf "%s-preflight" (include "hodei.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- $entries := dict -}}
+{{- $origins := dict -}}
+{{- /* The ACL password of the API login: consumed unconditionally
+(deployment.yaml requires the Secret by name). */}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString .Values.graph.credentials.existingSecret)) "key" (trim (toString .Values.graph.credentials.passwordKey)) "origin" "graph.credentials") -}}
+{{- /* The S3 key pair: consumed only under credentialMode secretRef
+(the storage binding derives the name; workloadIdentity renders no
+reference at all, and the filesystem authority forbids one). */}}
+{{- if eq $binding.credentialMode "secretRef" -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" $binding.secretName "key" (trim (toString .Values.s3.accessKeyIdKey)) "origin" "s3 (storageBinding.credentialMode=secretRef)") -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" $binding.secretName "key" (trim (toString .Values.s3.secretAccessKeyKey)) "origin" "s3 (storageBinding.credentialMode=secretRef)") -}}
+{{- end -}}
+{{- /* Managed Garage: the engine secrets, only with garage.enabled
+(garage.yaml already fails the render without the Secret name). */}}
+{{- if .Values.garage.enabled -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString .Values.garage.existingSecret)) "key" (trim (toString .Values.garage.rpcSecretKey)) "origin" "garage") -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString .Values.garage.existingSecret)) "key" (trim (toString .Values.garage.adminTokenKey)) "origin" "garage") -}}
+{{- end -}}
+{{- /* In-cluster Dgraph: the ACL HMAC secret, only with
+dgraph.enabled (dgraph.yaml already fails without the name). */}}
+{{- if .Values.dgraph.enabled -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString .Values.dgraph.aclSecret)) "key" (trim (toString .Values.dgraph.aclSecretKey)) "origin" "dgraph.aclSecret") -}}
+{{- end -}}
+{{- /* The runtime Secret: the metadata signer key is consumed
+whenever secrets.existingSecret is declared; the JWT key only inside
+the complete production-auth bundle (deployment.yaml renders it
+gated on exactly that bundle, and the product refuses to boot with
+the bundle declared but no JWT secret: the reference is optional,
+the boot is not). The effective-bundle derivation mirrors
+deployment.yaml, cedar-managed paths included. */}}
+{{- if .Values.secrets.existingSecret -}}
+{{- $sec := .Values.security -}}
+{{- $cedarBundle := $sec.authorizationBundle | default dict -}}
+{{- $cedarEnabled := eq (toString ($cedarBundle.enabled | default false)) "true" -}}
+{{- $bundleDeclared := 0 -}}
+{{- range list $sec.authIssuer $sec.authAudience $sec.authorizationPolicyPath $sec.authorizationSchemaPath -}}
+{{- if . }}{{- $bundleDeclared = add $bundleDeclared 1 }}{{- end -}}
+{{- end -}}
+{{- $effectiveBundleDeclared := $bundleDeclared -}}
+{{- if $cedarEnabled -}}
+{{- $effectiveBundleDeclared = 2 -}}
+{{- range list $sec.authIssuer $sec.authAudience -}}
+{{- if . }}{{- $effectiveBundleDeclared = add $effectiveBundleDeclared 1 }}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString .Values.secrets.existingSecret)) "key" (trim (toString .Values.secrets.metadataSignerKey)) "origin" "secrets (metadata signer)") -}}
+{{- if eq $effectiveBundleDeclared 4 -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString .Values.secrets.existingSecret)) "key" (trim (toString .Values.secrets.jwtSecretKey)) "origin" "secrets (production-auth bundle JWT)") -}}
+{{- end -}}
+{{- end -}}
+{{- /* Trusted publishers: the declared credential key. The
+reference renders optional (a missing key would silently leave the
+OIDC exchange answering 501), so a declared Secret must actually
+carry its key. An empty key already fails the render in
+deployment.yaml. */}}
+{{- $publisherSecret := .Values.security.publisherCredentialSecret | default dict -}}
+{{- $publisherName := trim (toString ($publisherSecret.existingSecret | default "")) -}}
+{{- if $publisherName -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" $publisherName "key" (trim (toString ($publisherSecret.key | default ""))) "origin" "security.publisherCredentialSecret") -}}
+{{- end -}}
+{{- /* Terraform mirror signing keys: every declared key id reads
+its secretKey from the one Secret, without optional (a missing key
+is a pod that never starts). */}}
+{{- if .Values.signing.existingSecret -}}
+{{- range .Values.signing.keys -}}
+{{- $_ := include "hodei.preflight.add" (dict "entries" $entries "origins" $origins "name" (trim (toString $.Values.signing.existingSecret)) "key" (trim (toString .secretKey)) "origin" "signing.keys") -}}
+{{- end -}}
+{{- end -}}
+{{- $names := keys $entries | sortAlpha -}}
+{{- if not $names -}}
+{{- fail "preflight.enabled is true but the values declare no Secret to check: declare at least graph.credentials.existingSecret (the ACL password source every install consumes), or set preflight.enabled=false for an ephemeral lab" -}}
+{{- end -}}
+{{- /* The hook's own identity: a dedicated ServiceAccount (never
+the API one, whose token stays unmounted), a Role limited to `get`
+on exactly the declared Secrets by resourceNames, and its binding.
+All three are pre-install/pre-upgrade hooks at a lower weight than
+the Job, so they exist before the Job pod starts; their delete
+policy is before-hook-creation only, because a hook-succeeded
+policy on a non-Job hook would delete them as soon as they are
+created, before the Job runs. They stay installed with the release
+(scoped to `get` on those names in this namespace) and Helm removes
+them on upgrade/uninstall. */}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $pfName }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: preflight
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $pfName }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: preflight
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+    resourceNames:
+    {{- range $names }}
+      - {{ . | quote }}
+    {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $pfName }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: preflight
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $pfName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $pfName }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- /* The script and the generated checklist, mounted read-only by
+the Job. A hook at the RBAC weight so both files exist before the
+Job pod starts (a regular resource would only be created after the
+pre-install hooks ran). */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $pfName }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: preflight
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  checks.txt: |
+    # Generated from the declared chart values: one line per Secret the
+    # deployment references, with the keys it consumes from it. The
+    # script verifies existence and key NAMES only, never values.
+    # Format: REQUIRED|<secret>|<key,key,...>
+    {{- range $name := $names }}
+    # {{ $name }} (from {{ get $origins $name }})
+    REQUIRED|{{ $name }}|{{ keys (get $entries $name) | sortAlpha | join "," }}
+    {{- end }}
+  preflight.sh: |
+    #!/bin/sh
+    # Install preflight (DIST-07): verifies that every Secret declared
+    # in the chart values exists in the namespace and carries the keys
+    # the deployment consumes. Key NAMES only: the API response is
+    # parsed for names and the values are discarded, never printed.
+    # Exit 0 = proceed with the install; 1 = a declared Secret or key
+    # is missing (every problem is listed, with its remedy, before
+    # exiting); 2 = the checks could not run at all (unreachable API,
+    # refused RBAC, missing token or checklist).
+    set -u
+    NAMESPACE="${PREFLIGHT_NAMESPACE:-}"
+    CHECKS_FILE="${PREFLIGHT_CHECKS_FILE:-/scripts/checks.txt}"
+    TOKEN_FILE="${PREFLIGHT_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}"
+    CA_FILE="${PREFLIGHT_CA_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}"
+    if [ -z "$NAMESPACE" ]; then
+      echo "preflight: PREFLIGHT_NAMESPACE is not set: cannot name the namespace whose Secrets to check" >&2
+      exit 2
+    fi
+    if [ ! -r "$TOKEN_FILE" ]; then
+      echo "preflight: service account token not readable at $TOKEN_FILE: the preflight pod must automount its token (the dedicated preflight ServiceAccount does)" >&2
+      exit 2
+    fi
+    if [ ! -r "$CHECKS_FILE" ]; then
+      echo "preflight: checklist not readable at $CHECKS_FILE: the preflight ConfigMap was not mounted" >&2
+      exit 2
+    fi
+    API_BASE="https://${KUBERNETES_SERVICE_HOST:-kubernetes.default.svc}:${KUBERNETES_SERVICE_PORT_HTTPS:-443}"
+    TOKEN=$(cat "$TOKEN_FILE")
+    # secret_data_keys <json> -> the key names under "data", one per
+    # line. A GET response carries the values base64-encoded, and the
+    # base64 alphabet contains neither quotes nor braces, so the
+    # first "data":{...} object can be read name by name without a
+    # JSON parser. stringData never appears in a GET response (the
+    # API server stores it as data), so "data" is the only section.
+    secret_data_keys() {
+      printf '%s' "$1" | awk '
+        {
+          s = $0
+          i = index(s, "\"data\":{")
+          if (i == 0) exit
+          s = substr(s, i + 8)
+          j = index(s, "}")
+          if (j == 0) exit
+          s = substr(s, 1, j - 1)
+          while (match(s, /"[A-Za-z0-9._-]+":/)) {
+            print substr(s, RSTART + 1, RLENGTH - 3)
+            s = substr(s, RSTART + RLENGTH)
+          }
+        }'
+    }
+    # literals_for <key,key,...> -> --from-literal=<key>="<valor>" per key
+    literals_for() {
+      for k in $(printf '%s' "$1" | tr ',' ' '); do
+        printf ' --from-literal=%s="<valor>"' "$k"
+      done
+    }
+    failures=0
+    checked_secrets=0
+    checked_keys=0
+    while IFS='|' read -r kind name keys _rest; do
+      case "$kind" in
+        ''|'#'*) continue ;;
+      esac
+      [ "$kind" = "REQUIRED" ] || continue
+      [ -n "$name" ] || continue
+      checked_secrets=$((checked_secrets + 1))
+      url="$API_BASE/api/v1/namespaces/$NAMESPACE/secrets/$name"
+      out=$(curl -sS --cacert "$CA_FILE" -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$url") || true
+      code=$(printf '%s\n' "$out" | tail -n 1)
+      body=$(printf '%s\n' "$out" | sed '$d')
+      case "$code" in
+        200) ;;
+        404)
+          failures=$((failures + 1))
+          echo "FAIL: secret \"$name\" does not exist in namespace \"$NAMESPACE\" (declared in the chart values)"
+          echo "  remedy: create it before installing (README, \"Secretos\"; generate the values, never commit them):"
+          echo "    kubectl create secret generic $name -n $NAMESPACE$(literals_for "$keys")"
+          continue
+          ;;
+        403)
+          echo "preflight: the Kubernetes API refused to read secret \"$name\" in namespace \"$NAMESPACE\" (HTTP 403): the preflight RoleBinding is not in effect (retry the install so Helm recreates the hook RBAC, or check that nobody removed it)" >&2
+          exit 2
+          ;;
+        *)
+          echo "preflight: cannot verify secret \"$name\": HTTP $code from $API_BASE (curl details above): check API-server reachability from the preflight pod" >&2
+          exit 2
+          ;;
+      esac
+      present=$(secret_data_keys "$body")
+      missing=""
+      for k in $(printf '%s' "$keys" | tr ',' ' '); do
+        checked_keys=$((checked_keys + 1))
+        printf '%s\n' "$present" | grep -Fqx "$k" || missing="$missing $k"
+      done
+      if [ -n "$missing" ]; then
+        failures=$((failures + 1))
+        echo "FAIL: secret \"$name\" in namespace \"$NAMESPACE\" is missing key(s):$missing"
+        echo "  remedy: recreate the Secret keeping every current key and adding the missing one(s) (README, \"Secretos\"):"
+        echo "    kubectl delete secret $name -n $NAMESPACE && kubectl create secret generic $name -n $NAMESPACE$(literals_for "$missing") --from-literal=<cada-clave-actual>=\"<valor-actual>\""
+      fi
+    done < "$CHECKS_FILE"
+    if [ "$checked_secrets" -eq 0 ]; then
+      echo "preflight: the checklist declares no Secret to verify: the preflight ConfigMap is inconsistent with the release" >&2
+      exit 2
+    fi
+    if [ "$failures" -gt 0 ]; then
+      echo "preflight FAILED: $failures declared secret(s) missing or incomplete in namespace \"$NAMESPACE\"; the install aborts before the API is created. Create or fix the secrets above and retry." >&2
+      exit 1
+    fi
+    echo "preflight OK: verified $checked_secrets declared secrets ($checked_keys keys) in namespace \"$NAMESPACE\""
+    exit 0
+---
+{{- /* The hook Job itself: one attempt (backoffLimit 0) so a failed
+check fails the install at once instead of retrying a deterministic
+absence; a bounded deadline; deleted after success, kept after
+failure so `kubectl logs` on its pod shows the remedy. It runs on
+the Garage reconciler's image pin (curlimages/curl has the shell
+the script needs; the official kubectl image ships no shell). */}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $pfName }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: preflight
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ int $pf.timeoutSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "hodei.labels" . | nindent 8 }}
+        app.kubernetes.io/component: preflight
+    spec:
+      serviceAccountName: {{ $pfName }}
+      automountServiceAccountToken: true
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      restartPolicy: Never
+      containers:
+        - name: preflight
+          image: {{ ternary (printf "%s:%s@%s" $pf.image.repository $pf.image.tag $pf.image.digest) (printf "%s:%s" $pf.image.repository $pf.image.tag) (ne $pf.image.digest "") | quote }}
+          imagePullPolicy: {{ $pf.image.pullPolicy }}
+          command: ["/bin/sh", "/scripts/preflight.sh"]
+          env:
+            - name: PREFLIGHT_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PREFLIGHT_CHECKS_FILE
+              value: /scripts/checks.txt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml $pf.resources | nindent 12 }}
+          volumeMounts:
+            - {name: preflight-scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: preflight-scripts
+          configMap:
+            name: {{ $pfName }}
+{{- end -}}

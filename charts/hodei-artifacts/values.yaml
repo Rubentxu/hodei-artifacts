@@ -301,9 +301,13 @@ security:
   # derived (rendered as HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET).
   # Empty existingSecret (the default) renders nothing: the product
   # does not mount the OIDC exchange and the handler answers 501
-  # honestly. Declaring it mounts the exchange only with the proxy
-  # plane (the egress that fetches the issuers' JWKS): with a declared
-  # secret but no proxy plane the product refuses to boot on purpose.
+  # honestly. Declaring it mounts the exchange, whose issuers' JWKS
+  # are fetched through the configured egress
+  # (HODEI_PROXY__ALLOWED_HOSTS): with no egress declared every fetch
+  # fails closed at request time. The graph profile always builds
+  # the proxy plane, so this is a per-request refusal, not a boot
+  # refusal; if the Secret (or its key) is missing, the install
+  # preflight below fails before any pod starts.
   # The value is always the operator's, by reference, never inline,
   # and distinct from the user JWT secret (secrets.jwtSecretKey) on
   # purpose: a user token can never be a publisher credential.
@@ -420,6 +424,38 @@ networkPolicy:
   enabled: false
   additionalIngress: []
   additionalEgress: []
+
+# Install preflight (DIST-07 / HSP-542): an opt-in Helm hook Job
+# (pre-install/pre-upgrade) that validates, against the live cluster
+# and before the API Deployment is created, that every Secret the
+# declared values reference exists with the keys the chart consumes
+# from it. OFF by default: with `enabled: false` nothing renders and
+# installs stay byte-identical. values-production.yaml turns it on.
+# The check list is generated from the values at render time (never
+# hand-written in the script), and the script only ever reads key
+# NAMES through the Kubernetes API, never values. It does not create
+# secrets: creating them stays the operator's step (README,
+# "Secretos"). Skip it in ephemeral labs with
+# --set preflight.enabled=false.
+preflight:
+  enabled: false
+  # The Job image reuses the chart's adjacent-job pin: the same
+  # curlimages/curl the Garage reconciler init container runs
+  # (garage.bootstrap.image below; the suite guards that the two pins
+  # do not diverge). The official kubectl image carries no shell, so
+  # the hook talks to the API with curl and the pod's own token.
+  image:
+    repository: docker.io/curlimages/curl
+    tag: 8.11.1
+    digest: sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
+    pullPolicy: IfNotPresent
+  # activeDeadlineSeconds of the hook Job: the checks are a handful of
+  # GETs, so a bounded deadline turns a wedged API server into a named
+  # hook failure instead of an install hanging without a cause.
+  timeoutSeconds: 120
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 128Mi}
 
 # No ServiceMonitor (retired in the HSP-493.2 review): the only metrics
 # endpoint, /api/v1/metrics (src/handlers/metrics.rs), returns a JSON

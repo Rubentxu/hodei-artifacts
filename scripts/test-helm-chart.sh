@@ -284,6 +284,118 @@ else
   check "publishers: schema typo publisherCredentialSecre fails naming the key" "$(grep -q "publisherCredentialSecre" <<<"$err" && echo ok || echo no)"
 fi
 
+# --- Install preflight (DIST-07 / HSP-542): a Helm pre-install/
+# pre-upgrade hook Job that fails the install against the live
+# cluster when a Secret declared in values is missing or lacks a
+# consumed key. OFF by default (byte-identical render), ON in the
+# production profile. The checklist is generated from the values:
+# the production render below is the contract (the five declared
+# Secrets with their consumed keys; the JWT key only inside a
+# declared bundle, never loose — DPL-04). The script behaviour is
+# exercised against a fake curl, like the Garage reconciler double
+# at the end of this suite: render-only, never a cluster. ---
+pf_off=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set preflight.enabled=false)
+check "preflight: explicitly disabled renders byte-identical to the base" "$([ "$pf_off" = "$base" ] && echo ok || echo no)"
+pfjob='select(.kind=="Job" and .metadata.name=="t-hodei-artifacts-preflight")'
+pfcm='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-preflight")'
+pfrole='select(.kind=="Role" and .metadata.name=="t-hodei-artifacts-preflight")'
+pf_timeout=$(yq -r '.preflight.timeoutSeconds' "$chart/values.yaml")
+check "production preflight: the hook Job renders with one attempt, the declared deadline and both hooks" "$([ "$(q "$prod" "$pfjob | .spec.backoffLimit")" = 0 ] && [ "$(q "$prod" "$pfjob | .spec.activeDeadlineSeconds")" = "$pf_timeout" ] && [ "$(q "$prod" "$pfjob | .metadata.annotations.\"helm.sh/hook\"")" = "pre-install,pre-upgrade" ] && [ "$(q "$prod" "$pfjob | .metadata.annotations.\"helm.sh/hook-delete-policy\"")" = "before-hook-creation,hook-succeeded" ] && echo ok || echo no)"
+check "production preflight: RBAC is get-only on exactly the declared Secrets, by resourceNames" "$([ "$(q "$prod" "$pfrole | [.rules[0].verbs[]] | join(\",\")")" = get ] && [ "$(q "$prod" "$pfrole | [.rules[0].resources[]] | join(\",\")")" = secrets ] && [ "$(q "$prod" "$pfrole | [.rules[0].resourceNames[]] | join(\",\")")" = "hodei-dgraph-acl,hodei-dgraph-credentials,hodei-garage,hodei-runtime,hodei-s3" ] && echo ok || echo no)"
+check "production preflight: the checklist carries each declared Secret with its consumed keys and no loose JWT" "$(q "$prod" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-dgraph-credentials|password' && q "$prod" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-dgraph-acl|hmac-secret' && q "$prod" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-garage|admin-token,rpc-secret' && q "$prod" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-s3|access-key-id,secret-access-key' && q "$prod" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-runtime|metadata-signer-armor' && ! q "$prod" "$pfcm | .data.\"checks.txt\"" | grep -q 'auth-jwt-secret' && echo ok || echo no)"
+pf_image_repo=$(yq -r '.preflight.image.repository' "$chart/values.yaml")
+pf_image_tag=$(yq -r '.preflight.image.tag' "$chart/values.yaml")
+pf_image_digest=$(yq -r '.preflight.image.digest' "$chart/values.yaml")
+check "preflight: the Job image is the declared pin, shared with the Garage reconciler image" "$([ "$(q "$prod" "$pfjob | .spec.template.spec.containers[0].image")" = "$pf_image_repo:$pf_image_tag@$pf_image_digest" ] && [ "$pf_image_repo" = "$(yq -r '.garage.bootstrap.image.repository' "$chart/values.yaml")" ] && [ "$pf_image_tag" = "$(yq -r '.garage.bootstrap.image.tag' "$chart/values.yaml")" ] && [ "$pf_image_digest" = "$(yq -r '.garage.bootstrap.image.digest' "$chart/values.yaml")" ] && echo ok || echo no)"
+pfbundle=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set preflight.enabled=true --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json)
+check "preflight: with the production-auth bundle declared the checklist requires the JWT key" "$(q "$pfbundle" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-runtime|auth-jwt-secret,metadata-signer-armor' && echo ok || echo no)"
+pfcedar=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set preflight.enabled=true --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationBundle.enabled=true --set-file security.authorizationBundle.policiesCedar="$root/config/examples/policies.cedar" --set-file security.authorizationBundle.schemaJson="$root/config/examples/schema.json")
+check "preflight: with the chart-managed Cedar bundle the effective bundle still requires the JWT key" "$(q "$pfcedar" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-runtime|auth-jwt-secret,metadata-signer-armor' && echo ok || echo no)"
+pfpub=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set preflight.enabled=true --set secrets.existingSecret=hodei-runtime --set security.publisherCredentialSecret.existingSecret=hodei-runtime)
+check "preflight: a declared publisher credential joins the same Secret checklist line" "$(q "$pfpub" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-runtime|metadata-signer-armor,publisher-credential-secret' && echo ok || echo no)"
+pfwi=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set preflight.enabled=true)
+check "preflight: under workloadIdentity no S3 Secret is checked (nothing is consumed)" "$(q "$pfwi" "$pfcm | .data.\"checks.txt\"" | grep -qx 'REQUIRED|hodei-dgraph-credentials|password' && ! q "$pfwi" "$pfcm | .data.\"checks.txt\"" | grep -q 'access-key-id' && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set preflight.enable=true 2>&1 >/dev/null); then
+  check "preflight: schema typo preflight.enable fails naming the key" no
+else
+  check "preflight: schema typo preflight.enable fails naming the key" "$(grep -q "preflight" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set preflight.enabled=true --set preflight.timeoutSeconds=0 2>&1 >/dev/null); then
+  check "preflight: a zero deadline fails naming the remedy" no
+else
+  check "preflight: a zero deadline fails naming the remedy" "$(grep -q 'preflight.timeoutSeconds must be >= 1' <<<"$err" && echo ok || echo no)"
+fi
+# Local double of the hook script: the production checklist and script
+# are extracted from the render and run under sh against a fake curl
+# that answers Secret GETs from scenario directories (one file per
+# existing Secret, one key name per line). The fake values are a fixed
+# base64 sentinel: the script output must never contain it.
+pfwork=$(mktemp -d)
+mkdir -p "$pfwork/bin"
+q "$prod" "$pfcm | .data.\"preflight.sh\"" > "$pfwork/preflight.sh"
+q "$prod" "$pfcm | .data.\"checks.txt\"" > "$pfwork/checks.txt"
+cat > "$pfwork/bin/curl" <<'FAKEEOF'
+#!/bin/sh
+url=""
+for a in "$@"; do url="$a"; done
+case "$url" in
+  */secrets/*) ;;
+  *) echo "fake-curl: unexpected url $url" >&2; printf '\n000'; exit 0 ;;
+esac
+name=${url##*/secrets/}
+if [ "${FAKE_UNREACHABLE:-0}" = "1" ]; then
+  echo "fake-curl: could not connect" >&2
+  printf '\n000'
+  exit 7
+fi
+if [ "${FAKE_FORBIDDEN:-0}" = "1" ]; then
+  printf '{"kind":"Status","reason":"Forbidden","code":403}'
+  printf '\n403'
+  exit 0
+fi
+file="${FAKE_SECRETS_DIR:-}/$name"
+if [ ! -f "$file" ]; then
+  printf '{"kind":"Status","reason":"NotFound","code":404}'
+  printf '\n404'
+  exit 0
+fi
+data=""
+while IFS= read -r k; do
+  [ -n "$k" ] || continue
+  if [ -n "$data" ]; then data="$data,"; fi
+  data="$data\"$k\":\"dmFsdWUtdGVzdA==\""
+done < "$file"
+printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","annotations":{"example.com/decoy":"\\"data\\":{\\"decoy-key\\":\\"eA==\\"}"}},"data":{%s},"type":"Opaque"}' "$name" "$data"
+printf '\n200'
+FAKEEOF
+chmod +x "$pfwork/bin/curl"
+echo fake-token > "$pfwork/token"
+for scen in complete missing-secret missing-key; do
+  mkdir -p "$pfwork/$scen"
+  printf 'hmac-secret\n' > "$pfwork/$scen/hodei-dgraph-acl"
+  printf 'password\n' > "$pfwork/$scen/hodei-dgraph-credentials"
+  printf 'rpc-secret\nadmin-token\n' > "$pfwork/$scen/hodei-garage"
+  printf 'access-key-id\nsecret-access-key\n' > "$pfwork/$scen/hodei-s3"
+  printf 'metadata-signer-armor\n' > "$pfwork/$scen/hodei-runtime"
+done
+rm "$pfwork/missing-secret/hodei-s3"
+printf 'auth-jwt-secret\n' > "$pfwork/missing-key/hodei-runtime"
+pf_run() { # scenario-dir forbidden unreachable -> rc in $pf_rc, output in $pf_out
+  pf_rc=0
+  pf_out=$(PATH="$pfwork/bin:$PATH" KUBERNETES_SERVICE_HOST=10.0.0.1 KUBERNETES_SERVICE_PORT_HTTPS=443 PREFLIGHT_NAMESPACE=hodei-artifacts PREFLIGHT_CHECKS_FILE="$pfwork/checks.txt" PREFLIGHT_TOKEN_FILE="$pfwork/token" PREFLIGHT_CA_FILE="$pfwork/ca.crt" FAKE_SECRETS_DIR="$pfwork/$1" FAKE_FORBIDDEN="${2:-0}" FAKE_UNREACHABLE="${3:-0}" sh "$pfwork/preflight.sh" 2>&1) || pf_rc=$?
+}
+pf_run complete
+check "preflight double: a complete cluster passes with the OK summary and prints no value (nor the decoy annotation key)" "$([ "$pf_rc" = 0 ] && grep -q 'preflight OK: verified 5 declared secrets (7 keys)' <<<"$pf_out" && ! grep -q 'dmFsdWUtdGVzdA' <<<"$pf_out" && ! grep -q 'decoy-key' <<<"$pf_out" && echo ok || echo no)"
+pf_run missing-secret
+check "preflight double: an absent Secret fails naming it with the create remedy" "$([ "$pf_rc" = 1 ] && grep -q 'secret "hodei-s3" does not exist' <<<"$pf_out" && grep -q 'kubectl create secret generic hodei-s3 -n hodei-artifacts --from-literal=access-key-id="<valor>" --from-literal=secret-access-key="<valor>"' <<<"$pf_out" && grep -q 'preflight FAILED' <<<"$pf_out" && echo ok || echo no)"
+pf_run missing-key
+check "preflight double: an absent key fails naming the key with the recreate remedy" "$([ "$pf_rc" = 1 ] && grep -q 'secret "hodei-runtime".*missing key(s): metadata-signer-armor' <<<"$pf_out" && grep -q 'kubectl delete secret hodei-runtime -n hodei-artifacts && kubectl create secret generic hodei-runtime' <<<"$pf_out" && ! grep -q 'dmFsdWUtdGVzdA' <<<"$pf_out" && echo ok || echo no)"
+pf_run complete 1
+check "preflight double: a refused read (403) fails as cannot-verify naming RBAC" "$([ "$pf_rc" = 2 ] && grep -q 'HTTP 403' <<<"$pf_out" && grep -q 'RoleBinding' <<<"$pf_out" && echo ok || echo no)"
+pf_run complete 0 1
+check "preflight double: an unreachable API server fails as cannot-verify" "$([ "$pf_rc" = 2 ] && grep -q 'cannot verify' <<<"$pf_out" && grep -q 'HTTP 000' <<<"$pf_out" && echo ok || echo no)"
+rm -rf "$pfwork"
+
 # --- Chart-managed Cedar bundle + admin switch (HSP-533.1): the
 # operator declares the bundle content in its own values; the chart
 # renders one ConfigMap and mounts it at the effective authorization

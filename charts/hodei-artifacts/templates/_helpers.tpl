@@ -126,3 +126,22 @@ declared the way the Garage manual states it, 1MiB = 1048576 bytes. */}}
 {{- fail (printf "invalid capacity %q (use bytes or a K, M, G, T suffix, or binary Ki/Mi/Gi/Ti)" $s) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Install preflight (DIST-07): register one consumed key of one declared
+Secret in the check list the preflight template builds. The argument is a
+dict {entries, origins, name, key, origin}: `entries` maps a Secret name
+to the set of its required keys (a dict key->true, unioned across every
+consumer), `origins` keeps the first declaring values path per Secret for
+the generated checklist comments. An empty name registers nothing (the
+owning template already refuses that declaration where it is required);
+an empty key registers existence only.
+*/}}
+{{- define "hodei.preflight.add" -}}
+{{- if .name -}}
+{{- $entry := get .entries .name | default dict -}}
+{{- if .key }}{{- $_ := set $entry .key true -}}{{- end -}}
+{{- $_ := set .entries .name $entry -}}
+{{- if not (get .origins .name) }}{{- $_ := set .origins .name .origin -}}{{- end -}}
+{{- end -}}
+{{- end -}}
