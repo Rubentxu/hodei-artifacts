@@ -181,6 +181,28 @@ check "lab override: Garage runs lean with one replica" "$([ "$(q "$lab" "$prod_
 check "lab override: ingress class traefik on the lab host" "$([ "$(q "$lab" "$ing | .spec.ingressClassName")" = traefik ] && [ "$(q "$lab" "$ing | .spec.rules[0].host")" = artifacts.127-0-0-1.nip.io ] && echo ok || echo no)"
 check "lab override: NetworkPolicy stays on from production" "$([ "$(grep -c 'kind: NetworkPolicy' <<<"$lab")" = 4 ] && echo ok || echo no)"
 
+# DIST-08 (HSP-543): the staging override over production declares
+# lifecycle deltas only (placeholder host, Delete retention on the
+# four claims, one API replica, halved limits with the production
+# requests inherited untouched). The posture invariants are checked
+# against the production-only render ($prod) above, in those fields:
+# no staging delta switches NetworkPolicy off, opens the admin API
+# or declares a bundle, or pins the image by tag/digest (the digest
+# pin is inherited, so the rendered image must be identical).
+stg_file="$chart/values-staging.yaml"
+helm lint "$chart" -f "$prod_file" -f "$stg_file" >/dev/null 2>&1 && check "staging override: helm lint passes the schema" ok || check "staging override: helm lint passes the schema" no
+stg=$(helm template t "$chart" -f "$prod_file" -f "$stg_file" 2>/dev/null) && check "staging override: production plus staging renders clean" ok || check "staging override: production plus staging renders clean" no
+stg_zero='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-zero")'
+stg_cedar='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-cedar")'
+check "staging override: placeholder staging host reaches Ingress, TLS and publicBaseUrl" "$([ "$(q "$stg" "$ing | .spec.rules[0].host")" = artifacts.staging.example.com ] && [ "$(q "$stg" "$ing | .spec.tls[0].hosts[0]")" = artifacts.staging.example.com ] && [ "$(q "$stg" "$ing | .spec.tls[0].secretName")" = artifacts-tls ] && [ "$(envval "$stg" HODEI_PUBLIC_URL__PUBLIC_BASE_URL)" = https://artifacts.staging.example.com ] && echo ok || echo no)"
+check "staging override: one API replica, halved limits, production requests untouched" "$([ "$(q "$stg" "$dep | .spec.replicas")" = 1 ] && [ "$(q "$stg" "$dep | .spec.template.spec.containers[0].resources.limits.cpu")" = 500m ] && [ "$(q "$stg" "$dep | .spec.template.spec.containers[0].resources.limits.memory")" = 512Mi ] && [ "$(q "$stg" "$dep | .spec.template.spec.containers[0].resources.requests.cpu")" = 100m ] && [ "$(q "$stg" "$dep | .spec.template.spec.containers[0].resources.requests.memory")" = 256Mi ] && echo ok || echo no)"
+check "staging override: claims Delete (ephemeral) where production keeps Retain" "$([ "$(q "$stg" "$prod_alpha | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Delete ] && [ "$(q "$stg" "$stg_zero | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Delete ] && [ "$(q "$stg" "$prod_garage | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Delete ] && [ "$(q "$prod" "$prod_alpha | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && echo ok || echo no)"
+check "staging override: no delta switches NetworkPolicy off (same count as production-only)" "$([ "$(grep -c 'kind: NetworkPolicy' <<<"$stg")" = "$(grep -c 'kind: NetworkPolicy' <<<"$prod")" ] && [ "$(grep -c 'kind: NetworkPolicy' <<<"$stg")" = 4 ] && echo ok || echo no)"
+check "staging override: no delta opens the admin API or declares a bundle (empty as in production-only)" "$([ -z "$(envval "$stg" HODEI_SECURITY__ADMIN_API_ENABLED)" ] && [ -z "$(envval "$prod" HODEI_SECURITY__ADMIN_API_ENABLED)" ] && [ -z "$(envval "$stg" HODEI_SECURITY__AUTH_ISSUER)" ] && [ -z "$(q "$stg" "$stg_cedar | .metadata.name")" ] && [ -z "$(q "$prod" "$stg_cedar | .metadata.name")" ] && echo ok || echo no)"
+check "staging override: no delta pins the image by tag or digest (rendered image identical to production-only)" "$([ "$(q "$stg" "$dep | .spec.template.spec.containers[0].image")" = "$(q "$prod" "$dep | .spec.template.spec.containers[0].image")" ] && [ "$(q "$stg" "$dep | .spec.template.spec.containers[0].image")" = "$prod_repo@$prod_digest" ] && [ -z "$(yq -r '.image.tag // ""' "$stg_file")" ] && [ -z "$(yq -r '.image.digest // ""' "$stg_file")" ] && echo ok || echo no)"
+check "staging override: preflight Job count unchanged from production-only render" "$([ "$(grep -c 'kind: Job' <<<"$stg")" = "$(grep -c 'kind: Job' <<<"$prod")" ] && echo ok || echo no)"
+check "staging override: no Secret object is rendered" "$([ -z "$(q "$stg" 'select(.kind=="Secret") | .kind')" ] && echo ok || echo no)"
+
 sts='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-garage")'
 check "garage: two volumeClaimTemplates (meta, data)" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].metadata.name] | join(\",\")")" = meta,data ] && echo ok || echo no)"
 check "garage: both RWO" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].spec.accessModes[0]] | unique | join(\",\")")" = ReadWriteOnce ] && echo ok || echo no)"

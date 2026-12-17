@@ -1,0 +1,139 @@
+# Override de staging sobre values-production.yaml (HSP-543 / DIST-08).
+#
+# Esqueleto del entorno staging (el escalon intermedio entre el
+# laboratorio hodei-lab y produccion): SOLO deltas de ciclo de vida
+# sobre el perfil de produccion, cada bloque con su motivo. Se aplica
+# DESPUES del perfil de produccion, nunca en su lugar, igual que el
+# override de laboratorio (values-production-lab.yaml):
+#
+#   helm install hodei charts/hodei-artifacts -n hodei-artifacts \
+#     -f charts/hodei-artifacts/values-production.yaml \
+#     -f charts/hodei-artifacts/values-staging.yaml
+#
+# Que NO se toca aqui, a proposito (postura heredada de produccion,
+# verificada por la suite contra el render solo-produccion):
+# - `networkPolicy.enabled` no se declara: se hereda `true` del
+#   perfil de produccion. Staging ensaya con la red cerrada, no con
+#   una red abierta "para ir mas rapido"; el CNI que la hace cumplir
+#   sigue siendo requisito declarado de la instalacion.
+# - `security` no se declara: `adminApiEnabled` sigue `false` y el
+#   bundle Cedar/IdP sigue vacio, declarado por el operador de
+#   staging como en produccion (emisor, audiencia y ficheros de SU
+#   IdP). Sin ese bundle no hay login usable, igual que en
+#   produccion: un emisor de laboratorio copiado aqui seria falsa
+#   seguridad, y hace falta permiso Cedar para abrir la superficie
+#   administrativa, no solo encender el interruptor.
+# - `image` no se declara: el pin por digest de produccion se hereda
+#   sin tocar (ni digest nuevo ni etiqueta). Promover una imagen en
+#   staging es cambiar el digest en la copia local del operador,
+#   con el mismo procedimiento del runbook, no un delta de este
+#   fichero.
+# - Ningun secreto vive en este fichero: todo secreto se referencia
+#   por nombre de Secret existente en el namespace de staging
+#   (hodei-runtime, hodei-s3, hodei-garage, hodei-dgraph-acl,
+#   hodei-dgraph-credentials, hodei-image-pull, artifacts-tls),
+#   como en el perfil de produccion. El preflight heredado lo
+#   exigira antes de crear la API.
+# - La topologia tampoco se declara: `balanced` con 2 replicas de
+#   Garage (rf 2) y Alpha unico se heredan de produccion. Si el
+#   cluster de staging tuviera un solo nodo Ready, `balanced` no
+#   agendaria (anti-afinidad obligatoria): en ese caso el operador
+#   declara `lean` en su copia local con ese motivo, como hace el
+#   laboratorio, en vez de debilitar la declaracion aqui.
+#
+# Declaraciones del OPERADOR de staging, como en produccion, a
+# sustituir en su copia local antes de instalar: el host marcador
+# de abajo, el rango de pods en `dgraph.securityWhitelist`, la clase
+# de Ingress si hay varias, el certificado en el Secret
+# `artifacts-tls` de su namespace y el bundle de SU IdP.
+
+# Identidad publica de staging: host de MARCADOR, claro y no
+# valido: `artifacts.staging.example.com` (dominio `example.com`,
+# que no resuelve) es el equivalente en staging del
+# `artifacts.example.com` de produccion. Sustituirlo por el host
+# real del entorno en los tres sitios (publicBaseUrl, host del
+# Ingress y su TLS) antes de instalar; nunca dar este marcador por
+# un host desplegable. Es el mismo patron que el host del
+# laboratorio en su override, sin ser un host real inventado.
+config:
+  publicBaseUrl: https://artifacts.staging.example.com
+
+# Ingress de staging: el host marcador de arriba, con TLS por
+# referencia al Secret `artifacts-tls` (heredado: el operador crea
+# el suyo en el namespace de staging). `className` no se declara:
+# se hereda vacio (la clase por defecto del cluster) y el operador
+# lo fija si su cluster tiene varias clases, como en produccion.
+ingress:
+  hosts:
+    - host: artifacts.staging.example.com
+      path: /
+      pathType: Prefix
+  tls:
+    - hosts:
+        - artifacts.staging.example.com
+      secretName: artifacts-tls
+
+# Replica unica de API: el ensayo de staging corre con datos
+# sinteticos y carga ligera, y una sola replica basta (puede
+# agendar en un cluster pequeno sin prometer nada: el Alpha ya es
+# unico en todos los perfiles, asi que ningun render anuncia HA
+# de todo el producto). Declarar 2 en la copia local solo si el
+# ensayo es, precisamente, un rollout con mas de una replica.
+replicaCount: 1
+
+# Techos de recursos a la mitad, suelos heredados intactos: solo
+# se declara `limits`; los `requests` revisados de produccion se
+# heredan sin tocar (el suelo de scheduling probado no se rebaja
+# por ser staging) y el techo menor acota el coste de un entorno
+# efimero que comparte cluster, con la misma regla en los cuatro
+# componentes (API, Zero, Alpha y Garage). Si una medida del
+# ensayo muestra un componente ahogado por su techo, se sube ese
+# techo en la copia local midiendo, como pide produccion, no por
+# rutina. Las sondas y los tamanos de claim/capacidad declarada
+# no se tocan: no son deltas de ciclo de vida.
+resources:
+  limits: {cpu: 500m, memory: 512Mi}
+
+# Retencion `Delete` en los cuatro claims (Alpha y Zero de Dgraph,
+# meta y data de Garage), en lugar del `Retain` de produccion:
+# staging es un entorno efimero cuyos datos son sinteticos y se
+# recrean sembrando de nuevo, asi que al desinstalar el release
+# los claims desaparecen con el StatefulSet en vez de quedar
+# `Released` ocupando disco o, peor, reenganchados por error a
+# una siembra nueva que creia empezar vacia. Es la unica perdida
+# de datos declarada de este fichero y es deliberada: ningun dato
+# de staging debe sobrevivir a su desinstalacion por accidente.
+# Ojo al limite honesto, como en produccion: el destino final del
+# PV lo sigue dictando la `reclaimPolicy` de la StorageClass; con
+# `Delete` aqui el claim no sobrevive, pero un PV `Retain` puede
+# quedar `Released` hasta limpiarlo a mano.
+#
+# `storageClass` se declara vacia a proposito, en los cuatro
+# roles: es la clase por defecto del cluster de staging, la que
+# declare su operador. No se fija aqui ninguna clase de otro
+# entorno (la `microk8s-hostpath` del laboratorio no existe fuera
+# de ese nodo; copiarla seria un delta falso).
+dgraph:
+  alpha:
+    resources:
+      limits: {cpu: 500m, memory: 1Gi}
+    persistence:
+      storageClass: ""
+      retention: Delete
+  zero:
+    resources:
+      limits: {cpu: 250m, memory: 256Mi}
+    persistence:
+      storageClass: ""
+      retention: Delete
+
+garage:
+  resources:
+    limits: {cpu: 500m, memory: 512Mi}
+  persistence:
+    meta:
+      storageClass: ""
+      retention: Delete
+    data:
+      storageClass: ""
+      retention: Delete

@@ -866,6 +866,93 @@ internas 5080/7080/3901 y DNS 53), y que el tráfico fluya con la
 policy activa en vivo lo ensaya HSP-533.3 en el laboratorio; no
 se da por probado en un clúster real (ver «Troubleshooting»).
 
+### Escalera de entornos: laboratorio → staging → producción
+
+Tres entornos declarados sobre el mismo chart y el mismo perfil de
+producción, de menor a mayor fidelidad al cliente. Cada uno es el
+perfil de producción (`values-production.yaml`) más, cuando aplica,
+su override de ciclo de vida; nunca un fichero de producción distinto:
+
+| Dimensión | Laboratorio `hodei-lab` | Staging | Producción (cliente) |
+| --- | --- | --- | --- |
+| Fichero | `values-production.yaml` + `values-production-lab.yaml` | `values-production.yaml` + `values-staging.yaml` | `values-production.yaml` solo |
+| Host | `artifacts.127-0-0-1.nip.io` (efectivo, vía NodePort del controlador) | Marcador `artifacts.staging.example.com` → sustituir por el host real del entorno | Marcador `artifacts.example.com` → sustituir por el host real del cliente |
+| Retención de claims | `Retain` (reenganche entre reinstalaciones) | `Delete` en los cuatro claims (efímero: datos sintéticos recreables) | `Retain` |
+| Recursos | Heredados de producción (API con 2 réplicas) | API con 1 réplica; límites a la mitad, `requests` de producción heredados intactos | `requests`/`limits` revisados declarados en el perfil |
+| Topología Garage según nodos | 1 nodo Ready → `lean`, rf 1 (un nodo no agenda `balanced`) | Hereda `balanced`, rf 2 (≥2 nodos; con 1 nodo, el operador declara `lean` en su copia, con ese motivo) | `balanced`, rf 2 |
+| Secretos del entorno | Los mismos nombres, valores de laboratorio en su namespace; bundle Cedar de laboratorio sembrado y declarado | Los mismos nombres, valores propios de staging en su namespace; bundle vacío heredado hasta declarar el IdP de staging | Los mismos nombres, valores del cliente en su namespace; bundle vacío hasta que el operador declare el suyo |
+
+Lo que **nunca** cambia entre entornos (un delta que toque esto no
+es un delta de ciclo de vida: es otra decisión, y no se esconde en
+un override):
+
+- **La imagen se fija siempre por digest, nunca por etiqueta.**
+  Staging no declara ni `image.tag` ni `image.digest`: hereda el
+  pin de producción, así que lo ensayado en staging es, byte a
+  byte, lo que se promueve. (El laboratorio sí fija su propio
+  digest, declarado con su motivo en su override: corre el HEAD
+  probado allí, no el pin de cliente.)
+- **La red va cerrada**: `networkPolicy.enabled` se hereda `true`
+  de producción en los tres entornos (y su CNI sigue siendo
+  requisito declarado). Staging no abre la red «para ir más
+  rápido».
+- **El bundle Cedar/IdP lo declara el operador del entorno**:
+  el chart no trae política por defecto y producción/staging lo
+  heredan vacío (sin login usable hasta declararlo). La excepción
+  sembrada del laboratorio está declarada en su propio override,
+  no copiada a staging.
+- **Los secretos van siempre por referencia**: ningún entorno
+  renderiza un `Secret` ni guarda un valor secreto en values; los
+  nombres coinciden, los valores viven en el namespace de cada
+  entorno.
+- **El preflight va encendido**: comprueba los Secretos declarados
+  contra el clúster antes de crear la API, en los tres entornos.
+
+Instalación de staging (mismo procedimiento que producción, con
+la segunda capa y el host real ya sustituido en la copia local
+del operador):
+
+```bash
+helm install hodei charts/hodei-artifacts -n hodei-artifacts \
+  -f charts/hodei-artifacts/values-production.yaml \
+  -f charts/hodei-artifacts/values-staging.yaml
+```
+
+**Criterio de promoción de un cambio probado.** Un cambio entra
+en producción subiendo la escalera, sin saltos:
+
+1. **Laboratorio, con evidencia**: desplegado en `hodei-lab` y
+   verificado allí (humo o verificación de consola según el
+   cambio), no solo renderizado. El render verde es condición necesaria en
+   cada escalón, nunca suficiente.
+2. **Staging, con datos sintéticos**: el mismo digest (heredado)
+   renderizado con la capa de staging, sembrado con datos
+   sintéticos recreables — para eso existe su retención
+   `Delete` — y ejercitado con el procedimiento de instalación
+   del operador de ese entorno (sus Secretos, su host, su IdP si
+   aplica).
+3. **Producción**: copia previa (sección «Copia de seguridad y
+   restauración») y `helm upgrade` con el mismo fichero ya
+   promovido y el digest nuevo, si lo hay, cambiado en un solo
+   sitio (sección «Actualización y rollback»). Si algo va mal,
+   `helm rollback` restaura la declaración anterior, no deshace
+   escrituras: eso lo gobierna la copia, no la escalera.
+
+Si el cambio promovido es **solo de chart** (sin imagen nueva ni
+cambio del contrato de datos), **no exige re-siembra**: basta el
+`helm upgrade` sobre los datos existentes de cada entorno, cuyos
+claims no se recrean en una actualización — es la lección del
+ensayo en vivo de upgrade/rollback (HSP-544, ver «Actualización
+y rollback»). Re-sembrar solo procede cuando el cambio toca
+imagen o datos (staging la hace gratis: sus datos son sintéticos
+y efímeros por declaración), y nunca se asume que un binario
+anterior abra los datos escritos por uno nuevo.
+
+Límite honesto: `values-staging.yaml` está probado en render y
+lint por `scripts/test-helm-chart.sh`; es un esqueleto declarado,
+no un entorno desplegado — ningún clúster de staging se ha
+instalado todavía con esta capa.
+
 ### Prerequisitos
 
 - **Kubernetes ≥ 1.27** (es el `kubeVersion` de `Chart.yaml`).
