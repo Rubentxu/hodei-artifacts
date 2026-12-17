@@ -2,8 +2,8 @@
  * Operational view of the authenticated account's usage and quota limits.
  *
  * Usage and limits come exclusively from `GET /api/v1/account/usage`.
- * Unconfigured (`null`) limits are rendered explicitly as
- * "Unlimited / Not configured" rather than `0`, and errors or unavailable
+ * Unconfigured (`null`) limits are rendered explicitly as a single
+ * "No limit configured" rather than `0`, and errors or unavailable
  * states never fall back to `0` usage.
  */
 
@@ -20,11 +20,11 @@ import { FailureNotice } from './FailureNotice';
 
 /** Format a byte limit, distinguishing `null` (unconfigured) from `0`. */
 const formatByteLimit = (limit: number | null): string =>
-  limit === null ? 'Unlimited / Not configured' : formatSize(limit);
+  limit === null ? 'No limit configured' : formatSize(limit);
 
 /** Format a count limit, distinguishing `null` (unconfigured) from `0`. */
 const formatCountLimit = (limit: number | null): string =>
-  limit === null ? 'Unlimited / Not configured' : String(limit);
+  limit === null ? 'No limit configured' : String(limit);
 
 export const AccountUsageView = () => {
   const usage = useAccountUsage();

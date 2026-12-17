@@ -145,11 +145,14 @@ describe('AccountUsageView', () => {
     );
 
     expect(await screen.findByTestId('storage-limit-value')).toHaveTextContent(
-      'Unlimited / Not configured'
+      'No limit configured'
     );
     expect(screen.getByTestId('upload-limit-value')).toHaveTextContent(
-      'Unlimited / Not configured'
+      'No limit configured'
     );
+    expect(
+      screen.queryByText(/Unlimited \/ Not configured/)
+    ).not.toBeInTheDocument();
     expect(screen.getByTestId('stored-bytes-value')).toHaveTextContent('0 B');
   });
 
@@ -193,8 +196,9 @@ describe('AccountUsageView', () => {
     );
     expect(screen.getByTestId('upload-limit-value')).toHaveTextContent('0');
     expect(
-      screen.queryByText('Unlimited / Not configured')
+      screen.queryByText(/Unlimited \/ Not configured/)
     ).not.toBeInTheDocument();
+    expect(screen.queryByText(/No limit configured/)).not.toBeInTheDocument();
   });
 
   it('shows permission error on 403 and never renders 0 usage', async () => {

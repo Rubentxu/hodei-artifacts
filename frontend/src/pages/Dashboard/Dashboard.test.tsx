@@ -67,6 +67,12 @@ describe('Dashboard', () => {
     expect(
       screen.getByText(/statistics are not available/)
     ).toBeInTheDocument();
+    expect(screen.getAllByText(/No limit configured/).length).toBeGreaterThan(
+      0
+    );
+    expect(
+      screen.queryByText(/Unlimited \/ Not configured/)
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/spring-boot-configs|npm-public|\+12%|\+23%/)
     ).not.toBeInTheDocument();
