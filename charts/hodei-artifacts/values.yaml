@@ -247,7 +247,19 @@ secrets:
 # without production auth: the administrative surface stays closed
 # unless the image configuration enables it AND an authenticator is
 # configured (see the runbook).
+#
+# Console trap (HSP-516): with console.enabled (the default) and no
+# bundle, the install is healthy and the console is served, but no
+# token can ever be accepted: every login attempt fails with 401 and
+# there is no first-data path. The chart therefore WARNS about it in
+# the install NOTES, and the runbook's post-install verification
+# treats that deployment as not ready until the bundle is declared.
+# requireBundleForConsole turns the warning into a render failure for
+# profiles that want the hard guard; it stays false by default so the
+# current no-bundle profiles (headless or admin-closed installs)
+# keep rendering exactly as before.
 security:
+  requireBundleForConsole: false
   authIssuer: ""
   authAudience: ""
   authorizationPolicyPath: ""

@@ -222,6 +222,36 @@ else
   check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" "$(grep -q 'declared production-auth bundle requires secrets.existingSecret' <<<"$err" && echo ok || echo no)"
 fi
 
+# --- Console trap (HSP-516): console on + no bundle renders by default
+# (the NOTES warn and the runbook verification fails the deployment),
+# but a profile that sets security.requireBundleForConsole fails the
+# render with the remedy; headless (console off) or with the complete
+# bundle it renders. The install NOTES carry the warning (visible via
+# a client dry-run), and a schema typo on the new key is rejected. ---
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.requireBundleForConsole=true 2>&1 >/dev/null); then
+  check "console trap: requireBundleForConsole without the bundle fails naming the remedy" no
+else
+  check "console trap: requireBundleForConsole without the bundle fails naming the remedy" "$(grep -q 'security.requireBundleForConsole is set and console.enabled is true' <<<"$err" && grep -q 'console.enabled=false' <<<"$err" && echo ok || echo no)"
+fi
+check "console trap: requireBundleForConsole with the console off renders (headless)" "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.requireBundleForConsole=true --set console.enabled=false)"
+rtreq=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.requireBundleForConsole=true --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json)
+check "console trap: requireBundleForConsole with the complete bundle renders" "$([ -n "$(envof "$rtreq" HODEI_SECURITY__AUTH_JWT_SECRET)" ] && echo ok || echo no)"
+if notes=$(helm install t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --dry-run=client 2>&1); then
+  grep -q 'WARNING (console without the security bundle' <<<"$notes" && check "console trap: the install NOTES warn when the console has no bundle" ok || check "console trap: the install NOTES warn when the console has no bundle" no
+else
+  check "console trap: the install NOTES warn when the console has no bundle" no
+fi
+if notes=$(helm install t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json --dry-run=client 2>&1); then
+  grep -q 'WARNING (console without the security bundle' <<<"$notes" && check "console trap: the install NOTES stay silent with the complete bundle" no || check "console trap: the install NOTES stay silent with the complete bundle" ok
+else
+  check "console trap: the install NOTES stay silent with the complete bundle" no
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.requireBundleForConsol=true 2>&1 >/dev/null); then
+  check "console trap: schema typo requireBundleForConsol fails naming the key" no
+else
+  check "console trap: schema typo requireBundleForConsol fails naming the key" "$(grep -q "requireBundleForConsol" <<<"$err" && echo ok || echo no)"
+fi
+
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
 check "removed profile rocksdb-garage fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=rocksdb-garage)" = no ] && echo ok || echo no)"
 check "invalid profile fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=bogus)" = no ] && echo ok || echo no)"

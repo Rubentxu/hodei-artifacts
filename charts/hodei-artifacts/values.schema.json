@@ -188,6 +188,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "requireBundleForConsole": {"type": "boolean"},
         "authIssuer": {"type": "string"},
         "authAudience": {"type": "string"},
         "authorizationPolicyPath": {"type": "string"},
