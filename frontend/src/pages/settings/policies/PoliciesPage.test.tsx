@@ -32,7 +32,7 @@ describe('IAM policy route', () => {
       })
     );
     render(<PoliciesPage />);
-    fireEvent.change(screen.getByLabelText('Policy ID'), {
+    fireEvent.change(await screen.findByLabelText('Policy ID'), {
       target: { value: 'sample' },
     });
     fireEvent.change(screen.getByLabelText('Cedar content'), {
@@ -51,7 +51,43 @@ describe('IAM policy route', () => {
       'IAM policy created'
     );
   });
-  it('keeps HTTP creation success separate from a denied list refresh', async () => {
+  it('offers no creation form when the load is refused with 403', async () => {
+    const actual = await vi.importActual<
+      typeof import('@/features/policies/services/policyApi')
+    >('@/features/policies/services/policyApi');
+    vi.mocked(iamPolicyService.list).mockImplementation(
+      actual.iamPolicyService.list
+    );
+    vi.mocked(iamPolicyService.create).mockImplementation(
+      actual.iamPolicyService.create
+    );
+    const calls: string[] = [];
+    server.use(
+      http.get('/api/v1/iam/policies', () => {
+        calls.push('GET denied');
+        return HttpResponse.json({ message: 'List denied' }, { status: 403 });
+      }),
+      http.post('/api/v1/iam/policies', () => {
+        calls.push('POST attempted');
+        return HttpResponse.json(
+          { message: 'Permission denied' },
+          { status: 403 }
+        );
+      })
+    );
+    render(<PoliciesPage />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('List denied');
+    expect(
+      screen.getByText(/do not have permission to manage IAM policies/)
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText('Policy ID')).toBeNull();
+    expect(screen.queryByLabelText('Cedar content')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Create' })).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(calls).toEqual(['GET denied']);
+    expect(iamPolicyService.create).not.toHaveBeenCalled();
+  });
+  it('offers the creation form when the load is admitted with 200', async () => {
     const actual = await vi.importActual<
       typeof import('@/features/policies/services/policyApi')
     >('@/features/policies/services/policyApi');
@@ -65,8 +101,11 @@ describe('IAM policy route', () => {
     const content = 'permit(principal, action, resource);';
     server.use(
       http.get('/api/v1/iam/policies', () => {
-        calls.push('GET denied');
-        return HttpResponse.json({ message: 'List denied' }, { status: 403 });
+        calls.push('GET admitted');
+        return HttpResponse.json({
+          policies: [],
+          page_info: { has_next_page: false },
+        });
       }),
       http.post('/api/v1/iam/policies', async ({ request }) => {
         expect(await request.json()).toEqual({
@@ -84,9 +123,7 @@ describe('IAM policy route', () => {
       })
     );
     render(<PoliciesPage />);
-    expect(await screen.findByRole('alert')).toHaveTextContent('List denied');
-    expect(screen.queryByRole('status')).toBeNull();
-    fireEvent.change(screen.getByLabelText('Policy ID'), {
+    fireEvent.change(await screen.findByLabelText('Policy ID'), {
       target: { value: 'sample' },
     });
     fireEvent.change(screen.getByLabelText('Cedar content'), {
@@ -96,15 +133,8 @@ describe('IAM policy route', () => {
     expect(await screen.findByRole('status')).toHaveTextContent(
       'IAM policy created'
     );
-    await waitFor(() =>
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        'Saved, but the list could not be refreshed: List denied'
-      )
-    );
-    expect(screen.getByRole('status')).toHaveTextContent('IAM policy created');
-    expect(calls).toEqual(['GET denied', 'POST accepted', 'GET denied']);
+    expect(calls).toEqual(['GET admitted', 'POST accepted', 'GET admitted']);
     expect(iamPolicyService.create).toHaveBeenCalledOnce();
-    expect(iamPolicyService.list).toHaveBeenCalledTimes(2);
   });
   it.each(['Create', 'Update'] as const)(
     'shows the legacy IAM validation refusal for %s without announcing success',
@@ -183,7 +213,7 @@ describe('IAM policy route', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
         await screen.findByRole('button', { name: 'Update' });
       } else {
-        fireEvent.change(screen.getByLabelText('Policy ID'), {
+        fireEvent.change(await screen.findByLabelText('Policy ID'), {
           target: { value: 'sample' },
         });
       }
@@ -216,7 +246,7 @@ describe('IAM policy route', () => {
       )
     );
     render(<PoliciesPage />);
-    fireEvent.change(screen.getByLabelText('Policy ID'), {
+    fireEvent.change(await screen.findByLabelText('Policy ID'), {
       target: { value: 'sample' },
     });
     fireEvent.change(screen.getByLabelText('Cedar content'), {
@@ -235,7 +265,7 @@ describe('IAM policy route', () => {
       message: 'Permission denied',
     });
     render(<PoliciesPage />);
-    fireEvent.change(screen.getByLabelText('Policy ID'), {
+    fireEvent.change(await screen.findByLabelText('Policy ID'), {
       target: { value: 'sample' },
     });
     fireEvent.change(screen.getByLabelText('Cedar content'), {
@@ -246,5 +276,6 @@ describe('IAM policy route', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Permission denied')
     );
     expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByLabelText('Policy ID')).toBeNull();
   });
 });
