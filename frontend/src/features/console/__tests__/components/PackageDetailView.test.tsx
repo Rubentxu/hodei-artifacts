@@ -268,6 +268,25 @@ describe('PackageDetailView', () => {
     ).toBeInTheDocument();
   });
 
+  it('explains Quarantined next to the badge without opening the Trust tab', async () => {
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Quarantined')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Not served on the trusted channel until an explicit promotion grants it.'
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Trust' })).toHaveAttribute(
+      'aria-selected',
+      'false'
+    );
+  });
+
   it('never renders missing, unverified, or indeterminate evidence as green/satisfactory', async () => {
     const user = userEvent.setup();
     server.use(

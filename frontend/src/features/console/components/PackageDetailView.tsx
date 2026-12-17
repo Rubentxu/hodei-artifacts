@@ -36,7 +36,7 @@ import { Spinner } from '@/components/ui/Spinner';
 import { failureOf, theReasonsOf } from '../api/errors';
 
 import { downloadAsset } from '../api/consoleApi';
-import type { PackageView, TrustDimension, TrustState } from '../api/types';
+import type { PackageView, TrustDimension } from '../api/types';
 import { usePackage, usePromote, useRevoke } from '../hooks/useConsole';
 import {
   buildCanonicalReference,
@@ -48,6 +48,11 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { FailureNotice } from './FailureNotice';
 import { InvestigationPanel } from './InvestigationPanel';
+import {
+  QUARANTINED_EXPLANATION,
+  TRUST_LABELS,
+  TRUST_VARIANT,
+} from './trustLabels';
 
 type PackageTab = 'overview' | 'evidence' | 'trust' | 'relationships';
 
@@ -57,18 +62,6 @@ const PACKAGE_TABS: ReadonlyArray<{ id: PackageTab; label: string }> = [
   { id: 'trust', label: 'Trust' },
   { id: 'relationships', label: 'Relationships' },
 ];
-
-/** The label of a trust state. */
-const TRUST_LABELS: Record<TrustState, string> = {
-  quarantined: 'Quarantined',
-  trusted: 'Trusted',
-};
-
-/** The badge of a trust state. */
-const TRUST_VARIANT: Record<TrustState, 'warning' | 'success'> = {
-  quarantined: 'warning',
-  trusted: 'success',
-};
 
 /**
  * Only explicitly verified/satisfied dimension states may render as green.
@@ -329,6 +322,11 @@ export const PackageDetailView = ({
           <p className="text-sm text-gray-600">
             {asset.repository} · {asset.asset_path}
           </p>
+          {asset.trust.state === 'quarantined' && (
+            <p className="text-sm text-gray-600">
+              {QUARANTINED_EXPLANATION}
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant={TRUST_VARIANT[asset.trust.state]}>

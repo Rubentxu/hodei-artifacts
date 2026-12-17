@@ -341,6 +341,58 @@ describe('BrowseView', () => {
     expect(screen.getByText('2.32.3')).toBeInTheDocument();
   });
 
+  it('explains Quarantined in the row, without opening the detail', async () => {
+    server.use(
+      http.get('/api/v1/search', () =>
+        HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [{ ...theHit, trust_state: 'quarantined' }],
+        })
+      )
+    );
+
+    render(
+      <MemoryRouter>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Quarantined')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Not served on the trusted channel until an explicit promotion grants it.'
+      )
+    ).toBeInTheDocument();
+  });
+
+  it('does not explain Quarantined in a trusted row', async () => {
+    server.use(
+      http.get('/api/v1/search', () =>
+        HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        })
+      )
+    );
+
+    render(
+      <MemoryRouter>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Trusted')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Not served on the trusted channel/)
+    ).not.toBeInTheDocument();
+  });
+
   it('says that what is stored cannot be read', async () => {
     server.use(
       http.get('/api/v1/search', () =>
