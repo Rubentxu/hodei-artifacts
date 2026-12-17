@@ -562,6 +562,21 @@ pipeline {
                             )
                         )
                     }
+                    branch("scripts (publish chain suite)") {
+                        // HSP-536: publishes a signed dist to a loopback
+                        // registry:2 (image by its signed archive manifest
+                        // digest + SPDX/CycloneDX/provenance referrers) and
+                        // verifies the registry against the signed manifest,
+                        // negatives included. It never contacts GHCR: that
+                        // push needs operator credentials and stays manual.
+                        sh(
+                            measureCmd(
+                                "scripts (publish chain suite)",
+                                "execution",
+                                "bash scripts/test-publish-release.sh",
+                            )
+                        )
+                    }
                 }
             }
 

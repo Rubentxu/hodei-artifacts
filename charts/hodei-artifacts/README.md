@@ -508,6 +508,74 @@ instalacion con eluo haria fallar el `pull`. Con `image.tag` vacio el chart
 usa `.Chart.AppVersion`, de modo que la version del chart y la de la API son
 la misma mientras no se declaren aparte.
 
+#### Cadena única de publicación: del bundle firmado al registro (HSP-536)
+
+La imagen ya no se publica a mano fuera del bundle: un solo paso,
+`scripts/publish-release.sh`, empuja la imagen y adjunta sus SBOM y su
+provenance como attestations consultables por el digest publicado, y
+`scripts/verify-release.sh --registry` falla si el digest del registro
+no corresponde al manifest firmado de la misma release. El bundle local
+y su verificación en directorio limpio se conservan tal cual.
+
+```bash
+# 1. Construir y firmar el bundle (o solo el OCI del host, con su ruta
+#    por defecto o absoluta: scripts/package-oci.sh dist)
+scripts/release-bundle.sh dist
+
+# 2. Verificación local del bundle firmado
+scripts/verify-release.sh --require-bundle dist
+
+# 3. Credencial de GHCR: paso manual del operador, con un token con
+#    permiso de escritura en el paquete. Ningún script la lee de dist/
+#    ni la guarda; publish-release acepta --auth-file si el operador
+#    quiere pasarle un fichero de credenciales ya creado.
+podman login ghcr.io   # y, para oras: oras login ghcr.io
+
+# 4. Publicar imagen + attestations en una sola operación
+scripts/publish-release.sh \
+  --registry ghcr.io/rubentxu/hodei-artifacts-api dist
+
+# 5. Fijar en values-production.yaml el digest que imprime el paso
+#    anterior (image.digest) y commitear ese cambio como paso de
+#    release. El registro queda en dist/publication.json, sin firmar y
+#    fuera de SHA256SUMS: la autoridad sigue siendo el manifest firmado.
+
+# 6. Verificar el registro contra el manifest firmado
+scripts/verify-release.sh --require-bundle \
+  --registry ghcr.io/rubentxu/hodei-artifacts-api@sha256:<digest> dist
+```
+
+El mecanismo, y por qué no un `podman push` manual: la imagen se copia
+con `skopeo copy --preserve-digests` desde el layout OCI del archivo del
+bundle, de modo que el digest que guarda el registro es exactamente el
+`oci.archive_manifest_digest` del manifest firmado (una copia normal
+re-serializa el manifest y cambia su digest; el `oci.digest` de
+`podman inspect` tampoco es el digest del registro). Sobre ese digest,
+`oras attach` adjunta tres attestations con los bytes exactos de los
+ficheros del bundle —SBOM SPDX
+(`application/vnd.hodei.sbom.spdx+json`), SBOM CycloneDX
+(`application/vnd.hodei.sbom.cyclonedx+json`) y provenance SLSA
+(`application/vnd.hodei.provenance.slsa+json`)— por el esquema de tags de
+referrers (`sha256-<digest>`), que sirven tanto `registry:2` como GHCR;
+con `--distribution-spec v1.1-referrers-api` se usa la API de referrers
+donde el registro la soporta, y la verificación prueba ambos esquemas.
+El SPDX de Cargo no se adjunta: su sujeto es `Cargo.lock`, no la imagen,
+y viaja en el bundle firmado. Las etiquetas de versión son inmutables
+por convención del repo: si el tag destino ya apunta a otros bytes,
+`publish-release.sh` se niega a moverlo.
+
+Límites honestos, conservados tal cual: el push a GHCR **no** lo ejerce
+la CI local (sin credenciales en este entorno; los tags publicados son
+inmutables); el mecanismo queda probado extremo a extremo contra un
+`registry:2` en loopback por `scripts/test-publish-release.sh` —que
+acepta `HODEI_PUBLISH_E2E_DIST=<dist>` para publicar un dist real de
+`package-oci.sh`— con negativos reales (digest de otra release, SBOM
+manipulado en el registro, digest inexistente) que fallan. Y la firma:
+sin `RELEASE_GPG_*` del operador, la clave es efímera por build y la
+verificación prueba integridad, no autenticidad externa; para pinnear
+al firmante, `--expect-fingerprint` con la huella publicada fuera del
+bundle. Un `NOT_RUN` nunca es un éxito, ni en el bundle ni aquí.
+
 ## Instalación en un cliente
 
 Esta sección es el procedimiento único de instalación en un clúster
