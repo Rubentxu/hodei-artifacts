@@ -151,6 +151,24 @@ check "production: S3 credentials from hodei-s3, never inline" "$([ "$(q "$prod"
 check "production: NetworkPolicy on with API, Zero, Alpha and Garage policies" "$([ "$(grep -c 'kind: NetworkPolicy' <<<"$prod")" = 4 ] && [ -n "$(q "$prod" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && echo ok || echo no)"
 check "production: API egress covers Alpha gRPC (9080) and Garage S3/admin (3900,3903)" "$([ "$(q "$prod" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[0].ports[0].port')" = 9080 ] && [ "$(q "$prod" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[] | select(.to[0].podSelector.matchLabels."app.kubernetes.io/component"=="garage") | [.ports[].port] | join(",")')" = 3900,3903 ] && echo ok || echo no)"
 
+# HSP-533.3: the hodei-lab override over production. It must render the
+# chart-managed Cedar bundle with both lab principals seeded, open the
+# administrative switch, pin its own image digest and fall back to the
+# lean single-copy Garage (the lab has one Ready node; balanced cannot
+# schedule there). The digest and host are read from the file itself.
+lab_file="$chart/values-production-lab.yaml"
+lab=$(helm template t "$chart" -f "$prod_file" -f "$lab_file" 2>/dev/null) && check "lab override: production plus lab renders clean" ok || check "lab override: production plus lab renders clean" no
+lab_cm='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-cedar")'
+check "lab override: the Cedar bundle ConfigMap renders" "$([ -n "$(q "$lab" "$lab_cm | .kind")" ] && echo ok || echo no)"
+check "lab override: bundle policies seed ux-tester and ux-admin" "$(q "$lab" "$lab_cm | .data.\"policies.cedar\"" | grep -q 'User/ux-tester' && q "$lab" "$lab_cm | .data.\"policies.cedar\"" | grep -q 'User/ux-admin' && q "$lab" "$lab_cm | .data.\"policies.cedar\"" | grep -q 'AccessAdminApi' && echo ok || echo no)"
+check "lab override: bundle schema declares Admin::AccessAdminApi" "$(q "$lab" "$lab_cm | .data.\"schema.json\"" | grep -q '"AccessAdminApi"' && echo ok || echo no)"
+check "lab override: administrative API switch on" "$([ "$(envval "$lab" HODEI_SECURITY__ADMIN_API_ENABLED)" = true ] && echo ok || echo no)"
+lab_digest=$(yq -r '.image.digest // ""' "$lab_file")
+check "lab override: API image renders with the lab digest pin" "$([ "$(q "$lab" "$dep | .spec.template.spec.containers[0].image")" = "ghcr.io/rubentxu/hodei-artifacts-api@$lab_digest" ] && echo ok || echo no)"
+check "lab override: Garage runs lean with one replica" "$([ "$(q "$lab" "$prod_garage | .spec.replicas")" = 1 ] && grep -q 'replication_factor = 1' <<<"$lab" && echo ok || echo no)"
+check "lab override: ingress class traefik on the lab host" "$([ "$(q "$lab" "$ing | .spec.ingressClassName")" = traefik ] && [ "$(q "$lab" "$ing | .spec.rules[0].host")" = artifacts.127-0-0-1.nip.io ] && echo ok || echo no)"
+check "lab override: NetworkPolicy stays on from production" "$([ "$(grep -c 'kind: NetworkPolicy' <<<"$lab")" = 4 ] && echo ok || echo no)"
+
 sts='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-garage")'
 check "garage: two volumeClaimTemplates (meta, data)" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].metadata.name] | join(\",\")")" = meta,data ] && echo ok || echo no)"
 check "garage: both RWO" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].spec.accessModes[0]] | unique | join(\",\")")" = ReadWriteOnce ] && echo ok || echo no)"
