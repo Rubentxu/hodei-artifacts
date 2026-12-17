@@ -77,7 +77,9 @@ export const AccountUsageSummary = () => {
                 </dd>
               </div>
               <div>
-                <dt className="text-[var(--hodei-text-muted)]">Active uploads</dt>
+                <dt className="text-[var(--hodei-text-muted)]">
+                  Active uploads
+                </dt>
                 <dd
                   className="mt-1 font-medium text-[var(--hodei-text)]"
                   data-testid="dashboard-usage-active-uploads-value"
