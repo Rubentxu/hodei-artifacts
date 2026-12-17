@@ -46,8 +46,37 @@ export interface FailureNoticeProps {
   failure: Failure;
 }
 
+// One error, one phrase: trailing punctuation, spacing and case do not
+// make a second statement out of the first one.
+const normalizedPhrase = (text: string): string =>
+  text
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[.\s]+$/, '')
+    .toLowerCase();
+
 export const FailureNotice = ({ failure }: FailureNoticeProps) => {
   const Icon = ICONS[failure.kind];
+  const title = TITLES[failure.kind];
+  const body = failure.message.trim();
+  const normalizedTitle = normalizedPhrase(title);
+  const normalizedBody = normalizedPhrase(body);
+  const samePhrase = body !== '' && normalizedBody === normalizedTitle;
+  // The body already opens with the title sentence and adds to it (the
+  // sign-in guidance): printing both repeats that sentence.
+  const bodyRest = normalizedBody.slice(normalizedTitle.length);
+  const repeatsTitle =
+    !samePhrase &&
+    body !== '' &&
+    normalizedBody.startsWith(normalizedTitle) &&
+    (bodyRest.startsWith('.') || bodyRest.startsWith(' '));
+  // A precise validation message replaces the generic summary, which
+  // adds nothing next to the reason the server gave.
+  const preciseInvalid =
+    failure.kind === 'invalid' && body !== '' && !samePhrase;
+  const singlePhrase =
+    body === '' || samePhrase || repeatsTitle || preciseInvalid;
+  const heading = singlePhrase && !samePhrase && body !== '' ? body : title;
   return (
     <div
       role="alert"
@@ -59,11 +88,13 @@ export const FailureNotice = ({ failure }: FailureNoticeProps) => {
       />
       <div>
         <h3 className="text-sm font-semibold text-[var(--hodei-danger-text)]">
-          {TITLES[failure.kind]}
+          {heading}
         </h3>
-        <p className="mt-1 text-sm text-[var(--hodei-danger-text)]">
-          {failure.message}
-        </p>
+        {!singlePhrase && (
+          <p className="mt-1 text-sm text-[var(--hodei-danger-text)]">
+            {failure.message}
+          </p>
+        )}
       </div>
     </div>
   );
