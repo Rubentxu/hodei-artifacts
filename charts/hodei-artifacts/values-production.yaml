@@ -57,6 +57,18 @@ image:
   # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
   tag: ""
   # Digest del manifiesto publicado en GHCR para el tag
+  # `0.7.0-main-e17353e-fix1` (imagen construida en la aceptación
+  # final del lote UX-2 HSP-520..523 desde
+  # e17353e36b03a2043c04ef456807490c515280df, HEAD de origin/main:
+  # type-check y suite frontend completos en verde (509 tests),
+  # binario con cargo-zigbuild para glibc 2.36 y consola con
+  # scripts/build-console.sh. Desplegada en hodei-lab (rev13) y
+  # verificada en navegador (9/9 controles del lote). Resuelto
+  # el 2026-12-17 del registro por dos rutas concordantes
+  # (skopeo inspect y sha256 del manifiesto crudo). Historia de
+  # tags, ninguno sobrescrito: el digest anterior de d233337
+  # queda como evidencia de su corte en el comentario siguiente.
+  # Anterior: digest del manifiesto publicado en GHCR para el tag
   # `0.7.0-main-d233337-fix1` (imagen construida en la aceptación
   # final del lote UX HSP-513..519 desde
   # d233337a331daa521bba12cf36e4cc24355b8f09, HEAD de origin/main:
@@ -95,7 +107,7 @@ image:
   # `oci.digest` local de podman inspect (ver «La imagen que instala
   # este chart» en README.md). Fijarlo es la recomendación del chart:
   # la etiqueta sola puede volver a apuntar a otros bytes.
-  digest: sha256:7467730e4e4a6a5b86ac57104f80d891f4d6087da328b99e259dbced7d8aa6b7
+  digest: sha256:6d0903083058028dadd2b8e7fc75d77b3432f5a1be007468fc0fd92a3248872e
   pullPolicy: IfNotPresent
 
 # El paquete en GHCR es privado (verificado al resolver el digest):
