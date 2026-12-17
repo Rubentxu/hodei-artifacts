@@ -229,6 +229,17 @@ export const actionMatchesQuery = (
  * description or a keyword only mentions. Each tier keeps the
  * registry order, and an empty query returns the registry as
  * declared, so a query no title answers changes nothing.
+ *
+ * Ranking respects the palette groups (`page` / `action`, the
+ * split the palette renders as Pages / Actions): the group holding
+ * the best title tier among its matches goes first as a whole, and
+ * tiers order the entries inside each group. A flat tier sort
+ * interlaced kinds (tier 2 Actions around a tier 3 Page), and the
+ * palette paints a group header per consecutive run, so the same
+ * header repeated down the list. An exact title match still leads
+ * the results: tier 0 is the best tier any group can hold, so its
+ * group wins and the exact entry leads inside it. Groups tied on
+ * their best tier keep the order their first match appears in.
  */
 export const filterActions = (
   query: string,
@@ -244,8 +255,41 @@ export const filterActions = (
     if (foldedTitle.includes(needle)) return 2;
     return 3;
   };
+  const ranked = matches.map((action, index) => ({
+    action,
+    index,
+    tier: titleTier(action.title),
+  }));
+  const bestTierByKind = new Map<ConsoleAction['kind'], number>();
+  const firstIndexByKind = new Map<ConsoleAction['kind'], number>();
+  for (const entry of ranked) {
+    const kind = entry.action.kind;
+    const best = bestTierByKind.get(kind);
+    if (best === undefined || entry.tier < best) {
+      bestTierByKind.set(kind, entry.tier);
+    }
+    if (!firstIndexByKind.has(kind)) {
+      firstIndexByKind.set(kind, entry.index);
+    }
+  }
+  const kindRank = new Map(
+    [...bestTierByKind.keys()]
+      .sort(
+        (a, b) =>
+          bestTierByKind.get(a)! - bestTierByKind.get(b)! ||
+          firstIndexByKind.get(a)! - firstIndexByKind.get(b)!
+      )
+      .map((kind, rank) => [kind, rank])
+  );
   // Array sort is stable: registry order survives inside a tier.
-  return matches.sort((a, b) => titleTier(a.title) - titleTier(b.title));
+  return ranked
+    .sort(
+      (a, b) =>
+        kindRank.get(a.action.kind)! - kindRank.get(b.action.kind)! ||
+        a.tier - b.tier ||
+        a.index - b.index
+    )
+    .map(entry => entry.action);
 };
 
 /**

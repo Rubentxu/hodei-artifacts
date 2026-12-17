@@ -259,4 +259,62 @@ describe('console action registry', () => {
     expect(filterActions('')).toHaveLength(ACTION_REGISTRY.length);
     expect(filterActions('no-such-page-xyz')).toEqual([]);
   });
+
+  it('keeps each kind in one contiguous group when a query interlaces kinds', () => {
+    // 'trusted' interlaced under flat tier ranking: Manage trusted
+    // publishers (Actions, title contains), Repositories (Pages, only
+    // its description mentions trusted publishers), Promote or revoke
+    // an artifact (Actions, keyword). The palette paints group headers
+    // by consecutive runs, so Actions appeared twice. Groups now rank
+    // as wholes — the group holding the best title tier wins (Actions
+    // tiers 2,3 beat Pages tier 3) — and tiers order inside a group.
+    const trusted = filterActions('trusted');
+    expect(trusted.map(action => action.id)).toEqual([
+      'action.publisher.manage',
+      'action.artifact.promote',
+      'page.repositories',
+    ]);
+
+    // 'account' interlaced the other way: Account usage (Pages, title
+    // prefixed), View account usage (Actions, title contains), then
+    // Activity and Profile (Pages, mentioned only). Pages hold the
+    // best tier (1), so the whole Pages group goes first, ahead of
+    // the single Actions entry.
+    expect(filterActions('account').map(action => action.id)).toEqual([
+      'page.usage',
+      'page.activity',
+      'page.profile',
+      'action.account.usage',
+    ]);
+
+    // No real query may interlace: each kind forms a single run, so
+    // the palette paints each group header at most once.
+    for (const query of [
+      'trusted',
+      'repos',
+      'account',
+      'usage',
+      'artifact',
+      'a',
+      'e',
+    ]) {
+      const kinds = filterActions(query).map(action => action.kind);
+      const runs = kinds.filter(
+        (kind, index) => index === 0 || kind !== kinds[index - 1]
+      );
+      expect(new Set(runs).size, `query ${query}`).toBe(runs.length);
+    }
+  });
+
+  it('still ranks an exact title match first under group ranking', () => {
+    // 'account usage' is exactly the Account usage page title (tier
+    // 0): its group wins on that tier, and inside the group the
+    // exact entry leads, so it stays the first highlighted result.
+    const exact = filterActions('account usage');
+    expect(exact.map(action => action.id)).toEqual([
+      'page.usage',
+      'action.account.usage',
+    ]);
+    expect(exact[0].title).toBe('Account usage');
+  });
 });

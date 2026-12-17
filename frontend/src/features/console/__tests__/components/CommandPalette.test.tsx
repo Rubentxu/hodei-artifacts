@@ -420,6 +420,32 @@ describe('CommandPalette', () => {
     expect(input).toHaveAttribute('aria-activedescendant', freeze.id);
   });
 
+  it('paints each group header once for a query whose kinds used to interlace', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    // 'trusted' used to render Actions, Pages, Actions: the flat
+    // tier ranking interleaved kinds and the header-by-run painting
+    // repeated the Actions header. Group ranking keeps one block
+    // per group, the winning group (Actions) first.
+    await user.type(input, 'trusted');
+    const manage = await screen.findByRole('option', {
+      name: /Manage trusted publishers\. Actions/,
+    });
+    expect(screen.getAllByText('Actions')).toHaveLength(1);
+    expect(screen.getAllByText('Pages')).toHaveLength(1);
+    const options = screen.getAllByRole('option');
+    expect(options.map(option => option.getAttribute('aria-label'))).toEqual([
+      expect.stringMatching(/^Manage trusted publishers\. Actions/),
+      expect.stringMatching(/^Promote or revoke an artifact\. Actions/),
+      expect.stringMatching(/^Repositories\. Pages/),
+    ]);
+    expect(options[0]).toBe(manage);
+    expect(manage).toHaveAttribute('aria-selected', 'true');
+    expect(input).toHaveAttribute('aria-activedescendant', manage.id);
+  });
+
   it('keeps registry order when no title answers the query', async () => {
     const user = userEvent.setup();
     renderPalette();
