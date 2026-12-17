@@ -1,7 +1,6 @@
 import {
   createBrowserRouter,
   Navigate,
-  Link,
   type RouteObject,
 } from 'react-router-dom';
 
@@ -43,19 +42,7 @@ export const routeConfig: RouteObject[] = [
     children: [
       {
         path: '/', // Overview (primary landing)
-        element: (
-          <>
-            <nav
-              aria-label="Access management"
-              className="container mx-auto px-4 pt-4"
-            >
-              <Link to="/settings/policies" className="text-blue-700 underline">
-                IAM access policies
-              </Link>
-            </nav>
-            <Dashboard />
-          </>
-        ),
+        element: <Dashboard />,
       },
       {
         path: '/dashboard',
