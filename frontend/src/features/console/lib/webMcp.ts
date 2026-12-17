@@ -119,9 +119,7 @@ export const detectWebMcpModelContext = (
     const context = (target as { navigator?: { modelContext?: unknown } })
       .navigator?.modelContext;
     if (context === null || typeof context !== 'object') return undefined;
-    const registerTool = (
-      context as { registerTool?: unknown }
-    ).registerTool;
+    const registerTool = (context as { registerTool?: unknown }).registerTool;
     if (typeof registerTool !== 'function') return undefined;
     return context as WebMcpModelContextLike;
   } catch {
@@ -256,7 +254,11 @@ const READ_COMMAND_BINDINGS: Readonly<Record<string, ReadCommandBinding>> = {
         text: stringProperty('Free text to find; at least 3 characters.', {
           minLength: MIN_SEARCH_TEXT_LENGTH,
         }),
-        limit: { type: 'integer', description: 'Maximum hits to return.', minimum: 1 },
+        limit: {
+          type: 'integer',
+          description: 'Maximum hits to return.',
+          minimum: 1,
+        },
         offset: { type: 'integer', description: 'Hits to skip.', minimum: 0 },
       },
       additionalProperties: false,
@@ -434,9 +436,7 @@ export const buildWebMcpReadTools = (
         try {
           const data = await binding.run(readApi, input ?? {});
           return {
-            content: [
-              { type: 'text', text: JSON.stringify(data) ?? '' },
-            ],
+            content: [{ type: 'text', text: JSON.stringify(data) ?? '' }],
             structuredContent: data,
           };
         } catch (error) {
@@ -515,9 +515,7 @@ export const registerWebMcpReadTools = (
           typeof entry.handle === 'object' &&
           typeof (entry.handle as { abort?: unknown }).abort === 'function'
         ) {
-          (
-            entry.handle as { abort: () => void }
-          ).abort();
+          (entry.handle as { abort: () => void }).abort();
         }
       } catch {
         // Disposal is best-effort by name; a runtime that already

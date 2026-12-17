@@ -21,7 +21,6 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { SearchParams } from '../../api/consoleApi';
 import type {
   AccountUsage,
   ArtifactUsage,
@@ -97,15 +96,11 @@ const theAccountUsage = { uploads: 3 } as unknown as AccountUsage;
 const theArtifactUsage = { downloads: 7 } as unknown as ArtifactUsage;
 
 const fakeReadApi = () => ({
-  search: vi.fn(async (_params: SearchParams) => theSearchPage),
-  packageDetail: vi.fn(async (_repository: string, _path: string) =>
-    thePackageView
-  ),
+  search: vi.fn(async () => theSearchPage),
+  packageDetail: vi.fn(async () => thePackageView),
   capabilities: vi.fn(async () => theCapabilities),
   accountUsage: vi.fn(async () => theAccountUsage),
-  artifactUsage: vi.fn(
-    async (_repository: string, _digest: string) => theArtifactUsage
-  ),
+  artifactUsage: vi.fn(async () => theArtifactUsage),
 });
 
 const signalsWith = (
