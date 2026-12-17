@@ -10,7 +10,32 @@
 #
 # Use `scripts/package-oci.sh` to build reproducibly with SOURCE_DATE_EPOCH.
 
-FROM docker.io/library/debian:bookworm-slim
+# The base is pinned by digest, never by its floating tag: a tag resolves
+# to whatever Debian published on the build day, so two builds of one
+# commit could differ in the base layer alone. The digest is the
+# multi-arch index of debian:bookworm-slim (created 2026-11-23, pinned
+# 2026-12-17), so `podman build --platform` still selects the
+# per-architecture manifest. Rotate it as a conscious release step:
+#   skopeo inspect docker://docker.io/library/debian:bookworm-slim
+# take the Digest, replace it below in both stages, rebuild, and record
+# the new image digest. If the ca-certificates version in the certs
+# stage has left the repository by then, the build fails closed instead
+# of silently drifting: bump that version in the same step.
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS certs
+
+# The slim base ships no CA bundle, and the binary needs the system
+# trust store at runtime: the egress client speaks TLS through
+# native-tls/OpenSSL and the S3 client through rustls with native
+# roots, and both read /etc/ssl/certs/ca-certificates.crt. The bundle
+# is produced here from one exactly pinned package version and copied
+# into the final stage, so no apt index of the build day can enter the
+# shipped image. The version is pinned for the same reason as the
+# base digest: its content, not its resolution day, is the input.
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends "ca-certificates=20250419~deb12u2" \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 ARG VERSION=0.7.0
 ARG VCS_REF=unknown
@@ -31,10 +56,9 @@ LABEL org.opencontainers.image.title="hodei-artifacts-api" \
 # wins, as it should: what is configured is said by whoever configures it.
 ENV HODEI_DEPLOYMENT_COMMIT=${VCS_REF}
 
-RUN apt-get update -qq \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
-    && groupadd --gid 10001 --system hodei \
+COPY --from=certs --chmod=0644 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+RUN groupadd --gid 10001 --system hodei \
     && useradd --uid 10001 --gid 10001 --system --home-dir /app --shell /usr/sbin/nologin hodei \
     && mkdir -p /app/bin /app/config /app/data /app/web \
     && chown 0:0 /app /app/bin /app/config /app/web \
