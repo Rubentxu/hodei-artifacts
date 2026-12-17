@@ -141,6 +141,11 @@ export const resolveValidatedBaseUrl = (
         ? window.location.origin
         : null;
   const browser = validateOrigin(fallbackCandidate);
+  // `URL` normalizes an explicit default port (:443/:80) away, so detect it
+  // on the raw configured string before validation loses it.
+  const configuredHasExplicitPort =
+    typeof configuredPublicUrl === 'string' &&
+    /:\d+\/?$/.test(configuredPublicUrl.trim());
   const configured = validateOrigin(configuredPublicUrl);
   if (configured) {
     if (browser) {
@@ -150,6 +155,7 @@ export const resolveValidatedBaseUrl = (
         configuredParts.protocol === browserParts.protocol &&
         configuredParts.hostname === browserParts.hostname &&
         configuredParts.port === '' &&
+        !configuredHasExplicitPort &&
         browserParts.port !== ''
       ) {
         return { ...browser, source: 'browser' };
