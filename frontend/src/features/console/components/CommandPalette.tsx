@@ -31,7 +31,9 @@
  * Focus and dialog behaviour are the ones of the house modal
  * system (Radix): while open, focus is trapped inside; Escape
  * closes; and closing returns focus to the element that had it
- * when Ctrl-K was pressed. The input carries the combobox role
+ * when Ctrl-K was pressed (on close auto-focus, so every close
+ * path returns it; when that element is gone, the main landmark
+ * receives it instead of the body). The input carries the combobox role
  * with `aria-activedescendant` over the listbox options, so the
  * arrow keys move the active option without moving DOM focus,
  * and every option has an accessible name that includes its
@@ -233,7 +235,8 @@ export const CommandPalette = () => {
       if (document.querySelector('dialog[open], [role="dialog"]')) return;
       event.preventDefault();
       previousFocusRef.current =
-        document.activeElement instanceof HTMLElement
+        document.activeElement instanceof HTMLElement &&
+        document.activeElement !== document.body
           ? document.activeElement
           : null;
       setQuery('');
@@ -243,19 +246,6 @@ export const CommandPalette = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open]);
-
-  const restoreFocus = () => {
-    const opener = previousFocusRef.current;
-    if (!opener?.isConnected) return;
-    queueMicrotask(() => {
-      if (
-        opener.isConnected &&
-        opener.ownerDocument.activeElement === opener.ownerDocument.body
-      ) {
-        opener.focus({ preventScroll: true });
-      }
-    });
-  };
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -289,7 +279,6 @@ export const CommandPalette = () => {
           setOpen(true);
         } else {
           closePalette();
-          restoreFocus();
         }
       }}
     >
@@ -297,6 +286,26 @@ export const CommandPalette = () => {
         onOpenAutoFocus={event => {
           event.preventDefault();
           inputRef.current?.focus();
+        }}
+        onCloseAutoFocus={event => {
+          // Focus return runs as the content unmounts, so it
+          // covers every close path — Escape, outside click,
+          // the Close button, and item activation (which closes
+          // by state, without Radix asking). Focusing the
+          // invoker here survives the unmount; a microtask
+          // scheduled at close initiation would still see focus
+          // inside the exiting dialog and give up. When the
+          // invoker is gone (unmounted, or the navigation it
+          // triggered replaced its screen), focus falls to the
+          // main landmark instead of being lost to the body.
+          const opener = previousFocusRef.current;
+          const target =
+            opener?.isConnected === true
+              ? opener
+              : document.getElementById('main-content');
+          if (!target) return;
+          event.preventDefault();
+          target.focus({ preventScroll: true });
         }}
         aria-describedby={undefined}
         className="max-h-[80dvh] max-w-xl gap-0 overflow-hidden p-0"

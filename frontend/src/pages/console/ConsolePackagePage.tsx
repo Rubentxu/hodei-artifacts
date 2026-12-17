@@ -33,10 +33,16 @@ const ConsolePackagePage = () => {
     paramPath
   );
 
+  // The H1 names the artifact from the route itself: the decoded
+  // path is available while loading, on failure and once loaded, so
+  // the heading never announces a generic asset. The heading outline
+  // is unchanged —this page H1 above the detail view's own H2.
+  const heading = path.trim() || repository.trim() || 'Asset';
+
   return (
     <div className="p-6">
       <PageHeader
-        title="Asset"
+        title={heading}
         subtitle={
           <Link
             to={{ pathname: '/console/browse', search: browseSearchOf(state) }}

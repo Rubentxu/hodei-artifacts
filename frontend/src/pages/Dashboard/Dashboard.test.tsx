@@ -53,6 +53,8 @@ describe('Dashboard', () => {
       </MemoryRouter>
     );
     expect(await screen.findByText('real-account')).toBeInTheDocument();
+    expect(screen.getByText('Stored in this process')).toBeInTheDocument();
+    expect(screen.queryByText('Stored')).not.toBeInTheDocument();
     expect(
       screen.getByText(/counted only by the process that served each upload/)
     ).toBeInTheDocument();
@@ -134,6 +136,10 @@ describe('Dashboard', () => {
       </MemoryRouter>
     );
     expect(await screen.findByText('real-account')).toBeInTheDocument();
+    expect(screen.getByText('Stored')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Stored in this process')
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/counted only by the process that served each upload/)
     ).not.toBeInTheDocument();

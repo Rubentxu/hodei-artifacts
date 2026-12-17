@@ -98,6 +98,8 @@ describe('AccountUsageView', () => {
     );
 
     expect(await screen.findByText('acct-alpha')).toBeInTheDocument();
+    expect(screen.getByText('Stored bytes in this process')).toBeInTheDocument();
+    expect(screen.queryByText('Stored bytes')).not.toBeInTheDocument();
     expect(screen.getByTestId('stored-bytes-value')).toHaveTextContent('2 KB');
     expect(screen.getByTestId('in-flight-bytes-value')).toHaveTextContent(
       '512 B'
@@ -139,6 +141,10 @@ describe('AccountUsageView', () => {
     );
 
     expect(await screen.findByText('acct-alpha')).toBeInTheDocument();
+    expect(screen.getByText('Stored bytes')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Stored bytes in this process')
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/counted only by the process that served each upload/)
     ).not.toBeInTheDocument();

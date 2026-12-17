@@ -182,7 +182,7 @@ export const RepositoryCard = ({
             </Button>
             <Link
               to={`/repositories/${repository.id}`}
-              className="inline-flex items-center px-3 py-1 border border-transparent text-xs font-medium rounded-md text-blue-600 bg-blue-50 hover:bg-blue-100 transition-colors"
+              className="inline-flex items-center px-3 py-1 border border-transparent text-xs font-medium rounded-md text-[var(--hodei-link)] bg-[var(--hodei-surface-muted)] hover:bg-[var(--hodei-border)] transition-colors"
             >
               👁️ View Details
             </Link>

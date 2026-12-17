@@ -14,6 +14,16 @@
  *
  * The contrast test in src/__tests__/themeTokens.test.ts pins every
  * text/background token pair of both themes at WCAG AA (4.5:1).
+ *
+ * Primary actions have their own token pair (HSP-552): filled
+ * primary surfaces (Button primary, active navigation) use
+ * `--hodei-action` / `--hodei-action-hover` with
+ * `--hodei-action-foreground` text, while links keep `--hodei-link`
+ * and brand/focus accents keep `--hodei-teal` / `--hodei-focus-ring`.
+ * The action values are the brand teal steps by design; the dark
+ * theme repeats them unchanged, because lightening the action
+ * colour (as the dark focus ring does) would drop white text on
+ * it below AA.
  */
 :root {
   --hodei-slate: #152731;
@@ -28,6 +38,9 @@
   --hodei-text-faint: #526878;
   --hodei-focus-ring: #1b716e;
   --hodei-link: #1d4ed8;
+  --hodei-action: #1b716e;
+  --hodei-action-hover: #155b58;
+  --hodei-action-foreground: #ffffff;
   --hodei-danger: #dc2626;
   --hodei-danger-surface: #fef2f2;
   --hodei-danger-border: #fecaca;
@@ -58,6 +71,9 @@
   --hodei-text-faint: #8aa5b5;
   --hodei-focus-ring: #3ab4af;
   --hodei-link: #93c5fd;
+  --hodei-action: #1b716e;
+  --hodei-action-hover: #155b58;
+  --hodei-action-foreground: #ffffff;
   --hodei-danger: #f87171;
   --hodei-danger-surface: #3b1d1d;
   --hodei-danger-border: #7f1d1d;
@@ -94,8 +110,11 @@
   --color-popover-foreground: var(--hodei-text);
   --color-input: var(--hodei-border);
   --color-ring: var(--hodei-focus-ring);
-  --color-primary: var(--hodei-teal);
-  --color-primary-foreground: #ffffff;
+  --color-primary: var(--hodei-action);
+  --color-primary-foreground: var(--hodei-action-foreground);
+  --color-action: var(--hodei-action);
+  --color-action-hover: var(--hodei-action-hover);
+  --color-action-foreground: var(--hodei-action-foreground);
   --color-link: var(--hodei-link);
   --color-danger: var(--hodei-danger);
 }
@@ -107,9 +126,12 @@
  * Tailwind steps (`text-gray-900`, `bg-white`, `bg-red-50`, ...). Those
  * steps do not follow the theme on their own, so under `.dark` they are
  * remapped here — in the token layer, in one place — to the semantic
- * token each step was visually standing for. Filled-button colours are
- * deliberately not remapped (`bg-blue-600`, `bg-red-600`, `bg-gray-600`
- * with `text-white` keep their contrast in both themes), and neither is
+ * token each step was visually standing for. The primary action is
+ * not part of this layer: Button primary resolves to
+ * `--hodei-action` in both themes (HSP-552). The remaining fixed
+ * filled colours (`bg-blue-600` progress fills, `bg-red-600`
+ * destructive) are likewise not remapped, because with `text-white`
+ * they keep their contrast in both themes, and neither is
  * `text-white`. Migrate components to the tokens above and this layer
  * can shrink; it must not grow.
  */

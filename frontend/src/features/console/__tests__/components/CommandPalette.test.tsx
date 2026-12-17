@@ -70,9 +70,24 @@ const Harness = () => {
       </output>
       <button type="button">Focus before palette</button>
       <input aria-label="Ordinary field" />
+      {/* The landmark the layout renders around every screen; the
+          palette fallback target when the invoker is gone. */}
+      <main id="main-content" tabIndex={-1} aria-label="Main content" />
       <CommandPalette />
       <Routes>
-        <Route path="*" element={<div>Current screen</div>} />
+        <Route
+          path="*"
+          element={
+            location.pathname === '/' ? (
+              <>
+                <div>Current screen</div>
+                <button type="button">Page invoker</button>
+              </>
+            ) : (
+              <div>Current screen</div>
+            )
+          }
+        />
       </Routes>
     </>
   );
@@ -213,6 +228,104 @@ describe('CommandPalette', () => {
     await waitFor(() => expect(before).toHaveFocus());
   });
 
+  it('returns focus to the invoker after activating an item with Enter', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    const input = await openPalette(user);
+    await user.type(input, 'freez');
+    await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker after clicking an item', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    const input = await openPalette(user);
+    await user.type(input, 'freez');
+    const freeze = await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+
+    await user.click(freeze);
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker when closed by clicking outside', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    await openPalette(user);
+
+    const overlay = screen.getByRole('dialog')
+      .previousElementSibling as HTMLElement;
+    await user.click(overlay);
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker when closed with the Close button', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    await openPalette(user);
+
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('lands focus on the main landmark when activation navigates away from the invoker', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const invoker = screen.getByRole('button', { name: 'Page invoker' });
+    const main = screen.getByRole('main', { name: 'Main content' });
+
+    await user.click(invoker);
+    const input = await openPalette(user);
+    await user.type(input, 'freez');
+    await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    // The invoker belonged to the screen left behind.
+    expect(invoker.isConnected).toBe(false);
+    await waitFor(() => expect(main).toHaveFocus());
+  });
+
   it('moves with the arrow keys and executes the active page with Enter', async () => {
     const user = userEvent.setup();
     renderPalette();
@@ -254,6 +367,109 @@ describe('CommandPalette', () => {
       )
     );
     expect(freeze).toBeDefined();
+  });
+
+  it('ranks the action whose title the query prefixes above a page that only mentions it', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'freeze');
+    const freeze = await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+    const options = screen.getAllByRole('option');
+    const labels = options.map(option => option.getAttribute('aria-label'));
+
+    // First highlighted result is the exact action, not the
+    // Repositories page whose description mentions freezes.
+    expect(options[0]).toBe(freeze);
+    expect(freeze).toHaveAttribute('aria-selected', 'true');
+    expect(input).toHaveAttribute('aria-activedescendant', freeze.id);
+    const freezeIndex = labels.findIndex(label =>
+      label?.startsWith('Freeze or unfreeze a repository')
+    );
+    const pageIndex = labels.findIndex(label =>
+      label?.startsWith('Repositories. Pages')
+    );
+    expect(pageIndex).toBeGreaterThan(freezeIndex);
+    // Groups are kept, in the ranked order.
+    expect(screen.getByText('Actions')).toBeInTheDocument();
+    expect(screen.getByText('Pages')).toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+  });
+
+  it('ranks an exact title query on that title', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'Freeze or unfreeze a repository');
+    const freeze = await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+    const options = screen.getAllByRole('option');
+
+    expect(options[0]).toBe(freeze);
+    expect(input).toHaveAttribute('aria-activedescendant', freeze.id);
+  });
+
+  it('paints each group header once for a query whose kinds used to interlace', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    // 'trusted' used to render Actions, Pages, Actions: the flat
+    // tier ranking interleaved kinds and the header-by-run painting
+    // repeated the Actions header. Group ranking keeps one block
+    // per group, the winning group (Actions) first.
+    await user.type(input, 'trusted');
+    const manage = await screen.findByRole('option', {
+      name: /Manage trusted publishers\. Actions/,
+    });
+    expect(screen.getAllByText('Actions')).toHaveLength(1);
+    expect(screen.getAllByText('Pages')).toHaveLength(1);
+    const options = screen.getAllByRole('option');
+    expect(options.map(option => option.getAttribute('aria-label'))).toEqual([
+      expect.stringMatching(/^Manage trusted publishers\. Actions/),
+      expect.stringMatching(/^Promote or revoke an artifact\. Actions/),
+      expect.stringMatching(/^Repositories\. Pages/),
+    ]);
+    expect(options[0]).toBe(manage);
+    expect(manage).toHaveAttribute('aria-selected', 'true');
+    expect(input).toHaveAttribute('aria-activedescendant', manage.id);
+  });
+
+  it('keeps registry order when no title answers the query', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    // Empty query: the registry order, Overview first.
+    const initial = screen.getAllByRole('option');
+    expect(initial[0].getAttribute('aria-label')).toMatch(/^Overview\. Pages/);
+    expect(initial[0]).toHaveAttribute('aria-selected', 'true');
+
+    // A query only descriptions/keywords mention keeps it too.
+    await user.type(input, 'atalog');
+    await screen.findByRole('option', { name: /Artifacts\. Pages/ });
+    const labels = screen
+      .getAllByRole('option')
+      .map(option => option.getAttribute('aria-label'));
+    const repositoriesIndex = labels.findIndex(label =>
+      label?.startsWith('Repositories. Pages')
+    );
+    const artifactsIndex = labels.findIndex(label =>
+      label?.startsWith('Artifacts. Pages')
+    );
+    expect(repositoriesIndex).toBeGreaterThanOrEqual(0);
+    expect(artifactsIndex).toBeGreaterThan(repositoriesIndex);
   });
 
   it('shows a refused administrative page blocked with its reason and never executes it', async () => {

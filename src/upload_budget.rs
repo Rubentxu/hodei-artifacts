@@ -3615,9 +3615,10 @@ pub(crate) mod test_support {
     };
     use hodei_catalog::{
         AssetDeletion, AssetDisposition, AssetRecord, BlobReference, CatalogError, CatalogReader,
-        CatalogWriter, DigestScope, MutableTag, PackageCoordinates, PackageVersion, Precondition,
-        Publication, PublishOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor,
-        RepositoryFormat, RepositoryMode, TrustState,
+        CatalogSearch, CatalogWriter, DigestScope, MutableTag, PackageCoordinates, PackageVersion,
+        Precondition, Publication, PublishOutcome, ReferrerRecord, RepositoryConfig,
+        RepositoryDescriptor, RepositoryFormat, RepositoryMode, SearchPage, SearchQuery,
+        TrustState,
     };
     use hodei_evidence::ContentDigest;
     use hodei_hub::blob::FileBlobStore;
@@ -3952,6 +3953,35 @@ pub(crate) mod test_support {
     }
 
     #[async_trait]
+    impl CatalogSearch for InMemoryCatalog {
+        async fn repositories(
+            &self,
+            principal_account: &str,
+        ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
+            let state = self.state.lock().unwrap();
+            let mut found: Vec<RepositoryDescriptor> = state
+                .repos
+                .values()
+                .filter(|repository| repository.account == principal_account)
+                .cloned()
+                .collect();
+            found.sort_by(|one, other| one.repo_key.cmp(&other.repo_key));
+            Ok(found)
+        }
+
+        async fn search(
+            &self,
+            _principal_account: &str,
+            _repositories: &[RepositoryDescriptor],
+            _query: &SearchQuery,
+        ) -> Result<SearchPage, CatalogError> {
+            Err(CatalogError::unavailable(
+                "the in-memory catalog does not search",
+            ))
+        }
+    }
+
+    #[async_trait]
     impl CatalogWriter for InMemoryCatalog {
         async fn create_repository(
             &self,
@@ -4173,6 +4203,7 @@ pub(crate) mod test_support {
                 .with_authorization(Arc::new(PermitAllAuthorizer))
                 .with_authenticator(Arc::new(StaticAuthenticator))
                 .with_catalog(catalog.clone(), catalog.clone())
+                .with_catalog_search(catalog.clone())
                 .with_content_store(store.clone())
                 .with_body_limit(max_body)
                 .with_upload_budget(UploadBudget::new(budget_limits))

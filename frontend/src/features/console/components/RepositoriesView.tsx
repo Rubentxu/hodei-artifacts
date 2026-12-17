@@ -243,6 +243,7 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
           <Link
             to={`/console/browse?repository=${encodeURIComponent(repository.name)}`}
             data-testid="repository-browse-link"
+            aria-label={`Browse artifacts in ${repository.name}`}
             className="flex items-center gap-2 text-base font-semibold text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
           >
             <Package
