@@ -13,7 +13,7 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 const buttonVariants = {
   variant: {
     primary:
-      'bg-blue-600 text-white hover:bg-blue-700 focus:ring-[var(--hodei-focus-ring)]',
+      'bg-[var(--hodei-action)] text-[var(--hodei-action-foreground)] hover:bg-[var(--hodei-action-hover)] focus:ring-[var(--hodei-focus-ring)]',
     secondary:
       'bg-[var(--hodei-surface-muted)] text-[var(--hodei-text)] border border-[var(--hodei-border)] hover:bg-[var(--hodei-border)] focus:ring-[var(--hodei-focus-ring)]',
     outline:
