@@ -42,11 +42,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Lock, Search } from 'lucide-react';
 
-import {
-  Modal,
-  ModalContent,
-  ModalTitle,
-} from '@/components/ui/Modal';
+import { Modal, ModalContent, ModalTitle } from '@/components/ui/Modal';
 import { useAuthStore } from '@/shared/stores/auth.store';
 
 import {
@@ -284,7 +280,7 @@ export const CommandPalette = () => {
   return (
     <Modal
       open={open}
-      onOpenChange={nextOpen => {
+      onOpenChange={(nextOpen: boolean) => {
         if (nextOpen) {
           setOpen(true);
         } else {
@@ -394,7 +390,10 @@ export const CommandPalette = () => {
               })}
             </ul>
           ) : (
-            <p role="status" className="px-4 py-6 text-sm text-[var(--hodei-text-muted)]">
+            <p
+              role="status"
+              className="px-4 py-6 text-sm text-[var(--hodei-text-muted)]"
+            >
               {trimmedQuery
                 ? `No results for “${trimmedQuery}”.`
                 : 'No pages or actions to show.'}
@@ -402,12 +401,18 @@ export const CommandPalette = () => {
           )}
 
           {artifactSearch.isFetching && (
-            <p role="status" className="px-4 pb-2 text-xs text-[var(--hodei-text-muted)]">
+            <p
+              role="status"
+              className="px-4 pb-2 text-xs text-[var(--hodei-text-muted)]"
+            >
               Searching artifacts…
             </p>
           )}
           {artifactSearch.error && (
-            <p role="status" className="px-4 pb-2 text-xs text-[var(--hodei-text-muted)]">
+            <p
+              role="status"
+              className="px-4 pb-2 text-xs text-[var(--hodei-text-muted)]"
+            >
               Artifact search could not be loaded. Pages, actions and
               repositories are still listed.
             </p>

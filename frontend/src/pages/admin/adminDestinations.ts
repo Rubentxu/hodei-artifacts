@@ -41,7 +41,9 @@ export interface AdminDestination {
 const sectionOf = (id: string): ConsoleAction => {
   const action = actionById(id);
   if (!action || !routeOf(action)) {
-    throw new Error(`The administration section ${id} is not in the action registry`);
+    throw new Error(
+      `The administration section ${id} is not in the action registry`
+    );
   }
   return action;
 };

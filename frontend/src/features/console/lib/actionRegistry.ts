@@ -164,7 +164,10 @@ export const resolveActionAvailability = (
         return { state: 'allowed' };
       }
       if (availability === 'pending') {
-        return { state: 'blocked', reason: 'Checking what this deployment offers…' };
+        return {
+          state: 'blocked',
+          reason: 'Checking what this deployment offers…',
+        };
       }
       return {
         state: 'blocked',
@@ -219,7 +222,8 @@ export const actionMatchesQuery = (
 export const filterActions = (
   query: string,
   actions: readonly ConsoleAction[] = ACTION_REGISTRY
-): ConsoleAction[] => actions.filter(action => actionMatchesQuery(action, query));
+): ConsoleAction[] =>
+  actions.filter(action => actionMatchesQuery(action, query));
 
 /**
  * Every page and action of the console, in reading order: the
@@ -281,7 +285,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     id: 'page.profile',
     kind: 'page',
     title: 'Profile',
-    description: 'Your profile, when this deployment offers profile management.',
+    description:
+      'Your profile, when this deployment offers profile management.',
     keywords: ['account', 'user profile'],
     destination: { kind: 'route', to: '/profile' },
     requirement: { kind: 'deploymentFeature', feature: 'profileManagement' },
@@ -343,7 +348,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     destination: { kind: 'route', to: '/console/repositories' },
     requirement: {
       kind: 'serverDecided',
-      detail: 'The service decides whether this principal may create repositories',
+      detail:
+        'The service decides whether this principal may create repositories',
     },
   },
   {
@@ -355,7 +361,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     destination: { kind: 'route', to: '/console/repositories' },
     requirement: {
       kind: 'serverDecided',
-      detail: 'The service decides whether this principal may freeze a repository',
+      detail:
+        'The service decides whether this principal may freeze a repository',
     },
   },
   {
@@ -367,7 +374,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     destination: { kind: 'route', to: '/console/repositories' },
     requirement: {
       kind: 'serverDecided',
-      detail: 'The service decides whether this principal may change a configuration',
+      detail:
+        'The service decides whether this principal may change a configuration',
     },
   },
   {
@@ -379,14 +387,16 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     destination: { kind: 'route', to: '/console/repositories' },
     requirement: {
       kind: 'serverDecided',
-      detail: 'The service decides whether this principal may manage trusted publishers',
+      detail:
+        'The service decides whether this principal may manage trusted publishers',
     },
   },
   {
     id: 'action.client.connect',
     kind: 'action',
     title: 'Connect a client',
-    description: 'A client connection example per format, on the Repositories page.',
+    description:
+      'A client connection example per format, on the Repositories page.',
     keywords: ['connect', 'client', 'setup', 'connection example'],
     destination: { kind: 'route', to: '/console/repositories' },
     requirement: { kind: 'authenticated' },
@@ -395,7 +405,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     id: 'action.artifact.search',
     kind: 'action',
     title: 'Search artifacts',
-    description: 'Find artifacts by repository, package, version, digest or text.',
+    description:
+      'Find artifacts by repository, package, version, digest or text.',
     keywords: ['find artifact', 'text search', 'search'],
     destination: { kind: 'route', to: '/console/browse' },
     requirement: { kind: 'authenticated' },
@@ -410,7 +421,8 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     destination: { kind: 'route', to: '/console/browse' },
     requirement: {
       kind: 'serverDecided',
-      detail: 'The service decides whether this principal may promote this artifact',
+      detail:
+        'The service decides whether this principal may promote this artifact',
     },
   },
 ];

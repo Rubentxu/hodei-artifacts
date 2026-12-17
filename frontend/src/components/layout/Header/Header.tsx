@@ -6,10 +6,7 @@ import { useTheme } from '@/shared/stores/ui.store';
 import { THEMES } from '@/shared/constants';
 import { Button } from '@/components/ui/Button';
 import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
-import {
-  actionById,
-  routeOf,
-} from '@/features/console/lib/actionRegistry';
+import { actionById, routeOf } from '@/features/console/lib/actionRegistry';
 import { CANONICAL_NAV_ITEMS, isNavItemActive } from './navigation';
 
 // The Profile and API Tokens links are registry entries

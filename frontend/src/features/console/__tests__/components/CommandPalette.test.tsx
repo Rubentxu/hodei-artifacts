@@ -138,7 +138,9 @@ describe('CommandPalette', () => {
     ).toBeInTheDocument();
     expect(input).toHaveAttribute('aria-expanded', 'true');
     expect(input).toHaveAttribute('aria-controls', 'command-palette-listbox');
-    expect(screen.getByRole('listbox', { name: 'Command results' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('listbox', { name: 'Command results' })
+    ).toBeInTheDocument();
 
     await user.tab();
     const dialog = screen.getByRole('dialog', { name: 'Command palette' });
@@ -179,7 +181,9 @@ describe('CommandPalette', () => {
     await openPalette(user);
     await user.keyboard('{Escape}');
 
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
     await waitFor(() => expect(before).toHaveFocus());
   });
 
@@ -192,10 +196,7 @@ describe('CommandPalette', () => {
       name: /Repositories\. Pages/,
     });
     await user.keyboard('{ArrowDown}');
-    expect(input).toHaveAttribute(
-      'aria-activedescendant',
-      repositories.id
-    );
+    expect(input).toHaveAttribute('aria-activedescendant', repositories.id);
     expect(repositories).toHaveAttribute('aria-selected', 'true');
 
     await user.keyboard('{Enter}');
@@ -226,7 +227,7 @@ describe('CommandPalette', () => {
         '/console/repositories'
       )
     );
-    expect(freeze).toBeInTheDocument;
+    expect(freeze).toBeDefined();
   });
 
   it('shows a refused administrative page blocked with its reason and never executes it', async () => {
