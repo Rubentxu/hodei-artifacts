@@ -25,6 +25,13 @@
  * flow— and a client connection example. A cell the deployment cannot
  * serve offers nothing to click that the API would refuse: only its
  * reason, degraded and visible.
+ *
+ * Below the matrix, the console coverage map declares where every
+ * area of the served contract lives in this console — in the console,
+ * API only, or requires administration. It is a static registry
+ * (`../lib/coverageMap`), so it is shown even when the capabilities
+ * answer cannot be loaded: the honesty of the map must not depend on
+ * that one call.
  */
 
 import { useMemo, useState } from 'react';
@@ -50,6 +57,7 @@ import {
 } from '../lib/capabilityMatrix';
 import type { CapabilityCell, CellState } from '../lib/capabilityMatrix';
 import { ClientConnectDialog } from './ClientConnectDialog';
+import { CoverageMap } from './CoverageMap';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
 import { RepositoryCreateDialog } from './RepositoryCreateDialog';
@@ -274,17 +282,25 @@ export const CapabilityExplorer = () => {
 
   if (capabilities.isLoading) {
     return (
-      <div className="flex items-center justify-center p-8" role="status">
-        <Spinner />
-        <span className="ml-2 text-sm text-[var(--hodei-text-muted)]">
-          Loading the deployment capabilities…
-        </span>
-      </div>
+      <section aria-label="Capability explorer" className="flex flex-col gap-4">
+        <div className="flex items-center justify-center p-8" role="status">
+          <Spinner />
+          <span className="ml-2 text-sm text-[var(--hodei-text-muted)]">
+            Loading the deployment capabilities…
+          </span>
+        </div>
+        <CoverageMap />
+      </section>
     );
   }
 
   if (capabilities.error) {
-    return <FailureNotice failure={failureOf(capabilities.error)} />;
+    return (
+      <section aria-label="Capability explorer" className="flex flex-col gap-4">
+        <FailureNotice failure={failureOf(capabilities.error)} />
+        <CoverageMap />
+      </section>
+    );
   }
 
   const connectionRepository: RepositorySummary | null = connectionCell
@@ -452,6 +468,8 @@ export const CapabilityExplorer = () => {
           </table>
         </div>
       )}
+
+      <CoverageMap />
 
       <RepositoryCreateDialog
         open={creationCell !== null}

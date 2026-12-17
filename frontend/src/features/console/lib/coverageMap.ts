@@ -1,0 +1,476 @@
+/**
+ * The console coverage map: where every area of the served contract
+ * lives in this console, said by the console itself.
+ *
+ * This registry is the single source of that statement. Each entry
+ * names the served API paths of one area and declares how the console
+ * treats the area:
+ * - `in-console`: a real screen exists; the entry links to it;
+ * - `requires-administration`: a real screen exists, but only for a
+ *   principal the service admits to the administrative surface; the
+ *   entry links to that screen;
+ * - `api-only`: there is no console screen for the area — by design
+ *   (MCP, metrics, health probes) or for now (the derived screens land
+ *   in their own tasks). An `api-only` entry carries no link, because
+ *   a link to a screen that does not cover the area would be a lie
+ *   with a href.
+ *
+ * How this registry is kept from rotting, without parsing the served
+ * contract in the browser at runtime (a build-time document the
+ * console must never fetch to know itself):
+ * - `apiPaths` is typed against the generated contract (`keyof paths`),
+ *   so renaming or removing a served path breaks the type-check here,
+ *   next to the generated types `npm run type-check` already verifies
+ *   against `docs/openapi/served.json`;
+ * - a test reads that same served document and fails unless the union
+ *   of `apiPaths` is exactly its set of paths — an operation the
+ *   contract adds without an entry here fails the suite instead of
+ *   silently missing from the map;
+ * - the same test matches every linked entry against the real router
+ *   configuration, so a linked screen that disappears fails instead
+ *   of leaving a confident dead link.
+ *
+ * When a derived screen lands (observability, repository management,
+ * trusted publishers), its entry flips treatment and gains its link
+ * in this file — that edit is the extension point, and the tests
+ * above are what keep the flip honest.
+ */
+
+import type { paths } from '@/shared/types/api-contract.generated';
+
+/** A path of the served contract, as the generated types name it. */
+export type ServedApiPath = keyof paths;
+
+/** How the console treats one area of the served contract. */
+export type CoverageTreatment =
+  | 'in-console'
+  | 'api-only'
+  | 'requires-administration';
+
+/** The label of a treatment, as the console names it. */
+export const COVERAGE_TREATMENT_LABELS: Record<CoverageTreatment, string> = {
+  'in-console': 'In the console',
+  'api-only': 'API only',
+  'requires-administration': 'Requires administration',
+};
+
+/** One area of the served contract and its treatment in the console. */
+interface CoverageAreaBase {
+  /** Stable slug of the area; the row test id is derived from it. */
+  id: string;
+  /** The name of the area, as a person looks for it. */
+  label: string;
+  /**
+   * The served paths of the area. Together the entries partition the
+   * served contract: every path appears exactly once (the
+   * administration hub declares none, because no served operation is
+   * named for it).
+   */
+  apiPaths: readonly ServedApiPath[];
+  /**
+   * Why the area is treated this way, in one honest sentence. For an
+   * `api-only` area this is the destination: the motive is the whole
+   * entry, because there is no screen to go to.
+   */
+  reason: string;
+}
+
+/** An area a real screen covers: the link is part of the claim. */
+interface LinkedCoverageArea extends CoverageAreaBase {
+  treatment: 'in-console' | 'requires-administration';
+  /** The console route of the real screen. */
+  link: string;
+  /** What the link says, naming the screen it opens. */
+  linkLabel: string;
+}
+
+/** An area with no screen: nothing to link, and the entry says why. */
+interface ApiOnlyCoverageArea extends CoverageAreaBase {
+  treatment: 'api-only';
+}
+
+export type CoverageArea = LinkedCoverageArea | ApiOnlyCoverageArea;
+
+/**
+ * The coverage of the served contract, area by area. Order is the
+ * reading order of the map: what you can do here first, what needs
+ * administration next, and what is API-only last.
+ */
+export const COVERAGE_MAP: readonly CoverageArea[] = [
+  {
+    id: 'repositories',
+    label: 'Repositories — list and create',
+    apiPaths: ['/api/v1/catalog/repositories'],
+    treatment: 'in-console',
+    link: '/console/repositories',
+    linkLabel: 'Open Repositories',
+    reason:
+      'List the repositories you may read, create new ones, and see a client connection example per format. Configuration and freeze are declared separately below.',
+  },
+  {
+    id: 'search',
+    label: 'Artifact search and browse',
+    apiPaths: ['/api/v1/search'],
+    treatment: 'in-console',
+    link: '/console/browse',
+    linkLabel: 'Open Artifacts',
+    reason:
+      'The canonical browse screen searches the catalog and opens the detail of an artifact.',
+  },
+  {
+    id: 'promotions',
+    label: 'Promotions',
+    apiPaths: ['/api/v1/promotions', '/api/v1/promotions/revoke'],
+    treatment: 'in-console',
+    link: '/console/browse',
+    linkLabel: 'Open an artifact from Artifacts',
+    reason:
+      'Promote and revoke live in the artifact detail, reached by opening an artifact from browse.',
+  },
+  {
+    id: 'investigations',
+    label: 'Investigations',
+    apiPaths: [
+      '/api/v1/investigations',
+      '/api/v1/investigations/freshness',
+      '/api/v1/investigations/citations',
+    ],
+    treatment: 'in-console',
+    link: '/console/browse',
+    linkLabel: 'Open an artifact from Artifacts',
+    reason:
+      'A contextual, read-only investigation panel in the artifact detail Evidence tab, with freshness check and citation resolution.',
+  },
+  {
+    id: 'account-usage',
+    label: 'Account usage',
+    apiPaths: ['/api/v1/account/usage'],
+    treatment: 'in-console',
+    link: '/console/usage',
+    linkLabel: 'Open Account usage',
+    reason:
+      'Usage and limits of your own account, taken from the verified credential.',
+  },
+  {
+    id: 'capabilities',
+    label: 'Capabilities',
+    apiPaths: ['/api/v1/capabilities'],
+    treatment: 'in-console',
+    link: '/console/repositories',
+    linkLabel: 'Capability explorer (this page)',
+    reason:
+      'This explorer: served, accredited and observed coverage per format and modality.',
+  },
+  {
+    id: 'administration',
+    label: 'Administration area',
+    apiPaths: [],
+    treatment: 'requires-administration',
+    link: '/admin',
+    linkLabel: 'Open Administration',
+    reason:
+      'User Management, Access Policies, Policy Studio and API Tokens. Without an administrator role the area lists its sections and refuses; your session stays open.',
+  },
+  {
+    id: 'iam-policies',
+    label: 'Access policies (IAM)',
+    apiPaths: [
+      '/api/v1/iam/policies',
+      '/api/v1/iam/policies/get',
+      '/api/v1/iam/policies/update',
+      '/api/v1/iam/policies/delete',
+    ],
+    treatment: 'requires-administration',
+    link: '/settings/policies',
+    linkLabel: 'Open Access Policies',
+    reason:
+      'List, read, create, update and delete policies. The screen exists; the service refuses principals without the permission and the page says so in place.',
+  },
+  {
+    id: 'policy-studio',
+    label: 'Policy Studio',
+    apiPaths: [
+      '/api/v1/policy-studio/activate',
+      '/api/v1/policy-studio/head',
+      '/api/v1/policy-studio/history',
+      '/api/v1/policy-studio/revisions',
+      '/api/v1/policy-studio/rollback',
+      '/api/v1/policy-studio/simulate',
+      '/api/v1/policy-studio/validate',
+    ],
+    treatment: 'requires-administration',
+    link: '/console/policy-studio',
+    linkLabel: 'Open Policy Studio',
+    reason:
+      'Edit, validate, simulate, activate and roll back the trust policy. The screen exists; the service refuses principals without the permission.',
+  },
+  {
+    id: 'catalog-configuration',
+    label: 'Repository configuration and freeze',
+    apiPaths: [
+      '/api/v1/catalog/repositories/{name}/configuration',
+      '/api/v1/catalog/repositories/{name}/freeze',
+    ],
+    treatment: 'api-only',
+    reason:
+      'No console screen yet: reading and changing a repository configuration, and freezing or unfreezing it, are API operations today.',
+  },
+  {
+    id: 'iam-evaluate',
+    label: 'IAM policy evaluation',
+    apiPaths: ['/api/v1/iam/evaluate'],
+    treatment: 'api-only',
+    reason: 'No console screen: evaluating an IAM policy is an API operation.',
+  },
+  {
+    id: 'policies',
+    label: 'Policy evaluation and validation',
+    apiPaths: ['/api/v1/policies/evaluate', '/api/v1/policies/validate'],
+    treatment: 'api-only',
+    reason:
+      'No console screen for these operations. Policy Studio above is a different surface.',
+  },
+  {
+    id: 'evidence',
+    label: 'Evidence admissions and detail',
+    apiPaths: ['/api/v1/evidence/admissions', '/api/v1/evidence/{id}'],
+    treatment: 'api-only',
+    reason:
+      'No screen for these operations. The artifact detail shows capsule evidence dimensions from the package view; it does not call them.',
+  },
+  {
+    id: 'provenance',
+    label: 'Provenance',
+    apiPaths: ['/api/v1/provenance'],
+    treatment: 'api-only',
+    reason:
+      'No screen for this operation. The artifact detail Relationships tab shows lineage from the package view.',
+  },
+  {
+    id: 'capsules',
+    label: 'Capsules',
+    apiPaths: ['/api/v1/capsules'],
+    treatment: 'api-only',
+    reason:
+      'No screen for this operation. The artifact detail shows capsule metadata from the package view.',
+  },
+  {
+    id: 'audit',
+    label: 'Audit events',
+    apiPaths: ['/api/v1/audit/events'],
+    treatment: 'api-only',
+    reason: 'No console screen yet: read your account audit history by API.',
+  },
+  {
+    id: 'risk',
+    label: 'Risk assessments',
+    apiPaths: ['/api/v1/risk/assessments'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'runtime',
+    label: 'Runtime observations',
+    apiPaths: ['/api/v1/runtime/observations'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'observability',
+    label: 'Observability sources and artifact usage',
+    apiPaths: [
+      '/api/v1/observability/sources',
+      '/api/v1/observability/artifact-usage',
+    ],
+    treatment: 'api-only',
+    reason:
+      'No console screen yet. Account usage above is a different operation.',
+  },
+  {
+    id: 'knowledge',
+    label: 'Knowledge query',
+    apiPaths: ['/api/v1/knowledge/query'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'simulation',
+    label: 'Simulations and counterfactuals',
+    apiPaths: ['/api/v1/simulations', '/api/v1/counterfactuals'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'freezes',
+    label: 'Freezes',
+    apiPaths: [
+      '/api/v1/freezes',
+      '/api/v1/freezes/diff',
+      '/api/v1/freezes/unpin',
+      '/api/v1/freezes/{id}',
+    ],
+    treatment: 'api-only',
+    reason:
+      'No console screen yet: creating, reading, diffing and unpinning freeze manifests is API-only. Distinct from repository freeze above.',
+  },
+  {
+    id: 'garbage-collection',
+    label: 'Garbage collection',
+    apiPaths: [
+      '/api/v1/gc/holds',
+      '/api/v1/gc/holds/release',
+      '/api/v1/gc/plan',
+      '/api/v1/gc/sweep',
+    ],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'storage',
+    label: 'Storage, placements and tiering',
+    apiPaths: [
+      '/api/v1/storage/migrate',
+      '/api/v1/storage/relocate',
+      '/api/v1/storage/tiering/advice',
+      '/api/v1/storage/tiering/plans',
+      '/api/v1/placements',
+    ],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'migrations',
+    label: 'Migrations',
+    apiPaths: ['/api/v1/migrations/import', '/api/v1/migrations/inventory'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'repair',
+    label: 'Repair',
+    apiPaths: ['/api/v1/repair'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'scrub',
+    label: 'Scrub',
+    apiPaths: ['/api/v1/scrub'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'schemas',
+    label: 'Schemas',
+    apiPaths: [
+      '/api/v1/schemas/build',
+      '/api/v1/schemas/load',
+      '/api/v1/schemas/register-iam',
+    ],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'trusted-publishers',
+    label: 'Trusted publishers',
+    apiPaths: [
+      '/api/v1/trusted-publishers/{repository}',
+      '/api/v1/trusted-publishers/{repository}/{id}',
+      '/api/v1/publishers/exchange',
+    ],
+    treatment: 'api-only',
+    reason:
+      'No console screen yet: who may publish to each repository is managed by API today.',
+  },
+  {
+    id: 'advisories',
+    label: 'Advisories',
+    apiPaths: ['/api/v1/advisories/accept'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'execution-receipts',
+    label: 'Execution receipts',
+    apiPaths: ['/api/v1/execution-receipts'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'passports',
+    label: 'Passports',
+    apiPaths: ['/api/v1/passports/verify'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'playground',
+    label: 'Playground',
+    apiPaths: ['/api/v1/playground/evaluate'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'mirror-metadata',
+    label: 'Mirror metadata',
+    apiPaths: ['/api/v1/mirror-metadata', '/api/v1/mirror-metadata/reset'],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'reactions',
+    label: 'Reactions, operations and reevaluations',
+    apiPaths: [
+      '/api/v1/reactions/intents',
+      '/api/v1/operations/{id}',
+      '/api/v1/reevaluations',
+    ],
+    treatment: 'api-only',
+    reason: 'No console screen yet.',
+  },
+  {
+    id: 'mcp',
+    label: 'MCP mirror and tools',
+    apiPaths: ['/api/v1/mcp/mirror/descriptors', '/api/v1/mcp/tools'],
+    treatment: 'api-only',
+    reason:
+      'API only by design: this surface is for MCP clients and agents, not a browser screen.',
+  },
+  {
+    id: 'metrics',
+    label: 'Metrics',
+    apiPaths: ['/api/v1/metrics'],
+    treatment: 'api-only',
+    reason:
+      'API only by design: scraped by monitoring systems, not presented as a console screen.',
+  },
+  {
+    id: 'health',
+    label: 'Health probes',
+    apiPaths: ['/health', '/health/live', '/health/ready'],
+    treatment: 'api-only',
+    reason:
+      'API only by design: liveness and readiness probes for the deployment, not a console screen.',
+  },
+];
+
+/** How many areas sit in each treatment. */
+export const countCoverageByTreatment = (
+  areas: readonly CoverageArea[] = COVERAGE_MAP
+): Record<CoverageTreatment, number> => {
+  const counts: Record<CoverageTreatment, number> = {
+    'in-console': 0,
+    'api-only': 0,
+    'requires-administration': 0,
+  };
+  for (const area of areas) {
+    counts[area.treatment] += 1;
+  }
+  return counts;
+};
+
+/** The areas of one treatment, in map order. */
+export const coverageByTreatment = (
+  treatment: CoverageTreatment,
+  areas: readonly CoverageArea[] = COVERAGE_MAP
+): CoverageArea[] => areas.filter(area => area.treatment === treatment);

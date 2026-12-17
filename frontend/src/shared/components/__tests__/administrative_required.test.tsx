@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock } from 'vitest';
 import { AdministrativeRequired } from '@/shared/components/ProtectedRoute';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
-import { render, screen } from '@/shared/test/test-utils';
+import { render, screen, within } from '@/shared/test/test-utils';
 import type { User } from '@/shared/types';
 
 /** Two principals of the same account. */
@@ -116,6 +116,35 @@ describe('the gate of the administrative surface', () => {
     expect(refusal).toHaveTextContent('403');
     expect(refusal).toHaveTextContent('session stays open');
     expect(screen.queryByTestId('administration-area')).not.toBeInTheDocument();
+
+    // The refusal enumerates the sections of the area it closes and
+    // the administrator role each of them requires, so a principal
+    // without it can know what is behind the gate. The enumeration
+    // carries section names only: no datum of this principal or of
+    // any other.
+    expect(refusal).toHaveTextContent('requires an administrator role');
+    for (const section of [
+      'User Management',
+      'Access Policies',
+      'Policy Studio',
+      'API Tokens',
+    ]) {
+      const row = within(refusal).getByTestId(
+        `administrative-section-${section}`
+      );
+      expect(row).toHaveTextContent(section);
+      expect(row).toHaveTextContent('Requires administrator');
+    }
+    expect(within(refusal).getAllByText('Requires administrator')).toHaveLength(
+      4
+    );
+    expect(refusal).not.toHaveTextContent('bob@acme.example');
+    expect(refusal).not.toHaveTextContent('alice@acme.example');
+    expect(refusal).not.toHaveTextContent(principalA.id);
+    expect(refusal).not.toHaveTextContent(principalB.id);
+    // The sections are named, not linked: each would answer with this
+    // same refusal.
+    expect(within(refusal).queryByRole('link')).not.toBeInTheDocument();
 
     // The refusal is not the end of the session: the credential is still
     // in the memory of the page and the console did not send the

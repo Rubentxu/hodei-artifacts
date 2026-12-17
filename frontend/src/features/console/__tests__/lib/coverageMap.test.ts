@@ -1,0 +1,133 @@
+/**
+ * The console coverage map against the served contract and the router.
+ *
+ * The registry in `../../lib/coverageMap` is a statement the console
+ * makes about itself, so it is checked against the two truths it must
+ * not contradict:
+ * - the served contract (`docs/openapi/served.json`, the same document
+ *   the generated types are verified against): the union of the
+ *   declared `apiPaths` must be exactly its set of paths, so an
+ *   operation the contract adds without a map entry fails here
+ *   instead of missing from the map in silence;
+ * - the real router configuration: every linked entry must match a
+ *   route whose leaf path is the link, so a screen that disappears
+ *   fails instead of leaving a confident dead link.
+ *
+ * The specific declarations asserted below are the honest ones of
+ * today: promotions and investigations are covered by the artifact
+ * detail, repository configuration and trusted publishers have no
+ * screen, MCP and metrics are API-only by design, and administration
+ * requires the administrator role.
+ */
+
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { matchRoutes } from 'react-router-dom';
+import { describe, expect, it } from 'vitest';
+
+import { routeConfig } from '@/router';
+
+import { COVERAGE_MAP, countCoverageByTreatment } from '../../lib/coverageMap';
+
+const servedPathsOf = (): string[] => {
+  // The same document `check:api-types` verifies the generated types
+  // against, at the same address relative to the frontend package.
+  const servedPath = resolve(process.cwd(), '../docs/openapi/served.json');
+  const served = JSON.parse(readFileSync(servedPath, 'utf8')) as {
+    paths: Record<string, unknown>;
+  };
+  return Object.keys(served.paths).sort();
+};
+
+const areaOf = (id: string) => {
+  const area = COVERAGE_MAP.find(entry => entry.id === id);
+  expect(area, `coverage area ${id} is declared`).toBeDefined();
+  return area!;
+};
+
+describe('console coverage map', () => {
+  it('partitions exactly the paths of the served contract', () => {
+    const declared = COVERAGE_MAP.flatMap(area => area.apiPaths);
+    // No path is declared twice: a path cannot be both covered and
+    // API-only, and the map must not say so by repetition.
+    expect(new Set(declared).size).toBe(declared.length);
+    expect([...declared].sort()).toEqual(servedPathsOf());
+  });
+
+  it('gives every linked area a route that exists in the real router', () => {
+    const linked = COVERAGE_MAP.filter(area => area.treatment !== 'api-only');
+    expect(linked.length).toBeGreaterThan(0);
+    for (const area of COVERAGE_MAP) {
+      if (area.treatment === 'api-only') continue;
+      const matches = matchRoutes(routeConfig, area.link);
+      expect(matches, `${area.id} links to ${area.link}`).not.toBeNull();
+      const leaf = matches![matches!.length - 1];
+      expect(leaf.route.path).toBe(area.link);
+    }
+  });
+
+  it('links nothing for an API-only area', () => {
+    for (const area of COVERAGE_MAP) {
+      if (area.treatment === 'api-only') {
+        expect(area).not.toHaveProperty('link');
+      } else {
+        expect(area.link.length).toBeGreaterThan(0);
+        expect(area.linkLabel.length).toBeGreaterThan(0);
+      }
+      expect(area.reason.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('declares the areas with a real screen as in the console', () => {
+    expect(areaOf('repositories').treatment).toBe('in-console');
+    expect(areaOf('search').treatment).toBe('in-console');
+    expect(areaOf('promotions').treatment).toBe('in-console');
+    expect(areaOf('investigations').treatment).toBe('in-console');
+    expect(areaOf('account-usage').treatment).toBe('in-console');
+    expect(areaOf('capabilities').treatment).toBe('in-console');
+
+    const promotions = areaOf('promotions');
+    if (promotions.treatment === 'api-only') throw new Error('unreachable');
+    expect(promotions.link).toBe('/console/browse');
+  });
+
+  it('declares repository configuration, observability and trusted publishers API-only', () => {
+    expect(areaOf('catalog-configuration').treatment).toBe('api-only');
+    expect(areaOf('trusted-publishers').treatment).toBe('api-only');
+    for (const id of ['audit', 'risk', 'runtime', 'observability']) {
+      expect(areaOf(id).treatment).toBe('api-only');
+    }
+  });
+
+  it('names the API-only-by-design areas as such, instead of omitting them', () => {
+    for (const id of ['mcp', 'metrics', 'health']) {
+      const area = areaOf(id);
+      expect(area.treatment).toBe('api-only');
+      expect(area.reason).toContain('by design');
+    }
+  });
+
+  it('declares administration and its gated screens as requiring administration', () => {
+    expect(areaOf('administration').treatment).toBe('requires-administration');
+    expect(areaOf('iam-policies').treatment).toBe('requires-administration');
+    expect(areaOf('policy-studio').treatment).toBe('requires-administration');
+
+    const administration = areaOf('administration');
+    if (administration.treatment === 'api-only') throw new Error('unreachable');
+    expect(administration.link).toBe('/admin');
+    expect(administration.reason).toContain('administrator');
+  });
+
+  it('counts every area exactly once', () => {
+    const counts = countCoverageByTreatment();
+    const total =
+      counts['in-console'] +
+      counts['api-only'] +
+      counts['requires-administration'];
+    expect(total).toBe(COVERAGE_MAP.length);
+    expect(new Set(COVERAGE_MAP.map(area => area.id)).size).toBe(
+      COVERAGE_MAP.length
+    );
+  });
+});
