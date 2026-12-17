@@ -16,8 +16,12 @@
 //! - The **stored bytes** are the authority's, when the deployment has
 //!   one: the graph keeps them, every replica of the deployment reads
 //!   the same ones, and they survive a restart. Without an authority
-//!   there is no durable accounting at all, and the endpoint says so
-//!   instead of presenting a local counter as one.
+//!   the endpoint derives them from the catalog instead: the sum of
+//!   the sizes of the account's catalog assets, which every replica
+//!   reads the same and a restart does not forget. Only a deployment
+//!   with neither an authority nor a catalog answers with the local
+//!   counter, and then it says so instead of presenting it as stored
+//!   content.
 //! - The **bytes in flight** and the **active uploads** are the
 //!   session counters of the process: rate shaping, best-effort, and
 //!   forgotten by a restart. They are not accounting, and they are not
@@ -79,7 +83,7 @@ impl From<crate::handlers::Authentication> for UsageApiError {
 pub struct AccountUsage {
     /// The account taken from the verified principal, never from request parameters.
     pub account: String,
-    /// Stored bytes from the configured authority, or the local shaping ledger.
+    /// Stored bytes from the durable authority, from the catalog sum when there is none, or from this process's shaping ledger when neither is wired.
     pub stored_bytes: u64,
     /// In-flight bytes from the configured authority, or the local shaping ledger.
     pub in_flight_bytes: u64,
@@ -120,11 +124,11 @@ pub struct AccountUsageAccounting {
 /// The selected stored-byte observation and the provider-presence flag.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct AccountStoredUsage {
-    /// The provider's name, or in-process when no provider is configured.
+    /// The provider's name, 'catalog' for the catalog sum, or in-process when neither is configured.
     pub authority: String,
-    /// Whether a provider is configured; not independent proof of physical durability.
+    /// Whether the stored-byte observation survives a restart and is shared by every replica.
     pub durable: bool,
-    /// Stored bytes selected from the provider or the local shaping ledger.
+    /// Stored bytes selected from the authority, the catalog sum, or the local shaping ledger.
     pub stored_bytes: u64,
     /// The deployment's stored-byte ceiling, or an explicit null.
     #[schema(required = true)]
@@ -171,7 +175,7 @@ pub struct AccountSessionUsage {
     path = "/api/v1/account/usage",
     tag = "account-usage",
     summary = "Consultar el uso de la cuenta del solicitante",
-    description = "Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los contadores superiores de la autoridad configurada o, si no existe, del registro local de regulación de carga. Los contadores de sesión siguen siendo locales al proceso. Los indicadores durable reflejan la presencia de un proveedor, no una verificación independiente de durabilidad física ni garantías de facturación. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.",
+    description = "Requiere una credencial Bearer verificada, no un permiso Cedar ni un parámetro de cuenta. Lee los límites configurados y selecciona los bytes almacenados de la autoridad durable configurada; si no existe, los deriva de la suma de los tamaños de los activos del catálogo de la cuenta, que sobrevive a un reinicio y leen igual todas las réplicas; solo sin autoridad ni catálogo responde con el contador local del proceso. Los bytes en curso y los contadores de sesión siguen siendo locales al proceso salvo autoridad durable. Las lecturas son secuenciales, no una instantánea atómica. Los límites no configurados se emiten como null; una cuenta sin actividad devuelve observaciones con valor cero.",
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Observaciones de la cuenta del solicitante verificado y límites configurados.", body = AccountUsage, content_type = "application/json"),
@@ -200,27 +204,52 @@ pub async fn get_usage(
     let authority = state.quota.the_authority_name();
     // The numbers the caller reads are the authority's when there is
     // one: the local counter is a rate-shaping observation, and it is
-    // not what the account has stored.
-    let (stored_bytes, in_flight_bytes, active_uploads) = match &durable {
-        Some(observed) => (
-            observed.stored_bytes,
-            observed.in_flight_bytes,
-            observed.active_uploads,
-        ),
-        None => (
-            shaping.stored_bytes,
-            shaping.in_flight_bytes,
-            shaping.active_uploads,
-        ),
-    };
-    let durable_authority = authority.unwrap_or("in-process");
-    let note = match authority {
-        Some(name) => format!(
+    // not what the account has stored. Without an authority the
+    // stored bytes are derived from the catalog -- the sum of the
+    // sizes of the account's assets, which survives a restart and
+    // every replica reads the same. Only a deployment with neither
+    // answers with the local counter, and says so.
+    let (stored_bytes, in_flight_bytes, active_uploads, storage_authority, storage_durable, in_flight_durable) =
+        match &durable {
+            Some(observed) => (
+                observed.stored_bytes,
+                observed.in_flight_bytes,
+                observed.active_uploads,
+                authority.unwrap_or("in-process").to_owned(),
+                true,
+                true,
+            ),
+            None => match catalog_stored_bytes(&state, account).await? {
+                Some(catalog_bytes) => (
+                    catalog_bytes,
+                    shaping.in_flight_bytes,
+                    shaping.active_uploads,
+                    "catalog".to_owned(),
+                    true,
+                    false,
+                ),
+                None => (
+                    shaping.stored_bytes,
+                    shaping.in_flight_bytes,
+                    shaping.active_uploads,
+                    "in-process".to_owned(),
+                    false,
+                    false,
+                ),
+            },
+        };
+    let note = match (authority, storage_durable, storage_authority.as_str()) {
+        (Some(name), _, _) => format!(
             "the stored bytes and the bytes in flight are kept by '{name}': they survive a \
              restart and every replica of the deployment reads the same ones; the session \
              counters are this process's rate shaping"
         ),
-        None => "this deployment has no durable quota authority: the ledger is in memory and \
+        (_, true, _) => "no quota authority keeps the stored bytes here: the stored bytes are \
+             the sum of the sizes of this account's assets in the catalog, which survives a \
+             restart and every replica reads the same; the session counters are this \
+             process's rate shaping"
+            .to_string(),
+        _ => "this deployment has no durable quota authority: the ledger is in memory and \
                  rate-shaping, a restart forgets it, and it is not a billing book"
             .to_string(),
     };
@@ -236,14 +265,14 @@ pub async fn get_usage(
         },
         accounting: AccountUsageAccounting {
             durable_storage: AccountStoredUsage {
-                authority: durable_authority.to_owned(),
-                durable: authority.is_some(),
+                authority: storage_authority,
+                durable: storage_durable,
                 stored_bytes,
                 limit: limits.max_stored_bytes_per_account,
             },
             in_flight: AccountInFlightUsage {
-                authority: durable_authority.to_owned(),
-                durable: authority.is_some(),
+                authority: authority.unwrap_or("in-process").to_owned(),
+                durable: in_flight_durable,
                 bytes: in_flight_bytes,
             },
             session_counters: AccountSessionUsage {
@@ -255,6 +284,40 @@ pub async fn get_usage(
         },
         note,
     }))
+}
+
+/// The stored bytes of the account as the catalog holds them: the sum
+/// of the sizes of its assets, repository by repository.
+///
+/// `Ok(None)` when the deployment wired no catalog -- there is no
+/// durable content to derive the number from. A catalog that cannot
+/// answer is `Unavailable`, never a partial sum: `assets_under` fails
+/// past [`hodei_catalog::MAX_ASSETS_UNDER`] assets in one repository
+/// instead of returning a list that looks complete, and this read
+/// refuses with it rather than presenting a truncated total as the
+/// account's stored bytes.
+async fn catalog_stored_bytes(
+    state: &AppState,
+    account: &str,
+) -> Result<Option<u64>, UsageApiError> {
+    let (Some(reader), Some(search)) = (&state.catalog_reader, &state.catalog_search) else {
+        return Ok(None);
+    };
+    let repositories = search
+        .repositories(account)
+        .await
+        .map_err(|_| UsageApiError::Unavailable)?;
+    let mut total = 0u64;
+    for repository in &repositories {
+        let assets = reader
+            .assets_under(account, &repository.repo_key, "")
+            .await
+            .map_err(|_| UsageApiError::Unavailable)?;
+        for asset in &assets {
+            total = total.saturating_add(asset.size_bytes);
+        }
+    }
+    Ok(Some(total))
 }
 
 #[cfg(test)]
@@ -468,23 +531,34 @@ mod tests {
         (status, headers, body.to_vec())
     }
 
+    /// `source` is `"authority"` (the durable quota authority),
+    /// `"catalog"` (the catalog sum, no authority) or `"process"`
+    /// (neither). `limits_configured` is the authority harness's
+    /// declared limits; every other harness declares none.
     fn expected_usage(
         account: &str,
         stored: u64,
         in_flight: u64,
         active: usize,
         local_active: usize,
-        durable: bool,
+        source: &str,
+        limits_configured: bool,
     ) -> serde_json::Value {
-        let authority = if durable {
+        let authority = match source {
+            "authority" => "the-test-authority",
+            "catalog" => "catalog",
+            _ => "in-process",
+        };
+        let storage_durable = source != "process";
+        let in_flight_authority = if source == "authority" {
             "the-test-authority"
         } else {
             "in-process"
         };
-        let note = if durable {
-            "the stored bytes and the bytes in flight are kept by 'the-test-authority': they survive a restart and every replica of the deployment reads the same ones; the session counters are this process's rate shaping"
-        } else {
-            "this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book"
+        let note = match source {
+            "authority" => "the stored bytes and the bytes in flight are kept by 'the-test-authority': they survive a restart and every replica of the deployment reads the same ones; the session counters are this process's rate shaping",
+            "catalog" => "no quota authority keeps the stored bytes here: the stored bytes are the sum of the sizes of this account's assets in the catalog, which survives a restart and every replica reads the same; the session counters are this process's rate shaping",
+            _ => "this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book",
         };
         serde_json::json!({
             "account": account,
@@ -492,16 +566,16 @@ mod tests {
             "in_flight_bytes": in_flight,
             "active_uploads": active,
             "limits": {
-                "max_stored_bytes_per_account": if durable { Some(2000) } else { None },
-                "max_concurrent_uploads_per_account": if durable { Some(3) } else { None },
-                "retry_after_secs": if durable { 42 } else { 1 },
+                "max_stored_bytes_per_account": if limits_configured { Some(2000) } else { None },
+                "max_concurrent_uploads_per_account": if limits_configured { Some(3) } else { None },
+                "retry_after_secs": if limits_configured { 42 } else { 1 },
             },
             "accounting": {
                 "durable_storage": {
-                    "authority": authority, "durable": durable,
-                    "stored_bytes": stored, "limit": if durable { Some(2000) } else { None },
+                    "authority": authority, "durable": storage_durable,
+                    "stored_bytes": stored, "limit": if limits_configured { Some(2000) } else { None },
                 },
-                "in_flight": { "authority": authority, "durable": durable, "bytes": in_flight },
+                "in_flight": { "authority": in_flight_authority, "durable": source == "authority", "bytes": in_flight },
                 "session_counters": {
                     "authority": "in-process", "durable": false, "active_uploads": local_active,
                     "note": "the counters of this process: rate shaping, not accounting",
@@ -576,14 +650,41 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value, expected_usage("acme", 0, 0, 0, 0, false));
+        assert_eq!(value, expected_usage("acme", 0, 0, 0, 0, "catalog", false));
         samples.push(value);
         let _local_ticket = local.state.quota.begin("acme", Some(13)).await.unwrap();
         let (status, headers, bytes) = usage_response(&local, PATH, Some("alice")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value, expected_usage("acme", 0, 13, 1, 1, false));
+        assert_eq!(value, expected_usage("acme", 0, 13, 1, 1, "catalog", false));
+        samples.push(value);
+
+        // Neither authority nor catalog wired: the same numbers come
+        // from this process's shaping ledger, and say so.
+        let process = UploadTestHarness::new_wired(
+            RepositoryFormat::Raw,
+            "usage",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024 * 1024),
+            QuotaLimits::default(),
+            |mut state| {
+                state.catalog_search = None;
+                state
+            },
+        );
+        let (status, headers, bytes) = usage_response(&process, PATH, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value, expected_usage("acme", 0, 0, 0, 0, "process", false));
+        samples.push(value);
+        let _process_ticket = process.state.quota.begin("acme", Some(13)).await.unwrap();
+        let (status, headers, bytes) = usage_response(&process, PATH, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value, expected_usage("acme", 0, 13, 1, 1, "process", false));
         samples.push(value);
 
         let poisoned_limits = QuotaLimits {
@@ -617,8 +718,8 @@ mod tests {
         let durable = usage_harness(Some(authority), authorization_calls.clone());
         let _durable_ticket = durable.state.quota.begin("acme", Some(13)).await.unwrap();
         for (token, expected) in [
-            ("alice", expected_usage("acme", 600, 77, 9, 1, true)),
-            ("bob", expected_usage("other", 901, 22, 4, 0, true)),
+            ("alice", expected_usage("acme", 600, 77, 9, 1, "authority", true)),
+            ("bob", expected_usage("other", 901, 22, 4, 0, "authority", true)),
         ] {
             let (status, headers, bytes) = usage_response(&durable, PATH, Some(token)).await;
             assert_eq!(status, StatusCode::OK);
@@ -733,17 +834,53 @@ mod tests {
         assert!(responses["401"]["headers"]["WWW-Authenticate"].is_object());
     }
 
-    /// AC2 — a deployment WITHOUT a durable authority says so: the
-    /// numbers it answers are the session counters of the process, and
-    /// the answer does not present them as persistent accounting.
+    /// AC2 — a deployment WITHOUT a durable authority answers the
+    /// stored bytes from the catalog: they survive a restart and
+    /// every replica reads the same ones, and the answer names that
+    /// source instead of presenting a local counter as stored
+    /// content. The session counters stay this process's.
     #[tokio::test]
-    async fn the_usage_without_an_authority_says_that_it_is_rate_shaping() {
+    async fn the_usage_without_an_authority_reads_the_catalog_sum() {
         let harness = UploadTestHarness::new(
             RepositoryFormat::Raw,
             "acme",
             serde_json::json!({}),
             UploadBudgetLimits::for_body_limit(1024 * 1024),
             QuotaLimits::default(),
+        );
+        let usage = the_usage(&harness).await;
+        assert_eq!(usage["account"], "acme");
+        let accounting = &usage["accounting"];
+        assert_eq!(accounting["durable_storage"]["durable"], true);
+        assert_eq!(accounting["durable_storage"]["authority"], "catalog");
+        assert_eq!(accounting["in_flight"]["durable"], false);
+        assert_eq!(accounting["in_flight"]["authority"], "in-process");
+        assert_eq!(accounting["session_counters"]["durable"], false);
+        assert_eq!(accounting["session_counters"]["authority"], "in-process");
+        assert!(
+            usage["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("sum of the sizes")),
+            "the note names the catalog sum: {usage}"
+        );
+    }
+
+    /// AC2 — a deployment with NEITHER a durable authority NOR a
+    /// catalog says so: the numbers it answers are the session
+    /// counters of the process, and the answer does not present them
+    /// as persistent accounting.
+    #[tokio::test]
+    async fn the_usage_without_an_authority_or_catalog_says_that_it_is_rate_shaping() {
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Raw,
+            "acme",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024 * 1024),
+            QuotaLimits::default(),
+            |mut state| {
+                state.catalog_search = None;
+                state
+            },
         );
         let usage = the_usage(&harness).await;
         assert_eq!(usage["account"], "acme");
@@ -813,13 +950,14 @@ mod tests {
     /// HSP-519 — end to end on the laboratory condition (no
     /// stored-bytes limit, hence no durable authority): a Raw upload
     /// answered `201` is already counted by the immediate
-    /// `GET /account/usage` on the same process, because the
-    /// settlement lands before the upload answers. There is no
-    /// accounting delay. Re-uploading the same bytes under another
-    /// path adds nothing: the CAS already held the digest, so the
-    /// bytes are adopted at zero new physical bytes.
+    /// `GET /account/usage`, because the catalog asset lands before
+    /// the upload answers and the stored bytes are the catalog sum.
+    /// There is no accounting delay. Re-uploading the same bytes
+    /// under another path adds a second catalog asset, and the sum
+    /// counts each reference: the catalog total is logical, unlike
+    /// the authority's physical-once charge.
     #[tokio::test]
-    async fn a_raw_upload_is_counted_immediately_in_the_same_process_without_an_authority() {
+    async fn a_raw_upload_is_counted_immediately_from_the_catalog_without_an_authority() {
         let harness = UploadTestHarness::new(
             RepositoryFormat::Raw,
             "usage",
@@ -842,19 +980,20 @@ mod tests {
             .await
             .expect("the upload answers");
         assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(harness.catalog.asset_count(), 1, "the upload published an asset");
         let usage = the_usage(&harness).await;
         assert_eq!(
             usage["stored_bytes"],
             9,
-            "the immediate read on the serving process already counts the upload: {usage}"
+            "the immediate read already counts the uploaded asset: {usage}"
         );
-        assert_eq!(usage["accounting"]["durable_storage"]["durable"], false);
-        assert_eq!(usage["accounting"]["durable_storage"]["authority"], "in-process");
+        assert_eq!(usage["accounting"]["durable_storage"]["durable"], true);
+        assert_eq!(usage["accounting"]["durable_storage"]["authority"], "catalog");
         assert!(
             usage["note"]
                 .as_str()
-                .is_some_and(|note| note.contains("no durable quota authority")),
-            "the note declares the in-memory ledger: {usage}"
+                .is_some_and(|note| note.contains("sum of the sizes")),
+            "the note declares the catalog sum: {usage}"
         );
 
         let again = harness
@@ -864,10 +1003,111 @@ mod tests {
             .await
             .expect("the second upload answers");
         assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(harness.catalog.asset_count(), 2, "the second path published its asset");
         let usage = the_usage(&harness).await;
         assert_eq!(
-            usage["stored_bytes"], 9,
-            "the same digest already in the CAS charges zero new bytes: {usage}"
+            usage["stored_bytes"], 18,
+            "two catalog references to nine bytes each sum logical bytes: {usage}"
+        );
+    }
+
+    /// AC1 — the restart of the laboratory condition: a fresh quota
+    /// gate (a new process that has served nothing) over the same
+    /// catalog answers the same stored bytes. The number does not
+    /// go back to zero because the process forgot; it is read from
+    /// the catalog the upload published into.
+    #[tokio::test]
+    async fn stored_bytes_from_the_catalog_survive_a_restart_without_an_authority() {
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Raw,
+            "usage",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024 * 1024),
+            QuotaLimits::default(),
+        );
+        let created = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/repository/usage/prueba.txt")
+                    .header("authorization", "Bearer [REDACTED]")
+                    .body(Body::from("hodei-519"))
+                    .expect("the request"),
+            )
+            .await
+            .expect("the upload answers");
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(the_usage(&harness).await["stored_bytes"], 9);
+
+        let restarted = harness.state.clone().with_quota(QuotaLimits::default());
+        assert_eq!(
+            restarted.quota.usage("acme").stored_bytes,
+            0,
+            "the fresh gate of the restarted process has served nothing"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer [REDACTED]"),
+        );
+        let usage = get_usage(State(restarted), headers)
+            .await
+            .expect("the restarted process answers the usage")
+            .0;
+        assert_eq!(usage.stored_bytes, 9, "the catalog sum does not restart at zero");
+        assert_eq!(usage.accounting.durable_storage.authority, "catalog");
+        assert!(usage.accounting.durable_storage.durable);
+    }
+
+    struct BrokenSearch;
+
+    #[async_trait]
+    impl hodei_catalog::CatalogSearch for BrokenSearch {
+        async fn repositories(
+            &self,
+            _principal_account: &str,
+        ) -> Result<Vec<hodei_catalog::RepositoryDescriptor>, hodei_catalog::CatalogError> {
+            Err(hodei_catalog::CatalogError::unavailable("offline"))
+        }
+
+        async fn search(
+            &self,
+            _principal_account: &str,
+            _repositories: &[hodei_catalog::RepositoryDescriptor],
+            _query: &hodei_catalog::SearchQuery,
+        ) -> Result<hodei_catalog::SearchPage, hodei_catalog::CatalogError> {
+            Err(hodei_catalog::CatalogError::unavailable("offline"))
+        }
+    }
+
+    /// A catalog that cannot answer makes the usage unavailable: the
+    /// endpoint does not present the local counter as the stored
+    /// bytes when the source it promised cannot be read.
+    #[tokio::test]
+    async fn a_catalog_that_cannot_answer_is_unavailable_not_a_local_guess() {
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Raw,
+            "usage",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024 * 1024),
+            QuotaLimits::default(),
+            |mut state| {
+                state.catalog_search =
+                    Some(Arc::new(BrokenSearch) as Arc<dyn hodei_catalog::CatalogSearch>);
+                state
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer [REDACTED]"),
+        );
+        let result = get_usage(State(harness.state.clone()), headers).await;
+        assert!(
+            matches!(result, Err(UsageApiError::Unavailable)),
+            "a broken catalog is unavailable, not a process guess: {result:?}"
         );
     }
 }
