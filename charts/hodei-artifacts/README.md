@@ -1252,7 +1252,12 @@ instalación ejecutada. (Nota de DPL-04: la receta se ejecutó
 contra el clúster `hodei-lab` desde la estación de trabajo, con
 el operador fuera del nodo; la resolución nip.io a loopback no
 alcanzaba allí el puerto 443 y el humo se hizo por el NodePort
-del controlador, como documenta el paso 4 de abajo.)
+del controlador, como documenta el paso 4 de abajo.) Por eso el
+`publicBaseUrl` del laboratorio lleva ese NodePort efectivo
+(`https://$HOST_LAB:$NP`): es el origen que la consola anuncia en
+«Connect client» y el que las URL copiadas deben resolver tal
+cual; sin puerto apuntarían al 443, que desde fuera del nodo no
+alcanza el Ingress.
 
 **4. Resto igual a producción, a propósito**: API con 2 réplicas
 (su anti-afinidad es preferida: agenda en un nodo), Dgraph del
@@ -1276,6 +1281,13 @@ PODCIDR=$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}')
 # hodei-lab en DPL-04): la red de pods es el CIDR del IPPool.
 [ -z "$PODCIDR" ] && PODCIDR=$(kubectl get ippools.crd.projectcalico.org default-ipv4-ippool -o jsonpath='{.spec.cidr}')
 echo "SC=$SC PODCIDR=$PODCIDR"   # en microk8s la SC suele llamarse microk8s-hostpath
+# NodePort `websecure` efectivo del controlador (el Service de
+# traefik ya existe: es del addon de ingress del paso 0, no de este
+# chart). Va en el publicBaseUrl (paso 3) para que el origen que la
+# consola anuncia —Connect client— sea el que resuelve desde fuera.
+NP=$(kubectl get svc -n traefik traefik \
+  -o jsonpath='{.spec.ports[?(@.name=="websecure")].nodePort}')
+echo "NP=$NP"
 
 # 2) Secretos: los mismos seis de la sección de producción
 #    (hodei-image-pull, hodei-s3, hodei-garage, hodei-dgraph-acl,
@@ -1310,7 +1322,7 @@ dgraph:
   zero:
     persistence: {storageClass: "$SC"}
 config:
-  publicBaseUrl: "https://$HOST_LAB"
+  publicBaseUrl: "https://$HOST_LAB:$NP"
 ingress:
   hosts:
     - host: "$HOST_LAB"
@@ -1328,26 +1340,28 @@ helm install hodei charts/hodei-artifacts -n "$NS" --create-namespace \
   -f charts/hodei-artifacts/values-production.yaml -f /tmp/values-lab.yaml \
   --wait --timeout 20m
 kubectl rollout status deploy/hodei-hodei-artifacts -n "$NS" --timeout=300s
-curl -kfsS "https://$HOST_LAB/health/ready"   # -k: certificado autofirmado de laboratorio
-curl -kfsS "https://$HOST_LAB/api-docs/openapi.json" \
+# Humo por el NodePort efectivo ($NP, ya en el publicBaseUrl),
+# forzando la resolución del host a la IP del nodo: es la misma
+# ruta de Ingress (mismo host, SNI y certificado); solo cambia el
+# puerto de entrada respecto al 443 (ver la nota siguiente).
+NODEIP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+curl -kfsS --resolve "$HOST_LAB:$NP:$NODEIP" "https://$HOST_LAB:$NP/health/ready"   # -k: certificado autofirmado de laboratorio
+curl -kfsS --resolve "$HOST_LAB:$NP:$NODEIP" "https://$HOST_LAB:$NP/api-docs/openapi.json" \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])"
 # esperado: 1.0.0
 ```
 
 Si el Ingress sale sin `ADDRESS` (el `Service` del controlador es
 `LoadBalancer` sin IP externa — el caso de `hodei-lab`, verificado
-en DPL-04) y el operador no está en el propio nodo, el humo por el
-puerto 443 no alcanza: hazlo por el NodePort `websecure` del
-controlador, forzando la resolución del host a la IP del nodo. Es
+en DPL-04) y el operador no está en el propio nodo, el puerto 443
+no alcanza: por eso arriba el humo —y el `publicBaseUrl`— van por
+el NodePort `websecure` del controlador (`$NP`, derivado antes de
+instalar), forzando la resolución del host a la IP del nodo. Es
 la misma ruta de Ingress (mismo host, mismo SNI, mismo certificado
-del Secret); solo cambia el puerto de entrada:
-
-```bash
-NP=$(kubectl get svc -n traefik traefik \
-  -o jsonpath='{.spec.ports[?(@.name=="websecure")].nodePort}')
-NODEIP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-curl -kfsS --resolve "$HOST_LAB:$NP:$NODEIP" "https://$HOST_LAB:$NP/health/ready"
-```
+del Secret); solo cambia el puerto de entrada. Con el puerto en
+el `publicBaseUrl`, los fragmentos de «Connect client» copian una
+URL que funciona tal cual desde fuera del nodo; sin él, copiarían
+el origen sin puerto y no resolverían.
 
 Notas del laboratorio: el aviso del navegador con el certificado
 autofirmado es esperado (es de laboratorio; en producción manda
