@@ -43,16 +43,55 @@
         border-radius: 0.5rem;
       "
     >
-      <h1>La consola no se pudo cargar</h1>
-      <p>
-        El código de la interfaz no llegó o no pudo ejecutarse, por eso la
-        página está en blanco. Pulsa Reintentar para volver a cargarla; si el
-        problema continúa, avisa al equipo que administra el servicio.
+      <h1 data-boot-title>The console could not be loaded</h1>
+      <p data-boot-message>
+        The interface code did not arrive or could not run, so the page is
+        blank. Press Retry to load it again; if the problem continues, notify
+        the team that operates the service.
       </p>
-      <button type="button" onclick="window.location.reload()">
-        Reintentar
+      <button
+        type="button"
+        data-boot-retry
+        onclick="window.location.reload()"
+      >
+        Retry
       </button>
     </div>
+    <script>
+      // Render the boot fallback in the language the document declares:
+      // the page says lang="en", so no screen carries the notice in
+      // another language. The dictionary is the whole translation; the
+      // recovery (reload) does not change.
+      (function () {
+        var byLang = {
+          en: {
+            title: 'The console could not be loaded',
+            message:
+              'The interface code did not arrive or could not run, so the page is blank. Press Retry to load it again; if the problem continues, notify the team that operates the service.',
+            retry: 'Retry',
+          },
+          es: {
+            title: 'La consola no se pudo cargar',
+            message:
+              'El código de la interfaz no llegó o no pudo ejecutarse, por eso la página está en blanco. Pulsa Reintentar para volver a cargarla; si el problema continúa, avisa al equipo que administra el servicio.',
+            retry: 'Reintentar',
+          },
+        };
+        var lang = (document.documentElement.lang || 'en').toLowerCase();
+        var strings = lang.indexOf('es') === 0 ? byLang.es : byLang.en;
+        var notice = document.getElementById('hodei-boot-fallback');
+        if (!notice) {
+          return;
+        }
+        notice.querySelector('[data-boot-title]').textContent =
+          strings.title;
+        notice.querySelector('[data-boot-message]').textContent =
+          strings.message;
+        notice.querySelector('[data-boot-retry]').textContent =
+          strings.retry;
+      })();
+    </script>
+    <!-- Without scripts the declared language is the one written here. -->
     <noscript>
       <div
         style="
@@ -64,10 +103,10 @@
           border-radius: 0.5rem;
         "
       >
-        <h1>La consola necesita JavaScript</h1>
+        <h1>The console needs JavaScript</h1>
         <p>
-          Activa JavaScript en el navegador y recarga la página para usar la
-          consola.
+          Enable JavaScript in your browser and reload the page to use the
+          console.
         </p>
       </div>
     </noscript>

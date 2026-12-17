@@ -1,52 +1,8 @@
 import { Link } from 'react-router-dom';
-import { FlaskConical, KeyRound, Shield, Users } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
-import type { DeploymentFeature } from '@/features/console/lib/deploymentFeatures';
 
-interface AdminDestination {
-  title: string;
-  description: string;
-  to: string;
-  badge: string;
-  icon: typeof Shield;
-  note?: string;
-  /** When set, the destination is offered only if the deployment declares it. */
-  feature?: DeploymentFeature;
-}
-
-const ADMIN_DESTINATIONS: readonly AdminDestination[] = [
-  {
-    title: 'User Management',
-    description: 'Manage system users, roles, and directory attributes.',
-    to: '/admin/users',
-    badge: 'Identity',
-    icon: Users,
-  },
-  {
-    title: 'Access Policies',
-    description: 'Review and manage authorization policies for repositories.',
-    to: '/settings/policies',
-    badge: 'Policies',
-    icon: Shield,
-  },
-  {
-    title: 'Policy Studio',
-    description:
-      'Edit, validate, simulate and activate the trust policy that decides promotions.',
-    to: '/console/policy-studio',
-    badge: 'Trust',
-    icon: FlaskConical,
-  },
-  {
-    title: 'API Tokens',
-    description: 'Manage personal and programmatic API access tokens.',
-    to: '/settings/tokens',
-    badge: 'Credentials',
-    icon: KeyRound,
-    feature: 'tokenManagement',
-  },
-] as const;
+import { ADMIN_DESTINATIONS } from './adminDestinations';
 
 const AdminPage = () => {
   // A destination whose feature this deployment does not declare is

@@ -28,9 +28,9 @@ export const AccountUsageSummary = () => {
               className="h-5 w-5 text-[var(--hodei-link)]"
               aria-hidden="true"
             />
-            <h3 className="text-base font-semibold text-[var(--hodei-text)]">
+            <h2 className="text-base font-semibold text-[var(--hodei-text)]">
               Account Usage &amp; Quotas
-            </h3>
+            </h2>
           </div>
           <Link
             to="/console/usage"
