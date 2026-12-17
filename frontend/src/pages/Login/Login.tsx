@@ -100,6 +100,12 @@ const Login = () => {
             The service holds no password for you: paste the access token of
             your account and it will tell whether it accepts it
           </p>
+          <p className="mt-4 text-sm text-gray-600">
+            Where does the token come from? The administrator who operates this
+            deployment issues the access token for your account. If you do not
+            have one yet, ask that administrator for it: the console cannot
+            create one for you.
+          </p>
         </div>
 
         <Card className="px-8 py-6">
