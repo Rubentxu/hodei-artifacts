@@ -809,4 +809,65 @@ mod tests {
             "the note names the authority: {usage}"
         );
     }
+
+    /// HSP-519 — end to end on the laboratory condition (no
+    /// stored-bytes limit, hence no durable authority): a Raw upload
+    /// answered `201` is already counted by the immediate
+    /// `GET /account/usage` on the same process, because the
+    /// settlement lands before the upload answers. There is no
+    /// accounting delay. Re-uploading the same bytes under another
+    /// path adds nothing: the CAS already held the digest, so the
+    /// bytes are adopted at zero new physical bytes.
+    #[tokio::test]
+    async fn a_raw_upload_is_counted_immediately_in_the_same_process_without_an_authority() {
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Raw,
+            "usage",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(1024 * 1024),
+            QuotaLimits::default(),
+        );
+        let put_raw = |path: &'static str| {
+            Request::builder()
+                .method("PUT")
+                .uri(path)
+                .header("authorization", "Bearer [REDACTED]")
+                .body(Body::from("hodei-519"))
+                .expect("the request")
+        };
+        let created = harness
+            .router
+            .clone()
+            .oneshot(put_raw("/repository/usage/prueba.txt"))
+            .await
+            .expect("the upload answers");
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let usage = the_usage(&harness).await;
+        assert_eq!(
+            usage["stored_bytes"],
+            9,
+            "the immediate read on the serving process already counts the upload: {usage}"
+        );
+        assert_eq!(usage["accounting"]["durable_storage"]["durable"], false);
+        assert_eq!(usage["accounting"]["durable_storage"]["authority"], "in-process");
+        assert!(
+            usage["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("no durable quota authority")),
+            "the note declares the in-memory ledger: {usage}"
+        );
+
+        let again = harness
+            .router
+            .clone()
+            .oneshot(put_raw("/repository/usage/otra.txt"))
+            .await
+            .expect("the second upload answers");
+        assert_eq!(again.status(), StatusCode::CREATED);
+        let usage = the_usage(&harness).await;
+        assert_eq!(
+            usage["stored_bytes"], 9,
+            "the same digest already in the CAS charges zero new bytes: {usage}"
+        );
+    }
 }
