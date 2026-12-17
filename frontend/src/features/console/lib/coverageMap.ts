@@ -224,9 +224,11 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
       '/api/v1/catalog/repositories/{name}/configuration',
       '/api/v1/catalog/repositories/{name}/freeze',
     ],
-    treatment: 'api-only',
+    treatment: 'in-console',
+    link: '/console/repositories',
+    linkLabel: 'Open Repositories',
     reason:
-      'No console screen yet: reading and changing a repository configuration, and freezing or unfreezing it, are API operations today.',
+      'Reading and changing a repository configuration, and freezing or unfreezing it, happen in the management section of the repository card.',
   },
   {
     id: 'iam-evaluate',

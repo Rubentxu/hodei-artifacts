@@ -106,8 +106,14 @@ describe('console coverage map', () => {
     ]);
   });
 
-  it('declares repository configuration, observability and the publisher exchange API-only', () => {
-    expect(areaOf('catalog-configuration').treatment).toBe('api-only');
+  it('declares observability and the publisher exchange API-only', () => {
+    // Repository configuration lives in the repository card since HSP-525.
+    const catalogConfiguration = areaOf('catalog-configuration');
+    expect(catalogConfiguration.treatment).toBe('in-console');
+    if (catalogConfiguration.treatment !== 'in-console') {
+      throw new Error('unreachable');
+    }
+    expect(catalogConfiguration.link).toBe('/console/repositories');
     // The exchange is the publishing client surface, not a screen:
     // management is in the console, the exchange stays API-only.
     expect(areaOf('publishers-exchange').treatment).toBe('api-only');
