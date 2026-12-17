@@ -57,6 +57,24 @@ image:
   # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
   tag: ""
   # Digest del manifiesto publicado en GHCR para el tag
+  # `0.7.0-main-d233337-fix1` (imagen construida en la aceptación
+  # final del lote UX HSP-513..519 desde
+  # d233337a331daa521bba12cf36e4cc24355b8f09, HEAD de origin/main:
+  # npm ci, type-check y suite frontend completos en verde
+  # (482 tests, 45 ficheros), binario con cargo-zigbuild para
+  # glibc 2.36 y consola con scripts/build-console.sh. Resuelto
+  # el 2026-12-17 del registro con skopeo inspect y corroborado
+  # con el digest del manifiesto del archivo OCI exportado
+  # (ambas rutas concordantes). Historia de tags, ninguno
+  # sobrescrito: el digest anterior de 4930971 queda como
+  # evidencia de su corte en el comentario siguiente. En el
+  # laboratorio el upgrade a esta imagen (rev10) falló por
+  # timeout antes de arrancar el contenedor api (init
+  # garage-bootstrap: Garage y Dgraph ya estaban 0/1 con el
+  # nodo hodei-lab NotReady, preexistente a la rev10) y se hizo
+  # rollback a la revisión 9 (rev11); la verificación en vivo
+  # queda pendiente de la recuperación del nodo.
+  # Anterior: digest del manifiesto publicado en GHCR para el tag
   # `0.7.0-main-4930971-fix1` (imagen construida en HSP-512 desde
   # 4930971b033eb91fccc4d4b36bb0ffcccfb078b3: el corte AUD16+REV16
   # ed0406e con los tipos del contrato regenerados y commiteados, sin
@@ -77,7 +95,7 @@ image:
   # `oci.digest` local de podman inspect (ver «La imagen que instala
   # este chart» en README.md). Fijarlo es la recomendación del chart:
   # la etiqueta sola puede volver a apuntar a otros bytes.
-  digest: sha256:010a919f119b4656cb888e21802bd74cc71fa655280f56b4f11914f6d4c7e853
+  digest: sha256:7467730e4e4a6a5b86ac57104f80d891f4d6087da328b99e259dbced7d8aa6b7
   pullPolicy: IfNotPresent
 
 # El paquete en GHCR es privado (verificado al resolver el digest):
