@@ -80,7 +80,7 @@ const Header = () => {
       'rounded-md px-3 py-2 text-sm font-medium transition-colors',
       FOCUS_RING_CLASS,
       active
-        ? 'bg-[var(--hodei-teal)] text-white shadow-xs'
+        ? 'bg-[var(--hodei-action)] text-[var(--hodei-action-foreground)] shadow-xs'
         : 'text-[var(--hodei-text-muted)] hover:bg-[var(--hodei-surface-muted)] hover:text-[var(--hodei-text)]',
     ].join(' ');
 

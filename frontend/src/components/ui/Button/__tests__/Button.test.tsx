@@ -67,6 +67,32 @@ describe('Button', () => {
     expect(button).toHaveClass('custom-class');
   });
 
+  it('uses the action token for the primary variant', () => {
+    render(<Button variant="primary">Primary</Button>);
+
+    const button = screen.getByRole('button', { name: /primary/i });
+    expect(button.className).toContain('bg-[var(--hodei-action)]');
+    expect(button.className).toContain('text-[var(--hodei-action-foreground)]');
+    expect(button.className).toContain('hover:bg-[var(--hodei-action-hover)]');
+    expect(button.className).toContain('focus:ring-[var(--hodei-focus-ring)]');
+    expect(button.className).not.toContain('bg-blue-600');
+    expect(button.className).not.toContain('hover:bg-blue-700');
+  });
+
+  it('keeps the action token and the disabled state when disabled', () => {
+    render(
+      <Button variant="primary" disabled>
+        Disabled primary
+      </Button>
+    );
+
+    const button = screen.getByRole('button', { name: /disabled primary/i });
+    expect(button).toBeDisabled();
+    expect(button.className).toContain('bg-[var(--hodei-action)]');
+    expect(button.className).toContain('disabled:opacity-50');
+    expect(button.className).toContain('disabled:cursor-not-allowed');
+  });
+
   it('renders its children inside the button', () => {
     render(<Button>Save</Button>);
 
