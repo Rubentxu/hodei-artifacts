@@ -916,7 +916,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 83 operations the served contract announces. The Cedar
+/// The gates of the 84 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -1125,6 +1125,17 @@ static GATES: &[OperationGate] = &[
         Surface::Tenant,
         Some(crate::actions::download_asset),
         Some("each repository of the account, one by one"),
+        None,
+        &[],
+        None,
+        None,
+        None,
+    ),
+    gate(
+        "get_package_detail",
+        Surface::Tenant,
+        Some(crate::actions::download_asset),
+        Some("the named repository"),
         None,
         &[],
         None,

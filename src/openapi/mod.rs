@@ -54,6 +54,7 @@ use utoipa::OpenApi;
         (name = "migrations", description = "Migración de contenido desde Nexus o Artifactory: informe previo y ejecución del plan, de solo lectura sobre el origen"),
         (name = "storage", description = "Migración verificada, reubicación de lecturas, consejo de niveles, planes fijados por el operador y colocaciones confirmadas del almacén de contenido: el destino lo configura el deployment, el origen nunca se borra y una colocación jamás implica retire"),
         (name = "search", description = "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer"),
+        (name = "packages", description = "El detalle JSON de un paquete del catálogo: metadatos, linaje, cápsula y confianza viva; el transporte de bytes va por las superficies de contenido, nunca por este detalle"),
         (name = "evidence", description = "La evidencia original con su trazabilidad y la admisión de contenido ya almacenado mediante el perfil de productor del principal verificado"),
         (name = "knowledge", description = "La consulta acotada sobre el grafo proyectado: aristas autorizadas una a una y las cinco dimensiones separadas de lo que la consulta sabe"),
         (name = "simulation", description = "La simulación y el contrafactual: qué cambiaría y por qué, con hipótesis tipadas, el read_set de una sola ejecución y `applied` siempre false; la simulación nunca muta el mundo real"),
@@ -175,6 +176,9 @@ use utoipa::OpenApi;
 
         // The catalog search
         crate::handlers::search::get_search,
+
+        // The JSON detail of one package: metadata only, never the bytes
+        crate::handlers::packages::get_package,
 
         // The JSON-RPC 2.0 endpoint of the MCP tools: one operation that
         // lists and calls the read, investigation and simulation
@@ -533,6 +537,22 @@ use utoipa::OpenApi;
             crate::operations::ReevaluationResultView,
             crate::operations::AffectedSubjectView,
             crate::operations::ReevaluationEffectView,
+
+            // The JSON detail of a package and the views it composes; the
+            // digest is the wire shape of the evidence crate, declared once
+            crate::handlers::packages::PackageView,
+            crate::handlers::packages::DownloadView,
+            crate::handlers::packages::PromoteView,
+            crate::handlers::packages::BlobView,
+            crate::handlers::packages::PublishedView,
+            crate::handlers::packages::LineageView,
+            crate::handlers::packages::ReferrerView,
+            crate::handlers::packages::TrustView,
+            crate::handlers::packages::DecisionView,
+            crate::handlers::packages::PackageDigestScope,
+            crate::handlers::packages::PackageTrustState,
+            hodei_evidence::ContentDigest,
+            hodei_evidence::DigestAlgorithm,
 
             // Catalog search schemas
             crate::handlers::search::SearchView,

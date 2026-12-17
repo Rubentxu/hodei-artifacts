@@ -1430,6 +1430,37 @@
         ],
         "type": "object"
       },
+      "BlobView": {
+        "description": "Where the bytes are.",
+        "properties": {
+          "digest": {
+            "$ref": "#/components/schemas/ContentDigest",
+            "description": "The digest of the content."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PackageDigestScope",
+            "description": "The scope it lives in."
+          },
+          "size_bytes": {
+            "description": "The bytes it has.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "description": "When the reference was written.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest",
+          "scope",
+          "size_bytes",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "BudgetDeclared": {
         "properties": {
           "deployment_ceiling_bytes": {
@@ -2217,6 +2248,24 @@
         ],
         "type": "string"
       },
+      "ContentDigest": {
+        "description": "A content digest: the algorithm and the value it produced.",
+        "properties": {
+          "algorithm": {
+            "$ref": "#/components/schemas/DigestAlgorithm",
+            "description": "The algorithm."
+          },
+          "value": {
+            "description": "The value, in lowercase hexadecimal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "algorithm",
+          "value"
+        ],
+        "type": "object"
+      },
       "ContradictionDimension": {
         "description": "The contradiction dimension: what the verified supports the answer\nread say about the same fact.\n\nOnly VERIFIED records contradict: an unverified claim disagrees with\nnothing, and a verification that failed on its own does not\nestablish a contradiction between contents. A check over part of the\nsupports is a partial answer, never a clean one.",
         "properties": {
@@ -2708,6 +2757,30 @@
           "after",
           "policy_version_before",
           "policy_version_after"
+        ],
+        "type": "object"
+      },
+      "DecisionView": {
+        "description": "The trust decision that grants a content.",
+        "properties": {
+          "actor": {
+            "description": "Who granted it.",
+            "type": "string"
+          },
+          "decision_id": {
+            "description": "The decision that granted the content.",
+            "type": "string"
+          },
+          "granted_at": {
+            "description": "When it was granted.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "actor",
+          "granted_at"
         ],
         "type": "object"
       },
@@ -3203,6 +3276,14 @@
         ],
         "type": "object"
       },
+      "DigestAlgorithm": {
+        "description": "The algorithm that produced a digest.",
+        "enum": [
+          "sha256",
+          "sha512"
+        ],
+        "type": "string"
+      },
       "DigestState": {
         "description": "What is true of a digest today, apart from what the manifests recorded.",
         "properties": {
@@ -3420,6 +3501,61 @@
           "data_base64"
         ],
         "type": "object"
+      },
+      "DownloadView": {
+        "description": "A protocol-specific operation, or an explicit absence of one.",
+        "oneOf": [
+          {
+            "description": "Retrieve bytes through the indicated content surface.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "direct"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "description": "The protocol path on that surface.",
+                "type": "string"
+              },
+              "repository": {
+                "description": "The repository on that surface.",
+                "type": "string"
+              },
+              "surface": {
+                "description": "The content surface, not an arbitrary URL.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "surface",
+              "repository",
+              "path",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No direct operation is known for this asset.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "unavailable"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "description": "A human-readable explanation.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "DryRunResponse": {
         "description": "The answer of a sweep that did not delete.",
@@ -5801,6 +5937,33 @@
         ],
         "type": "object"
       },
+      "LineageView": {
+        "description": "The line of the manifests.",
+        "properties": {
+          "referrers": {
+            "description": "The manifests that hang from this one.",
+            "items": {
+              "$ref": "#/components/schemas/ReferrerView"
+            },
+            "type": "array"
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContentDigest",
+                "description": "The manifest this asset hangs from, if it hangs from one."
+              }
+            ]
+          }
+        },
+        "required": [
+          "referrers"
+        ],
+        "type": "object"
+      },
       "ListPoliciesQueryParams": {
         "description": "Query parameters for listing policies",
         "properties": {
@@ -6527,6 +6690,103 @@
           "retention_secs",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "PackageDigestScope": {
+        "description": "Documentation-only mirror of the wire words of the catalog digest scope.\n\nThe runtime field is `hodei_catalog::DigestScope`, whose crate declares\nno contract schemas; this mirror replicates its serialization exactly\n(`global` / `account_partitioned`) so the served schema can name the\nclosed set instead of a bare string.",
+        "enum": [
+          "global",
+          "account_partitioned"
+        ],
+        "type": "string"
+      },
+      "PackageTrustState": {
+        "description": "Documentation-only mirror of the wire words of the catalog trust state.\n\nThe runtime field is `hodei_catalog::TrustState`, whose crate declares\nno contract schemas; this mirror replicates its serialization exactly\n(`quarantined` / `trusted`) so the served schema can name the closed\nset instead of a bare string.",
+        "enum": [
+          "quarantined",
+          "trusted"
+        ],
+        "type": "string"
+      },
+      "PackageView": {
+        "description": "The detail of a package.",
+        "properties": {
+          "asset_path": {
+            "description": "The path of the asset inside the repository.",
+            "type": "string"
+          },
+          "blob": {
+            "$ref": "#/components/schemas/BlobView",
+            "description": "Where the bytes are."
+          },
+          "capsule": {
+            "$ref": "#/components/schemas/CapsuleView",
+            "description": "What the evidence says."
+          },
+          "digest": {
+            "$ref": "#/components/schemas/ContentDigest",
+            "description": "The digest of the content."
+          },
+          "download": {
+            "$ref": "#/components/schemas/DownloadView",
+            "description": "The operation available to retrieve this asset."
+          },
+          "lineage": {
+            "$ref": "#/components/schemas/LineageView",
+            "description": "What it hangs from, and what hangs from it."
+          },
+          "package_name": {
+            "description": "The package name.",
+            "type": "string"
+          },
+          "package_version": {
+            "description": "The package version.",
+            "type": "string"
+          },
+          "promote": {
+            "$ref": "#/components/schemas/PromoteView",
+            "description": "Whether this principal may ask for the promotion of this asset.\n\nA preview of the `PromoteAsset` decision on the repository: it\ngoverns how the detail presents the action and grants nothing.\nThe promotion itself still decides, with its own evaluation."
+          },
+          "published": {
+            "$ref": "#/components/schemas/PublishedView",
+            "description": "What was published, as it was published."
+          },
+          "repository": {
+            "description": "The repository.",
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "The bytes the content has.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "trust": {
+            "$ref": "#/components/schemas/TrustView",
+            "description": "What has been decided about the content."
+          },
+          "updated_at": {
+            "description": "When it moved last.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "asset_path",
+          "package_name",
+          "package_version",
+          "digest",
+          "size_bytes",
+          "updated_at",
+          "download",
+          "promote",
+          "blob",
+          "published",
+          "lineage",
+          "capsule",
+          "trust"
         ],
         "type": "object"
       },
@@ -7283,6 +7543,46 @@
         ],
         "type": "object"
       },
+      "PromoteView": {
+        "description": "The promotion available to this principal, or its explicit absence.\n\nThe preview of the decision the promotion handler will take: the\nsame `PromoteAsset` evaluation on the same repository, asked here\nonly so the detail can present the action governed instead of\noffering a button that always refuses. A preview that permits\ngrants nothing —the promotion still evaluates Cedar and the trust\npolicy— and a preview that cannot be checked does not break the\ndetail: it answers unavailable with its reason, as a blocked entry\nof the console does.",
+        "oneOf": [
+          {
+            "description": "This principal may ask for the promotion.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "available"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No promotion may be asked for, with the reason.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "unavailable"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "description": "A human-readable explanation.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PromotionRefusalContract": {
         "description": "Documentation-only schema for the JSON object constructed by the refusal branch.\n\nThis is not a runtime response DTO: the existing handler continues to build\nthe 422 body with `serde_json::json!`. The HTTP contract test compares it.",
         "properties": {
@@ -7429,6 +7729,42 @@
             "type": "object"
           }
         ]
+      },
+      "PublishedView": {
+        "description": "What was published.\n\nIt is the version the asset points at now: the coordinates, the digest\nand the moment. An asset may have moved to another version after it\nwas published, and this is the version it points at.",
+        "properties": {
+          "digest": {
+            "$ref": "#/components/schemas/ContentDigest",
+            "description": "The digest of the content."
+          },
+          "package_name": {
+            "description": "The package name.",
+            "type": "string"
+          },
+          "package_version": {
+            "description": "The package version.",
+            "type": "string"
+          },
+          "published_at": {
+            "description": "When it was published.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "The bytes the content has.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "package_name",
+          "package_version",
+          "digest",
+          "size_bytes",
+          "published_at"
+        ],
+        "type": "object"
       },
       "PublisherSpec": {
         "additionalProperties": false,
@@ -7888,6 +8224,36 @@
           "affected",
           "reused",
           "effect"
+        ],
+        "type": "object"
+      },
+      "ReferrerView": {
+        "description": "A manifest that hangs from another one.",
+        "properties": {
+          "asset_path": {
+            "description": "The path of the referrer inside the repository.",
+            "type": "string"
+          },
+          "digest": {
+            "$ref": "#/components/schemas/ContentDigest",
+            "description": "The digest of the manifest."
+          },
+          "size_bytes": {
+            "description": "The bytes the manifest has.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/ContentDigest",
+            "description": "The digest it points at."
+          }
+        },
+        "required": [
+          "asset_path",
+          "digest",
+          "size_bytes",
+          "subject"
         ],
         "type": "object"
       },
@@ -10541,6 +10907,30 @@
         ],
         "type": "object"
       },
+      "TrustView": {
+        "description": "What has been decided about the content.",
+        "properties": {
+          "decision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DecisionView",
+                "description": "The decision that grants it, if there is a live one."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/PackageTrustState",
+            "description": "The trust state in this repository."
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "TrustedPublisher": {
         "description": "A trusted publisher: the administrator's binding of an OIDC identity to\nthe publication into one repository.",
         "properties": {
@@ -10927,7 +11317,7 @@
       "email": "support@hodei.io",
       "name": "Hodei Team"
     },
-    "description": "Complete catalog of the administrative JSON plane: the 83 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
+    "description": "Complete catalog of the administrative JSON plane: the 84 operations this build serves as JSON. Raw content bytes and protocol dialects are excluded by their own nature, not by pending work. Derived from the annotated handlers; the annotations are the only contract authority.\n\nREST API for Hodei Artifacts - A secure, policy-driven artifact management system with IAM integration\n\n## Features\n- **IAM Policy Management**: Full CRUD operations for IAM policies\n- **Policy Playground**: Test policies ad-hoc without persistence\n- **Schema Management**: Cedar schema registration and validation\n- **Authorization**: Cedar policy engine integration\n- **Policy Validation**: Validate Cedar policies against schemas\n- **Policy Evaluation**: Evaluate policies against authorization requests\n\n## Architecture\n- Clean Architecture + Vertical Slice Architecture (VSA)\n- Event-driven design\n- SurrealDB backend\n- Axum web framework\n- Cedar policy engine\n\n## Security\n- The /api/v1 administrative surface is disabled by default. Setting security.admin_api_enabled is not sufficient: the application must inject an authenticator and authorizer, and each request needs a bearer credential and a Cedar permit.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -15043,6 +15433,121 @@
         ]
       }
     },
+    "/api/v1/packages/{repository}/{path}": {
+      "get": {
+        "description": "Devuelve solo metadatos (`PackageView`): repositorio, ruta, digest, tamaño, la acción de descarga `download`, la previsualización de promoción `promote`, dónde viven los bytes, lo publicado, el linaje, la cápsula de evidencia y la decisión de confianza viva. No sirve los bytes del artefacto: el transporte de contenido va por las superficies de contenido que la propia vista nombra en `download`, y este detalle no es una de ellas. Requiere Bearer verificado; la cuenta viene del principal verificado, nunca de la petición. Cedar decide la lectura del repositorio (acción de descarga sobre el recurso): una denegación responde 403 sin aportar dato alguno del artefacto. Un repositorio ajeno, un asset ausente y un contenido oculto por el canal confiado responden el mismo 404 indistinguible. En un repositorio del canal confiado solo se sirve lo que tiene una concesión viva; lo demás no existe para quien lee. `promote` es una previsualización de la misma evaluación `PromoteAsset` que la promoción hará: gobierna la presentación y no concede nada. La ruta del asset es un comodín terminal: conserva cada segmento y subdirectorio hasta el archivo.",
+        "operationId": "get_package_detail",
+        "parameters": [
+          {
+            "description": "Nombre del repositorio dentro de la cuenta del principal verificado.",
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Ruta del asset dentro del repositorio, incluidos los subdirectorios: captura todos los segmentos restantes sin perder ninguno, por ejemplo `dist/app/file.tar.gz`.",
+            "in": "path",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackageView"
+                }
+              }
+            },
+            "description": "El detalle JSON del paquete: metadatos, digest, acciones `download` y `promote`, blob, publicado, linaje, cápsula y confianza viva. Nunca los bytes del artefacto."
+          },
+          "400": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "La petición al catálogo no es coherente; texto plano de la superficie compartida."
+          },
+          "401": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Desafío Bearer",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cedar deniega leer el repositorio: la respuesta no aporta ningún dato del artefacto; texto plano."
+          },
+          "404": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No hay nada ahí: el asset no existe, es de otra cuenta o el canal confiado lo oculta; las tres ausencias responden igual y texto plano."
+          },
+          "500": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Lo almacenado no se puede leer (corrupción), el autorizador no pudo decidir o un fallo interno; texto plano."
+          },
+          "503": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "El catálogo, el libro mayor de concesiones o el almacén de evidencia no pudieron responder; texto plano."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Leer el detalle JSON de un paquete del catálogo",
+        "tags": [
+          "packages"
+        ]
+      }
+    },
     "/api/v1/passports/verify": {
       "post": {
         "operationId": "verify",
@@ -18833,6 +19338,10 @@
     {
       "description": "Búsqueda paginada del catálogo, acotada a los repositorios que el principal verificado puede leer",
       "name": "search"
+    },
+    {
+      "description": "El detalle JSON de un paquete del catálogo: metadatos, linaje, cápsula y confianza viva; el transporte de bytes va por las superficies de contenido, nunca por este detalle",
+      "name": "packages"
     },
     {
       "description": "La evidencia original con su trazabilidad y la admisión de contenido ya almacenado mediante el perfil de productor del principal verificado",

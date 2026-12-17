@@ -96,7 +96,7 @@ impl IntoResponse for PackageApiError {
 }
 
 /// The detail of a package.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct PackageView {
     /// The repository.
     pub repository: String,
@@ -133,7 +133,7 @@ pub struct PackageView {
 }
 
 /// A protocol-specific operation, or an explicit absence of one.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DownloadView {
     /// Retrieve bytes through the indicated content surface.
@@ -162,7 +162,7 @@ pub enum DownloadView {
 /// policy— and a preview that cannot be checked does not break the
 /// detail: it answers unavailable with its reason, as a blocked entry
 /// of the console does.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PromoteView {
     /// This principal may ask for the promotion.
@@ -217,12 +217,28 @@ fn download_for(format: RepositoryFormat, repository: &str, path: &str) -> Downl
     }
 }
 
+/// Documentation-only mirror of the wire words of the catalog digest scope.
+///
+/// The runtime field is `hodei_catalog::DigestScope`, whose crate declares
+/// no contract schemas; this mirror replicates its serialization exactly
+/// (`global` / `account_partitioned`) so the served schema can name the
+/// closed set instead of a bare string.
+#[derive(Debug, Clone, Copy, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageDigestScope {
+    /// A single blob per digest, shared by all accounts.
+    Global,
+    /// One blob per digest and account.
+    AccountPartitioned,
+}
+
 /// Where the bytes are.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct BlobView {
     /// The digest of the content.
     pub digest: ContentDigest,
     /// The scope it lives in.
+    #[schema(value_type = PackageDigestScope)]
     pub scope: DigestScope,
     /// The bytes it has.
     pub size_bytes: u64,
@@ -235,7 +251,7 @@ pub struct BlobView {
 /// It is the version the asset points at now: the coordinates, the digest
 /// and the moment. An asset may have moved to another version after it
 /// was published, and this is the version it points at.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct PublishedView {
     /// The package name.
     pub package_name: String,
@@ -250,7 +266,7 @@ pub struct PublishedView {
 }
 
 /// The line of the manifests.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct LineageView {
     /// The manifest this asset hangs from, if it hangs from one.
     pub subject: Option<ContentDigest>,
@@ -259,7 +275,7 @@ pub struct LineageView {
 }
 
 /// A manifest that hangs from another one.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ReferrerView {
     /// The path of the referrer inside the repository.
     pub asset_path: String,
@@ -271,17 +287,33 @@ pub struct ReferrerView {
     pub subject: ContentDigest,
 }
 
+/// Documentation-only mirror of the wire words of the catalog trust state.
+///
+/// The runtime field is `hodei_catalog::TrustState`, whose crate declares
+/// no contract schemas; this mirror replicates its serialization exactly
+/// (`quarantined` / `trusted`) so the served schema can name the closed
+/// set instead of a bare string.
+#[derive(Debug, Clone, Copy, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageTrustState {
+    /// Admitted, but not promoted: in quarantine.
+    Quarantined,
+    /// Promoted with a trust decision in force.
+    Trusted,
+}
+
 /// What has been decided about the content.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct TrustView {
     /// The trust state in this repository.
+    #[schema(value_type = PackageTrustState)]
     pub state: TrustState,
     /// The decision that grants it, if there is a live one.
     pub decision: Option<DecisionView>,
 }
 
 /// The trust decision that grants a content.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct DecisionView {
     /// The decision that granted the content.
     pub decision_id: String,
@@ -295,6 +327,28 @@ pub struct DecisionView {
 ///
 /// The path of the asset arrives with the slashes inside it, because the
 /// path is what names the content inside the repository.
+#[utoipa::path(
+    get,
+    path = "/api/v1/packages/{repository}/{path}",
+    operation_id = "get_package_detail",
+    tag = "packages",
+    summary = "Leer el detalle JSON de un paquete del catálogo",
+    description = "Devuelve solo metadatos (`PackageView`): repositorio, ruta, digest, tamaño, la acción de descarga `download`, la previsualización de promoción `promote`, dónde viven los bytes, lo publicado, el linaje, la cápsula de evidencia y la decisión de confianza viva. No sirve los bytes del artefacto: el transporte de contenido va por las superficies de contenido que la propia vista nombra en `download`, y este detalle no es una de ellas. Requiere Bearer verificado; la cuenta viene del principal verificado, nunca de la petición. Cedar decide la lectura del repositorio (acción de descarga sobre el recurso): una denegación responde 403 sin aportar dato alguno del artefacto. Un repositorio ajeno, un asset ausente y un contenido oculto por el canal confiado responden el mismo 404 indistinguible. En un repositorio del canal confiado solo se sirve lo que tiene una concesión viva; lo demás no existe para quien lee. `promote` es una previsualización de la misma evaluación `PromoteAsset` que la promoción hará: gobierna la presentación y no concede nada. La ruta del asset es un comodín terminal: conserva cada segmento y subdirectorio hasta el archivo.",
+    security(("bearer_auth" = [])),
+    params(
+        ("repository" = String, Path, description = "Nombre del repositorio dentro de la cuenta del principal verificado."),
+        ("path" = String, Path, description = "Ruta del asset dentro del repositorio, incluidos los subdirectorios: captura todos los segmentos restantes sin perder ninguno, por ejemplo `dist/app/file.tar.gz`.")
+    ),
+    responses(
+        (status = 200, description = "El detalle JSON del paquete: metadatos, digest, acciones `download` y `promote`, blob, publicado, linaje, cápsula y confianza viva. Nunca los bytes del artefacto.", body = PackageView, content_type = "application/json"),
+        (status = 400, description = "La petición al catálogo no es coherente; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Desafío Bearer"))),
+        (status = 403, description = "Cedar deniega leer el repositorio: la respuesta no aporta ningún dato del artefacto; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "No hay nada ahí: el asset no existe, es de otra cuenta o el canal confiado lo oculta; las tres ausencias responden igual y texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 500, description = "Lo almacenado no se puede leer (corrupción), el autorizador no pudo decidir o un fallo interno; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 503, description = "El catálogo, el libro mayor de concesiones o el almacén de evidencia no pudieron responder; texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn get_package(
     State(state): State<AppState>,
     headers: HeaderMap,

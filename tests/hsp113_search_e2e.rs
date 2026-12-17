@@ -1731,3 +1731,134 @@ async fn the_text_search_handles_ten_thousand_assets_without_scanning_the_reposi
         "legacy repository-rooted query should scan >= 10,000 UIDs (got {legacy_uids})"
     );
 }
+
+/// The served contract document, embedded by path so this suite checks the
+/// live detail answer against the very schema the service announces.
+const SERVED_CONTRACT: &str = include_str!("../docs/openapi/served.json");
+
+/// The fields the served `PackageView` schema requires, read from the
+/// document instead of restated here: if the contract renames a field, this
+/// helper follows the contract and the live answer must follow it too.
+fn the_served_package_fields() -> Vec<String> {
+    let document: serde_json::Value =
+        serde_json::from_str(SERVED_CONTRACT).expect("the served contract is JSON");
+    let operation = &document["paths"]["/api/v1/packages/{repository}/{path}"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/PackageView",
+        "the served detail is the PackageView JSON schema"
+    );
+    document["components"]["schemas"]["PackageView"]["required"]
+        .as_array()
+        .expect("PackageView declares its required fields")
+        .iter()
+        .map(|field| field.as_str().expect("a field name").to_string())
+        .collect()
+}
+
+/// A live detail answer, simple and nested, matches the served schema.
+///
+/// The nested asset keeps every segment of its path through the terminal
+/// wildcard, and both answers carry the `download` and `promote` actions
+/// the schema declares, with the digest the publication wrote.
+#[tokio::test]
+async fn the_detail_matches_the_served_package_view_schema() {
+    let (app, store, _trust, _tmp) = app().await;
+    a_catalog(&store).await;
+    let required = the_served_package_fields();
+
+    for path in ["labpkg-1.0.whl", "dist/nested/labpkg-9.9.whl"] {
+        let published_digest = if path == "labpkg-1.0.whl" {
+            None
+        } else {
+            Some(publish(&store, ACCOUNT, READABLE, "labpkg", "9.9", path, None).await)
+        };
+        let response = app
+            .clone()
+            .oneshot(package_request("alice", READABLE, path))
+            .await
+            .expect("the request");
+        assert_eq!(response.status(), StatusCode::OK, "the detail of {path}");
+        let body = the_body(response).await;
+        for field in &required {
+            assert!(
+                body.get(field).is_some(),
+                "the detail of {path} carries the served field {field}"
+            );
+        }
+        assert_eq!(body["repository"], READABLE);
+        assert_eq!(
+            body["asset_path"], path,
+            "the wildcard keeps every segment of {path}"
+        );
+        let digest = &body["digest"];
+        assert!(
+            digest["algorithm"].is_string(),
+            "the digest names its algorithm"
+        );
+        assert!(digest["value"].as_str().is_some_and(|v| !v.is_empty()));
+        if let Some(published_digest) = published_digest {
+            assert_eq!(
+                digest["value"], published_digest.value,
+                "the detail digest is the published digest"
+            );
+            assert_eq!(digest["algorithm"], published_digest.algorithm.to_string());
+        }
+        let download_kind = body["download"]["kind"]
+            .as_str()
+            .expect("a download action");
+        assert!(
+            ["direct", "unavailable"].contains(&download_kind),
+            "the download action is one the schema declares: {download_kind}"
+        );
+        let promote_kind = body["promote"]["kind"].as_str().expect("a promote preview");
+        assert!(
+            ["available", "unavailable"].contains(&promote_kind),
+            "the promote preview is one the schema declares: {promote_kind}"
+        );
+    }
+}
+
+/// A denied detail answer carries no data of the artifact.
+///
+/// The 403 body names neither the digest the publication wrote, nor the
+/// path, nor the package: a refusal that described the artifact would say
+/// what the caller may not have.
+#[tokio::test]
+async fn a_denied_detail_carries_no_artifact_data() {
+    let (app, store, _trust, _tmp) = app().await;
+    a_catalog(&store).await;
+    let digest = publish(
+        &store,
+        ACCOUNT,
+        UNREADABLE,
+        "hiddenpkg",
+        "1.0",
+        "hiddenpkg-1.0.tar.gz",
+        None,
+    )
+    .await;
+
+    let response = app
+        .clone()
+        .oneshot(package_request("alice", UNREADABLE, "hiddenpkg-1.0.tar.gz"))
+        .await
+        .expect("the request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("the denied body");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !text.contains(&digest.value),
+        "the denial names no digest: {text}"
+    );
+    assert!(
+        !text.contains("hiddenpkg"),
+        "the denial names no package: {text}"
+    );
+    assert!(
+        !text.contains("hiddenpkg-1.0.tar.gz"),
+        "the denial names no path: {text}"
+    );
+}

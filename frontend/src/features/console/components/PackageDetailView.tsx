@@ -928,6 +928,19 @@ const OverviewTab = ({ asset }: { asset: PackageView }) => (
 const EvidenceTab = ({ asset }: { asset: PackageView }) => {
   const { capsule } = asset;
   const { subject: hrn, dimensions } = capsule.profile;
+  // The served contract names a dimension with its closed vocabulary or
+  // with the name an unknown dimension keeps (`{ other }`); the row reads
+  // one name either way, and an absent reason or evidence list reads as
+  // the empty values the row already announced.
+  const dimensionRows: TrustDimension[] = dimensions.map(dimension => ({
+    name:
+      typeof dimension.name === 'string'
+        ? dimension.name
+        : dimension.name.other,
+    state: dimension.state,
+    evidence: dimension.evidence ?? [],
+    reason: dimension.reason ?? undefined,
+  }));
 
   return (
     <>
@@ -967,14 +980,14 @@ const EvidenceTab = ({ asset }: { asset: PackageView }) => {
           <CardTitle>Evidence dimensions</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          {dimensions.length === 0 ? (
+          {dimensionRows.length === 0 ? (
             <p className="text-sm text-gray-500">
               No evidence dimensions are exposed by the API for this content
               yet.
             </p>
           ) : (
             <ul className="flex flex-col divide-y divide-gray-100">
-              {dimensions.map(dimension => (
+              {dimensionRows.map(dimension => (
                 <DimensionRow key={dimension.name} dimension={dimension} />
               ))}
             </ul>
@@ -1063,7 +1076,7 @@ const TrustTab = ({ asset }: { asset: PackageView }) => {
           <CardTitle>Grant decision</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          {trust.decision === null ? (
+          {trust.decision == null ? (
             <p className="text-sm text-gray-500">
               No active grant decision is exposed (the content is not currently
               granted).
@@ -1102,7 +1115,7 @@ const RelationshipsTab = ({ asset }: { asset: PackageView }) => {
           <CardTitle>Subject</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
-          {subject === null ? (
+          {subject == null ? (
             <p className="text-sm text-gray-500">
               No parent subject digest is exposed (this asset does not hang from
               another manifest).

@@ -835,6 +835,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/packages/{repository}/{path}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Leer el detalle JSON de un paquete del catálogo
+         * @description Devuelve solo metadatos (`PackageView`): repositorio, ruta, digest, tamaño, la acción de descarga `download`, la previsualización de promoción `promote`, dónde viven los bytes, lo publicado, el linaje, la cápsula de evidencia y la decisión de confianza viva. No sirve los bytes del artefacto: el transporte de contenido va por las superficies de contenido que la propia vista nombra en `download`, y este detalle no es una de ellas. Requiere Bearer verificado; la cuenta viene del principal verificado, nunca de la petición. Cedar decide la lectura del repositorio (acción de descarga sobre el recurso): una denegación responde 403 sin aportar dato alguno del artefacto. Un repositorio ajeno, un asset ausente y un contenido oculto por el canal confiado responden el mismo 404 indistinguible. En un repositorio del canal confiado solo se sirve lo que tiene una concesión viva; lo demás no existe para quien lee. `promote` es una previsualización de la misma evaluación `PromoteAsset` que la promoción hará: gobierna la presentación y no concede nada. La ruta del asset es un comodín terminal: conserva cada segmento y subdirectorio hasta el archivo.
+         */
+        get: operations["get_package_detail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/passports/verify": {
         parameters: {
             query?: never;
@@ -2527,6 +2547,23 @@ export interface components {
             /** @description The version of each source that was read. */
             sources: components["schemas"]["SourceStamp"][];
         };
+        /** @description Where the bytes are. */
+        BlobView: {
+            /** @description The digest of the content. */
+            digest: components["schemas"]["ContentDigest"];
+            /** @description The scope it lives in. */
+            scope: components["schemas"]["PackageDigestScope"];
+            /**
+             * Format: int64
+             * @description The bytes it has.
+             */
+            size_bytes: number;
+            /**
+             * Format: date-time
+             * @description When the reference was written.
+             */
+            updated_at: string;
+        };
         BudgetDeclared: {
             deployment_ceiling_bytes: components["schemas"]["Declaration_usize"];
             per_replica_bytes: components["schemas"]["Declaration_usize"];
@@ -2898,6 +2935,13 @@ export interface components {
         ConflictKind: "cycle" | "duplicate" | "contradiction";
         /** @enum {string} */
         Consistency: "approximate_non_transactional";
+        /** @description A content digest: the algorithm and the value it produced. */
+        ContentDigest: {
+            /** @description The algorithm. */
+            algorithm: components["schemas"]["DigestAlgorithm"];
+            /** @description The value, in lowercase hexadecimal. */
+            value: string;
+        };
         /**
          * @description The contradiction dimension: what the verified supports the answer
          *     read say about the same fact.
@@ -3176,6 +3220,18 @@ export interface components {
             /** @description The subject whose decision changes. */
             subject: components["schemas"]["HrnSchema"];
         };
+        /** @description The trust decision that grants a content. */
+        DecisionView: {
+            /** @description Who granted it. */
+            actor: string;
+            /** @description The decision that granted the content. */
+            decision_id: string;
+            /**
+             * Format: date-time
+             * @description When it was granted.
+             */
+            granted_at: string;
+        };
         /** @description A configuration declaration, not a measured gauge or a durability promise. */
         Declaration_Profile: {
             /** @enum {string} */
@@ -3388,6 +3444,11 @@ export interface components {
             /** @description Paths named identically by both. */
             unchanged: number;
         };
+        /**
+         * @description The algorithm that produced a digest.
+         * @enum {string}
+         */
+        DigestAlgorithm: "sha256" | "sha512";
         /** @description What is true of a digest today, apart from what the manifests recorded. */
         DigestState: {
             /**
@@ -3443,6 +3504,22 @@ export interface components {
             data_base64: string;
             /** @description `sha256:<64 lowercase hex>`. */
             digest: string;
+        };
+        /** @description A protocol-specific operation, or an explicit absence of one. */
+        DownloadView: {
+            /** @enum {string} */
+            kind: "direct";
+            /** @description The protocol path on that surface. */
+            path: string;
+            /** @description The repository on that surface. */
+            repository: string;
+            /** @description The content surface, not an arbitrary URL. */
+            surface: string;
+        } | {
+            /** @enum {string} */
+            kind: "unavailable";
+            /** @description A human-readable explanation. */
+            reason: string;
         };
         /** @description The answer of a sweep that did not delete. */
         DryRunResponse: {
@@ -4516,6 +4593,12 @@ export interface components {
              */
             observed_at: string;
         };
+        /** @description The line of the manifests. */
+        LineageView: {
+            /** @description The manifests that hang from this one. */
+            referrers: components["schemas"]["ReferrerView"][];
+            subject?: null | components["schemas"]["ContentDigest"];
+        };
         /** @description Query parameters for listing policies */
         ListPoliciesQueryParams: {
             limit?: number;
@@ -4846,6 +4929,69 @@ export interface components {
              */
             state: string;
             /** @description When the row last changed. */
+            updated_at: string;
+        };
+        /**
+         * @description Documentation-only mirror of the wire words of the catalog digest scope.
+         *
+         *     The runtime field is `hodei_catalog::DigestScope`, whose crate declares
+         *     no contract schemas; this mirror replicates its serialization exactly
+         *     (`global` / `account_partitioned`) so the served schema can name the
+         *     closed set instead of a bare string.
+         * @enum {string}
+         */
+        PackageDigestScope: "global" | "account_partitioned";
+        /**
+         * @description Documentation-only mirror of the wire words of the catalog trust state.
+         *
+         *     The runtime field is `hodei_catalog::TrustState`, whose crate declares
+         *     no contract schemas; this mirror replicates its serialization exactly
+         *     (`quarantined` / `trusted`) so the served schema can name the closed
+         *     set instead of a bare string.
+         * @enum {string}
+         */
+        PackageTrustState: "quarantined" | "trusted";
+        /** @description The detail of a package. */
+        PackageView: {
+            /** @description The path of the asset inside the repository. */
+            asset_path: string;
+            /** @description Where the bytes are. */
+            blob: components["schemas"]["BlobView"];
+            /** @description What the evidence says. */
+            capsule: components["schemas"]["CapsuleView"];
+            /** @description The digest of the content. */
+            digest: components["schemas"]["ContentDigest"];
+            /** @description The operation available to retrieve this asset. */
+            download: components["schemas"]["DownloadView"];
+            /** @description What it hangs from, and what hangs from it. */
+            lineage: components["schemas"]["LineageView"];
+            /** @description The package name. */
+            package_name: string;
+            /** @description The package version. */
+            package_version: string;
+            /**
+             * @description Whether this principal may ask for the promotion of this asset.
+             *
+             *     A preview of the `PromoteAsset` decision on the repository: it
+             *     governs how the detail presents the action and grants nothing.
+             *     The promotion itself still decides, with its own evaluation.
+             */
+            promote: components["schemas"]["PromoteView"];
+            /** @description What was published, as it was published. */
+            published: components["schemas"]["PublishedView"];
+            /** @description The repository. */
+            repository: string;
+            /**
+             * Format: int64
+             * @description The bytes the content has.
+             */
+            size_bytes: number;
+            /** @description What has been decided about the content. */
+            trust: components["schemas"]["TrustView"];
+            /**
+             * Format: date-time
+             * @description When it moved last.
+             */
             updated_at: string;
         };
         /** @description Pagination information */
@@ -5242,6 +5388,27 @@ export interface components {
             risk_version: number;
         };
         /**
+         * @description The promotion available to this principal, or its explicit absence.
+         *
+         *     The preview of the decision the promotion handler will take: the
+         *     same `PromoteAsset` evaluation on the same repository, asked here
+         *     only so the detail can present the action governed instead of
+         *     offering a button that always refuses. A preview that permits
+         *     grants nothing —the promotion still evaluates Cedar and the trust
+         *     policy— and a preview that cannot be checked does not break the
+         *     detail: it answers unavailable with its reason, as a blocked entry
+         *     of the console does.
+         */
+        PromoteView: {
+            /** @enum {string} */
+            kind: "available";
+        } | {
+            /** @enum {string} */
+            kind: "unavailable";
+            /** @description A human-readable explanation. */
+            reason: string;
+        };
+        /**
          * @description Documentation-only schema for the JSON object constructed by the refusal branch.
          *
          *     This is not a runtime response DTO: the existing handler continues to build
@@ -5292,6 +5459,31 @@ export interface components {
             counters: components["schemas"]["ProxyCounters"];
             /** @enum {string} */
             status: "configured";
+        };
+        /**
+         * @description What was published.
+         *
+         *     It is the version the asset points at now: the coordinates, the digest
+         *     and the moment. An asset may have moved to another version after it
+         *     was published, and this is the version it points at.
+         */
+        PublishedView: {
+            /** @description The digest of the content. */
+            digest: components["schemas"]["ContentDigest"];
+            /** @description The package name. */
+            package_name: string;
+            /** @description The package version. */
+            package_version: string;
+            /**
+             * Format: date-time
+             * @description When it was published.
+             */
+            published_at: string;
+            /**
+             * Format: int64
+             * @description The bytes the content has.
+             */
+            size_bytes: number;
         };
         /** @description What an administrator sends to register a publisher. */
         PublisherSpec: {
@@ -5530,6 +5722,20 @@ export interface components {
              *     analysis they cost is reused.
              */
             reused: number;
+        };
+        /** @description A manifest that hangs from another one. */
+        ReferrerView: {
+            /** @description The path of the referrer inside the repository. */
+            asset_path: string;
+            /** @description The digest of the manifest. */
+            digest: components["schemas"]["ContentDigest"];
+            /**
+             * Format: int64
+             * @description The bytes the manifest has.
+             */
+            size_bytes: number;
+            /** @description The digest it points at. */
+            subject: components["schemas"]["ContentDigest"];
         };
         /** @description Request to register IAM schema */
         RegisterIamSchemaRequest: {
@@ -6803,6 +7009,12 @@ export interface components {
             dimensions: components["schemas"]["Dimension"][];
             /** @description The subject the profile is about. */
             subject: components["schemas"]["HrnSchema"];
+        };
+        /** @description What has been decided about the content. */
+        TrustView: {
+            decision?: null | components["schemas"]["DecisionView"];
+            /** @description The trust state in this repository. */
+            state: components["schemas"]["PackageTrustState"];
         };
         /**
          * @description A trusted publisher: the administrator's binding of an OIDC identity to
@@ -10206,6 +10418,87 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReactionsErrorBody"];
+                };
+            };
+        };
+    };
+    get_package_detail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Nombre del repositorio dentro de la cuenta del principal verificado. */
+                repository: string;
+                /** @description Ruta del asset dentro del repositorio, incluidos los subdirectorios: captura todos los segmentos restantes sin perder ninguno, por ejemplo `dist/app/file.tar.gz`. */
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description El detalle JSON del paquete: metadatos, digest, acciones `download` y `promote`, blob, publicado, linaje, cápsula y confianza viva. Nunca los bytes del artefacto. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PackageView"];
+                };
+            };
+            /** @description La petición al catálogo no es coherente; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la verificación de identidad corre en el propio handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Desafío Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Cedar deniega leer el repositorio: la respuesta no aporta ningún dato del artefacto; texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description No hay nada ahí: el asset no existe, es de otra cuenta o el canal confiado lo oculta; las tres ausencias responden igual y texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Lo almacenado no se puede leer (corrupción), el autorizador no pudo decidir o un fallo interno; texto plano. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El catálogo, el libro mayor de concesiones o el almacén de evidencia no pudieron responder; texto plano. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
                 };
             };
         };
