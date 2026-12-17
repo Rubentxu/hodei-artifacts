@@ -94,6 +94,7 @@ describe('PackageDetailView', () => {
 
   afterEach(() => {
     useAuthStore.getState().setToken(null);
+    document.title = 'Hodei Artifacts';
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -1036,7 +1037,14 @@ describe('PackageDetailView', () => {
       </MemoryRouter>
     );
 
-    expect(await screen.findByText(specialPath)).toBeInTheDocument();
+    // The page H1 (from the route) and the Identity Path fact (from
+    // the loaded asset) both name the special path, each in its place.
+    await waitFor(() =>
+      expect(screen.getAllByText(specialPath)).toHaveLength(2)
+    );
+    expect(
+      screen.getByRole('heading', { name: specialPath, level: 1 })
+    ).toBeInTheDocument();
     expect(requestedUrl).toBe(
       '/api/v1/packages/npm-hosted/%40scope/pkg/1.0.0%2Bbuild%201/foo%252Fbar.tgz'
     );
@@ -1047,6 +1055,119 @@ describe('PackageDetailView', () => {
       `/console/packages/npm-hosted/%40scope/pkg/1.0.0%2Bbuild%201/foo%252Fbar.tgz?digest=sha256%3A${theDigest}`
     );
   });
+
+  it('names the artifact in the page H1 and the document title once loaded (HSP-549)', async () => {
+    render(
+      <MemoryRouter
+        initialEntries={[
+          '/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz',
+        ]}
+      >
+        <Routes>
+          <Route
+            path="/console/packages/:repository/*"
+            element={<ConsolePackagePage />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(
+      await screen.findByRole('heading', {
+        name: thePackage.asset_path,
+        level: 1,
+      })
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+    // The detail view keeps its own H2 name below the page H1.
+    expect(
+      await screen.findByRole('heading', {
+        name: thePackage.package_name,
+        level: 2,
+      })
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.title).toBe(`${thePackage.asset_path} · Hodei Artifacts`)
+    );
+    expect(document.title).not.toContain('Asset ·');
+  });
+
+  it('announces no interim generic title while the asset loads (HSP-549)', async () => {
+    server.use(
+      http.get('/api/v1/packages/:repository/*', async () => {
+        await new Promise(resolve => setTimeout(resolve, 120));
+        return HttpResponse.json(thePackage);
+      })
+    );
+    // As if the reader arrived from the browser screen.
+    document.title = 'Browse · Hodei Artifacts';
+    render(
+      <MemoryRouter
+        initialEntries={[
+          '/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz',
+        ]}
+      >
+        <Routes>
+          <Route
+            path="/console/packages/:repository/*"
+            element={<ConsolePackagePage />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    // The H1 already names the artifact from the route, while the
+    // detail itself is still loading.
+    expect(
+      await screen.findByRole('heading', {
+        name: thePackage.asset_path,
+        level: 1,
+      })
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Loading the asset/)).toBeInTheDocument();
+    // Neither the previous screen nor a generic asset title announces
+    // this screen: the title is neutral until the data arrives.
+    expect(document.title).toBe('Hodei Artifacts');
+    expect(document.title).not.toContain('Asset ·');
+
+    await waitFor(() =>
+      expect(document.title).toBe(`${thePackage.asset_path} · Hodei Artifacts`)
+    );
+  });
+
+  it('names the requested artifact in the H1 and title when the load fails (HSP-549)', async () => {
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({ message: 'unavailable' }, { status: 503 })
+      )
+    );
+    render(
+      <MemoryRouter
+        initialEntries={[
+          '/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz',
+        ]}
+      >
+        <Routes>
+          <Route
+            path="/console/packages/:repository/*"
+            element={<ConsolePackagePage />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', {
+        name: thePackage.asset_path,
+        level: 1,
+      })
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.title).toBe(`${thePackage.asset_path} · Hodei Artifacts`)
+    );
+  });
+
   it('fails closed when the trust decision changed before revocation', async () => {
     const user = userEvent.setup();
     let packageReads = 0;

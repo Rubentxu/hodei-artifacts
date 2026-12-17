@@ -386,4 +386,25 @@ describe('RepositoriesView', () => {
     await user.click(screen.getByRole('tab', { name: 'Repositories' }));
     expect(await screen.findByText('doc-maven')).toBeInTheDocument();
   });
+
+  it('announces the browse destination in each repository link name without changing its visible text or target (HSP-549)', async () => {
+    renderRepositoriesView();
+
+    for (const repository of CONNECT_REPOSITORIES) {
+      const link = await screen.findByRole('link', {
+        name: `Browse artifacts in ${repository.name}`,
+      });
+      // The visible text stays the bare repository name...
+      expect(link.textContent?.trim()).toBe(repository.name);
+      // ...and the destination stays the scoped browser.
+      expect(link).toHaveAttribute(
+        'href',
+        `/console/browse?repository=${encodeURIComponent(repository.name)}`
+      );
+    }
+    // The bare name alone no longer poses as the destination.
+    expect(
+      screen.queryByRole('link', { name: 'doc-maven' })
+    ).not.toBeInTheDocument();
+  });
 });

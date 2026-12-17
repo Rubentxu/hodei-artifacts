@@ -32,6 +32,10 @@ import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { Spinner } from '@/components/ui/Spinner';
+import {
+  APP_DOCUMENT_TITLE,
+  formatDocumentTitle,
+} from '@/shared/lib/documentTitle';
 
 import { failureOf, theReasonsOf } from '../api/errors';
 
@@ -221,6 +225,27 @@ export const PackageDetailView = ({
     setPromoteRefusal(null);
     setRevokeRefusal(null);
   }, [repository, path]);
+
+  // The document title of this screen is the loaded artifact's path:
+  // the router declares no name for this route, so nothing interim
+  // names the screen before its data arrives. Entering (or moving
+  // to) an artifact first returns the title to the bare application
+  // name; the loaded path —or, when the load failed, the requested
+  // path— replaces it as soon as the outcome is known.
+  useEffect(() => {
+    document.title = APP_DOCUMENT_TITLE;
+  }, [repository, path]);
+
+  const loadedIdentity = detail.data
+    ? detail.data.asset_path.trim() || detail.data.package_name.trim()
+    : '';
+  useEffect(() => {
+    if (detail.data) {
+      document.title = formatDocumentTitle(loadedIdentity || path);
+    } else if (detail.error) {
+      document.title = formatDocumentTitle(path.trim() || repository);
+    }
+  }, [detail.data, detail.error, loadedIdentity, path, repository]);
 
   if (detail.isLoading) {
     return (

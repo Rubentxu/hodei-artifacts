@@ -231,6 +231,7 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
         <div className="flex items-start justify-between gap-2">
           <Link
             to={`/console/browse?repository=${encodeURIComponent(repository.name)}`}
+            aria-label={`Browse artifacts in ${repository.name}`}
             className="flex items-center gap-2 text-base font-semibold text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
           >
             <Package
