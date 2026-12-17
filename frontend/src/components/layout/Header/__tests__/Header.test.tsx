@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { renderWithProviders } from '@/shared/test/test-utils';
 import { server } from '@/shared/test/mocks/server';
@@ -11,10 +12,18 @@ import { useUIStore } from '@/shared/stores/ui.store';
 import { THEMES } from '@/shared/constants';
 
 function renderHeader(initialEntry = '/', basename = '/') {
+  // The header reads the deployment capabilities to decide which
+  // user links it offers, so it renders under a query client like
+  // in the application.
+  const testQueryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
   return render(
-    <MemoryRouter basename={basename} initialEntries={[initialEntry]}>
-      <Header />
-    </MemoryRouter>
+    <QueryClientProvider client={testQueryClient}>
+      <MemoryRouter basename={basename} initialEntries={[initialEntry]}>
+        <Header />
+      </MemoryRouter>
+    </QueryClientProvider>
   );
 }
 
@@ -80,6 +89,48 @@ describe('Header canonical navigation', () => {
       '/console/browse',
       '/admin',
     ]);
+  });
+
+  it('offers no Profile or API Tokens link when the deployment does not declare them', async () => {
+    // The shared capabilities answer declares neither feature.
+    renderHeader('/');
+    const primaryNav = await screen.findByRole('navigation', {
+      name: 'Primary navigation',
+    });
+    expect(within(primaryNav).getAllByRole('link')).toHaveLength(4);
+    expect(
+      screen.queryByRole('link', { name: 'Profile' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: 'API Tokens' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('links Profile and API Tokens from the user area when the deployment declares them', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          declared_formats: [],
+          profiles: [],
+          deployment: {
+            token_management: { available: true },
+            profile_management: { available: true },
+          },
+          actions: [],
+        })
+      )
+    );
+    renderHeader('/');
+
+    const profileLinks = await screen.findAllByRole('link', {
+      name: 'Profile',
+    });
+    expect(profileLinks.length).toBeGreaterThan(0);
+    expect(profileLinks[0]).toHaveAttribute('href', '/profile');
+    const tokenLinks = screen.getAllByRole('link', { name: 'API Tokens' });
+    expect(tokenLinks.length).toBeGreaterThan(0);
+    expect(tokenLinks[0]).toHaveAttribute('href', '/settings/tokens');
   });
 
   it('marks Catalog Repositories as Repositories and the retired registry path as no area', () => {

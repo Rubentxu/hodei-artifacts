@@ -1,6 +1,8 @@
 import { Link } from 'react-router-dom';
 import { FlaskConical, KeyRound, Shield, Users } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
+import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
+import type { DeploymentFeature } from '@/features/console/lib/deploymentFeatures';
 
 interface AdminDestination {
   title: string;
@@ -9,6 +11,8 @@ interface AdminDestination {
   badge: string;
   icon: typeof Shield;
   note?: string;
+  /** When set, the destination is offered only if the deployment declares it. */
+  feature?: DeploymentFeature;
 }
 
 const ADMIN_DESTINATIONS: readonly AdminDestination[] = [
@@ -40,10 +44,18 @@ const ADMIN_DESTINATIONS: readonly AdminDestination[] = [
     to: '/settings/tokens',
     badge: 'Credentials',
     icon: KeyRound,
+    feature: 'tokenManagement',
   },
 ] as const;
 
 const AdminPage = () => {
+  // A destination whose feature this deployment does not declare is
+  // not offered from here either; while the declaration is unknown
+  // the destinations stay as they were.
+  const tokenAvailability = useDeploymentFeature('tokenManagement');
+  const destinations = ADMIN_DESTINATIONS.filter(
+    item => item.feature === undefined || tokenAvailability !== 'unavailable'
+  );
   return (
     <div className="space-y-6">
       <PageHeader
@@ -52,7 +64,7 @@ const AdminPage = () => {
       />
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {ADMIN_DESTINATIONS.map(item => {
+        {destinations.map(item => {
           const Icon = item.icon;
           return (
             <Link

@@ -21,7 +21,6 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import ConsoleBrowsePage from '@/pages/console/ConsoleBrowsePage';
 import ConsolePackagePage from '@/pages/console/ConsolePackagePage';
-import SearchPage from '@/pages/search/SearchPage';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 
@@ -458,7 +457,7 @@ describe('BrowseView', () => {
     );
   });
 
-  it('powers global search page via BrowseView and maps q and format to backend contract', async () => {
+  it('powers the canonical browse page via BrowseView and maps q and format to backend contract', async () => {
     const capturedParams: Array<Record<string, string>> = [];
     server.use(
       http.get('/api/v1/search', ({ request }) => {
@@ -475,8 +474,8 @@ describe('BrowseView', () => {
     );
 
     render(
-      <MemoryRouter initialEntries={['/search?q=requests&format=pypi']}>
-        <SearchPage />
+      <MemoryRouter initialEntries={['/console/browse?q=requests&format=pypi']}>
+        <ConsoleBrowsePage />
       </MemoryRouter>
     );
 
@@ -834,8 +833,8 @@ describe('BrowseView', () => {
     );
 
     render(
-      <MemoryRouter initialEntries={['/search?q=ab']}>
-        <SearchPage />
+      <MemoryRouter initialEntries={['/console/browse?q=ab']}>
+        <ConsoleBrowsePage />
       </MemoryRouter>
     );
 

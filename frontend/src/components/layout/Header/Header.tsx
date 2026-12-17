@@ -5,6 +5,7 @@ import { useAuth } from '@/shared/stores/auth.store';
 import { useTheme } from '@/shared/stores/ui.store';
 import { THEMES } from '@/shared/constants';
 import { Button } from '@/components/ui/Button';
+import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
 import { CANONICAL_NAV_ITEMS, isNavItemActive } from './navigation';
 
 const FOCUS_RING_CLASS =
@@ -18,6 +19,12 @@ const Header = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const mobileMenuDialogRef = useRef<HTMLDialogElement>(null);
+  // User surfaces exist only where the deployment declares them:
+  // links to pages this deployment does not offer are not shown,
+  // and while the declaration is unknown no new link appears.
+  const profileOffered =
+    useDeploymentFeature('profileManagement') === 'available';
+  const tokensOffered = useDeploymentFeature('tokenManagement') === 'available';
 
   const isDark =
     theme === THEMES.DARK ||
@@ -121,6 +128,28 @@ const Header = () => {
             <span className="text-sm text-[var(--hodei-text-muted)]">
               Welcome, {user?.name ?? 'User'}
             </span>
+            {profileOffered && (
+              <Link
+                to="/profile"
+                aria-current={
+                  location.pathname === '/profile' ? 'page' : undefined
+                }
+                className={`rounded-md px-2 py-1 text-sm text-[var(--hodei-text-muted)] hover:bg-[var(--hodei-surface-muted)] hover:text-[var(--hodei-text)] ${FOCUS_RING_CLASS}`}
+              >
+                Profile
+              </Link>
+            )}
+            {tokensOffered && (
+              <Link
+                to="/settings/tokens"
+                aria-current={
+                  location.pathname === '/settings/tokens' ? 'page' : undefined
+                }
+                className={`rounded-md px-2 py-1 text-sm text-[var(--hodei-text-muted)] hover:bg-[var(--hodei-surface-muted)] hover:text-[var(--hodei-text)] ${FOCUS_RING_CLASS}`}
+              >
+                API Tokens
+              </Link>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -201,6 +230,34 @@ const Header = () => {
                   </Link>
                 );
               })}
+              {profileOffered && (
+                <Link
+                  to="/profile"
+                  aria-current={
+                    location.pathname === '/profile' ? 'page' : undefined
+                  }
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={navLinkClass(location.pathname === '/profile')}
+                >
+                  Profile
+                </Link>
+              )}
+              {tokensOffered && (
+                <Link
+                  to="/settings/tokens"
+                  aria-current={
+                    location.pathname === '/settings/tokens'
+                      ? 'page'
+                      : undefined
+                  }
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={navLinkClass(
+                    location.pathname === '/settings/tokens'
+                  )}
+                >
+                  API Tokens
+                </Link>
+              )}
             </nav>
 
             <div className="mt-3 flex items-center justify-between border-t border-[var(--hodei-border)] pt-3">

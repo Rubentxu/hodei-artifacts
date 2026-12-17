@@ -123,6 +123,35 @@ export const handlers = [
     });
   }),
 
+  // Deployment capabilities: a complete-shaped answer of a deployment
+  // that wires the catalog surface and declares no token or profile
+  // management, like the real one today. Suites that need another
+  // answer override it with `server.use`.
+  http.get('/api/v1/capabilities', () => {
+    return HttpResponse.json({
+      formats: [],
+      declared_formats: [],
+      profiles: [],
+      deployment: {
+        repository_creation: { available: true },
+        catalog_search: { available: true },
+        proxy: { available: true },
+        apt_snapshots: { available: true },
+        rpm_snapshots: { available: true },
+        trusted_channel: { available: true },
+        promotions: { available: true },
+        signed_urls: { available: true },
+        trusted_publishers: { available: true },
+        investigations: { available: true },
+        mcp_registry: { available: true },
+        mcp_mirror: { available: true },
+        repository_configuration: { available: true },
+        mcp_mirror_review: { available: true },
+      },
+      actions: [],
+    });
+  }),
+
   // Health check
   http.get('/api/health', () => {
     return HttpResponse.json({
