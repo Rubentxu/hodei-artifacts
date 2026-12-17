@@ -340,6 +340,18 @@ exclusivo por otros medios.
 almacenados y los bytes en vuelo los lleva la autoridad durable (o no los
 lleva nadie, y se dice), y los contadores de sesión son los del proceso.
 
+Sin `max_stored_bytes_per_account` no se abre autoridad durable (hace
+falta el límite para prometerla) y los bytes almacenados que devuelve son
+el contador de regulación del proceso que responde. La liquidación de una
+subida se aplica en ese mismo proceso antes de responder el `201`, así que
+su lectura inmediata ya la refleja —no hay retardo de contabilización—;
+otra réplica, que no sirvió esa subida, puede responder `0` (o solo los
+bytes que ella sirvió), y un reinicio lo olvida. El contenido subido sí
+vive en el almacén de contenido (CAS/S3): este contador no se deriva de
+él, y un digest que el CAS ya tenía se adopta con cero bytes nuevos. Con
+el límite configurado, la autoridad del grafo es la que cuenta y todas
+las réplicas leen lo mismo.
+
 ### 5.7 `[public_url]`
 
 | Clave | Por defecto | Qué hace |
