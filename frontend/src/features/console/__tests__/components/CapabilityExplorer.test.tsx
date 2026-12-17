@@ -24,6 +24,7 @@ import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
 
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
+import { useAuthStore } from '@/shared/stores/auth.store';
 import type { paths } from '@/shared/types/api-contract.generated';
 
 import type { capabilities } from '../../api/consoleApi';
@@ -942,6 +943,9 @@ describe('CapabilityExplorer', () => {
   });
 
   it('shows the console coverage map below the matrix, and also when the matrix cannot load', async () => {
+    // The map links the administration area only for an admitted
+    // principal; this explorer renders under an admitted session.
+    useAuthStore.setState({ administrativeCapability: 'granted' });
     renderExplorer();
 
     expect(

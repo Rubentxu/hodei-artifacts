@@ -330,4 +330,49 @@ describe('deploymentFeatureAvailability', () => {
       deploymentFeatureAvailability(inconsistent, 'trustedPublishers')
     ).toBe('unavailable');
   });
+
+  it('reports user management by flag, by served operation, and by absence', () => {
+    // No flag and no operation in a complete answer: unavailable,
+    // like every deployment today, which serves no user operation.
+    expect(
+      deploymentFeatureAvailability(completeWithoutFeatures, 'userManagement')
+    ).toBe('unavailable');
+
+    const flagged = {
+      deployment: { user_management: { available: true } },
+      actions: [],
+    };
+    expect(deploymentFeatureAvailability(flagged, 'userManagement')).toBe(
+      'available'
+    );
+
+    // An explicit disabled flag wins over a served user operation:
+    // the contract announcing the operation does not switch it on.
+    const disabledButServed = {
+      deployment: { user_management: { available: false } },
+      actions: [
+        {
+          operation_id: 'list_users',
+          path: '/api/v1/users',
+          profile: 'tenant',
+        },
+      ],
+    };
+    expect(
+      deploymentFeatureAvailability(disabledButServed, 'userManagement')
+    ).toBe('unavailable');
+
+    const served = {
+      deployment: {},
+      actions: disabledButServed.actions,
+    };
+    expect(deploymentFeatureAvailability(served, 'userManagement')).toBe(
+      'available'
+    );
+
+    // A partial answer with neither flag nor actions proves nothing.
+    expect(
+      deploymentFeatureAvailability({ deployment: {} }, 'userManagement')
+    ).toBe('unknown');
+  });
 });

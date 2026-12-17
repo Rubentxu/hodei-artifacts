@@ -69,7 +69,9 @@ export type ServedApiPath = keyof paths;
 
 /** How the console treats one area of the served contract. */
 export type CoverageTreatment =
-  'in-console' | 'api-only' | 'requires-administration';
+  | 'in-console'
+  | 'api-only'
+  | 'requires-administration';
 
 /** The label of a treatment, as the console names it. */
 export const COVERAGE_TREATMENT_LABELS: Record<CoverageTreatment, string> = {

@@ -133,10 +133,27 @@ describe('the gate of the administrative surface', () => {
         `administrative-section-${section}`
       );
       expect(row).toHaveTextContent(section);
-      expect(row).toHaveTextContent('Requires administrator');
     }
+    // Sections this deployment does not declare are named with that
+    // fact instead of the administrator badge: with the default
+    // capabilities answer neither user nor token management is
+    // declared, so even an administrator could not use those two
+    // here, and the refusal must not promise otherwise.
+    await within(refusal).findAllByText('Not available in this deployment');
+    const rowOf = (section: string) =>
+      within(refusal).getByTestId(`administrative-section-${section}`);
+    expect(rowOf('User Management')).toHaveTextContent(
+      'Not available in this deployment'
+    );
+    expect(rowOf('API Tokens')).toHaveTextContent(
+      'Not available in this deployment'
+    );
+    expect(rowOf('Access Policies')).toHaveTextContent(
+      'Requires administrator'
+    );
+    expect(rowOf('Policy Studio')).toHaveTextContent('Requires administrator');
     expect(within(refusal).getAllByText('Requires administrator')).toHaveLength(
-      4
+      2
     );
     expect(refusal).not.toHaveTextContent('bob@acme.example');
     expect(refusal).not.toHaveTextContent('alice@acme.example');

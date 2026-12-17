@@ -69,7 +69,10 @@ import type {
 
 /** The canonical navigation areas, as the header names them. */
 export type CanonicalAreaId =
-  'overview' | 'repositories' | 'artifacts' | 'administration';
+  | 'overview'
+  | 'repositories'
+  | 'artifacts'
+  | 'administration';
 
 /** What an entry asks of the principal or the deployment. */
 export type ActionRequirement =
@@ -113,7 +116,8 @@ export interface ActionAvailabilitySignals {
 
 /** Whether an entry may be executed for the current signals. */
 export type ActionAvailability =
-  { state: 'allowed' } | { state: 'blocked'; reason: string };
+  | { state: 'allowed' }
+  | { state: 'blocked'; reason: string };
 
 /** The route of an entry, when it has one. */
 export const routeOf = (action: ConsoleAction): string | undefined =>

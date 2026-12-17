@@ -48,7 +48,9 @@ export type DeploymentFeature =
   | 'trustedPublishers';
 
 export type DeploymentFeatureAvailability =
-  'available' | 'unavailable' | 'unknown';
+  | 'available'
+  | 'unavailable'
+  | 'unknown';
 
 /** Deployment flag keys that name each feature, present and future spellings. */
 const DEPLOYMENT_KEYS: Record<DeploymentFeature, readonly string[]> = {

@@ -185,13 +185,27 @@ describe('Canonical product routing & legacy aliases', () => {
     );
     artifactsView.unmount();
 
+    // The alias still lands on the users address; with the default
+    // capabilities answer (no user management declared) the gate
+    // answers there instead of mounting a page that cannot manage:
+    // the motive is stated where the person stands, with a way
+    // back, and the session is untouched.
     const usersView = renderRoute('/users');
+    expect(await screen.findByTestId('capability-unavailable')).toHaveAttribute(
+      'data-feature',
+      'userManagement'
+    );
     expect(
-      await screen.findByRole('heading', { name: 'User Management' })
+      await screen.findByRole('heading', {
+        name: 'User management is not available in this deployment',
+      })
     ).toBeInTheDocument();
     expect(screen.getByTestId('current-pathname')).toHaveTextContent(
       '/admin/users'
     );
+    expect(
+      screen.getByRole('link', { name: 'Go to the overview' })
+    ).toHaveAttribute('href', '/');
     usersView.unmount();
 
     // The alias still lands on the tokens address; with the default

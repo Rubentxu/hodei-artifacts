@@ -540,6 +540,40 @@ describe('CommandPalette', () => {
     );
   });
 
+  it('navigates a repository result to the browser scoped to that repository', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'libs');
+    const repository = await screen.findByRole('option', {
+      name: /libs\. Repositories/,
+    });
+    await user.click(repository);
+
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/browse?repository=libs'
+      )
+    );
+  });
+
+  it('shows user management blocked when this deployment does not declare it', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPalette(user);
+
+    await user.type(input, 'User Management');
+    const users = await screen.findByRole('option', {
+      name: /User Management\. Pages.*Not available in this deployment/,
+    });
+    expect(users).toHaveAttribute('aria-disabled', 'true');
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('palette-location')).toHaveTextContent('/');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
   it('says so honestly when nothing matches, instead of failing', async () => {
     const user = userEvent.setup();
     renderPalette();
