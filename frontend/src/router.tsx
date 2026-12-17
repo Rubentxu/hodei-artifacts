@@ -50,7 +50,10 @@ export const routeConfig: RouteObject[] = [
               aria-label="Access management"
               className="container mx-auto px-4 pt-4"
             >
-              <Link to="/settings/policies" className="text-blue-700 underline">
+              <Link
+                to="/settings/policies"
+                className="text-[var(--hodei-link)] underline"
+              >
                 IAM access policies
               </Link>
             </nav>

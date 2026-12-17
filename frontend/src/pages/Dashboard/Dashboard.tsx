@@ -12,7 +12,7 @@ const Dashboard = () => (
     <AccountUsageSummary />
     <Card className="p-6">
       <h2 className="text-lg font-semibold">Explore the registry</h2>
-      <p className="mt-2 text-sm text-gray-600">
+      <p className="mt-2 text-sm text-[var(--hodei-text-muted)]">
         Activity, popularity and download statistics are not available in this
         console.
       </p>
@@ -20,10 +20,16 @@ const Dashboard = () => (
         aria-label="Registry navigation"
         className="mt-4 flex flex-wrap gap-4"
       >
-        <Link className="text-blue-700 underline" to="/console/repositories">
+        <Link
+          className="text-[var(--hodei-link)] underline"
+          to="/console/repositories"
+        >
           Repositories
         </Link>
-        <Link className="text-blue-700 underline" to="/console/browse">
+        <Link
+          className="text-[var(--hodei-link)] underline"
+          to="/console/browse"
+        >
           Browse artifacts
         </Link>
       </nav>

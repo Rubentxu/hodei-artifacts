@@ -73,7 +73,10 @@ export const ClientConnectDialog = ({
       <ModalContent className="max-w-2xl">
         <ModalHeader>
           <ModalTitle className="flex items-center gap-2">
-            <Terminal className="h-5 w-5 text-gray-600" aria-hidden="true" />
+            <Terminal
+              className="h-5 w-5 text-[var(--hodei-text-muted)]"
+              aria-hidden="true"
+            />
             <span>
               Connect client{repository ? `: ${repository.name}` : ''}
             </span>
@@ -87,7 +90,7 @@ export const ClientConnectDialog = ({
 
         {repository && !resolvedBase && (
           <div
-            className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+            className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-3 text-sm text-[var(--hodei-warning-text)]"
             role="alert"
           >
             No validated public base URL is available. Configure{' '}
@@ -98,7 +101,7 @@ export const ClientConnectDialog = ({
 
         {repository && resolvedBase && !recipe && (
           <div
-            className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+            className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-3 text-sm text-[var(--hodei-warning-text)]"
             role="status"
           >
             {isRepositoryMode(repository.mode)
@@ -119,18 +122,20 @@ export const ClientConnectDialog = ({
               >
                 {recipe.verificationStatus}
               </Badge>
-              <span className="rounded bg-gray-100 px-2 py-1 font-medium text-gray-800">
+              <span className="rounded bg-[var(--hodei-surface-muted)] px-2 py-1 font-medium text-[var(--hodei-text)]">
                 Client: {recipe.clientLabel} {recipe.clientVersion}
               </span>
-              <span className="rounded bg-gray-100 px-2 py-1 text-gray-700">
+              <span className="rounded bg-[var(--hodei-surface-muted)] px-2 py-1 text-[var(--hodei-text-muted)]">
                 Origin ({resolvedBase.source}):{' '}
                 <code>{resolvedBase.baseUrl}</code>
               </span>
             </div>
 
-            <div className="rounded-md border border-gray-200 bg-gray-50 p-3 text-xs text-gray-700">
-              <div className="font-semibold text-gray-900">Endpoint</div>
-              <code className="mt-1 block break-all text-gray-800">
+            <div className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface-muted)] p-3 text-xs text-[var(--hodei-text-muted)]">
+              <div className="font-semibold text-[var(--hodei-text)]">
+                Endpoint
+              </div>
+              <code className="mt-1 block break-all text-[var(--hodei-text)]">
                 {recipe.endpointUrl}
               </code>
             </div>
@@ -139,10 +144,10 @@ export const ClientConnectDialog = ({
               {recipe.steps.map((step, index) => (
                 <div
                   key={step.title}
-                  className="rounded-md border border-gray-200 bg-white"
+                  className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)]"
                 >
-                  <div className="flex items-center justify-between border-b border-gray-200 px-3 py-2">
-                    <span className="text-xs font-semibold text-gray-800">
+                  <div className="flex items-center justify-between border-b border-[var(--hodei-border)] px-3 py-2">
+                    <span className="text-xs font-semibold text-[var(--hodei-text)]">
                       {step.title}
                     </span>
                     <Button
@@ -153,20 +158,22 @@ export const ClientConnectDialog = ({
                       aria-label={`Copy ${step.title}`}
                     >
                       {copiedStep === index ? (
-                        <Check className="h-3.5 w-3.5 text-green-600" />
+                        <Check className="h-3.5 w-3.5 text-[var(--hodei-success-text)]" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
                     </Button>
                   </div>
-                  <pre className="overflow-x-auto p-3 text-xs text-gray-900">
+                  <pre className="overflow-x-auto p-3 text-xs text-[var(--hodei-text)]">
                     <code>{step.command}</code>
                   </pre>
                 </div>
               ))}
             </div>
 
-            <p className="text-xs text-gray-600">{recipe.credentialGuidance}</p>
+            <p className="text-xs text-[var(--hodei-text-muted)]">
+              {recipe.credentialGuidance}
+            </p>
           </div>
         )}
 

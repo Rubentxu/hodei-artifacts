@@ -299,7 +299,7 @@ export const BrowseView = ({
               <p
                 id={TEXT_ERROR_ID}
                 role="alert"
-                className="mt-1 text-xs text-red-600"
+                className="mt-1 text-xs text-[var(--hodei-danger-text)]"
               >
                 {textError}
               </p>
@@ -359,7 +359,7 @@ export const BrowseView = ({
 
       {search.isFetching && (
         <div
-          className="flex items-center gap-2 text-sm text-gray-600"
+          className="flex items-center gap-2 text-sm text-[var(--hodei-text-muted)]"
           role="status"
         >
           <Spinner />
@@ -383,11 +383,11 @@ export const BrowseView = ({
             />
 
             {search.data?.results.length === 0 ? (
-              <p className="text-sm text-gray-600">
+              <p className="text-sm text-[var(--hodei-text-muted)]">
                 Nothing matches what was asked for.
               </p>
             ) : (
-              <ul className="flex flex-col divide-y divide-gray-100">
+              <ul className="flex flex-col divide-y divide-[var(--hodei-border)]">
                 {search.data?.results.map(hit => (
                   <TheResult
                     key={`${hit.repository}/${hit.asset_path}`}
@@ -406,7 +406,9 @@ export const BrowseView = ({
               >
                 Previous
               </Button>
-              <span className="text-xs text-gray-500">From {offset}</span>
+              <span className="text-xs text-[var(--hodei-text-muted)]">
+                From {offset}
+              </span>
               <Button
                 variant="outline"
                 onClick={() => goTo(offset + PAGE_SIZE)}
@@ -437,7 +439,7 @@ interface TheSummaryProps {
  * catalog to count it, and the console does not invent a number.
  */
 const TheSummary = ({ total, more, shown, offset }: TheSummaryProps) => (
-  <p className="text-sm text-gray-600" role="status">
+  <p className="text-sm text-[var(--hodei-text-muted)]" role="status">
     {total === null ? (
       more ? (
         shown > 0 ? (
@@ -470,18 +472,22 @@ const TheResult = ({ hit, browseSearch }: TheResultProps) => (
       <Link
         to={buildPackageDetailPath(hit.repository, hit.asset_path)}
         state={{ browseSearch }}
-        className="text-sm font-medium text-gray-900 hover:text-blue-700"
+        className="text-sm font-medium text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
       >
         {hit.package_name || hit.asset_path}
       </Link>
-      <span className="text-xs text-gray-500">
+      <span className="text-xs text-[var(--hodei-text-muted)]">
         {hit.repository} · {hit.format} · {hit.asset_path}
       </span>
     </div>
 
     <div className="flex items-center gap-3">
-      <span className="text-xs text-gray-600">{hit.package_version}</span>
-      <span className="text-xs text-gray-500">{theSize(hit.size_bytes)}</span>
+      <span className="text-xs text-[var(--hodei-text-muted)]">
+        {hit.package_version}
+      </span>
+      <span className="text-xs text-[var(--hodei-text-muted)]">
+        {theSize(hit.size_bytes)}
+      </span>
       <Badge variant={TRUST_VARIANT[hit.trust_state]}>
         {TRUST_LABELS[hit.trust_state]}
       </Badge>

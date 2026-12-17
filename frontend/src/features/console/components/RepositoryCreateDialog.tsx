@@ -243,7 +243,7 @@ export const RepositoryCreateDialog = ({
         <div className="flex flex-col gap-4">
           {capabilities.isLoading ? (
             <div
-              className="flex items-center gap-2 py-4 text-sm text-gray-600"
+              className="flex items-center gap-2 py-4 text-sm text-[var(--hodei-text-muted)]"
               role="status"
             >
               <Spinner />
@@ -252,7 +252,7 @@ export const RepositoryCreateDialog = ({
           ) : capabilities.error ? (
             <div className="flex flex-col gap-2">
               <FailureNotice failure={failureOf(capabilities.error)} />
-              <p className="text-sm text-gray-600">
+              <p className="text-sm text-[var(--hodei-text-muted)]">
                 Repository creation is unavailable until deployment capabilities
                 can be loaded.
               </p>
@@ -260,7 +260,7 @@ export const RepositoryCreateDialog = ({
           ) : creationBlocked ? (
             <div
               role="alert"
-              className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800"
+              className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-4 text-sm text-[var(--hodei-warning-text)]"
             >
               Repository creation is unavailable in this deployment
               {creationFeature?.reason ? `: ${creationFeature.reason}` : '.'}
@@ -268,7 +268,7 @@ export const RepositoryCreateDialog = ({
           ) : formats.length === 0 ? (
             <div
               role="alert"
-              className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800"
+              className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-4 text-sm text-[var(--hodei-warning-text)]"
             >
               No repository formats are available in this deployment.
             </div>
@@ -293,7 +293,7 @@ export const RepositoryCreateDialog = ({
                     setFormat(event.target.value);
                     setMode('');
                   }}
-                  className="rounded-md border border-gray-300 px-3 py-2 text-sm"
+                  className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] px-3 py-2 text-sm"
                 >
                   <option value="">Choose a format</option>
                   {formats.map(candidate => (
@@ -309,7 +309,7 @@ export const RepositoryCreateDialog = ({
                 <fieldset className="flex flex-col gap-2">
                   <legend className="text-sm font-medium">Modality</legend>
                   {modes.length === 0 ? (
-                    <p className="text-sm text-gray-500">
+                    <p className="text-sm text-[var(--hodei-text-muted)]">
                       This format has no available modalities.
                     </p>
                   ) : (
@@ -331,7 +331,7 @@ export const RepositoryCreateDialog = ({
                           <span className="flex flex-col">
                             <span>{MODE_LABELS[candidate] ?? candidate}</span>
                             {detail && (
-                              <span className="text-xs text-gray-500">
+                              <span className="text-xs text-[var(--hodei-text-muted)]">
                                 {detail.dialect}
                                 {detail.experimental ? ' · Experimental' : ''}
                                 {detail.accreditation === 'protocol_only'
@@ -340,7 +340,7 @@ export const RepositoryCreateDialog = ({
                               </span>
                             )}
                             {detail?.note && (
-                              <span className="text-xs text-amber-800">
+                              <span className="text-xs text-[var(--hodei-warning-text)]">
                                 {detail.note}
                               </span>
                             )}
@@ -352,7 +352,7 @@ export const RepositoryCreateDialog = ({
                   {unavailableOperations.length > 0 && (
                     <div
                       role="status"
-                      className="rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900"
+                      className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-2 text-xs text-[var(--hodei-warning-text)]"
                     >
                       {unavailableOperations.map(operation => (
                         <p key={operation.mode}>
@@ -371,7 +371,7 @@ export const RepositoryCreateDialog = ({
               {missingRequirements.length > 0 && (
                 <div
                   role="status"
-                  className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+                  className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-3 text-xs text-[var(--hodei-warning-text)]"
                 >
                   {missingRequirements.map(({ key, feature }) => (
                     <p key={key}>
@@ -425,7 +425,7 @@ export const RepositoryCreateDialog = ({
                   </label>
                   {!trustedChannelAvailable &&
                     trustedChannelFeature?.reason && (
-                      <p className="text-xs text-amber-800">
+                      <p className="text-xs text-[var(--hodei-warning-text)]">
                         Trusted channel unavailable:{' '}
                         {trustedChannelFeature.reason}
                       </p>

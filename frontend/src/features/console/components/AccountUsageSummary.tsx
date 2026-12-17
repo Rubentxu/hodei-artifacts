@@ -24,14 +24,17 @@ export const AccountUsageSummary = () => {
       <CardContent className="flex flex-col gap-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <HardDrive className="h-5 w-5 text-blue-600" aria-hidden="true" />
-            <h3 className="text-base font-semibold text-gray-900">
+            <HardDrive
+              className="h-5 w-5 text-[var(--hodei-link)]"
+              aria-hidden="true"
+            />
+            <h3 className="text-base font-semibold text-[var(--hodei-text)]">
               Account Usage &amp; Quotas
             </h3>
           </div>
           <Link
             to="/console/usage"
-            className="text-sm font-medium text-blue-700 hover:underline"
+            className="text-sm font-medium text-[var(--hodei-link)] hover:underline"
           >
             View details
           </Link>
@@ -40,7 +43,7 @@ export const AccountUsageSummary = () => {
         {usage.isLoading ? (
           <div className="flex items-center py-2" role="status">
             <Spinner />
-            <span className="ml-2 text-sm text-gray-600">
+            <span className="ml-2 text-sm text-[var(--hodei-text-muted)]">
               Loading account usage…
             </span>
           </div>
@@ -49,14 +52,14 @@ export const AccountUsageSummary = () => {
         ) : (
           <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
             <div>
-              <dt className="text-gray-500">Account</dt>
-              <dd className="mt-1 font-medium text-gray-900">
+              <dt className="text-[var(--hodei-text-muted)]">Account</dt>
+              <dd className="mt-1 font-medium text-[var(--hodei-text)]">
                 {usage.data.account}
               </dd>
             </div>
             <div>
-              <dt className="text-gray-500">Stored</dt>
-              <dd className="mt-1 font-medium text-gray-900">
+              <dt className="text-[var(--hodei-text-muted)]">Stored</dt>
+              <dd className="mt-1 font-medium text-[var(--hodei-text)]">
                 {formatSize(usage.data.stored_bytes)} /{' '}
                 {usage.data.limits.max_stored_bytes_per_account === null
                   ? 'Unlimited / Not configured'
@@ -64,8 +67,8 @@ export const AccountUsageSummary = () => {
               </dd>
             </div>
             <div>
-              <dt className="text-gray-500">Active uploads</dt>
-              <dd className="mt-1 font-medium text-gray-900">
+              <dt className="text-[var(--hodei-text-muted)]">Active uploads</dt>
+              <dd className="mt-1 font-medium text-[var(--hodei-text)]">
                 {usage.data.active_uploads} /{' '}
                 {usage.data.limits.max_concurrent_uploads_per_account ??
                   'Unlimited / Not configured'}

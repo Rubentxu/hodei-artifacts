@@ -9,9 +9,12 @@ export interface CardProps extends HTMLAttributes<HTMLDivElement> {
 
 const cardVariants = {
   variant: {
-    default: 'bg-white border border-gray-200',
-    outlined: 'bg-white border-2 border-gray-300',
-    elevated: 'bg-white shadow-lg border border-gray-100',
+    default:
+      'bg-[var(--hodei-surface)] text-[var(--hodei-text)] border border-[var(--hodei-border)]',
+    outlined:
+      'bg-[var(--hodei-surface)] text-[var(--hodei-text)] border-2 border-[var(--hodei-border)]',
+    elevated:
+      'bg-[var(--hodei-surface)] text-[var(--hodei-text)] shadow-lg border border-[var(--hodei-border)]',
   },
   padding: {
     none: '',
@@ -76,7 +79,7 @@ export const CardTitle = forwardRef<HTMLParagraphElement, CardTitleProps>(
       <h3
         ref={ref}
         className={cn(
-          'text-lg font-semibold leading-none tracking-tight text-gray-900',
+          'text-lg font-semibold leading-none tracking-tight text-[var(--hodei-text)]',
           className
         )}
         {...props}
@@ -99,7 +102,11 @@ export const CardDescription = forwardRef<
   CardDescriptionProps
 >(({ className, children, ...props }, ref) => {
   return (
-    <p ref={ref} className={cn('text-sm text-gray-600', className)} {...props}>
+    <p
+      ref={ref}
+      className={cn('text-sm text-[var(--hodei-text-muted)]', className)}
+      {...props}
+    >
       {children}
     </p>
   );

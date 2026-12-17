@@ -15,8 +15,12 @@ const PageHeader: React.FC<PageHeaderProps> = ({
     <div className="mb-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-gray-900">{title}</h1>
-          {subtitle && <p className="text-gray-600 mt-1">{subtitle}</p>}
+          <h1 className="text-3xl font-bold text-[var(--hodei-text)]">
+            {title}
+          </h1>
+          {subtitle && (
+            <p className="text-[var(--hodei-text-muted)] mt-1">{subtitle}</p>
+          )}
         </div>
         {actions && <div className="flex items-center gap-2">{actions}</div>}
       </div>

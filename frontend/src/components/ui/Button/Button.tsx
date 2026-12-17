@@ -12,12 +12,16 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const buttonVariants = {
   variant: {
-    primary: 'bg-blue-600 text-white hover:bg-blue-700 focus:ring-blue-500',
-    secondary: 'bg-gray-600 text-white hover:bg-gray-700 focus:ring-gray-500',
+    primary:
+      'bg-blue-600 text-white hover:bg-blue-700 focus:ring-[var(--hodei-focus-ring)]',
+    secondary:
+      'bg-[var(--hodei-surface-muted)] text-[var(--hodei-text)] border border-[var(--hodei-border)] hover:bg-[var(--hodei-border)] focus:ring-[var(--hodei-focus-ring)]',
     outline:
-      'border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 focus:ring-blue-500',
-    ghost: 'text-gray-700 hover:bg-gray-100 focus:ring-gray-500',
-    destructive: 'bg-red-600 text-white hover:bg-red-700 focus:ring-red-500',
+      'border border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] hover:bg-[var(--hodei-surface-muted)] focus:ring-[var(--hodei-focus-ring)]',
+    ghost:
+      'text-[var(--hodei-text)] hover:bg-[var(--hodei-surface-muted)] focus:ring-[var(--hodei-focus-ring)]',
+    destructive:
+      'bg-red-600 text-white hover:bg-red-700 focus:ring-[var(--hodei-danger)]',
   },
   size: {
     sm: 'px-3 py-1.5 text-sm',
@@ -32,7 +36,7 @@ const getButtonClasses = (
 ) => {
   return cn(
     'inline-flex items-center justify-center gap-2 rounded-md font-medium transition-colors duration-200',
-    'focus:outline-none focus:ring-2 focus:ring-offset-2',
+    'focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-[var(--hodei-surface)]',
     'disabled:opacity-50 disabled:cursor-not-allowed',
     buttonVariants.variant[variant],
     buttonVariants.size[size]

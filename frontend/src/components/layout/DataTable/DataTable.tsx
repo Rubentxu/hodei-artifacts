@@ -41,13 +41,13 @@ export function DataTable<T extends Record<string, any>>({
     if (!column.sortable || column.key === 'actions') return null;
 
     if (sortField !== column.key) {
-      return <span className="text-gray-400">↕️</span>;
+      return <span className="text-[var(--hodei-text-faint)]">↕️</span>;
     }
 
     return sortDirection === 'asc' ? (
-      <span className="text-blue-500">↑</span>
+      <span className="text-[var(--hodei-link)]">↑</span>
     ) : (
-      <span className="text-blue-500">↓</span>
+      <span className="text-[var(--hodei-link)]">↓</span>
     );
   };
 
@@ -55,30 +55,32 @@ export function DataTable<T extends Record<string, any>>({
     return (
       <div className="flex items-center justify-center p-8">
         <Spinner size="lg" />
-        <span className="ml-2 text-gray-600">Loading...</span>
+        <span className="ml-2 text-[var(--hodei-text-muted)]">Loading...</span>
       </div>
     );
   }
 
   if (!data || data.length === 0) {
     return (
-      <div className="text-center py-8 text-gray-500">No data available</div>
+      <div className="text-center py-8 text-[var(--hodei-text-muted)]">
+        No data available
+      </div>
     );
   }
 
   return (
     <div className={cn('overflow-x-auto', className)}>
-      <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
-        <thead className="bg-gray-50 dark:bg-gray-800">
+      <table className="min-w-full divide-y divide-[var(--hodei-border)]">
+        <thead className="bg-[var(--hodei-surface-muted)]">
           <tr>
             {columns.map(column => (
               <th
                 key={String(column.key)}
                 className={cn(
-                  'px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider',
+                  'px-6 py-3 text-left text-xs font-medium text-[var(--hodei-text-muted)] uppercase tracking-wider',
                   column.sortable &&
                     column.key !== 'actions' &&
-                    'cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700',
+                    'cursor-pointer hover:bg-[var(--hodei-surface)]',
                   column.className
                 )}
                 onClick={() => handleSort(column)}
@@ -91,16 +93,16 @@ export function DataTable<T extends Record<string, any>>({
             ))}
           </tr>
         </thead>
-        <tbody className="bg-white dark:bg-gray-900 divide-y divide-gray-200 dark:divide-gray-700">
+        <tbody className="bg-[var(--hodei-surface)] divide-y divide-[var(--hodei-border)]">
           {data.map((row, index) => (
             <tr
               key={index}
-              className="hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+              className="hover:bg-[var(--hodei-surface-muted)] transition-colors"
             >
               {columns.map(column => (
                 <td
                   key={String(column.key)}
-                  className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-gray-100"
+                  className="px-6 py-4 whitespace-nowrap text-sm text-[var(--hodei-text)]"
                 >
                   {column.render
                     ? column.render(

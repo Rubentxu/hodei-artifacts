@@ -88,7 +88,9 @@ export const ConfirmDialog = ({
           <ModalDescription>{description}</ModalDescription>
         </ModalHeader>
 
-        {children && <div className="text-sm text-gray-700">{children}</div>}
+        {children && (
+          <div className="text-sm text-[var(--hodei-text)]">{children}</div>
+        )}
 
         <ModalFooter>
           <Button variant="outline" onClick={onClose} disabled={pending}>

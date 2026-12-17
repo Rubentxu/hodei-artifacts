@@ -63,7 +63,7 @@ const ToastIcon = ({ type }: { type: Notification['type'] }) => {
 
 const getToastStyles = (type: Notification['type']) => {
   const baseStyles =
-    'max-w-sm w-full bg-white shadow-lg rounded-lg pointer-events-auto ring-1 ring-black ring-opacity-5';
+    'max-w-sm w-full bg-[var(--hodei-surface)] text-[var(--hodei-text)] border border-[var(--hodei-border)] shadow-lg rounded-lg pointer-events-auto';
 
   switch (type) {
     case 'success':
@@ -125,17 +125,17 @@ export const Toast = ({ notification, onClose }: ToastProps) => {
               <ToastIcon type={notification.type} />
             </div>
             <div className="ml-3 flex-1 pt-0.5">
-              <p className="text-sm font-medium text-gray-900">
+              <p className="text-sm font-medium text-[var(--hodei-text)]">
                 {notification.title}
               </p>
-              <p className="mt-1 text-sm text-gray-500">
+              <p className="mt-1 text-sm text-[var(--hodei-text-muted)]">
                 {notification.message}
               </p>
             </div>
             <div className="ml-4 flex flex-shrink-0">
               <button
                 onClick={handleClose}
-                className="inline-flex text-gray-400 hover:text-gray-500 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
+                className="inline-flex text-[var(--hodei-text-faint)] hover:text-[var(--hodei-text-muted)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--hodei-focus-ring)]"
               >
                 <span className="sr-only">Close</span>
                 <svg
@@ -156,9 +156,9 @@ export const Toast = ({ notification, onClose }: ToastProps) => {
           </div>
         </div>
         {notification.duration && notification.duration > 0 && (
-          <div className="w-full bg-gray-200 h-1">
+          <div className="w-full bg-[var(--hodei-border)] h-1">
             <div
-              className="h-1 bg-gray-400 transition-all duration-50"
+              className="h-1 bg-[var(--hodei-text-faint)] transition-all duration-50"
               style={{ width: `${progress}%` }}
             />
           </div>

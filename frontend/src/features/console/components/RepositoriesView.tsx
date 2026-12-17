@@ -79,9 +79,11 @@ export const RepositoriesView = () => {
       <div
         role="tablist"
         aria-label="Repository console sections"
-        className="flex gap-1 border-b border-gray-200"
+        className="flex gap-1 border-b border-[var(--hodei-border)]"
         onKeyDown={event => {
-          const currentIndex = SECTION_TABS.findIndex(tab => tab.id === section);
+          const currentIndex = SECTION_TABS.findIndex(
+            tab => tab.id === section
+          );
           const nextIndex =
             event.key === 'ArrowRight'
               ? (currentIndex + 1) % SECTION_TABS.length
@@ -112,8 +114,8 @@ export const RepositoriesView = () => {
             onClick={() => setSection(tab.id)}
             className={`-mb-px rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium transition-colors ${
               section === tab.id
-                ? 'border-gray-200 bg-white text-blue-700'
-                : 'border-transparent text-gray-600 hover:text-gray-900'
+                ? 'border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-link)]'
+                : 'border-transparent text-[var(--hodei-text-muted)] hover:text-[var(--hodei-text)]'
             }`}
           >
             {tab.label}
@@ -153,7 +155,7 @@ const RepositoriesPanel = () => {
     return (
       <div className="flex items-center justify-center p-8" role="status">
         <Spinner />
-        <span className="ml-2 text-sm text-gray-600">
+        <span className="ml-2 text-sm text-[var(--hodei-text-muted)]">
           Loading the repositories…
         </span>
       </div>
@@ -177,11 +179,14 @@ const RepositoriesPanel = () => {
       {list.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center gap-2 py-10 text-center">
-            <Server className="h-8 w-8 text-gray-400" aria-hidden="true" />
-            <p className="text-sm font-medium text-gray-700">
+            <Server
+              className="h-8 w-8 text-[var(--hodei-text-faint)]"
+              aria-hidden="true"
+            />
+            <p className="text-sm font-medium text-[var(--hodei-text)]">
               There is no repository you may read
             </p>
-            <p className="text-sm text-gray-500">
+            <p className="text-sm text-[var(--hodei-text-muted)]">
               A repository that is not yours does not come here. Create one, or
               ask for the permission to read the ones that already exist.
             </p>
@@ -223,9 +228,12 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
         <div className="flex items-start justify-between gap-2">
           <Link
             to={`/console/browse?repository=${encodeURIComponent(repository.name)}`}
-            className="flex items-center gap-2 text-base font-semibold text-gray-900 hover:text-blue-700"
+            className="flex items-center gap-2 text-base font-semibold text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
           >
-            <Package className="h-4 w-4 text-gray-500" aria-hidden="true" />
+            <Package
+              className="h-4 w-4 text-[var(--hodei-text-muted)]"
+              aria-hidden="true"
+            />
             {repository.name}
           </Link>
           <Badge
@@ -242,15 +250,15 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
         </div>
 
         <dl className="flex flex-wrap gap-2 text-xs">
-          <div className="rounded bg-gray-100 px-2 py-1">
-            <dt className="inline text-gray-500">Format </dt>
-            <dd className="inline font-medium text-gray-800">
+          <div className="rounded bg-[var(--hodei-surface-muted)] px-2 py-1">
+            <dt className="inline text-[var(--hodei-text-muted)]">Format </dt>
+            <dd className="inline font-medium text-[var(--hodei-text)]">
               {formatLabel(repository.format)}
             </dd>
           </div>
-          <div className="rounded bg-gray-100 px-2 py-1">
-            <dt className="inline text-gray-500">Modality </dt>
-            <dd className="inline font-medium text-gray-800">
+          <div className="rounded bg-[var(--hodei-surface-muted)] px-2 py-1">
+            <dt className="inline text-[var(--hodei-text-muted)]">Modality </dt>
+            <dd className="inline font-medium text-[var(--hodei-text)]">
               {isRepositoryMode(repository.mode)
                 ? MODE_LABELS[repository.mode]
                 : repository.mode}

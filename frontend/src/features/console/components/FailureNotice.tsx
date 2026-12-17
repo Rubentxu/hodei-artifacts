@@ -7,7 +7,14 @@
  * thing that is missing, and what is stored cannot be read is neither.
  */
 
-import { AlertTriangle, Lock, SearchX, ServerCrash, ShieldAlert, WifiOff } from 'lucide-react';
+import {
+  AlertTriangle,
+  Lock,
+  SearchX,
+  ServerCrash,
+  ShieldAlert,
+  WifiOff,
+} from 'lucide-react';
 
 import type { Failure, FailureKind } from '../api/errors';
 
@@ -44,14 +51,19 @@ export const FailureNotice = ({ failure }: FailureNoticeProps) => {
   return (
     <div
       role="alert"
-      className="flex items-start gap-3 rounded-md border border-red-200 bg-red-50 p-4"
+      className="flex items-start gap-3 rounded-md border border-[var(--hodei-danger-border)] bg-[var(--hodei-danger-surface)] p-4"
     >
-      <Icon className="mt-0.5 h-5 w-5 shrink-0 text-red-600" aria-hidden="true" />
+      <Icon
+        className="mt-0.5 h-5 w-5 shrink-0 text-[var(--hodei-danger)]"
+        aria-hidden="true"
+      />
       <div>
-        <h3 className="text-sm font-semibold text-red-800">
+        <h3 className="text-sm font-semibold text-[var(--hodei-danger-text)]">
           {TITLES[failure.kind]}
         </h3>
-        <p className="mt-1 text-sm text-red-700">{failure.message}</p>
+        <p className="mt-1 text-sm text-[var(--hodei-danger-text)]">
+          {failure.message}
+        </p>
       </div>
     </div>
   );

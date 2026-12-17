@@ -2,6 +2,19 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/*
+ * Semantic theme tokens. Every surface, text and border colour of the
+ * console resolves to one of these variables, so toggling the `dark`
+ * class on the document root re-themes the whole console at once.
+ * New code must use these tokens (`bg-[var(--hodei-surface)]`,
+ * `text-[var(--hodei-text-muted)]`, the `@theme` utilities below, ...)
+ * and never a fixed palette step (`text-gray-900`, `bg-white`): a fixed
+ * step does not follow the theme, which is how the dark theme shipped
+ * with near-black titles on a dark background (HSP-515).
+ *
+ * The contrast test in src/__tests__/themeTokens.test.ts pins every
+ * text/background token pair of both themes at WCAG AA (4.5:1).
+ */
 :root {
   --hodei-slate: #152731;
   --hodei-teal: #1b716e;
@@ -12,7 +25,19 @@
   --hodei-border: #d8e1e8;
   --hodei-text: #152731;
   --hodei-text-muted: #4a606d;
+  --hodei-text-faint: #526878;
   --hodei-focus-ring: #1b716e;
+  --hodei-link: #1d4ed8;
+  --hodei-danger: #dc2626;
+  --hodei-danger-surface: #fef2f2;
+  --hodei-danger-border: #fecaca;
+  --hodei-danger-text: #991b1b;
+  --hodei-warning-surface: #fffbeb;
+  --hodei-warning-border: #fde68a;
+  --hodei-warning-text: #92400e;
+  --hodei-success-text: #166534;
+
+  color-scheme: light;
 
   font-family: 'Inter', system-ui, sans-serif;
   line-height: 1.5;
@@ -30,7 +55,186 @@
   --hodei-border: #2b4554;
   --hodei-text: #f7f9fb;
   --hodei-text-muted: #9cb0bc;
+  --hodei-text-faint: #8aa5b5;
   --hodei-focus-ring: #3ab4af;
+  --hodei-link: #93c5fd;
+  --hodei-danger: #f87171;
+  --hodei-danger-surface: #3b1d1d;
+  --hodei-danger-border: #7f1d1d;
+  --hodei-danger-text: #fecaca;
+  --hodei-warning-surface: #451a03;
+  --hodei-warning-border: #92400e;
+  --hodei-warning-text: #fde68a;
+  --hodei-success-text: #86efac;
+
+  color-scheme: dark;
+}
+
+/*
+ * Tailwind utilities backed by the semantic tokens. Several components
+ * (Modal, Select, Checkbox, the Browse format selector) were written
+ * against this vocabulary — `bg-background`, `text-muted-foreground`,
+ * `border-input`, `ring-ring` — but the tokens were never declared, so
+ * those utilities generated nothing and the components fell back to
+ * inherited colours. Declaring them here, inline against the variables
+ * above, makes both spellings resolve to the same themed values.
+ */
+@theme inline {
+  --color-canvas: var(--hodei-canvas);
+  --color-surface: var(--hodei-surface);
+  --color-surface-muted: var(--hodei-surface-muted);
+  --color-border: var(--hodei-border);
+  --color-foreground: var(--hodei-text);
+  --color-background: var(--hodei-surface);
+  --color-muted: var(--hodei-surface-muted);
+  --color-muted-foreground: var(--hodei-text-muted);
+  --color-accent: var(--hodei-surface-muted);
+  --color-accent-foreground: var(--hodei-text);
+  --color-popover: var(--hodei-surface);
+  --color-popover-foreground: var(--hodei-text);
+  --color-input: var(--hodei-border);
+  --color-ring: var(--hodei-focus-ring);
+  --color-primary: var(--hodei-teal);
+  --color-primary-foreground: #ffffff;
+  --color-link: var(--hodei-link);
+  --color-danger: var(--hodei-danger);
+}
+
+/*
+ * Legacy fixed-palette compatibility layer (dark theme only).
+ *
+ * Components written before the semantic tokens existed still use fixed
+ * Tailwind steps (`text-gray-900`, `bg-white`, `bg-red-50`, ...). Those
+ * steps do not follow the theme on their own, so under `.dark` they are
+ * remapped here — in the token layer, in one place — to the semantic
+ * token each step was visually standing for. Filled-button colours are
+ * deliberately not remapped (`bg-blue-600`, `bg-red-600`, `bg-gray-600`
+ * with `text-white` keep their contrast in both themes), and neither is
+ * `text-white`. Migrate components to the tokens above and this layer
+ * can shrink; it must not grow.
+ */
+.dark .bg-white {
+  background-color: var(--hodei-surface);
+}
+.dark .bg-gray-50,
+.dark .bg-gray-100,
+.dark .hover\:bg-gray-50:hover,
+.dark .hover\:bg-gray-100:hover,
+.dark .disabled\:bg-gray-50:disabled {
+  background-color: var(--hodei-surface-muted);
+}
+.dark .bg-gray-200 {
+  background-color: var(--hodei-border);
+}
+.dark .border-gray-100,
+.dark .border-gray-200,
+.dark .border-gray-300 {
+  border-color: var(--hodei-border);
+}
+/*
+ * Tailwind v4 paints divide colour on every child but the last
+ * (`:where(.divide-gray-200 > :not(:last-child))`); mirror that
+ * selector, plus the sibling form, so no separator keeps the light
+ * palette colour in the dark theme.
+ */
+.dark .divide-gray-100 > :not(:last-child),
+.dark .divide-gray-200 > :not(:last-child),
+.dark .divide-gray-300 > :not(:last-child),
+.dark .divide-gray-100 > :not([hidden]) ~ :not([hidden]),
+.dark .divide-gray-200 > :not([hidden]) ~ :not([hidden]),
+.dark .divide-gray-300 > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--hodei-border);
+}
+.dark .text-gray-400,
+.dark .placeholder\:text-gray-400::placeholder {
+  color: var(--hodei-text-faint);
+}
+.dark .text-gray-500,
+.dark .text-gray-600,
+.dark .hover\:text-gray-500:hover,
+.dark .disabled\:text-gray-500:disabled {
+  color: var(--hodei-text-muted);
+}
+.dark .text-gray-700,
+.dark .text-gray-800,
+.dark .text-gray-900,
+.dark .text-gray-950,
+.dark .hover\:text-gray-900:hover {
+  color: var(--hodei-text);
+}
+.dark .text-blue-600,
+.dark .text-blue-700,
+.dark .text-blue-800,
+.dark .text-primary-600,
+.dark .hover\:text-blue-600:hover,
+.dark .hover\:text-blue-700:hover {
+  color: var(--hodei-link);
+}
+.dark .bg-blue-50,
+.dark .bg-blue-100 {
+  background-color: var(--hodei-surface-muted);
+}
+.dark .border-blue-200 {
+  border-color: var(--hodei-border);
+}
+.dark .border-blue-300,
+.dark .border-blue-400 {
+  border-color: var(--hodei-link);
+}
+.dark .focus\:border-blue-500:focus {
+  border-color: var(--hodei-focus-ring);
+}
+.dark .focus\:ring-blue-500:focus,
+.dark .focus\:ring-primary-500:focus {
+  --tw-ring-color: var(--hodei-focus-ring);
+}
+.dark .bg-red-50 {
+  background-color: var(--hodei-danger-surface);
+}
+.dark .border-red-200,
+.dark .border-red-300 {
+  border-color: var(--hodei-danger-border);
+}
+.dark .border-red-500,
+.dark .focus\:border-red-500:focus {
+  border-color: var(--hodei-danger);
+}
+.dark .text-red-600,
+.dark .text-red-700,
+.dark .text-red-800,
+.dark .text-red-900,
+.dark .text-red-950,
+.dark .hover\:text-red-600:hover {
+  color: var(--hodei-danger-text);
+}
+.dark .bg-amber-50,
+.dark .bg-yellow-50 {
+  background-color: var(--hodei-warning-surface);
+}
+.dark .border-amber-200,
+.dark .border-amber-300,
+.dark .border-yellow-200,
+.dark .border-yellow-300 {
+  border-color: var(--hodei-warning-border);
+}
+.dark .text-amber-600,
+.dark .text-amber-700,
+.dark .text-amber-800,
+.dark .text-amber-900,
+.dark .text-amber-950,
+.dark .text-yellow-700,
+.dark .text-yellow-800,
+.dark .text-yellow-900 {
+  color: var(--hodei-warning-text);
+}
+.dark .text-green-500,
+.dark .text-green-600,
+.dark .text-green-700,
+.dark .text-green-800 {
+  color: var(--hodei-success-text);
+}
+.dark .bg-green-100 {
+  background-color: var(--hodei-surface-muted);
 }
 
 * {

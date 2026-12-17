@@ -1,6 +1,15 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  vi,
+  type Mock,
+} from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useUIStore } from '../ui.store';
+import { STORAGE_KEYS, THEMES } from '@/shared/constants';
 
 // Test component to use the store
 describe('UI Store', () => {
@@ -155,6 +164,100 @@ describe('UI Store', () => {
     expect(typeof result.current.clearNotifications).toBe('function');
     expect(typeof result.current.setGlobalSearchQuery).toBe('function');
     expect(typeof result.current.setIsMobile).toBe('function');
+  });
+
+  // The persisted theme must put the `dark` class back on the document
+  // when the store rehydrates after a reload (HSP-515): the preference
+  // in localStorage alone does not paint anything, and without the
+  // class the tokens resolve to the light palette while the header
+  // toggle still says "dark".
+  describe('persisted theme rehydration', () => {
+    // The shared test setup stubs localStorage with no-op vi.fn()s, and
+    // zustand's persist captures that storage object when the store is
+    // created — replacing the global afterwards would not be seen.
+    // Give the captured mocks a Map-backed behaviour for these tests.
+    beforeEach(() => {
+      const data = new Map<string, string>();
+      vi.mocked(globalThis.localStorage.getItem).mockImplementation(
+        key => data.get(key) ?? null
+      );
+      vi.mocked(globalThis.localStorage.setItem).mockImplementation(
+        (key, value) => void data.set(key, value)
+      );
+      vi.mocked(globalThis.localStorage.removeItem).mockImplementation(
+        key => void data.delete(key)
+      );
+    });
+
+    afterEach(() => {
+      act(() => {
+        useUIStore.getState().setTheme(THEMES.LIGHT);
+      });
+      vi.mocked(globalThis.localStorage.getItem).mockReset();
+      vi.mocked(globalThis.localStorage.setItem).mockReset();
+      vi.mocked(globalThis.localStorage.removeItem).mockReset();
+      vi.mocked(window.matchMedia as unknown as Mock).mockImplementation(
+        query =>
+          ({
+            matches: false,
+            media: query,
+            onchange: null,
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+          }) as MediaQueryList
+      );
+    });
+
+    const persistTheme = (theme: string) => {
+      globalThis.localStorage.setItem(
+        STORAGE_KEYS.USER_PREFERENCES,
+        JSON.stringify({ state: { theme, isSidebarOpen: true }, version: 0 })
+      );
+      document.documentElement.classList.remove('dark');
+    };
+
+    it('applies a persisted dark theme to the document on rehydrate', async () => {
+      persistTheme(THEMES.DARK);
+
+      await useUIStore.persist.rehydrate();
+
+      expect(useUIStore.getState().theme).toBe(THEMES.DARK);
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+    });
+
+    it('applies no dark class for a persisted light theme', async () => {
+      persistTheme(THEMES.LIGHT);
+
+      await useUIStore.persist.rehydrate();
+
+      expect(useUIStore.getState().theme).toBe(THEMES.LIGHT);
+      expect(document.documentElement.classList.contains('dark')).toBe(false);
+    });
+
+    it('resolves a persisted system theme against the OS preference', async () => {
+      vi.mocked(window.matchMedia as unknown as Mock).mockImplementation(
+        query =>
+          ({
+            matches: true,
+            media: query,
+            onchange: null,
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+          }) as MediaQueryList
+      );
+      persistTheme(THEMES.SYSTEM);
+
+      await useUIStore.persist.rehydrate();
+
+      expect(useUIStore.getState().theme).toBe(THEMES.SYSTEM);
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+    });
   });
 
   it('handles mobile state', () => {
