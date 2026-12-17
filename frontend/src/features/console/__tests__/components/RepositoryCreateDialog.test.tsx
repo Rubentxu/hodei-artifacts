@@ -176,9 +176,9 @@ describe('RepositoryCreateDialog', () => {
     await user.click(screen.getByRole('radio', { name: /Hosted/ }));
     await user.click(screen.getByRole('button', { name: 'Create' }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'The request was not understood'
-    );
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('the modality is not served');
+    expect(alert.textContent).not.toContain('The request was not understood');
   });
 
   it('offers a newly supported format from capabilities without a frontend allowlist', async () => {

@@ -107,6 +107,41 @@ describe('failureOf', () => {
   it('says that the service is not there when the deployment does not serve it', () => {
     expect(failureOf(failed(501, {})).kind).toBe('unavailable');
   });
+
+  it('keeps the precise message of a validation failure', () => {
+    const failure = failureOf(
+      failed(400, {
+        error: 'invalid',
+        message: 'the digest abc is not a digest',
+      })
+    );
+
+    expect(failure.kind).toBe('invalid');
+    expect(failure.message).toBe('the digest abc is not a digest');
+    expect(failure.status).toBe(400);
+  });
+
+  it('falls back to the generic validation message when the server sent none', () => {
+    expect(failureOf(failed(400, { error: 'invalid' })).message).toBe(
+      'The request was not understood.'
+    );
+    expect(
+      failureOf(failed(400, { error: 'invalid', message: '   ' })).message
+    ).toBe('The request was not understood.');
+  });
+
+  it('does not pass the server message of other kinds through', () => {
+    const failure = failureOf(
+      failed(403, {
+        error: 'permission',
+        message: 'Principal alice cannot read repository private-repo',
+      })
+    );
+
+    expect(failure.kind).toBe('permission');
+    expect(failure.message).toBe('You are not allowed to do this.');
+    expect(failure.message).not.toMatch(/alice|private-repo/i);
+  });
 });
 
 describe('theReasonsOf', () => {

@@ -98,7 +98,14 @@ export const failureOf = (error: unknown): Failure => {
   const kind = theKindOf(response.data) ?? BY_STATUS[status] ?? 'indeterminate';
   return {
     kind,
-    message: MESSAGES[kind],
+    // A validation failure carries the precise reason the server gave
+    // for this caller's own request, so the person can fix it. Every
+    // other kind keeps its generic message: what the server says there
+    // may name a principal or a resource, and the console never does.
+    message:
+      kind === 'invalid'
+        ? (theServerMessageOf(response.data) ?? MESSAGES[kind])
+        : MESSAGES[kind],
     status,
     ...correlationField,
   };
@@ -119,6 +126,15 @@ export const theReasonsOf = (error: unknown): string[] => {
   const reasons = (data as { reasons?: unknown }).reasons;
   if (!Array.isArray(reasons)) return [];
   return reasons.filter((reason): reason is string => typeof reason === 'string');
+};
+
+/** The precise message the body declares, when it declares a non-blank one. */
+const theServerMessageOf = (data: unknown): string | undefined => {
+  if (typeof data !== 'object' || data === null) return undefined;
+  const message = (data as { message?: unknown }).message;
+  if (typeof message !== 'string') return undefined;
+  const trimmed = message.trim();
+  return trimmed === '' ? undefined : trimmed;
 };
 
 /** The kind that the body declares, when it declares one. */
