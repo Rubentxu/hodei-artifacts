@@ -315,6 +315,27 @@ export const BrowseView = ({
     setParams(next);
   };
 
+  // The pager reads as pages, not as an offset. A total the API did
+  // not count is never invented: then the page is named with the
+  // "more" the API did report, or on its own when there is no more.
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const searchTotal = search.data?.total ?? null;
+  const searchMore = search.data?.more ?? false;
+  const shownOnPage = search.data?.results.length ?? 0;
+  const totalPages =
+    searchTotal !== null
+      ? Math.max(1, Math.ceil(searchTotal / PAGE_SIZE))
+      : null;
+  const pageLabel =
+    totalPages !== null
+      ? `Page ${currentPage} of ${totalPages}` +
+        (shownOnPage > 0
+          ? ` — ${offset + 1}–${offset + shownOnPage} of ${searchTotal}`
+          : '')
+      : searchMore
+        ? `Page ${currentPage} — more after this page`
+        : `Page ${currentPage}`;
+
   const hasFilters = Boolean(
     (!lockedRepository && effectiveRepository) ||
       packageName ||
@@ -514,7 +535,7 @@ export const BrowseView = ({
                 Previous
               </Button>
               <span className="text-xs text-[var(--hodei-text-muted)]">
-                From {offset}
+                {pageLabel}
               </span>
               <Button
                 variant="outline"

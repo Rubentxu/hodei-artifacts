@@ -111,7 +111,11 @@ const ModalFooter = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      'flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2',
+      // On mobile the visual order is the DOM order: a hint, if any,
+      // first, then the secondary action and the primary one last.
+      // Reversing the column put the primary above Cancel and buried
+      // the hint below the buttons. Desktop keeps its row unchanged.
+      'flex flex-col gap-2 sm:flex-row sm:justify-end sm:gap-0 sm:space-x-2',
       className
     )}
     {...props}

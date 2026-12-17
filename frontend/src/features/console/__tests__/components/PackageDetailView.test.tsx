@@ -237,6 +237,46 @@ describe('PackageDetailView', () => {
     );
   });
 
+  it.each([theDigest, `sha256:${theDigest}`])(
+    'omits Version in Identity when it repeats the digest (%s)',
+    async packageVersion => {
+      server.use(
+        http.get('/api/v1/packages/:repository/*', () =>
+          HttpResponse.json({
+            ...thePackage,
+            package_version: packageVersion,
+            published: {
+              ...thePackage.published,
+              package_version: packageVersion,
+            },
+          })
+        )
+      );
+      render(
+        <MemoryRouter>
+          <PackageDetailView repository="libs" path="x" />
+        </MemoryRouter>
+      );
+
+      expect(
+        await screen.findAllByText(`sha256:${theDigest}`)
+      ).not.toHaveLength(0);
+      expect(screen.queryByText('Version')).not.toBeInTheDocument();
+      expect(screen.getByText('Digest')).toBeInTheDocument();
+    }
+  );
+
+  it('still shows Version when it is a distinct value', async () => {
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Version')).toBeInTheDocument();
+    expect(screen.getByText('2.32.3')).toBeInTheDocument();
+  });
+
   it('distinguishes distribution trust from individual evidence statuses', async () => {
     const user = userEvent.setup();
     render(

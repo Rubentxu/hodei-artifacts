@@ -237,6 +237,36 @@ describe('Modal focus lifecycle with real Radix primitives', () => {
     focus.mockRestore();
   });
 
+  it('lays the footer out in DOM order on mobile and in a row on desktop', () => {
+    renderStrict(
+      <Modal open onOpenChange={() => {}}>
+        <ModalContent aria-label="New repository">
+          <ModalTitle>New repository</ModalTitle>
+          <ModalDescription>Client connection instructions</ModalDescription>
+          <ModalFooter role="group" aria-label="Creation actions">
+            <p aria-live="polite">Still needed: name.</p>
+            <button>Cancel</button>
+            <button>Create</button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
+    );
+
+    const footer = screen.getByRole('group', { name: 'Creation actions' });
+    // Mobile visual order follows the DOM: the hint first, then Cancel,
+    // with the primary action last -- never reversed above them.
+    expect(footer.classList.contains('flex-col-reverse')).toBe(false);
+    expect(footer.classList.contains('flex-col')).toBe(true);
+    expect(footer.classList.contains('sm:flex-row')).toBe(true);
+    const [hint, cancel, create] = Array.from(footer.children);
+    expect(
+      hint.compareDocumentPosition(cancel) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      cancel.compareDocumentPosition(create) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
   it('keeps focus targets separate across instances and repeated openings', async () => {
     const user = userEvent.setup();
     renderStrict(
