@@ -209,35 +209,41 @@ pub async fn get_usage(
     // sizes of the account's assets, which survives a restart and
     // every replica reads the same. Only a deployment with neither
     // answers with the local counter, and says so.
-    let (stored_bytes, in_flight_bytes, active_uploads, storage_authority, storage_durable, in_flight_durable) =
-        match &durable {
-            Some(observed) => (
-                observed.stored_bytes,
-                observed.in_flight_bytes,
-                observed.active_uploads,
-                authority.unwrap_or("in-process").to_owned(),
+    let (
+        stored_bytes,
+        in_flight_bytes,
+        active_uploads,
+        storage_authority,
+        storage_durable,
+        in_flight_durable,
+    ) = match &durable {
+        Some(observed) => (
+            observed.stored_bytes,
+            observed.in_flight_bytes,
+            observed.active_uploads,
+            authority.unwrap_or("in-process").to_owned(),
+            true,
+            true,
+        ),
+        None => match catalog_stored_bytes(&state, account).await? {
+            Some(catalog_bytes) => (
+                catalog_bytes,
+                shaping.in_flight_bytes,
+                shaping.active_uploads,
+                "catalog".to_owned(),
                 true,
-                true,
+                false,
             ),
-            None => match catalog_stored_bytes(&state, account).await? {
-                Some(catalog_bytes) => (
-                    catalog_bytes,
-                    shaping.in_flight_bytes,
-                    shaping.active_uploads,
-                    "catalog".to_owned(),
-                    true,
-                    false,
-                ),
-                None => (
-                    shaping.stored_bytes,
-                    shaping.in_flight_bytes,
-                    shaping.active_uploads,
-                    "in-process".to_owned(),
-                    false,
-                    false,
-                ),
-            },
-        };
+            None => (
+                shaping.stored_bytes,
+                shaping.in_flight_bytes,
+                shaping.active_uploads,
+                "in-process".to_owned(),
+                false,
+                false,
+            ),
+        },
+    };
     let note = match (authority, storage_durable, storage_authority.as_str()) {
         (Some(name), _, _) => format!(
             "the stored bytes and the bytes in flight are kept by '{name}': they survive a \
@@ -556,9 +562,15 @@ mod tests {
             "in-process"
         };
         let note = match source {
-            "authority" => "the stored bytes and the bytes in flight are kept by 'the-test-authority': they survive a restart and every replica of the deployment reads the same ones; the session counters are this process's rate shaping",
-            "catalog" => "no quota authority keeps the stored bytes here: the stored bytes are the sum of the sizes of this account's assets in the catalog, which survives a restart and every replica reads the same; the session counters are this process's rate shaping",
-            _ => "this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book",
+            "authority" => {
+                "the stored bytes and the bytes in flight are kept by 'the-test-authority': they survive a restart and every replica of the deployment reads the same ones; the session counters are this process's rate shaping"
+            }
+            "catalog" => {
+                "no quota authority keeps the stored bytes here: the stored bytes are the sum of the sizes of this account's assets in the catalog, which survives a restart and every replica reads the same; the session counters are this process's rate shaping"
+            }
+            _ => {
+                "this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book"
+            }
         };
         serde_json::json!({
             "account": account,
@@ -718,8 +730,14 @@ mod tests {
         let durable = usage_harness(Some(authority), authorization_calls.clone());
         let _durable_ticket = durable.state.quota.begin("acme", Some(13)).await.unwrap();
         for (token, expected) in [
-            ("alice", expected_usage("acme", 600, 77, 9, 1, "authority", true)),
-            ("bob", expected_usage("other", 901, 22, 4, 0, "authority", true)),
+            (
+                "alice",
+                expected_usage("acme", 600, 77, 9, 1, "authority", true),
+            ),
+            (
+                "bob",
+                expected_usage("other", 901, 22, 4, 0, "authority", true),
+            ),
         ] {
             let (status, headers, bytes) = usage_response(&durable, PATH, Some(token)).await;
             assert_eq!(status, StatusCode::OK);
@@ -980,15 +998,21 @@ mod tests {
             .await
             .expect("the upload answers");
         assert_eq!(created.status(), StatusCode::CREATED);
-        assert_eq!(harness.catalog.asset_count(), 1, "the upload published an asset");
+        assert_eq!(
+            harness.catalog.asset_count(),
+            1,
+            "the upload published an asset"
+        );
         let usage = the_usage(&harness).await;
         assert_eq!(
-            usage["stored_bytes"],
-            9,
+            usage["stored_bytes"], 9,
             "the immediate read already counts the uploaded asset: {usage}"
         );
         assert_eq!(usage["accounting"]["durable_storage"]["durable"], true);
-        assert_eq!(usage["accounting"]["durable_storage"]["authority"], "catalog");
+        assert_eq!(
+            usage["accounting"]["durable_storage"]["authority"],
+            "catalog"
+        );
         assert!(
             usage["note"]
                 .as_str()
@@ -1003,7 +1027,11 @@ mod tests {
             .await
             .expect("the second upload answers");
         assert_eq!(again.status(), StatusCode::CREATED);
-        assert_eq!(harness.catalog.asset_count(), 2, "the second path published its asset");
+        assert_eq!(
+            harness.catalog.asset_count(),
+            2,
+            "the second path published its asset"
+        );
         let usage = the_usage(&harness).await;
         assert_eq!(
             usage["stored_bytes"], 18,
@@ -1056,7 +1084,10 @@ mod tests {
             .await
             .expect("the restarted process answers the usage")
             .0;
-        assert_eq!(usage.stored_bytes, 9, "the catalog sum does not restart at zero");
+        assert_eq!(
+            usage.stored_bytes, 9,
+            "the catalog sum does not restart at zero"
+        );
         assert_eq!(usage.accounting.durable_storage.authority, "catalog");
         assert!(usage.accounting.durable_storage.durable);
     }
