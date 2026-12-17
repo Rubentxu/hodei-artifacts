@@ -48,18 +48,27 @@ image:
   # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
   tag: ""
   # Digest del manifiesto publicado en GHCR para el tag
-  # `0.7.0-main-f931461` (imagen construida en HSP-493.7 desde
-  # origin/main fbc4a88 mas el arreglo de modos de f931461: incluye
-  # el serving honesto de HSP-493.6 —404 en assets ausentes y aviso
-  # visible de la consola—, sirve el contrato 1.0.0 y deja
-  # atravesable el directorio de assets), resuelto el 2026-12-16
-  # del registro (flujo token+manifest con curl; corroborado con
-  # skopeo inspect).
+  # `0.7.0-main-4930971-fix1` (imagen construida en HSP-512 desde
+  # 4930971b033eb91fccc4d4b36bb0ffcccfb078b3: el corte AUD16+REV16
+  # ed0406e con los tipos del contrato regenerados y commiteados, sin
+  # lo cual `check:api-types` salía rojo. Historia de tags, ninguno
+  # sobrescrito: `0.7.0-main-ed0406e` conserva la primera construccion,
+  # cuyo binario enlazaba el glibc del host y crasheo en el primer
+  # upgrade (rev4 fallida, rollback a rev3); queda publicado y sin
+  # fijar en este chart. `0.7.0-main-ed0406e-fix1` (rev7) es la
+  # recompilada con cargo-zigbuild para glibc 2.36 desde el árbol
+  # limpio ed0406e sin regenerar los tipos, así que no correspondía al
+  # árbol aceptado; la imagen fijada ahora es su reedición desde el
+  # SHA con los tipos commiteados (suite frontend y type-check
+  # completos en verde; sirve el contrato 1.0.0). Resuelto el
+  # 2026-12-17 del registro (flujo token+manifest con curl) y
+  # corroborado con el digest del manifiesto del archivo OCI
+  # exportado.
   # Es el digest del manifiesto OCI que el registro reproduce, no el
   # `oci.digest` local de podman inspect (ver «La imagen que instala
   # este chart» en README.md). Fijarlo es la recomendación del chart:
   # la etiqueta sola puede volver a apuntar a otros bytes.
-  digest: sha256:0af19b811400c72debad7e332f78682e73d04611208719b8de4e8ad27b48459b
+  digest: sha256:010a919f119b4656cb888e21802bd74cc71fa655280f56b4f11914f6d4c7e853
   pullPolicy: IfNotPresent
 
 # El paquete en GHCR es privado (verificado al resolver el digest):
