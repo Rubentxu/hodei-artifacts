@@ -295,6 +295,21 @@ security:
     enabled: false
     policiesCedar: ""
     schemaJson: ""
+  # Trusted-publishers credential secret (HSP-534): by reference to an
+  # existing Secret holding the at-least-32-byte secret from which the
+  # key that signs the short-lived OIDC publisher credentials is
+  # derived (rendered as HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET).
+  # Empty existingSecret (the default) renders nothing: the product
+  # does not mount the OIDC exchange and the handler answers 501
+  # honestly. Declaring it mounts the exchange only with the proxy
+  # plane (the egress that fetches the issuers' JWKS): with a declared
+  # secret but no proxy plane the product refuses to boot on purpose.
+  # The value is always the operator's, by reference, never inline,
+  # and distinct from the user JWT secret (secrets.jwtSecretKey) on
+  # purpose: a user token can never be a publisher credential.
+  publisherCredentialSecret:
+    existingSecret: ""
+    key: publisher-credential-secret
 
 # Signing keys of the Terraform mirror archive URLs. The secrets live in an
 # existing Secret (never inline): each entry names the key id and the key of the

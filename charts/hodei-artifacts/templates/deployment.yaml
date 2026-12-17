@@ -13,6 +13,20 @@ ignored or rendering an empty bundle. */}}
 {{- $cedarSchema := toString ($cedarBundle.schemaJson | default "") -}}
 {{- $effectivePolicyPath := default "/etc/hodei/policies.cedar" $sec.authorizationPolicyPath -}}
 {{- $effectiveSchemaPath := default "/etc/hodei/schema.json" $sec.authorizationSchemaPath -}}
+{{- /* Trusted-publishers credential secret (HSP-534): opt-in by
+reference, like the other subsystem secrets. Declared
+(publisherCredentialSecret.existingSecret set), it renders
+HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET below and the product
+mounts the OIDC exchange — only with the proxy plane, without
+which the product refuses to boot on purpose. Undeclared, nothing
+renders. A declared Secret with an empty key would render a
+broken reference, so it fails here instead. */}}
+{{- $publisherSecret := $sec.publisherCredentialSecret | default dict -}}
+{{- $publisherExistingSecret := trim (toString ($publisherSecret.existingSecret | default "")) -}}
+{{- $publisherKey := trim (toString ($publisherSecret.key | default "")) -}}
+{{- if and $publisherExistingSecret (not $publisherKey) -}}
+{{- fail "security.publisherCredentialSecret.existingSecret is declared but security.publisherCredentialSecret.key is empty: declare the key of the existing Secret that holds the trusted-publishers credential secret (for example publisher-credential-secret), or clear security.publisherCredentialSecret.existingSecret to keep the OIDC exchange unmounted" -}}
+{{- end -}}
 {{- if and (not $cedarEnabled) (or (trim $cedarPolicies) (trim $cedarSchema)) -}}
 {{- fail "security.authorizationBundle: policiesCedar/schemaJson are declared but authorizationBundle.enabled is false: set security.authorizationBundle.enabled: true to render the chart-managed bundle, or remove the content (with the bundle disabled, the operator's own ConfigMap/Secret via extraVolumes remains the way)" -}}
 {{- end -}}
@@ -464,6 +478,24 @@ spec:
             {{- if eq (toString ($sec.adminApiEnabled | default false)) "true" }}
             - name: HODEI_SECURITY__ADMIN_API_ENABLED
               value: "true"
+            {{- end }}
+            {{- /* Trusted publishers (HSP-534): opt-in by reference,
+            absent from the environment when undeclared — the product
+            then does not mount the OIDC exchange and the handler
+            answers 501 honestly. Declared, the secret reaches the
+            product as HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET;
+            the exchange still mounts only with the proxy plane
+            (egress for the issuers' JWKS), and the product refuses
+            to boot with a declared secret but no proxy plane. The
+            Cedar permit ManageTrustedPublishers decides who may
+            manage publishers once mounted. */}}
+            {{- if $publisherExistingSecret }}
+            - name: HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $publisherExistingSecret }}
+                  key: {{ $publisherKey }}
+                  optional: true
             {{- end }}
             {{- if .Values.signing.existingSecret }}
             - name: HODEI_SIGNING__TTL_SECS

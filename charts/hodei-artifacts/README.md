@@ -305,6 +305,35 @@ o los renderiza y monta el chart desde
 ambos casos el contenido lo declara el operador; el chart no trae
 política por defecto.
 
+El secreto de credencial de los **trusted publishers** (OIDC,
+HSP-534) se declara igual de por referencia, con su propio knob:
+`security.publisherCredentialSecret.existingSecret` nombra el
+Secret existente del operador y `.key` su clave (por defecto
+`publisher-credential-secret`, de al menos 32 bytes). Declarado,
+el chart renderiza `HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET`
+desde ese Secret y el producto monta el intercambio OIDC, que
+gobierna el permiso Cedar `ManageTrustedPublishers`. Dos
+condiciones que el operador debe conocer antes de declararlo:
+con el secreto declarado el arranque **exige el proxy plane**
+(el egress que obtiene los JWKS de los emisores); sin él, el
+producto no arranca, a propósito. Y sin declararlo no se
+renderiza nada: el handler responde `501` («trusted publishers
+are not configured») y la superficie queda inerte. Es un secreto
+distinto del JWT de usuario a propósito: un token de usuario
+nunca vale como credencial de publisher. El perfil de producción
+lo declara cerrado (`existingSecret: ""`).
+
+```bash
+kubectl create secret generic hodei-runtime \
+  --from-literal=publisher-credential-secret="$(openssl rand -hex 32)"
+```
+
+```yaml
+security:
+  publisherCredentialSecret:
+    existingSecret: hodei-runtime   # clave publisher-credential-secret
+```
+
 La consecuencia práctica (HSP-516): con `console.enabled` (el valor
 por defecto) y **sin** el bundle declarado, la instalación arranca
 sana, la consola se sirve y **nadie puede iniciar sesión** —ningún
