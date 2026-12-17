@@ -267,6 +267,24 @@ describe('Modal focus lifecycle with real Radix primitives', () => {
     ).toBeTruthy();
   });
 
+  it('gives the built-in close button a 24px touch target', async () => {
+    const user = userEvent.setup();
+    renderStrict(<ControlledModal />);
+    await user.click(screen.getByRole('button', { name: 'Open Recipe' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Recipe' });
+    const footer = within(dialog).getByRole('group', {
+      name: 'Recipe actions',
+    });
+    const headerClose = within(dialog)
+      .getAllByRole('button', { name: 'Close' })
+      .find(button => !footer.contains(button));
+    // WCAG 2.5.8 asks for at least 24 CSS px in both dimensions; the
+    // 16px icon keeps its size and centre, the box around it grows.
+    expect(headerClose?.classList.contains('h-6')).toBe(true);
+    expect(headerClose?.classList.contains('w-6')).toBe(true);
+    await closeDialog(user, 'Escape');
+  });
+
   it('keeps focus targets separate across instances and repeated openings', async () => {
     const user = userEvent.setup();
     renderStrict(

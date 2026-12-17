@@ -593,10 +593,11 @@ interface TheResultProps {
 const TheResult = ({ hit, browseSearch }: TheResultProps) => (
   <li className="flex flex-wrap items-center justify-between gap-3 py-3">
     <div className="flex flex-col">
+      {/* WCAG 2.5.8: a 24px minimum touch target, without enlarging the type. */}
       <Link
         to={buildPackageDetailPath(hit.repository, hit.asset_path)}
         state={{ browseSearch }}
-        className="text-sm font-medium text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
+        className="inline-flex min-h-6 items-center text-sm font-medium text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
       >
         {hit.package_name || hit.asset_path}
       </Link>

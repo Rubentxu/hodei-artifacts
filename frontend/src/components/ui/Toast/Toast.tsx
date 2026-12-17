@@ -135,7 +135,7 @@ export const Toast = ({ notification, onClose }: ToastProps) => {
             <div className="ml-4 flex flex-shrink-0">
               <button
                 onClick={handleClose}
-                className="inline-flex text-[var(--hodei-text-faint)] hover:text-[var(--hodei-text-muted)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--hodei-focus-ring)]"
+                className="inline-flex h-6 w-6 items-center justify-center text-[var(--hodei-text-faint)] hover:text-[var(--hodei-text-muted)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--hodei-focus-ring)]"
               >
                 <span className="sr-only">Close</span>
                 <svg
