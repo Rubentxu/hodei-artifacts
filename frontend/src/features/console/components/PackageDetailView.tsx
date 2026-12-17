@@ -323,9 +323,7 @@ export const PackageDetailView = ({
             {asset.repository} · {asset.asset_path}
           </p>
           {asset.trust.state === 'quarantined' && (
-            <p className="text-sm text-gray-600">
-              {QUARANTINED_EXPLANATION}
-            </p>
+            <p className="text-sm text-gray-600">{QUARANTINED_EXPLANATION}</p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
