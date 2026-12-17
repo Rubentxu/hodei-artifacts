@@ -143,6 +143,25 @@ describe('validateOrigin & resolveValidatedBaseUrl', () => {
     });
   });
 
+  it('keeps an explicit standard configured port over the browser port', () => {
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com:443',
+        'https://artifacts.example.com:8443'
+      )
+    ).toEqual({
+      baseUrl: 'https://artifacts.example.com',
+      authority: 'artifacts.example.com',
+      source: 'configured',
+    });
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com:443/',
+        'https://artifacts.example.com:8443'
+      )?.source
+    ).toBe('configured');
+  });
+
   it('builds recipes on the effective port so the copied endpoint resolves', () => {
     const resolved = resolveValidatedBaseUrl(
       'https://artifacts.127-0-0-1.nip.io',
