@@ -648,7 +648,10 @@ inmutables); el mecanismo queda probado extremo a extremo contra un
 `registry:2` en loopback por `scripts/test-publish-chart.sh`
 (empaque → push → pull por digest → render equivalente → ensayo de
 instalación sin checkout, con los negativos de inmutabilidad y de
-resolución fallida).
+resolución fallida). Lo ejercitado es el pull por `@digest` con
+template e install en dry-run de cliente; instalar por `--version`
+de tag, `helm pull --untar` o con `--wait` son formas estándar de
+helm que aquí no se han ejercitado de extremo a extremo.
 
 El cliente instala por referencia, sin checkout del repo:
 
