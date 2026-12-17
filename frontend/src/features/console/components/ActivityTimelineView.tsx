@@ -129,8 +129,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
   const runtime = useRuntimeObservations(artifactHrn, scoped);
   const usage = useArtifactUsage(repository, digest, usageScoped);
 
-  const [kindFilter, setKindFilter] =
-    useState<ActivityFilters['kind']>('all');
+  const [kindFilter, setKindFilter] = useState<ActivityFilters['kind']>('all');
   const [textFilter, setTextFilter] = useState('');
   const [fromFilter, setFromFilter] = useState('');
   const [toFilter, setToFilter] = useState('');
@@ -228,9 +227,9 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
                 <span className="font-semibold text-gray-900">
                   {repository}
                 </span>{' '}
-                at <span className="font-mono">{digest}</span>. Audit events
-                are narrowed to this digest; risk, runtime and usage join
-                the same line at their own times.
+                at <span className="font-mono">{digest}</span>. Audit events are
+                narrowed to this digest; risk, runtime and usage join the same
+                line at their own times.
               </>
             )}
           </p>
@@ -343,10 +342,10 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           </div>
 
           <p className="text-xs text-gray-600">
-            Filters apply to the entries loaded so far. The audit history
-            is paginated by the service (cursor); loading more extends
-            this line. Risk, runtime and usage are single reads per
-            artifact and do not paginate.
+            Filters apply to the entries loaded so far. The audit history is
+            paginated by the service (cursor); loading more extends this line.
+            Risk, runtime and usage are single reads per artifact and do not
+            paginate.
           </p>
         </div>
 
@@ -460,19 +459,13 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
                   <span className="font-medium text-gray-900">
                     {entry.title}
                   </span>
-                  <time
-                    dateTime={entry.at}
-                    className="text-xs text-gray-500"
-                  >
+                  <time dateTime={entry.at} className="text-xs text-gray-500">
                     {formatWhen(entry.at)}
                   </time>
                 </div>
                 <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
                   {entry.facts.map((f, factIndex) => (
-                    <div
-                      key={`${f.label}-${factIndex}`}
-                      className="flex gap-2"
-                    >
+                    <div key={`${f.label}-${factIndex}`} className="flex gap-2">
                       <dt className="shrink-0 text-gray-500">{f.label}</dt>
                       <dd
                         className="min-w-0 break-words font-medium text-gray-900"
@@ -528,10 +521,10 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           Audit delivery sources
         </h2>
         <p className="mt-1 text-sm text-gray-600">
-          The delivery queue behind the timeline, in counts only: an
-          audit event carries no source name, so sources facet the line
-          as declared queue state here, and each event above carries
-          its own delivery state for filtering.
+          The delivery queue behind the timeline, in counts only: an audit event
+          carries no source name, so sources facet the line as declared queue
+          state here, and each event above carries its own delivery state for
+          filtering.
         </p>
 
         <div className="mt-4 flex flex-col gap-4">
@@ -557,59 +550,56 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
             </p>
           )}
 
-          {sources.data &&
-            sources.data.sources.map(source => (
-              <div
-                key={source.name}
-                data-testid="audit-source"
-                className="rounded-md border border-gray-200 bg-white px-4 py-3"
-              >
-                <div className="flex flex-wrap items-baseline gap-x-3">
-                  <h3 className="font-medium text-gray-900">{source.name}</h3>
-                </div>
-                <p className="mt-1 text-xs text-gray-600">{source.scope}</p>
-                <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
-                  <div className="flex gap-2">
-                    <dt className="shrink-0 text-gray-500">Status</dt>
-                    <dd className="font-medium text-gray-900">
-                      {source.status}
-                    </dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="shrink-0 text-gray-500">Waiting</dt>
-                    <dd className="font-medium text-gray-900">
-                      {source.waiting}
-                    </dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="shrink-0 text-gray-500">Lag</dt>
-                    <dd className="font-medium text-gray-900">
-                      {source.lag_secs === null
-                        ? 'Nothing waiting: no lag'
-                        : `${source.lag_secs}s`}
-                    </dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="shrink-0 text-gray-500">Max attempts</dt>
-                    <dd className="font-medium text-gray-900">
-                      {source.max_attempts}
-                    </dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="shrink-0 text-gray-500">Heartbeat</dt>
-                    <dd className="font-medium text-gray-900">
-                      {source.heartbeat_at ?? 'Not stamped yet: unknown'}
-                    </dd>
-                  </div>
-                  <div className="flex gap-2">
-                    <dt className="shrink-0 text-gray-500">Checkpoint</dt>
-                    <dd className="font-medium text-gray-900">
-                      {source.checkpoint ?? 'Not stamped yet: unknown'}
-                    </dd>
-                  </div>
-                </dl>
+          {sources.data?.sources.map(source => (
+            <div
+              key={source.name}
+              data-testid="audit-source"
+              className="rounded-md border border-gray-200 bg-white px-4 py-3"
+            >
+              <div className="flex flex-wrap items-baseline gap-x-3">
+                <h3 className="font-medium text-gray-900">{source.name}</h3>
               </div>
-            ))}
+              <p className="mt-1 text-xs text-gray-600">{source.scope}</p>
+              <dl className="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+                <div className="flex gap-2">
+                  <dt className="shrink-0 text-gray-500">Status</dt>
+                  <dd className="font-medium text-gray-900">{source.status}</dd>
+                </div>
+                <div className="flex gap-2">
+                  <dt className="shrink-0 text-gray-500">Waiting</dt>
+                  <dd className="font-medium text-gray-900">
+                    {source.waiting}
+                  </dd>
+                </div>
+                <div className="flex gap-2">
+                  <dt className="shrink-0 text-gray-500">Lag</dt>
+                  <dd className="font-medium text-gray-900">
+                    {source.lag_secs === null
+                      ? 'Nothing waiting: no lag'
+                      : `${source.lag_secs}s`}
+                  </dd>
+                </div>
+                <div className="flex gap-2">
+                  <dt className="shrink-0 text-gray-500">Max attempts</dt>
+                  <dd className="font-medium text-gray-900">
+                    {source.max_attempts}
+                  </dd>
+                </div>
+                <div className="flex gap-2">
+                  <dt className="shrink-0 text-gray-500">Heartbeat</dt>
+                  <dd className="font-medium text-gray-900">
+                    {source.heartbeat_at ?? 'Not stamped yet: unknown'}
+                  </dd>
+                </div>
+                <div className="flex gap-2">
+                  <dt className="shrink-0 text-gray-500">Checkpoint</dt>
+                  <dd className="font-medium text-gray-900">
+                    {source.checkpoint ?? 'Not stamped yet: unknown'}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          ))}
         </div>
       </section>
     </div>

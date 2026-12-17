@@ -28,9 +28,9 @@ const Dashboard = () => (
     <Card className="p-6">
       <h2 className="text-lg font-semibold">Explore the registry</h2>
       <p className="mt-2 text-sm text-[var(--hodei-text-muted)]">
-        Browse repositories and artifacts, and review the activity recorded
-        on your account. Popularity and download statistics are not available
-        in this console.
+        Browse repositories and artifacts, and review the activity recorded on
+        your account. Popularity and download statistics are not available in
+        this console.
       </p>
       <nav
         aria-label="Registry navigation"

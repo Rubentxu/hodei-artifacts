@@ -157,9 +157,7 @@ export const riskEntryOf = (risk: RiskAssessment): ActivityEntry => {
 };
 
 /** Every listed runtime observation as an entry, dated at its last sight. */
-export const runtimeEntriesOf = (
-  view: RuntimeObservations
-): ActivityEntry[] =>
+export const runtimeEntriesOf = (view: RuntimeObservations): ActivityEntry[] =>
   view.observations.map(observation => ({
     id: `runtime:${observation.evidence_id}`,
     kind: 'runtime' as const,
@@ -282,7 +280,8 @@ export const entryMatchesFilters = (
 export const filterEntries = (
   entries: readonly ActivityEntry[],
   filters: ActivityFilters
-): ActivityEntry[] => entries.filter(entry => entryMatchesFilters(entry, filters));
+): ActivityEntry[] =>
+  entries.filter(entry => entryMatchesFilters(entry, filters));
 
 /**
  * The canonical artifact HRN of a package, as the service itself
@@ -291,8 +290,14 @@ export const filterEntries = (
  * region and account). The risk and runtime reads require this exact
  * name; the capsule subject names the repository, not the artifact.
  */
-export const artifactHrnForPackage = (asset: PackageView): string => {
-  const subject = asset.capsule.profile.subject;
+export const artifactHrnForPackage = (asset: PackageView): string | null => {
+  const subject = asset.capsule?.profile?.subject;
+  if (!subject) {
+    // Without the capsule subject there is no region/account to name
+    // the artifact by: no canonical name is built, and no scoped
+    // activity link is offered for this asset.
+    return null;
+  }
   const region = subject.region ?? 'global';
   return `hrn:${subject.partition}:${subject.service}:${region}:${subject.account_id}:artifact/${asset.repository}/${asset.digest.algorithm}-${asset.digest.value}`;
 };

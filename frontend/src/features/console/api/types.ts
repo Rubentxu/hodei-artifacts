@@ -382,8 +382,7 @@ export type AuditEventsPage = components['schemas']['AuditEventsPage'];
 export type AuditSource = components['schemas']['AuditSourceView'];
 
 /** The state of every audit delivery source. */
-export type AuditSources =
-  components['schemas']['AuditSourcesView'];
+export type AuditSources = components['schemas']['AuditSourcesView'];
 
 /** The contextual risk assessment of one artifact of the caller's account. */
 export type RiskAssessment = components['schemas']['RiskAssessmentView'];

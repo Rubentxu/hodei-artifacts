@@ -284,10 +284,9 @@ export const auditEvents = async (
 export const auditSources = async (
   signal?: AbortSignal
 ): Promise<AuditSources> => {
-  const response = await client.get<AuditSources>(
-    '/observability/sources',
-    { signal }
-  );
+  const response = await client.get<AuditSources>('/observability/sources', {
+    signal,
+  });
   return response.data;
 };
 
