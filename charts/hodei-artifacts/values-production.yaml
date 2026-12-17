@@ -247,14 +247,24 @@ security:
   # el chart no renderiza su contenido. Vacíos = sin bundle: la
   # consola se sirve pero nadie puede iniciar sesión (la
   # verificación del runbook da esa instalación por no lista).
-  # Objetivo de integración: cuando el chart declare el bundle
-  # Cedar gestionado y el interruptor administrativo (HSP-533.1),
-  # este bloque se sustituye por esas claves; hasta entonces se
-  # declara con las vigentes del chart y este perfil funciona solo.
   authIssuer: ""
   authAudience: ""
   authorizationPolicyPath: ""
   authorizationSchemaPath: ""
+  # Bundle Cedar gestionado por el chart (HSP-533.1, integrado):
+  # el operador declara el contenido de SU organización y el chart
+  # lo instala como ConfigMap propio, con checksum de contenido
+  # para reiniciar la API al cambiar. Cerrado por defecto en este
+  # perfil: activar exige policiesCedar y schemaJson no vacíos, y
+  # las rutas declaradas arriba apuntan entonces a los ficheros
+  # del ConfigMap. La superficie administrativa se declara
+  # explícitamente y sigue apagada hasta que el operador la abra
+  # con un permiso de gestión en el bundle.
+  adminApiEnabled: false
+  authorizationBundle:
+    enabled: false
+    policiesCedar: ""
+    schemaJson: ""
 
 # Secret opcional de runtime: `metadata-signer-armor` pasa a
 # HODEI_METADATA_SIGNER_ARMOR con `optional: true` en la plantilla.
@@ -262,8 +272,8 @@ security:
 # completo de autenticación de producción (`security.authIssuer`,
 # `security.authAudience`, `security.authorizationPolicyPath` y
 # `security.authorizationSchemaPath`, todos o ninguno): este perfil
-# no lo declara — la superficie administrativa queda cerrada por la
-# configuración de la imagen (`admin_api_enabled = false`) — y el
+# no lo declara — la superficie administrativa queda cerrada por el
+# interruptor explícito del bloque `security` — y el
 # validador del producto rechaza arrancar con un secreto JWT suelto
 # sin el resto del bundle (verificado en vivo en DPL-04: el chart lo
 # renderizaba incondicionalmente y ningún pod de la API arrancaba).
