@@ -673,6 +673,44 @@ sha_a=$(sha_of_copy 2001-01-01)
 sha_b=$(sha_of_copy 2020-05-05)
 check "helm package: identical sha256 across copies with different mtimes (SOURCE_DATE_EPOCH)" "$([ -n "$sha_a" ] && [ "$sha_a" = "$sha_b" ] && echo ok || echo no)"
 
+# --- DIST-02 (HSP-537): the release package derives version from appVersion --
+# publish-chart.sh packages with --version/--app-version set to the
+# Chart.yaml appVersion (the DIST-03 single version), so the artifact
+# clients install by OCI reference carries version == appVersion with
+# no hand edit of Chart.yaml. These checks pin that the flags keep
+# the HSP-269 reproducibility above, that the archive really carries
+# the derived version, and that the packaged chart renders exactly
+# like the source tree apart from the chart-version fields the
+# derivation changes (the helm.sh/chart label and the storage-binding
+# chart field, both fed by .Chart.Version in the templates).
+chart_version=$(yq -r '.version' "$chart/Chart.yaml")
+sha_of_copy_derived() { # mtime-date -> sha256 of the derived package from a fresh copy
+  local d="$work/pkg-derived-$1"
+  mkdir -p "$d/out"
+  cp -r "$chart" "$d/hodei-artifacts"
+  find "$d/hodei-artifacts" -exec touch -d "$1" {} +
+  SOURCE_DATE_EPOCH=1700000000 helm package "$d/hodei-artifacts" \
+    --version "$chart_app_version" --app-version "$chart_app_version" -d "$d/out" >/dev/null
+  sha256sum "$d"/out/*.tgz | cut -d' ' -f1
+}
+chart_yaml_sha_before=$(sha256sum "$chart/Chart.yaml" | cut -d' ' -f1)
+sha_derived_a=$(sha_of_copy_derived 2001-01-01)
+sha_derived_b=$(sha_of_copy_derived 2020-05-05)
+check "DIST-02: derived package keeps HSP-269 reproducibility (identical sha256 across mtimes with --version/--app-version)" "$([ -n "$sha_derived_a" ] && [ "$sha_derived_a" = "$sha_derived_b" ] && echo ok || echo no)"
+derived_tgz="$work/pkg-derived-2001-01-01/out/hodei-artifacts-$chart_app_version.tgz"
+derived_chart_version=$(tar -xzOf "$derived_tgz" hodei-artifacts/Chart.yaml | yq -r '.version')
+derived_app_version=$(tar -xzOf "$derived_tgz" hodei-artifacts/Chart.yaml | yq -r '.appVersion')
+check "DIST-02: packaged Chart.yaml carries version == appVersion == Cargo version, in the filename too" "$([ -f "$derived_tgz" ] && [ "$derived_chart_version" = "$chart_app_version" ] && [ "$derived_app_version" = "$cargo_version" ] && echo ok || echo no)"
+check "DIST-02: deriving the package version leaves the source Chart.yaml untouched" "$([ "$(sha256sum "$chart/Chart.yaml" | cut -d' ' -f1)" = "$chart_yaml_sha_before" ] && echo ok || echo no)"
+mkdir -p "$work/derived-extract"
+tar -xzf "$derived_tgz" -C "$work/derived-extract"
+derived_render=$(helm template t "$work/derived-extract/hodei-artifacts" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080)
+normalize_versions() {
+  sed -e "s/hodei-artifacts-$chart_version/hodei-artifacts-NORMALIZED/g" \
+      -e "s/hodei-artifacts-$chart_app_version/hodei-artifacts-NORMALIZED/g" <<<"$1"
+}
+check "DIST-02: packaged chart renders like the source tree except the chart-version fields" "$(diff <(normalize_versions "$base") <(normalize_versions "$derived_render") >/dev/null && echo ok || echo no)"
+
 # --- bootstrap.sh against a local double of the Garage admin API v2 (HSP-269) ---
 script="$work/bootstrap.sh"
 q "$rg" "$job" > "$script"

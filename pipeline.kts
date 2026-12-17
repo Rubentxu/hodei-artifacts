@@ -1452,6 +1452,21 @@ pipeline {
                             "bash scripts/test-publish-release.sh",
                         )
                     )
+                // HSP-537: la publicacion OCI del chart contra un
+                // `registry:2` en loopback (contenedor y puerto
+                // efimeros, mismo lock de Podman de esta etapa):
+                // version derivada de appVersion sin tocar Chart.yaml,
+                // push, pull por digest con bytes identicos, render
+                // equivalente y ensayo de instalacion sin checkout,
+                // con sus negativos de inmutabilidad y fail-closed.
+                // Nunca contacta GHCR.
+                    sh(
+                        measureCmd(
+                            "infrastructure:chart-publish",
+                            "execution",
+                            "bash scripts/test-publish-chart.sh",
+                        )
+                    )
                 // La mitad observable del retiro, con el proceso real: el
                 // binario rechaza el perfil embebido con el mensaje de
                 // migracion (nombra la retirada y el perfil [graph]) y no crea
