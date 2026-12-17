@@ -28,8 +28,9 @@ const Dashboard = () => (
     <Card className="p-6">
       <h2 className="text-lg font-semibold">Explore the registry</h2>
       <p className="mt-2 text-sm text-[var(--hodei-text-muted)]">
-        Activity, popularity and download statistics are not available in this
-        console.
+        Browse repositories and artifacts, and review the activity recorded on
+        your account. Popularity and download statistics are not available in
+        this console.
       </p>
       <nav
         aria-label="Registry navigation"
@@ -46,6 +47,12 @@ const Dashboard = () => (
           to="/console/browse"
         >
           Browse artifacts
+        </Link>
+        <Link
+          className="text-[var(--hodei-link)] underline"
+          to="/console/activity"
+        >
+          Account activity
         </Link>
       </nav>
     </Card>

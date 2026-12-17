@@ -38,6 +38,7 @@ import { failureOf, theReasonsOf } from '../api/errors';
 import { downloadAsset } from '../api/consoleApi';
 import type { PackageView, TrustDimension } from '../api/types';
 import { usePackage, usePromote, useRevoke } from '../hooks/useConsole';
+import { artifactHrnForPackage } from '../lib/activityTimeline';
 import {
   buildCanonicalReference,
   buildShareablePackageUrl,
@@ -238,6 +239,7 @@ export const PackageDetailView = ({
   if (!asset) return null;
 
   const digest = formatDigest(asset.digest);
+  const artifactHrn = artifactHrnForPackage(asset);
 
   // In Raw the version is the digest itself: showing both would name
   // the same value twice. Like Blob digest below, Identity omits the
@@ -369,6 +371,18 @@ export const PackageDetailView = ({
                 ? asset.download.reason
                 : 'Direct download is unavailable for this asset.'}
             </span>
+          )}
+          {artifactHrn !== null && (
+            <Link
+              className="text-[var(--hodei-link)] underline"
+              to={`/console/activity?artifact_hrn=${encodeURIComponent(
+                artifactHrn
+              )}&repository=${encodeURIComponent(
+                asset.repository
+              )}&digest=${encodeURIComponent(formatDigest(asset.digest))}`}
+            >
+              View activity for this artifact
+            </Link>
           )}
           {asset.trust.state === 'trusted' ? (
             <Button

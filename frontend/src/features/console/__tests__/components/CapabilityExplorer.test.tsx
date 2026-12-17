@@ -26,7 +26,7 @@ import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
 import type { paths } from '@/shared/types/api-contract.generated';
 
-import { capabilities } from '../../api/consoleApi';
+import type { capabilities } from '../../api/consoleApi';
 import type { Capabilities, ModeCapability } from '../../api/types';
 import { CapabilityExplorer } from '../../components/CapabilityExplorer';
 
@@ -433,8 +433,7 @@ const capabilitiesPayload = (
           !('terraform:proxy' in degradedReasons) &&
           !('hf:hosted' in degradedReasons),
         reason:
-          degradedReasons['terraform:proxy'] ??
-          degradedReasons['hf:hosted'],
+          degradedReasons['terraform:proxy'] ?? degradedReasons['hf:hosted'],
       },
     },
     // The matrix projection reads formats and profiles; the fixture carries
@@ -466,7 +465,9 @@ describe('CapabilityExplorer', () => {
   });
 
   it('shows the complete matrix of every cell the API declares', async () => {
-    expectTypeOf<Awaited<ReturnType<typeof capabilities>>>().toEqualTypeOf<CanonicalCapabilitiesResponse>();
+    expectTypeOf<
+      Awaited<ReturnType<typeof capabilities>>
+    >().toEqualTypeOf<CanonicalCapabilitiesResponse>();
     expectTypeOf<Capabilities>().toEqualTypeOf<CanonicalCapabilitiesResponse>();
 
     renderExplorer();
@@ -646,7 +647,9 @@ describe('CapabilityExplorer', () => {
     );
     renderExplorer();
 
-    const unsupported = await screen.findByTestId('capability-cell-future-hosted');
+    const unsupported = await screen.findByTestId(
+      'capability-cell-future-hosted'
+    );
     expect(
       within(unsupported).getByText(
         'this release does not declare this format and modality'
@@ -945,7 +948,14 @@ describe('CapabilityExplorer', () => {
       await screen.findByRole('heading', { name: 'Console coverage map' })
     ).toBeInTheDocument();
     expect(screen.getByTestId('coverage-summary')).toBeInTheDocument();
-    expect(screen.getByTestId('coverage-audit')).toHaveTextContent('API only');
+    expect(screen.getByTestId('coverage-audit')).toHaveTextContent(
+      'In the console'
+    );
+    expect(
+      within(screen.getByTestId('coverage-audit')).getByRole('link', {
+        name: 'Open Activity',
+      })
+    ).toHaveAttribute('href', '/console/activity');
     expect(
       screen.getByRole('link', { name: 'Open Administration' })
     ).toHaveAttribute('href', '/admin');

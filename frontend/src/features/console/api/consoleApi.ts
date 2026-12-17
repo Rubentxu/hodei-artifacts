@@ -25,6 +25,9 @@ import type { components, paths } from '@/shared/types/api-contract.generated';
 import { encodeAssetPath } from '../lib/packageReference';
 import type {
   AccountUsage,
+  ArtifactUsage,
+  AuditEventsPage,
+  AuditSources,
   Capabilities,
   CitationView,
   DownloadAction,
@@ -42,6 +45,8 @@ import type {
   RepositoryList,
   RepositorySummary,
   RevokeResult,
+  RiskAssessment,
+  RuntimeObservations,
   SearchPage,
   TrustedPublisher,
 } from './types';
@@ -250,6 +255,90 @@ export const accountUsage = async (
   paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json']
 > => {
   const response = await client.get<AccountUsage>('/account/usage', { signal });
+  return response.data;
+};
+
+/** The parameters of one audit history page, as the client writes them. */
+export interface AuditEventsParams {
+  limit?: number;
+  cursor?: string;
+}
+
+/**
+ * One page of the caller's durable audit history.
+ *
+ * The contract paginates by cursor only: there is no time, entity or
+ * action filter parameter. `limit` is capped by the service at 100 and
+ * zero is refused.
+ */
+export const auditEvents = async (
+  params: AuditEventsParams,
+  signal?: AbortSignal
+): Promise<AuditEventsPage> => {
+  const response = await client.get<AuditEventsPage>('/audit/events', {
+    params,
+    signal,
+  });
+  return response.data;
+};
+
+/** The state of the audit delivery sources: queue counts, no entries. */
+export const auditSources = async (
+  signal?: AbortSignal
+): Promise<AuditSources> => {
+  const response = await client.get<AuditSources>('/observability/sources', {
+    signal,
+  });
+  return response.data;
+};
+
+/**
+ * The contextual risk assessment of one artifact of the caller's account.
+ *
+ * `artifact_hrn` is required: absent or malformed is a 400.
+ */
+export const riskAssessment = async (
+  artifactHrn: string,
+  signal?: AbortSignal
+): Promise<RiskAssessment> => {
+  const response = await client.get<RiskAssessment>('/risk/assessments', {
+    params: { artifact_hrn: artifactHrn },
+    signal,
+  });
+  return response.data;
+};
+
+/**
+ * The admitted runtime observations of one artifact of the caller's account.
+ *
+ * `artifact_hrn` is required: absent or malformed is a 400.
+ */
+export const runtimeObservations = async (
+  artifactHrn: string,
+  signal?: AbortSignal
+): Promise<RuntimeObservations> => {
+  const response = await client.get<RuntimeObservations>(
+    '/runtime/observations',
+    { params: { artifact_hrn: artifactHrn }, signal }
+  );
+  return response.data;
+};
+
+/**
+ * The registered use of one exact repository/digest triple.
+ *
+ * Both parameters are required: absent, empty or a malformed digest is
+ * a 400.
+ */
+export const artifactUsage = async (
+  repository: string,
+  digest: string,
+  signal?: AbortSignal
+): Promise<ArtifactUsage> => {
+  const response = await client.get<ArtifactUsage>(
+    '/observability/artifact-usage',
+    { params: { repository, digest }, signal }
+  );
   return response.data;
 };
 

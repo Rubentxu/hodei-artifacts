@@ -106,7 +106,7 @@ describe('console coverage map', () => {
     ]);
   });
 
-  it('declares observability and the publisher exchange API-only', () => {
+  it('declares the observability areas in the console, on the activity line', () => {
     // Repository configuration lives in the repository card since HSP-525.
     const catalogConfiguration = areaOf('catalog-configuration');
     expect(catalogConfiguration.treatment).toBe('in-console');
@@ -121,7 +121,10 @@ describe('console coverage map', () => {
       '/api/v1/publishers/exchange',
     ]);
     for (const id of ['audit', 'risk', 'runtime', 'observability']) {
-      expect(areaOf(id).treatment).toBe('api-only');
+      const area = areaOf(id);
+      expect(area.treatment).toBe('in-console');
+      if (area.treatment === 'api-only') throw new Error('unreachable');
+      expect(area.link).toBe('/console/activity');
     }
   });
 

@@ -377,3 +377,29 @@ export type QuotaLimits = AccountUsage['limits'];
  */
 export type AccountUsage =
   paths['/api/v1/account/usage']['get']['responses'][200]['content']['application/json'];
+
+/** One stated event of the caller's durable audit history. */
+export type AuditEvent = components['schemas']['AuditEventView'];
+
+/** One cursor page of the audit history, newest first. */
+export type AuditEventsPage = components['schemas']['AuditEventsPage'];
+
+/** One source of the deployment's audit delivery, with its queue signals. */
+export type AuditSource = components['schemas']['AuditSourceView'];
+
+/** The state of every audit delivery source. */
+export type AuditSources = components['schemas']['AuditSourcesView'];
+
+/** The contextual risk assessment of one artifact of the caller's account. */
+export type RiskAssessment = components['schemas']['RiskAssessmentView'];
+
+/** The admitted runtime observations of one artifact. */
+export type RuntimeObservations =
+  components['schemas']['RuntimeObservationsView'];
+
+/** One admitted deployment observation still asserted in the graph. */
+export type RuntimeObservation =
+  components['schemas']['RuntimeObservationView'];
+
+/** The registered use of one exact repository/digest triple. */
+export type ArtifactUsage = components['schemas']['ArtifactUsageView'];
