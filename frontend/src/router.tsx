@@ -7,11 +7,14 @@ import {
 // Import from index files for consistency
 import { Login } from '@/pages/Login';
 import { Dashboard } from '@/pages/Dashboard';
-import { RepositoryDetail } from '@/pages/RepositoryDetail';
 import { NotFound } from '@/pages/NotFound';
-import { SearchPage } from '@/pages/search';
 import { ProfilePage } from '@/pages/profile';
 import { TokensPage } from '@/pages/settings/tokens';
+import { CapabilityRequired } from '@/features/console/components/CapabilityRequired';
+import {
+  LegacyRepositoryRedirect,
+  LegacySearchRedirect,
+} from '@/shared/components/LegacyRedirects';
 import { AdminPage, UsersPage } from '@/pages/admin';
 import { PoliciesPage } from '@/pages/settings/policies';
 import ConsoleRepositoriesPage from '@/pages/console/ConsoleRepositoriesPage';
@@ -86,8 +89,11 @@ export const routeConfig: RouteObject[] = [
         element: <Navigate to="/console/browse" replace />,
       },
       {
+        // Retired duplicate search screen: the canonical browser is
+        // the one search surface, and this address redirects to it
+        // with its filters (see LegacySearchRedirect).
         path: '/search',
-        element: <SearchPage />,
+        element: <LegacySearchRedirect />,
       },
       {
         // Administration hub. The area is administrative, so it opens only
@@ -101,8 +107,10 @@ export const routeConfig: RouteObject[] = [
         ),
       },
       {
+        // Retired stub page: the address redirects to the catalog
+        // browser scoped to the requested repository.
         path: '/repositories/:id',
-        element: <RepositoryDetail />,
+        element: <LegacyRepositoryRedirect />,
       },
       {
         path: '/admin/users',
@@ -117,8 +125,15 @@ export const routeConfig: RouteObject[] = [
         element: <Navigate to="/admin/users" replace />,
       },
       {
+        // Offered only by deployments that declare token
+        // management: elsewhere the address is not a page (see
+        // CapabilityRequired), and no link points here.
         path: '/settings/tokens',
-        element: <TokensPage />,
+        element: (
+          <CapabilityRequired feature="tokenManagement">
+            <TokensPage />
+          </CapabilityRequired>
+        ),
       },
       {
         path: '/tokens',
@@ -136,8 +151,15 @@ export const routeConfig: RouteObject[] = [
         element: <Navigate to="/settings/policies" replace />,
       },
       {
+        // Offered only by deployments that declare profile
+        // management: elsewhere the address is not a page (see
+        // CapabilityRequired), and no link points here.
         path: '/profile',
-        element: <ProfilePage />,
+        element: (
+          <CapabilityRequired feature="profileManagement">
+            <ProfilePage />
+          </CapabilityRequired>
+        ),
       },
       {
         path: '/openapi-demo',

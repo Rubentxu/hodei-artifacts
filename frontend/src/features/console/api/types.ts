@@ -83,6 +83,10 @@ export interface DeploymentCapabilities {
   signed_urls?: DeploymentFeatureCapability;
   trusted_publishers?: DeploymentFeatureCapability;
   investigations?: DeploymentFeatureCapability;
+  // Declared by deployments that offer the matching console surface;
+  // their absence in a complete answer means the surface is not offered.
+  token_management?: DeploymentFeatureCapability;
+  profile_management?: DeploymentFeatureCapability;
 }
 
 /** What can be created and operated in this deployment. */

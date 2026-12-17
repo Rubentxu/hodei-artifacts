@@ -11,6 +11,8 @@
 import { FlaskConical, KeyRound, Shield, Users } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
+import type { DeploymentFeature } from '@/features/console/lib/deploymentFeatures';
+
 export interface AdminDestination {
   title: string;
   description: string;
@@ -18,6 +20,8 @@ export interface AdminDestination {
   badge: string;
   icon: LucideIcon;
   note?: string;
+  /** When set, the destination is offered only if the deployment declares it. */
+  feature?: DeploymentFeature;
 }
 
 export const ADMIN_DESTINATIONS: readonly AdminDestination[] = [
@@ -49,5 +53,6 @@ export const ADMIN_DESTINATIONS: readonly AdminDestination[] = [
     to: '/settings/tokens',
     badge: 'Credentials',
     icon: KeyRound,
+    feature: 'tokenManagement',
   },
 ] as const;

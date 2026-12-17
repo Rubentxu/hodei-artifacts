@@ -1,9 +1,17 @@
 import { Link } from 'react-router-dom';
 import { PageHeader } from '@/components/layout/PageHeader';
+import { useDeploymentFeature } from '@/features/console/hooks/useConsole';
 
 import { ADMIN_DESTINATIONS } from './adminDestinations';
 
 const AdminPage = () => {
+  // A destination whose feature this deployment does not declare is
+  // not offered from here either; while the declaration is unknown
+  // the destinations stay as they were.
+  const tokenAvailability = useDeploymentFeature('tokenManagement');
+  const destinations = ADMIN_DESTINATIONS.filter(
+    item => item.feature === undefined || tokenAvailability !== 'unavailable'
+  );
   return (
     <div className="space-y-6">
       <PageHeader
@@ -12,7 +20,7 @@ const AdminPage = () => {
       />
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {ADMIN_DESTINATIONS.map(item => {
+        {destinations.map(item => {
           const Icon = item.icon;
           return (
             <Link

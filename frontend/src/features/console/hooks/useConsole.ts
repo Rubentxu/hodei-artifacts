@@ -18,6 +18,11 @@ import {
 import * as api from '../api/consoleApi';
 import type { RevokeBody, SearchParams } from '../api/consoleApi';
 import type { CreateRepositoryBody } from '../api/types';
+import {
+  deploymentFeatureAvailability,
+  type DeploymentFeature,
+  type DeploymentFeatureAvailability,
+} from '../lib/deploymentFeatures';
 
 const KEYS = {
   /** Everything the console asks for, scoped by principal session. */
@@ -144,6 +149,25 @@ export const useCapabilities = (enabled = true) => {
     staleTime: 300_000,
     enabled,
   });
+};
+
+/**
+ * Whether the deployment declares `feature` (see
+ * `deploymentFeatures`): `pending` while the capabilities answer is
+ * in flight, `unknown` when it could not be read, and otherwise the
+ * verdict the answer itself gives.
+ */
+export const useDeploymentFeature = (
+  feature: DeploymentFeature
+): DeploymentFeatureAvailability | 'pending' => {
+  const capabilities = useCapabilities();
+  if (capabilities.isPending) {
+    return 'pending';
+  }
+  if (capabilities.error) {
+    return 'unknown';
+  }
+  return deploymentFeatureAvailability(capabilities.data, feature);
 };
 
 /** A page of the search of the catalog. */

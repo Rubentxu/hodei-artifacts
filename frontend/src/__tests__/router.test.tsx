@@ -60,6 +60,7 @@ const LocationDisplay = () => {
   return (
     <>
       <div data-testid="current-pathname">{location.pathname}</div>
+      <div data-testid="current-search">{location.search}</div>
       <div data-testid="redirect-from">{fromPath ?? ''}</div>
     </>
   );
@@ -145,10 +146,16 @@ describe('Canonical product routing & legacy aliases', () => {
     );
     usersView.unmount();
 
+    // The alias still lands on the tokens address; with the default
+    // capabilities answer (no token management declared) the gate
+    // answers there instead of mounting the page.
     const tokensView = renderRoute('/tokens');
     expect(
-      await screen.findByRole('heading', { name: 'API Tokens', level: 1 })
+      await screen.findByTestId('capability-unavailable')
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'API Tokens', level: 1 })
+    ).not.toBeInTheDocument();
     expect(screen.getByTestId('current-pathname')).toHaveTextContent(
       '/settings/tokens'
     );
@@ -212,6 +219,151 @@ describe('Canonical product routing & legacy aliases', () => {
     expect(
       screen.queryByRole('link', { name: /Repository Registry/i })
     ).not.toBeInTheDocument();
+  });
+
+  it('retires the duplicate search screen: /search redirects to the canonical browse keeping its filters', async () => {
+    const view = renderRoute(
+      '/search?repository=libs&package=requests&version=2.32.3&text=requests&format=pypi&digest=sha256:abc&tag=latest&bogus=drop-me'
+    );
+    expect(
+      await screen.findByTestId('catalog-browse-page')
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('current-pathname')).toHaveTextContent(
+      '/console/browse'
+    );
+    const search = screen.getByTestId('current-search').textContent ?? '';
+    const params = new URLSearchParams(search);
+    expect(params.get('repository')).toBe('libs');
+    expect(params.get('package')).toBe('requests');
+    expect(params.get('version')).toBe('2.32.3');
+    expect(params.get('text')).toBe('requests');
+    expect(params.get('format')).toBe('pypi');
+    expect(params.get('digest')).toBe('sha256:abc');
+    expect(params.get('tag')).toBe('latest');
+    expect(params.has('bogus')).toBe(false);
+    view.unmount();
+
+    const bareView = renderRoute('/search');
+    expect(
+      await screen.findByTestId('catalog-browse-page')
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('current-search')).toHaveTextContent('');
+    bareView.unmount();
+  });
+
+  it('retires the repository stub: /repositories/:id redirects to the real catalog browser scoped to it', async () => {
+    const view = renderRoute('/repositories/repo-1');
+    expect(
+      await screen.findByTestId('catalog-browse-page')
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('current-pathname')).toHaveTextContent(
+      '/console/browse'
+    );
+    expect(screen.getByTestId('current-search')).toHaveTextContent(
+      '?repository=repo-1'
+    );
+    expect(
+      screen.queryByText(/Esta vista no tiene servicio/)
+    ).not.toBeInTheDocument();
+    view.unmount();
+  });
+
+  it('does not mount tokens or profile as pages when the deployment does not declare them', async () => {
+    // The default capabilities answer declares neither feature, so
+    // a direct address is answered by the gate, not by the page.
+    const tokensView = renderRoute('/settings/tokens');
+    const tokensGate = await screen.findByTestId('capability-unavailable');
+    expect(tokensGate).toHaveAttribute('data-feature', 'tokenManagement');
+    expect(
+      screen.queryByRole('heading', { name: 'API Tokens', level: 1 })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: 'API Tokens' })
+    ).not.toBeInTheDocument();
+    tokensView.unmount();
+
+    const profileView = renderRoute('/profile');
+    const profileGate = await screen.findByTestId('capability-unavailable');
+    expect(profileGate).toHaveAttribute('data-feature', 'profileManagement');
+    expect(
+      screen.queryByRole('heading', { name: 'Profile', level: 1 })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: 'Profile' })
+    ).not.toBeInTheDocument();
+    profileView.unmount();
+  });
+
+  it('mounts tokens and profile, and links them, when the deployment declares them', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          declared_formats: [],
+          profiles: [],
+          deployment: {
+            token_management: { available: true },
+            profile_management: { available: true },
+          },
+          actions: [],
+        })
+      )
+    );
+
+    const tokensView = renderRoute('/settings/tokens');
+    expect(
+      await screen.findByRole('heading', { name: 'API Tokens', level: 1 })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('capability-unavailable')
+    ).not.toBeInTheDocument();
+    // The header user area links both surfaces without a direct URL.
+    expect(
+      screen.getAllByRole('link', { name: 'API Tokens' }).length
+    ).toBeGreaterThan(0);
+    expect(
+      screen.getAllByRole('link', { name: 'Profile' }).length
+    ).toBeGreaterThan(0);
+    tokensView.unmount();
+
+    const profileView = renderRoute('/profile');
+    expect(
+      await screen.findByRole('heading', { name: 'Profile', level: 1 })
+    ).toBeInTheDocument();
+    profileView.unmount();
+  });
+
+  it('keeps the previous page when the capabilities answer cannot be read', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json(
+          { message: 'the capabilities are not available' },
+          { status: 503 }
+        )
+      )
+    );
+    const view = renderRoute('/settings/tokens');
+    // On doubt the gate does not invent a verdict: the page mounts
+    // as it did before, with its own honest notice inside.
+    expect(
+      await screen.findByRole('heading', { name: 'API Tokens', level: 1 })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('capability-unavailable')
+    ).not.toBeInTheDocument();
+    view.unmount();
+  });
+
+  it('hides the API Tokens destination from Administration when the deployment does not declare it', async () => {
+    renderRoute('/admin');
+    expect(
+      await screen.findByRole('heading', { name: 'Administration' })
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('link', { name: /API Tokens/ })
+      ).not.toBeInTheDocument()
+    );
   });
 
   it('renders skip-to-content link targeting main content in MainLayout', async () => {
@@ -296,7 +448,7 @@ describe('Route authentication guard', () => {
 });
 
 describe('Published browser router', () => {
-  it('keeps real repository detail breadcrumbs and logout inside the published prefix', async () => {
+  it('redirects the legacy repository address to the scoped catalog browser inside the published prefix', async () => {
     act(() => useAuthStore.getState().login(authenticatedUser, 'token-router'));
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -310,32 +462,20 @@ describe('Published browser router', () => {
       await act(async () => {
         await router.navigate('/repositories/repo-1');
       });
-      // The detail route serves no repository-detail operation: the page says
-      // so instead of rendering a fabricated repository, and its manual link
-      // opens the catalog console, where the repositories really live.
+      // There is no stub page any more: the address redirects by
+      // itself to the catalog browser scoped to the requested
+      // repository, under the same runtime prefix, and logout from
+      // there stays inside it too.
       expect(
-        await screen.findByRole('heading', {
-          name: 'Detalle de repositorio no disponible',
-        })
+        await screen.findByTestId('catalog-browse-page')
       ).toBeInTheDocument();
-      const home = screen.getByRole('link', { name: 'Home' });
-      const catalog = screen.getByRole('link', {
-        name: 'Abrir el catálogo de repositorios',
-      });
       expect(
-        new URL(home.getAttribute('href')!, window.location.href).pathname
-      ).toMatch(/^\/portal\/tools\/?$/);
+        screen.queryByText(/Esta vista no tiene servicio/)
+      ).not.toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/console/browse');
       expect(
-        new URL(catalog.getAttribute('href')!, window.location.href).pathname
-      ).toBe('/portal/tools/console/repositories');
-      // The address stays while the notice is shown: nothing navigates by
-      // itself, the person decides when to leave.
-      expect(window.location.pathname).toBe('/portal/tools/repositories/repo-1');
-      await userEvent.click(catalog);
-      expect(
-        await screen.findByTestId('catalog-repositories-page')
-      ).toBeInTheDocument();
-      expect(window.location.pathname).toBe('/portal/tools/console/repositories');
+        new URLSearchParams(window.location.search).get('repository')
+      ).toBe('repo-1');
       await userEvent.click(
         screen.getAllByRole('button', { name: 'Logout' })[0]
       );
