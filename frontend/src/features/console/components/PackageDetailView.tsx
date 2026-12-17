@@ -229,7 +229,7 @@ export const PackageDetailView = ({
   }
 
   if (detail.error) {
-    return <FailureNotice failure={failureOf(detail.error)} />;
+    return <FailureNotice failure={failureOf(detail.error)} headingLevel={2} />;
   }
 
   const asset = detail.data;

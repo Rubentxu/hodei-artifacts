@@ -297,7 +297,7 @@ export const CapabilityExplorer = () => {
   if (capabilities.error) {
     return (
       <section aria-label="Capability explorer" className="flex flex-col gap-4">
-        <FailureNotice failure={failureOf(capabilities.error)} />
+        <FailureNotice failure={failureOf(capabilities.error)} headingLevel={2} />
         <CoverageMap />
       </section>
     );

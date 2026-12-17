@@ -44,6 +44,12 @@ const ICONS: Record<FailureKind, typeof Lock> = {
 
 export interface FailureNoticeProps {
   failure: Failure;
+  /**
+   * Level of the notice heading in the page outline: 2 when the notice
+   * is the first heading under the page title, 3 (the default) when a
+   * section heading already precedes it.
+   */
+  headingLevel?: 2 | 3;
 }
 
 // One error, one phrase: trailing punctuation, spacing and case do not
@@ -55,7 +61,10 @@ const normalizedPhrase = (text: string): string =>
     .replace(/[.\s]+$/, '')
     .toLowerCase();
 
-export const FailureNotice = ({ failure }: FailureNoticeProps) => {
+export const FailureNotice = ({
+  failure,
+  headingLevel = 3,
+}: FailureNoticeProps) => {
   const Icon = ICONS[failure.kind];
   const title = TITLES[failure.kind];
   const body = failure.message.trim();
@@ -77,6 +86,7 @@ export const FailureNotice = ({ failure }: FailureNoticeProps) => {
   const singlePhrase =
     body === '' || samePhrase || repeatsTitle || preciseInvalid;
   const heading = singlePhrase && !samePhrase && body !== '' ? body : title;
+  const Heading = headingLevel === 2 ? 'h2' : 'h3';
   return (
     <div
       role="alert"
@@ -87,9 +97,9 @@ export const FailureNotice = ({ failure }: FailureNoticeProps) => {
         aria-hidden="true"
       />
       <div>
-        <h3 className="text-sm font-semibold text-[var(--hodei-danger-text)]">
+        <Heading className="text-sm font-semibold text-[var(--hodei-danger-text)]">
           {heading}
-        </h3>
+        </Heading>
         {!singlePhrase && (
           <p className="mt-1 text-sm text-[var(--hodei-danger-text)]">
             {failure.message}

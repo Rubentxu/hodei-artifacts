@@ -9,7 +9,7 @@ const TokensPage = () => {
         subtitle="Manage your API tokens for programmatic access"
       />
       <Card className="p-6">
-        <h3 className="text-lg font-semibold mb-4">API Tokens</h3>
+        <h2 className="text-lg font-semibold mb-4">API Tokens</h2>
         <p className="text-gray-600">
           Token management is not available in this deployment.
         </p>
