@@ -26,15 +26,31 @@
 #
 # Desviaciones respecto a los defaults de values.yaml: solo imagen
 # fijada por digest, `config.publicBaseUrl`, Ingress, topología
-# Dgraph/Garage en el clúster y referencias a secretos. Recursos,
-# sondas y contextos de seguridad quedan en los defaults del chart.
+# Dgraph/Garage en el clúster y referencias a secretos. Recursos y
+# sondas se declaran explícitamente abajo con los valores
+# revisados; los contextos de seguridad quedan en los defaults
+# del chart. `networkPolicy.enabled: true` cierra la red de este
+# perfil por defecto (ver el bloque al final del fichero).
 #
-# PLACEHOLDERS a sustituir antes de instalar (ver el runbook):
+# DECLARACIONES OBLIGATORIAS DEL OPERADOR a sustituir antes de
+# instalar (ver el runbook «Instalación en un cliente»):
 # - `artifacts.example.com` (host del Ingress y `publicBaseUrl`).
 # - El rango de pods en `dgraph.securityWhitelist`.
 # - `storageClassName` vacío = la StorageClass por defecto del
 #   clúster; su `reclaimPolicy` decide el destino de los PV al
 #   borrar los claims (ver el aviso de desinstalación en el runbook).
+# - OPERADOR: `ingress.className` si el clúster tiene varias
+#   clases, y el certificado TLS en el Secret `artifacts-tls`
+#   (o cert-manager; ver el runbook).
+# - OPERADOR: el bundle de autenticación de SU IdP en `security`
+#   (emisor, audiencia y ficheros Cedar montados por él) si la
+#   consola debe ser usable; sin declararlo no hay login posible
+#   y la instalación no se da por lista para la consola.
+# - OPERADOR: un CNI que haga cumplir NetworkPolicy (Calico,
+#   Cilium…): este perfil la activa y ese requisito es parte de
+#   la instalación, no un extra opcional.
+# Ningún secreto nuevo entra en claro: todo secreto se referencia
+# por nombre de Secret existente, como hasta ahora.
 #
 # Consola sin bundle (HSP-516): este perfil NO declara el bundle
 # `security` (abajo se explica por qué) y el chart sirve la consola
@@ -142,6 +158,22 @@ config:
   # sustituir por el host real, en https, sin barra final.
   publicBaseUrl: https://artifacts.example.com
 
+# Recursos y sondas de la API, declarados con los valores revisados
+# del chart (HSP-493.2): requests como suelo de scheduling y límites
+# como techo — una réplica no acapara el nodo ni queda sin cota.
+# Las sondas usan los contratos distintos de HSP-237: arranque y
+# vida sobre `/health/live`, disponibilidad sobre `/health/ready`
+# (Alpha y S3 alcanzables). No son valores de juguete; si se
+# cambian, que sea con motivo y midiendo.
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {cpu: "1", memory: 1Gi}
+
+probes:
+  startup: {path: /health/live, failureThreshold: 30, periodSeconds: 2}
+  liveness: {path: /health/live, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3}
+  readiness: {path: /health/ready, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 3}
+
 # La API llega al Alpha del propio chart (`hodei.graph.endpoint`
 # deriva `<release>-dgraph-alpha:9080` cuando `dgraph.enabled`), así
 # que no se declara `graph.endpoint`.
@@ -205,6 +237,24 @@ s3:
 # la decisión quede en este fichero y no solo en el default.
 security:
   requireBundleForConsole: false
+  # OPERADOR: el bundle de autenticación de SU IdP, los cuatro o
+  # ninguno (un bundle parcial ni siquiera renderiza; ver
+  # deployment.yaml). `authIssuer` es el emisor que firma los
+  # tokens en su IdP y `authAudience` la audiencia que ese IdP
+  # emite para esta API: ningún valor de laboratorio sirve en
+  # producción. Las rutas son donde usted monta SUS ficheros de
+  # política y esquema Cedar (extraVolumes/extraVolumeMounts);
+  # el chart no renderiza su contenido. Vacíos = sin bundle: la
+  # consola se sirve pero nadie puede iniciar sesión (la
+  # verificación del runbook da esa instalación por no lista).
+  # Objetivo de integración: cuando el chart declare el bundle
+  # Cedar gestionado y el interruptor administrativo (HSP-533.1),
+  # este bloque se sustituye por esas claves; hasta entonces se
+  # declara con las vigentes del chart y este perfil funciona solo.
+  authIssuer: ""
+  authAudience: ""
+  authorizationPolicyPath: ""
+  authorizationSchemaPath: ""
 
 # Secret opcional de runtime: `metadata-signer-armor` pasa a
 # HODEI_METADATA_SIGNER_ARMOR con `optional: true` en la plantilla.
@@ -261,12 +311,26 @@ dgraph:
   securityWhitelist: 10.244.0.0/16
   alpha:
     replicas: 1
+    # Presupuesto del Alpha, declarado con los valores revisados
+    # del chart: suelo de scheduling y techo 4x/2x sobre él. Sus
+    # sondas las fija la plantilla (readiness `/probe/graphql`,
+    # vida `/health`): contratos distintos, como en la API.
+    resources:
+      requests: {cpu: 250m, memory: 1Gi}
+      limits: {cpu: "1", memory: 2Gi}
     persistence:
       storageClass: ""
       size: 50Gi
       accessModes: [ReadWriteOnce]
       retention: Retain
   zero:
+    # Presupuesto del Zero, declarado con los valores revisados
+    # del chart (solo concede leases y vigila membresía: techo
+    # 5x/2x sobre el suelo). Sondas de la plantilla: `/health`
+    # en vida y disponibilidad sobre el puerto HTTP del Zero.
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {cpu: 500m, memory: 512Mi}
     persistence:
       storageClass: ""
       size: 10Gi
@@ -294,6 +358,13 @@ garage:
     enabled: true
     # 0 = el chart deriva el quórum de escritura (rf/2 + 1 = 2).
     minAvailable: 0
+  # Presupuesto de cada réplica de Garage, declarado con los
+  # valores revisados del chart (presupuesto separado del de la
+  # API: este StatefulSet ES el almacén). Sondas de la plantilla:
+  # readiness TCP sobre S3 (3900), vida TCP sobre RPC (3901).
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
   # Dos volúmenes RWO por réplica (meta y data). `Retain` en ambos:
   # los dos roles deben coincidir o el render falla.
   persistence:
@@ -308,9 +379,29 @@ garage:
       accessModes: [ReadWriteOnce]
       retention: Retain
 
-# NetworkPolicy queda apagada (default del chart): exige un CNI que
-# la haga cumplir (Calico, Cilium…) y su cableado mínimo no se ha
-# probado en vivo todavía. Activar `networkPolicy.enabled: true`
-# solo con ese CNI presente, y ensayarlo (ver el runbook).
+# Red cerrada por defecto en este perfil (el default del chart es
+# `networkPolicy.enabled: false`; producción lo activa y exige un
+# CNI que la haga cumplir, como declara el bloque siguiente):
+# una política default-deny por componente con los allows del
+# cableado real (ver el detalle verificado en el bloque).
 networkPolicy:
-  enabled: false
+  # ACTIVADA en producción (HSP-533.2): red cerrada por defecto.
+  # REQUISITO DECLARADO: un CNI que haga cumplir NetworkPolicy
+  # (Calico, Cilium…); sin él, estos objetos son inertes y el
+  # tráfico interno en claro de arriba quedaría sin la cerca que
+  # este perfil promete. Instalar este fichero sin ese CNI es
+  # declarar una protección que no existe.
+  #
+  # Las reglas las deriva la plantilla (networkpolicy.yaml) del
+  # cableado real y se han verificado contra los puertos de las
+  # plantillas en el render de este perfil: API -> Alpha gRPC
+  # 9080 (Service grpc de dgraph.yaml), API e init container
+  # garage-bootstrap -> Garage S3 3900 y admin 3903 (Service de
+  # garage.yaml; el bootstrap habla con garage-0:3903), mallas
+  # internas Dgraph 5080/7080 y Garage RPC 3901, Ingress -> API
+  # en su puerto (config.server.port, 3000), DNS 53 a kube-system
+  # desde los cuatro componentes. Nada más queda permitido.
+  # Esta verificación es de diseño por render; que el tráfico
+  # fluya con la policy activa en vivo lo ensaya HSP-533.3 en el
+  # laboratorio antes de darlo por probado en un clúster real.
+  enabled: true

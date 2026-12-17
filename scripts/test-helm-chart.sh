@@ -145,6 +145,12 @@ check "production: Garage PDB at the write quorum 2" "$([ "$(q "$prod" 'select(.
 check "production: Garage engine secret hodei-garage" "$([ "$(q "$prod" "$prod_garage | .spec.template.spec.containers[0].env[] | select(.name==\"GARAGE_RPC_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-garage ] && echo ok || echo no)"
 check "production: S3 credentials from hodei-s3, never inline" "$([ "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"AWS_ACCESS_KEY_ID\") | .valueFrom.secretKeyRef.name")" = hodei-s3 ] && [ -z "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"AWS_ACCESS_KEY_ID\") | .value // \"\"")" ] && echo ok || echo no)"
 
+# HSP-533.2: production ships the network closed by default. The
+# reconciler runs inside the API pod, so its admin traffic (3903)
+# rides the API component's allows like the S3 traffic (3900).
+check "production: NetworkPolicy on with API, Zero, Alpha and Garage policies" "$([ "$(grep -c 'kind: NetworkPolicy' <<<"$prod")" = 4 ] && [ -n "$(q "$prod" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts-garage") | .kind')" ] && echo ok || echo no)"
+check "production: API egress covers Alpha gRPC (9080) and Garage S3/admin (3900,3903)" "$([ "$(q "$prod" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[0].ports[0].port')" = 9080 ] && [ "$(q "$prod" 'select(.kind=="NetworkPolicy" and .metadata.name=="t-hodei-artifacts") | .spec.egress[] | select(.to[0].podSelector.matchLabels."app.kubernetes.io/component"=="garage") | [.ports[].port] | join(",")')" = 3900,3903 ] && echo ok || echo no)"
+
 sts='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-garage")'
 check "garage: two volumeClaimTemplates (meta, data)" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].metadata.name] | join(\",\")")" = meta,data ] && echo ok || echo no)"
 check "garage: both RWO" "$([ "$(q "$rg" "$sts | [.spec.volumeClaimTemplates[].spec.accessModes[0]] | unique | join(\",\")")" = ReadWriteOnce ] && echo ok || echo no)"
