@@ -222,11 +222,6 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         methods: &["get", "head", "put"],
         reason: DATA_PLANE_GRAMMAR,
     },
-    UnannouncedRoute {
-        path: "/api/v1/packages/{repository}/{*path}",
-        methods: &["get"],
-        reason: "the artifact content data plane of the catalog: it serves bytes, not a JSON operation",
-    },
     // The OCI distribution surface.
     UnannouncedRoute {
         path: "/v2/",
@@ -944,6 +939,63 @@ fn the_embedded_contract_is_the_fresh_derivation() {
         "the derivation declares operations the embedded contract does not announce; regenerate docs/openapi/served.json: {}",
         missing.join(", ")
     );
+}
+
+/// The package detail is a JSON metadata operation, announced as such.
+///
+/// The handler of `GET /api/v1/packages/{repository}/{*path}` answers
+/// `Json<PackageView>`: the bytes travel on the content surfaces the view
+/// names in its `download` action, never on this route. The route was once
+/// declared unannounced with the justification that it "serves bytes",
+/// which hid a served JSON operation from every contract comparison. This
+/// test rejects that justification if it ever returns: the operation must
+/// be announced, no unannounced entry may cover the route, and the served
+/// 200 response must be the `PackageView` JSON schema with both path
+/// parameters declared, the terminal wildcard keeping every segment of a
+/// nested asset path.
+#[test]
+fn the_package_detail_is_announced_as_a_json_metadata_operation() {
+    const PATH: &str = "/api/v1/packages/{repository}/{*path}";
+    let announced = the_announced_plan();
+    assert!(
+        announced
+            .get(PATH)
+            .map_or(false, |operations| operations.contains("get")),
+        "the served contract must announce GET {PATH} as a JSON operation"
+    );
+    assert!(
+        !declared_unannounced(PATH, "get"),
+        "the package detail must not be declared unannounced: it answers Json<PackageView>, it does not serve bytes"
+    );
+    for entry in UNANNOUNCED {
+        assert!(
+            !entry.path.contains("/packages/"),
+            "an unannounced entry covers a packages route again: {} ({})",
+            entry.path,
+            entry.reason
+        );
+    }
+    let document: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
+        .expect("docs/openapi/served.json is a JSON document");
+    let operation = &document["paths"][PATH]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/PackageView",
+        "the 200 response must be the PackageView JSON schema, not a byte transport"
+    );
+    let parameters = operation["parameters"]
+        .as_array()
+        .expect("the package detail declares its path parameters");
+    for name in ["repository", "*path"] {
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == name && parameter["in"] == "path")
+            .unwrap_or_else(|| panic!("the parameter {name} is declared as a path parameter"));
+        assert_eq!(
+            parameter["required"], true,
+            "the parameter {name} is required: a nested path keeps every segment"
+        );
+    }
 }
 
 /// The ephemeral registry is retired: neither the router nor the served

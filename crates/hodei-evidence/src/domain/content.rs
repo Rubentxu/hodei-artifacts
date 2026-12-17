@@ -16,9 +16,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use utoipa::ToSchema;
 
 /// The algorithm that produced a digest.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DigestAlgorithm {
     /// SHA-256, the algorithm the artifact identity of Hodei uses.
@@ -37,7 +38,7 @@ impl fmt::Display for DigestAlgorithm {
 }
 
 /// A content digest: the algorithm and the value it produced.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub struct ContentDigest {
     /// The algorithm.
     pub algorithm: DigestAlgorithm,
