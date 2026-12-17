@@ -23,6 +23,17 @@ check() { # description, condition result
 }
 yes() { if "$@" >/dev/null 2>&1; then echo ok; else echo no; fi; }
 
+# DIST-03 (HSP-538): one product version, three declarations. Cargo.toml is
+# the source scripts/package-oci.sh reads (same sed extraction); Chart.yaml
+# appVersion and the Containerfile ARG VERSION default are hand-written and
+# must match it, or a release can label an image with a version neither the
+# build nor the chart declares. The chart version in Chart.yaml is separate
+# and deliberately not compared here.
+cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
+chart_app_version=$(yq -r '.appVersion' "$chart/Chart.yaml")
+containerfile_version=$(sed -n 's/^ARG VERSION=\([^[:space:]]*\)$/\1/p' "$root/Containerfile" | head -n 1)
+check "DIST-03: Cargo.toml, Chart.appVersion and Containerfile ARG VERSION agree ($cargo_version)" "$([ -n "$cargo_version" ] && [ "$cargo_version" = "$chart_app_version" ] && [ "$cargo_version" = "$containerfile_version" ] && echo ok || echo no)"
+
 # HSP-314 F2: the graph profile is the only one. The credentials Secret is
 # required (the ACL password is never rendered by the chart) and the Alpha is
 # either the in-cluster one or a declared endpoint.
