@@ -70,9 +70,24 @@ const Harness = () => {
       </output>
       <button type="button">Focus before palette</button>
       <input aria-label="Ordinary field" />
+      {/* The landmark the layout renders around every screen; the
+          palette fallback target when the invoker is gone. */}
+      <main id="main-content" tabIndex={-1} aria-label="Main content" />
       <CommandPalette />
       <Routes>
-        <Route path="*" element={<div>Current screen</div>} />
+        <Route
+          path="*"
+          element={
+            location.pathname === '/' ? (
+              <>
+                <div>Current screen</div>
+                <button type="button">Page invoker</button>
+              </>
+            ) : (
+              <div>Current screen</div>
+            )
+          }
+        />
       </Routes>
     </>
   );
@@ -211,6 +226,104 @@ describe('CommandPalette', () => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     );
     await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker after activating an item with Enter', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    const input = await openPalette(user);
+    await user.type(input, 'freez');
+    await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker after clicking an item', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    const input = await openPalette(user);
+    await user.type(input, 'freez');
+    const freeze = await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+
+    await user.click(freeze);
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker when closed by clicking outside', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    await openPalette(user);
+
+    const overlay = screen.getByRole('dialog')
+      .previousElementSibling as HTMLElement;
+    await user.click(overlay);
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('returns focus to the invoker when closed with the Close button', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    await openPalette(user);
+
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('lands focus on the main landmark when activation navigates away from the invoker', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const invoker = screen.getByRole('button', { name: 'Page invoker' });
+    const main = screen.getByRole('main', { name: 'Main content' });
+
+    await user.click(invoker);
+    const input = await openPalette(user);
+    await user.type(input, 'freez');
+    await screen.findByRole('option', {
+      name: /Freeze or unfreeze a repository\. Actions/,
+    });
+
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    // The invoker belonged to the screen left behind.
+    expect(invoker.isConnected).toBe(false);
+    await waitFor(() => expect(main).toHaveFocus());
   });
 
   it('moves with the arrow keys and executes the active page with Enter', async () => {
