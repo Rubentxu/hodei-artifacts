@@ -14,7 +14,10 @@ import {
   availabilityOfFailure,
   failureOf,
   isTransientFailure,
+  offersSupportSummary,
+  supportSummaryOf,
   theReasonsOf,
+  type Failure,
 } from '../../api/errors';
 
 /** The error of a request that failed with a status and a body. */
@@ -224,5 +227,131 @@ describe('theReasonsOf', () => {
     expect(theReasonsOf(failed(422, { reasons: ['a reason', 7] }))).toEqual([
       'a reason',
     ]);
+  });
+});
+
+describe('supportSummaryOf', () => {
+  it('offers a summary only for failures that are the service to answer for', () => {
+    const offered: Failure[] = [
+      { kind: 'corruption', message: 'x' },
+      { kind: 'indeterminate', message: 'x' },
+      { kind: 'unavailable', message: 'x' },
+    ];
+    const notOffered: Failure[] = [
+      { kind: 'unauthenticated', message: 'x' },
+      { kind: 'permission', message: 'x' },
+      { kind: 'absence', message: 'x' },
+      { kind: 'invalid', message: 'x' },
+      { kind: 'conflict', message: 'x' },
+      { kind: 'limit', message: 'x' },
+      { kind: 'stale', message: 'x' },
+      { kind: 'refused', message: 'x' },
+    ];
+
+    for (const failure of offered) {
+      expect(offersSupportSummary(failure)).toBe(true);
+      expect(supportSummaryOf(failure)).toBeDefined();
+    }
+    for (const failure of notOffered) {
+      expect(offersSupportSummary(failure)).toBe(false);
+      expect(supportSummaryOf(failure)).toBeUndefined();
+    }
+  });
+
+  it('carries the status and the reference the client sent for this request', () => {
+    const failure = failureOf({
+      response: { status: 501, data: {} },
+      config: { _correlationId: 'sent-ref-1' },
+    });
+
+    expect(failure.kind).toBe('unavailable');
+    expect(failure.correlationId).toBe('sent-ref-1');
+    expect(supportSummaryOf(failure)).toBe(
+      [
+        'Hodei console failure',
+        'Operation: Contacting the service',
+        'Status: 501',
+        'Reference: sent-ref-1',
+      ].join('\n')
+    );
+  });
+
+  it('names the operation the caller declares', () => {
+    const failure = failureOf(failed(503, {}));
+
+    expect(supportSummaryOf(failure, 'Loading the repositories')).toContain(
+      'Operation: Loading the repositories'
+    );
+  });
+
+  it('says that no response arrived and invents no reference', () => {
+    const failure = failureOf({ correlationId: 'client-only-1' });
+
+    const summary = supportSummaryOf(failure);
+
+    expect(summary).toContain('Response: none received');
+    expect(summary).toContain('Reference: none available');
+    // An id only this client saw is not quoted as a server reference.
+    expect(summary).not.toContain('client-only-1');
+  });
+
+  it('says that no reference is available when the answer carried none', () => {
+    const summary = supportSummaryOf(failureOf(failed(503, {})));
+
+    expect(summary).toContain('Status: 503');
+    expect(summary).toContain('Reference: none available');
+  });
+
+  it('does not quote an id the server would replace', () => {
+    for (const hostile of ['has space', 'two\nlines', 'a'.repeat(129)]) {
+      const summary = supportSummaryOf({
+        kind: 'indeterminate',
+        message: 'x',
+        status: 500,
+        correlationId: hostile,
+      });
+
+      expect(summary).toContain('Reference: none available');
+      expect(summary).not.toContain(hostile);
+    }
+  });
+
+  it('never quotes the message of the answer', () => {
+    const summary = supportSummaryOf({
+      kind: 'corruption',
+      message: 'Bearer SECRET-TOKEN at https://internal.example/x?token=abc123',
+      status: 500,
+      correlationId: 'ref-9',
+    });
+
+    expect(summary).toContain('Reference: ref-9');
+    expect(summary).not.toMatch(
+      /SECRET-TOKEN|internal\.example|token=abc123|Bearer/
+    );
+  });
+
+  it('gives a validation failure no server diagnostic, status or reference', () => {
+    const failure: Failure = {
+      kind: 'invalid',
+      message: 'the digest abc is not a digest',
+      status: 400,
+      correlationId: 'ref-1',
+    };
+
+    expect(offersSupportSummary(failure)).toBe(false);
+    expect(supportSummaryOf(failure)).toBeUndefined();
+  });
+
+  it('omits a status an answer cannot carry', () => {
+    const summary = supportSummaryOf({
+      kind: 'unavailable',
+      message: 'x',
+      status: 999,
+      correlationId: 'ref-1',
+    });
+
+    expect(summary).toContain('Response: none received');
+    expect(summary).not.toContain('999');
+    expect(summary).not.toContain('ref-1');
   });
 });

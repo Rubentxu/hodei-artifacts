@@ -168,6 +168,98 @@ export const isTransientFailure = (error: unknown): boolean =>
   availabilityOfFailure(failureOf(error)) === 'transient';
 
 /**
+ * The kinds of failure that are the service's to answer for.
+ *
+ * A validation failure is the caller's to fix, and the expected
+ * answers (a refusal, an absence, a conflict) already say what
+ * happened: none of them gains a support diagnostic. What is
+ * stored cannot be read, what could not be decided and what the
+ * service could not answer are the failures a person takes to
+ * support, and those are the ones that offer a summary.
+ */
+const SUPPORT_SUMMARY_KINDS: ReadonlySet<FailureKind> = new Set([
+  'corruption',
+  'indeterminate',
+  'unavailable',
+]);
+
+/** Whether a failure offers a summary a person can take to support. */
+export const offersSupportSummary = (failure: Failure): boolean =>
+  SUPPORT_SUMMARY_KINDS.has(failure.kind);
+
+// The server keeps a caller-supplied x-request-id as the reference
+// of a request only when it is at most 128 visible ASCII
+// characters; anything else is replaced there before the request
+// is traced or audited. A summary quotes an id under the same
+// rule, so the reference it carries is the one support can find.
+const reliableReference = (value: string | undefined): string | undefined => {
+  if (value === undefined) return undefined;
+  if (value.length === 0 || value.length > 128) return undefined;
+  if (/[^\x21-\x7E]/.test(value)) return undefined;
+  return value;
+};
+
+/** The status of an answer, when it is a status an answer can carry. */
+const validStatus = (status: number | undefined): number | undefined =>
+  status !== undefined &&
+  Number.isInteger(status) &&
+  status >= 100 &&
+  status <= 599
+    ? status
+    : undefined;
+
+// A caller-supplied operation is a closed label the calling
+// component owns, never text from the request or the answer. It is
+// still flattened to one bounded line before it can enter a summary.
+const operationLabel = (operation: string | undefined): string | undefined => {
+  if (operation === undefined) return undefined;
+  const flattened = operation.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return flattened === '' ? undefined : flattened;
+};
+
+/** The operation a summary names when the caller does not. */
+const DEFAULT_OPERATIONS: Partial<Record<FailureKind, string>> = {
+  corruption: 'Reading stored data',
+  indeterminate: 'Completing the request',
+  unavailable: 'Contacting the service',
+};
+
+/**
+ * The brief summary of a failure that a person can copy for support.
+ *
+ * It is built only from closed fields: the operation, the status
+ * when the service answered, and the reference when one resolution
+ * step found an id the server keeps. The failure message, the
+ * request and the response headers never enter it, so nothing the
+ * server or the caller sent can be quoted back. When no answer
+ * arrived there is no reference to quote — an id that only this
+ * client saw is not a reference support can find — and the summary
+ * says so instead of inventing a server identifier.
+ */
+export const supportSummaryOf = (
+  failure: Failure,
+  operation?: string
+): string | undefined => {
+  if (!offersSupportSummary(failure)) return undefined;
+  const status = validStatus(failure.status);
+  const reference =
+    status === undefined ? undefined : reliableReference(failure.correlationId);
+  const lines = [
+    'Hodei console failure',
+    `Operation: ${operationLabel(operation) ?? DEFAULT_OPERATIONS[failure.kind] ?? 'Contacting the service'}`,
+  ];
+  lines.push(
+    status === undefined ? 'Response: none received' : `Status: ${status}`
+  );
+  lines.push(
+    reference === undefined
+      ? 'Reference: none available'
+      : `Reference: ${reference}`
+  );
+  return lines.join('\n');
+};
+
+/**
  * The reasons of a refusal, when the API gave them.
  *
  * A promotion that the trust policy does not allow comes with the reasons
