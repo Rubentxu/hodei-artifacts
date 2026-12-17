@@ -345,10 +345,16 @@ export const BrowseView = ({
 
   return (
     <div className="flex flex-col gap-6">
-      <form onSubmit={submit} className="flex flex-col gap-3" role="search">
+      <form
+        onSubmit={submit}
+        className="flex flex-col gap-3"
+        role="search"
+        data-testid="browse-filters-form"
+      >
         <div className="grid gap-3 md:grid-cols-4">
           <Input
             label="Repository"
+            data-testid="browse-filter-repository"
             value={draft.repository}
             disabled={Boolean(lockedRepository)}
             onChange={event =>
@@ -358,6 +364,7 @@ export const BrowseView = ({
           />
           <Input
             label="Package"
+            data-testid="browse-filter-package"
             value={draft.package}
             onChange={event =>
               setDraft({ ...draft, package: event.target.value })
@@ -366,6 +373,7 @@ export const BrowseView = ({
           />
           <Input
             label="Version"
+            data-testid="browse-filter-version"
             value={draft.version}
             onChange={event =>
               setDraft({ ...draft, version: event.target.value })
@@ -375,6 +383,7 @@ export const BrowseView = ({
           <div className="w-full">
             <Input
               label="Text"
+              data-testid="browse-filter-text"
               value={draft.text}
               variant={textError ? 'error' : 'default'}
               aria-invalid={textError ? 'true' : undefined}
@@ -409,6 +418,7 @@ export const BrowseView = ({
             </label>
             <select
               id="browse-format"
+              data-testid="browse-filter-format"
               value={draft.format}
               onChange={event =>
                 setDraft({ ...draft, format: event.target.value })
@@ -426,6 +436,7 @@ export const BrowseView = ({
           <div className="w-full">
             <Input
               label="Digest"
+              data-testid="browse-filter-digest"
               value={draft.digest}
               variant={digestError ? 'error' : 'default'}
               aria-invalid={digestError ? 'true' : undefined}
@@ -462,6 +473,7 @@ export const BrowseView = ({
           </div>
           <Input
             label="Tag"
+            data-testid="browse-filter-tag"
             value={draft.tag}
             onChange={event => setDraft({ ...draft, tag: event.target.value })}
             placeholder="latest"
@@ -469,11 +481,20 @@ export const BrowseView = ({
         </div>
         <div className="flex justify-end gap-2">
           {hasFilters && (
-            <Button type="button" variant="outline" onClick={reset}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={reset}
+              data-testid="browse-reset-button"
+            >
               Reset
             </Button>
           )}
-          <Button type="submit" leftIcon={<Search />}>
+          <Button
+            type="submit"
+            leftIcon={<Search />}
+            data-testid="browse-search-button"
+          >
             Search
           </Button>
         </div>
@@ -511,32 +532,44 @@ export const BrowseView = ({
                 Nothing matches what was asked for.
               </p>
             ) : (
-              <ul className="flex flex-col divide-y divide-[var(--hodei-border)]">
-                {search.data?.results.map(hit => (
+              <ul
+                className="flex flex-col divide-y divide-[var(--hodei-border)]"
+                data-testid="browse-results-list"
+              >
+                {search.data?.results.map((hit, index) => (
                   <TheResult
                     key={`${hit.repository}/${hit.asset_path}`}
                     hit={hit}
+                    index={index}
                     browseSearch={browseSearch}
                   />
                 ))}
               </ul>
             )}
 
-            <div className="flex items-center justify-between">
+            <div
+              className="flex items-center justify-between"
+              data-testid="browse-pagination"
+            >
               <Button
                 variant="outline"
                 onClick={() => goTo(Math.max(0, offset - PAGE_SIZE))}
                 disabled={offset === 0}
+                data-testid="browse-pagination-previous"
               >
                 Previous
               </Button>
-              <span className="text-xs text-[var(--hodei-text-muted)]">
+              <span
+                className="text-xs text-[var(--hodei-text-muted)]"
+                data-testid="browse-pagination-page-label"
+              >
                 {pageLabel}
               </span>
               <Button
                 variant="outline"
                 onClick={() => goTo(offset + PAGE_SIZE)}
                 disabled={!search.data?.more}
+                data-testid="browse-pagination-next"
               >
                 Next
               </Button>
@@ -563,7 +596,11 @@ interface TheSummaryProps {
  * catalog to count it, and the console does not invent a number.
  */
 const TheSummary = ({ total, more, shown, offset }: TheSummaryProps) => (
-  <p className="text-sm text-[var(--hodei-text-muted)]" role="status">
+  <p
+    className="text-sm text-[var(--hodei-text-muted)]"
+    role="status"
+    data-testid="browse-results-summary"
+  >
     {total === null ? (
       more ? (
         shown > 0 ? (
@@ -587,11 +624,15 @@ const TheSummary = ({ total, more, shown, offset }: TheSummaryProps) => (
 
 interface TheResultProps {
   hit: SearchHit;
+  index: number;
   browseSearch: string;
 }
 
-const TheResult = ({ hit, browseSearch }: TheResultProps) => (
-  <li className="flex flex-wrap items-center justify-between gap-3 py-3">
+const TheResult = ({ hit, index, browseSearch }: TheResultProps) => (
+  <li
+    className="flex flex-wrap items-center justify-between gap-3 py-3"
+    data-testid={`browse-result-${index}`}
+  >
     <div className="flex flex-col">
       {/* WCAG 2.5.8: a 24px minimum touch target, without enlarging the type. */}
       <Link

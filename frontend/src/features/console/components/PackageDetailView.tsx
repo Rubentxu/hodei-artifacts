@@ -325,13 +325,19 @@ export const PackageDetailView = ({
   };
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6" data-testid="package-detail">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold text-gray-900">
+          <h2
+            className="text-xl font-semibold text-gray-900"
+            data-testid="package-detail-name"
+          >
             {asset.package_name || asset.asset_path}
           </h2>
-          <p className="text-sm text-gray-600">
+          <p
+            className="text-sm text-gray-600"
+            data-testid="package-detail-location"
+          >
             {asset.repository} · {asset.asset_path}
           </p>
           {asset.trust.state === 'quarantined' && (
@@ -341,7 +347,10 @@ export const PackageDetailView = ({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant={TRUST_VARIANT[asset.trust.state]}>
+          <Badge
+            variant={TRUST_VARIANT[asset.trust.state]}
+            data-testid="package-detail-trust-badge"
+          >
             {TRUST_LABELS[asset.trust.state]}
           </Badge>
           {/* While the detail is being asked again, what is on the
@@ -362,6 +371,7 @@ export const PackageDetailView = ({
               onClick={download}
               isLoading={downloading}
               leftIcon={<Download />}
+              data-testid="package-detail-download"
             >
               Download
             </Button>
@@ -375,6 +385,7 @@ export const PackageDetailView = ({
           {artifactHrn !== null && (
             <Link
               className="text-[var(--hodei-link)] underline"
+              data-testid="package-detail-activity-link"
               to={`/console/activity?artifact_hrn=${encodeURIComponent(
                 artifactHrn
               )}&repository=${encodeURIComponent(
@@ -390,6 +401,7 @@ export const PackageDetailView = ({
               onClick={openRevokeDialog}
               disabled={actionBusy}
               leftIcon={<ShieldOff />}
+              data-testid="package-detail-revoke"
             >
               Revoke
             </Button>
@@ -398,6 +410,7 @@ export const PackageDetailView = ({
               onClick={openPromoteDialog}
               disabled={actionBusy}
               leftIcon={<ShieldCheck />}
+              data-testid="package-detail-promote"
             >
               Promote
             </Button>
@@ -448,6 +461,7 @@ export const PackageDetailView = ({
         <div
           role="alert"
           className="flex items-start gap-3 rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950"
+          data-testid="package-detail-digest-mismatch"
         >
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
           <div className="flex flex-col gap-1 text-sm">
@@ -470,7 +484,7 @@ export const PackageDetailView = ({
         </div>
       )}
 
-      <Card>
+      <Card data-testid="package-detail-identity-card">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <CardTitle>Identity</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
@@ -478,6 +492,7 @@ export const PackageDetailView = ({
               variant="outline"
               size="sm"
               onClick={() => copyText('digest', digest)}
+              data-testid="package-detail-copy-digest"
               leftIcon={copiedKey === 'digest' ? <Check /> : <Copy />}
             >
               {copiedKey === 'digest' ? 'Copied digest' : 'Copy digest'}
@@ -486,6 +501,7 @@ export const PackageDetailView = ({
               variant="outline"
               size="sm"
               onClick={() => copyText('reference', canonicalReference)}
+              data-testid="package-detail-copy-reference"
               leftIcon={copiedKey === 'reference' ? <Check /> : <Copy />}
             >
               {copiedKey === 'reference'
@@ -496,6 +512,7 @@ export const PackageDetailView = ({
               variant="outline"
               size="sm"
               onClick={() => copyText('link', shareableUrl)}
+              data-testid="package-detail-copy-link"
               leftIcon={copiedKey === 'link' ? <Check /> : <Link2 />}
             >
               {copiedKey === 'link' ? 'Copied link' : 'Copy link'}
@@ -528,6 +545,7 @@ export const PackageDetailView = ({
       <div
         role="tablist"
         aria-label="Package detail sections"
+        data-testid="package-detail-tablist"
         className="flex gap-1 overflow-x-auto border-b border-gray-200"
         onKeyDown={event => {
           const currentIndex = PACKAGE_TABS.findIndex(
@@ -559,6 +577,7 @@ export const PackageDetailView = ({
               type="button"
               role="tab"
               id={`tab-${tab.id}`}
+              data-testid={`package-detail-tab-${tab.id}`}
               aria-selected={isSelected}
               tabIndex={isSelected ? 0 : -1}
               onClick={() => setActiveTab(tab.id)}
@@ -577,6 +596,7 @@ export const PackageDetailView = ({
       <div
         role="tabpanel"
         id={`panel-${activeTab}`}
+        data-testid={`package-detail-panel-${activeTab}`}
         aria-labelledby={`tab-${activeTab}`}
         tabIndex={0}
         className="flex flex-col gap-6"
