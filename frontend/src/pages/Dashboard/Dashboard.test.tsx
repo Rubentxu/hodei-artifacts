@@ -65,6 +65,12 @@ describe('Dashboard', () => {
       '/console/usage'
     );
     expect(
+      screen.getByRole('heading', { name: 'Access management' })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: 'IAM access policies' })
+    ).toHaveAttribute('href', '/settings/policies');
+    expect(
       screen.getByText(/statistics are not available/)
     ).toBeInTheDocument();
     expect(screen.getAllByText(/No limit configured/).length).toBeGreaterThan(
