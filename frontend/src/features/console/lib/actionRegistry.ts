@@ -49,11 +49,15 @@
  *   surface and declares the limit in the entry's detail; it
  *   never claims a permission the client cannot know.
  *
- * Destinations are routes today. A future executable action (an
- * HSP-531 tool with parameters of its own) declares
- * `kind: 'command'` with its `commandId` and, while its surface
- * is a screen, the route that hosts it; the palette navigates to
- * that surface instead of pretending to execute the operation.
+ * An executable action with parameters of its own (an HSP-531
+ * WebMCP read tool) declares `kind: 'command'` with its
+ * `commandId` and, while its surface is a screen, the route that
+ * hosts it; the palette navigates to that surface instead of
+ * pretending to execute the operation, and the primary navigation
+ * ignores command entries (only the four canonical pages carry a
+ * `navArea`). The WebMCP surface derives its read tools from the
+ * command entries alone, so a title, description or requirement
+ * changed here changes there too.
  */
 
 import type { AdministrativeCapability } from '@/shared/api/session';
@@ -408,7 +412,11 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
     description:
       'Find artifacts by repository, package, version, digest or text.',
     keywords: ['find artifact', 'text search', 'search'],
-    destination: { kind: 'route', to: '/console/browse' },
+    destination: {
+      kind: 'command',
+      commandId: 'artifact.search',
+      to: '/console/browse',
+    },
     requirement: { kind: 'authenticated' },
   },
   {
@@ -424,6 +432,64 @@ export const ACTION_REGISTRY: readonly ConsoleAction[] = [
       detail:
         'The service decides whether this principal may promote this artifact',
     },
+  },
+  {
+    // Read-only commands (HSP-531): the WebMCP pilot registers an
+    // entry as a tool only when it is a command gated by plain
+    // authentication; the palette navigates to the hosting surface.
+    id: 'action.artifact.detail',
+    kind: 'action',
+    title: 'View artifact detail',
+    description:
+      'View one artifact by repository and asset path: package coordinates, digest, size, lineage and trust as served.',
+    keywords: ['artifact detail', 'package detail', 'view artifact', 'digest'],
+    destination: {
+      kind: 'command',
+      commandId: 'artifact.detail',
+      to: '/console/browse',
+    },
+    requirement: { kind: 'authenticated' },
+  },
+  {
+    id: 'action.deployment.capabilities',
+    kind: 'action',
+    title: 'View deployment capabilities',
+    description:
+      'The deployment coverage matrix as served: per format and mode, served or unavailable, with its reported accreditation.',
+    keywords: ['capabilities', 'coverage matrix', 'served', 'deployment'],
+    destination: {
+      kind: 'command',
+      commandId: 'deployment.capabilities',
+      to: '/console/repositories',
+    },
+    requirement: { kind: 'authenticated' },
+  },
+  {
+    id: 'action.account.usage',
+    kind: 'action',
+    title: 'View account usage',
+    description: 'View the usage and quota limits of your own account.',
+    keywords: ['account usage', 'my usage', 'quota', 'limits'],
+    destination: {
+      kind: 'command',
+      commandId: 'account.usage',
+      to: '/console/usage',
+    },
+    requirement: { kind: 'authenticated' },
+  },
+  {
+    id: 'action.artifact.usage',
+    kind: 'action',
+    title: 'View artifact usage',
+    description:
+      'The registered use of one exact artifact, by repository and digest.',
+    keywords: ['artifact usage', 'registered use', 'digest usage'],
+    destination: {
+      kind: 'command',
+      commandId: 'artifact.usage',
+      to: '/console/activity',
+    },
+    requirement: { kind: 'authenticated' },
   },
 ];
 
