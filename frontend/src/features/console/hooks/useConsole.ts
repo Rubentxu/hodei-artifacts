@@ -137,11 +137,12 @@ const captureMutationSession = () => {
 };
 
 /** The repositories of the account that the principal may read. */
-export const useRepositories = () => {
+export const useRepositories = (enabled = true) => {
   const session = useConsoleSessionGuard();
   return useQuery({
     queryKey: KEYS.repositories(session),
     queryFn: ({ signal }) => api.listRepositories(signal),
+    enabled,
   });
 };
 
