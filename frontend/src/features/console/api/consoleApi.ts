@@ -33,7 +33,11 @@ import type {
   InvestigationReport,
   InvestigationRequest,
   PackageView,
+  PatchRepositoryConfigurationBody,
   PromotionResult,
+  RepositoryConfiguration,
+  RepositoryFreezeDeclaration,
+  RepositoryFreezeResult,
   RepositoryList,
   RepositorySummary,
   RevokeResult,
@@ -258,6 +262,94 @@ export const createRepository = async (
     '/catalog/repositories',
     body,
     { signal }
+  );
+  return response.data;
+};
+
+/** The configuration path of a repository, as the client writes it. */
+const configurationPath = (name: string): string =>
+  `/catalog/repositories/${encodeURIComponent(name)}/configuration`;
+
+/** The freeze path of a repository, as the client writes it. */
+const freezePath = (name: string): string =>
+  `/catalog/repositories/${encodeURIComponent(name)}/freeze`;
+
+/**
+ * The `If-Match` header of a conditional write, when the caller read a
+ * configuration version: the version the service served, quoted as an
+ * ETag carries it.
+ */
+const versionHeader = (
+  expectedVersion?: number
+): Record<string, string> | undefined =>
+  expectedVersion === undefined
+    ? undefined
+    : { 'If-Match': `"${expectedVersion}"` };
+
+/** The effective, redacted configuration of a repository. */
+export const repositoryConfiguration = async (
+  name: string,
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/catalog/repositories/{name}/configuration']['get']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.get<RepositoryConfiguration>(
+    configurationPath(name),
+    { signal }
+  );
+  return response.data;
+};
+
+/**
+ * An edit of the declared configuration.
+ *
+ * The body names only what the contract accepts — tags, admission,
+ * freeze — plus the version the editor read; a field the body omits
+ * is preserved by the service exactly as it is.
+ */
+export const patchRepositoryConfiguration = async (
+  name: string,
+  body: PatchRepositoryConfigurationBody,
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/catalog/repositories/{name}/configuration']['patch']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.patch<RepositoryConfiguration>(
+    configurationPath(name),
+    body,
+    { signal }
+  );
+  return response.data;
+};
+
+/** The declaration of a publication freeze, conditionally on the read version. */
+export const freezeRepository = async (
+  name: string,
+  declaration: RepositoryFreezeDeclaration,
+  expectedVersion?: number,
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/catalog/repositories/{name}/freeze']['put']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.put<RepositoryFreezeResult>(
+    freezePath(name),
+    declaration,
+    { signal, headers: versionHeader(expectedVersion) }
+  );
+  return response.data;
+};
+
+/** The release of a publication freeze, conditionally on the read version. */
+export const releaseRepositoryFreeze = async (
+  name: string,
+  expectedVersion?: number,
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/catalog/repositories/{name}/freeze']['delete']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.delete<RepositoryFreezeResult>(
+    freezePath(name),
+    { signal, headers: versionHeader(expectedVersion) }
   );
   return response.data;
 };

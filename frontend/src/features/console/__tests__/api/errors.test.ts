@@ -130,6 +130,23 @@ describe('failureOf', () => {
     ).toBe('The request was not understood.');
   });
 
+  it('tells a stale conditional write apart from an undecided one', () => {
+    const stale = failureOf(failed(412, 'the configuration moved'));
+    expect(stale.kind).toBe('stale');
+    expect(stale.status).toBe(412);
+    expect(stale.message).toMatch(/Nothing was written/);
+  });
+
+  it('keeps the precise message of a plain-text validation failure', () => {
+    const failure = failureOf(
+      failed(400, 'freeze is only supported on hosted raw and npm repositories')
+    );
+    expect(failure.kind).toBe('invalid');
+    expect(failure.message).toBe(
+      'freeze is only supported on hosted raw and npm repositories'
+    );
+  });
+
   it('does not pass the server message of other kinds through', () => {
     const failure = failureOf(
       failed(403, {

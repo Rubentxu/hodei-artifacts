@@ -26,6 +26,7 @@ export type FailureKind =
   | 'absence'
   | 'invalid'
   | 'conflict'
+  | 'stale'
   | 'corruption'
   | 'indeterminate'
   | 'unavailable'
@@ -49,6 +50,8 @@ const MESSAGES: Record<FailureKind, string> = {
   absence: 'There is nothing here.',
   invalid: 'The request was not understood.',
   conflict: 'It already exists.',
+  stale:
+    'The configuration changed since you read it. Nothing was written: read the current configuration and try again.',
   corruption: 'What is stored cannot be read.',
   indeterminate: 'The decision could not be taken.',
   unavailable: 'The service cannot answer right now.',
@@ -62,6 +65,7 @@ const BY_STATUS: Record<number, FailureKind> = {
   403: 'permission',
   404: 'absence',
   409: 'conflict',
+  412: 'stale',
   422: 'refused',
   500: 'indeterminate',
   501: 'unavailable',
@@ -130,6 +134,12 @@ export const theReasonsOf = (error: unknown): string[] => {
 
 /** The precise message the body declares, when it declares a non-blank one. */
 const theServerMessageOf = (data: unknown): string | undefined => {
+  // Some surfaces answer a validation failure as plain text rather than
+  // JSON: the text is the precise reason for this caller's own request.
+  if (typeof data === 'string') {
+    const trimmed = data.trim();
+    return trimmed === '' ? undefined : trimmed;
+  }
   if (typeof data !== 'object' || data === null) return undefined;
   const message = (data as { message?: unknown }).message;
   if (typeof message !== 'string') return undefined;
