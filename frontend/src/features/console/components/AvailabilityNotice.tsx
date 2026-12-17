@@ -11,12 +11,22 @@
  */
 
 import type { ReactNode } from 'react';
-import { AlertTriangle, Lock, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react';
+import {
+  AlertTriangle,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  WifiOff,
+} from 'lucide-react';
 
 import { Button } from '@/components/ui/Button';
 
 /** The availability a panel notice can explain. */
-export type AvailabilityNoticeState = 'disabled' | 'denied' | 'unknown' | 'transient';
+export type AvailabilityNoticeState =
+  | 'disabled'
+  | 'denied'
+  | 'unknown'
+  | 'transient';
 
 const ICONS: Record<AvailabilityNoticeState, typeof Lock> = {
   disabled: ShieldAlert,

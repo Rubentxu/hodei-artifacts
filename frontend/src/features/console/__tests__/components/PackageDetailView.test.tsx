@@ -1450,6 +1450,237 @@ describe('PackageDetailView', () => {
     ).not.toBeInTheDocument();
   });
 
+  /** One investigation report, as the service answers it. */
+  const investigationReportFor = (subject: string) => ({
+    schema_version: '1',
+    subject,
+    findings: [
+      {
+        kind: 'verified_fact',
+        statement: 'Digest evidence is verified.',
+        citations: ['ev-1'],
+        status: 'verified',
+        basis: 'Deterministic check.',
+      },
+    ],
+    coverage: 'complete',
+    read_set: { generations: [], stamps: [] },
+  });
+
+  /** Clicks Investigate once the deployment declares the service usable. */
+  const clickInvestigateWhenReady = async (
+    user: ReturnType<typeof userEvent.setup>
+  ) => {
+    const button = await screen.findByRole('button', { name: 'Investigate' });
+    await waitFor(() => expect(button).not.toBeDisabled());
+    await user.click(button);
+  };
+
+  it('explains a declared-disabled investigation service before asking and never calls it', async () => {
+    let investigationPosts = 0;
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          deployment: {
+            investigations: {
+              available: false,
+              reason:
+                'artifact investigations are not configured in this deployment',
+            },
+          },
+          actions: [],
+        })
+      ),
+      http.post('/api/v1/investigations', () => {
+        investigationPosts += 1;
+        return HttpResponse.json(
+          investigationReportFor(thePackage.capsule.subject)
+        );
+      })
+    );
+
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    await userEvent.setup().click(
+      await screen.findByRole('tab', { name: 'Evidence' })
+    );
+
+    expect(
+      await screen.findByTestId('investigation-service-disabled')
+    ).toHaveTextContent(
+      'artifact investigations are not configured in this deployment'
+    );
+    // The evidence already read in this tab stays available.
+    expect(screen.getByText('Capsule metadata')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Investigate' })).toBeDisabled();
+    expect(investigationPosts).toBe(0);
+  });
+
+  it('keeps a 405 investigation answer unknown: not disabled, no retry offered, no automatic repetition', async () => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    let investigationPosts = 0;
+    server.use(
+      http.post('/api/v1/investigations', () => {
+        investigationPosts += 1;
+        return HttpResponse.json(
+          { error: 'indeterminate', message: 'method not allowed' },
+          { status: 405 }
+        );
+      })
+    );
+
+    render(<InvestigationPanel subject={subject} />);
+    await clickInvestigateWhenReady(user);
+
+    expect(await screen.findByTestId('investigation-unknown')).toHaveTextContent(
+      'does not prove the service is disabled'
+    );
+    expect(screen.queryByTestId('investigation-service-disabled')).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: /Try again/ })
+    ).not.toBeInTheDocument();
+    expect(investigationPosts).toBe(1);
+  });
+
+  it('tells a denied investigation apart from a missing subject, with its next step and no retry', async () => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    let investigationPosts = 0;
+    server.use(
+      http.post('/api/v1/investigations', () => {
+        investigationPosts += 1;
+        return HttpResponse.json(
+          { error: 'permission', message: 'denied' },
+          { status: 403 }
+        );
+      })
+    );
+
+    render(<InvestigationPanel subject={subject} />);
+    await clickInvestigateWhenReady(user);
+
+    expect(await screen.findByTestId('investigation-denied')).toHaveTextContent(
+      'Ask an administrator for access to investigate this subject'
+    );
+    expect(
+      screen.queryByRole('button', { name: /Try again/ })
+    ).not.toBeInTheDocument();
+    expect(investigationPosts).toBe(1);
+
+    server.use(
+      http.post('/api/v1/investigations', () =>
+        HttpResponse.json({ error: 'absence', message: 'absent' }, { status: 404 })
+      )
+    );
+    await clickInvestigateWhenReady(user);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'There is nothing here'
+    );
+    expect(
+      screen.getByText(/missing data is not a permission refusal/)
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('investigation-denied')).toBeNull();
+  });
+
+  it('offers a retry only for a transient failure, and the retry reads the report', async () => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    let investigationPosts = 0;
+    server.use(
+      http.post('/api/v1/investigations', () => {
+        investigationPosts += 1;
+        return investigationPosts === 1
+          ? HttpResponse.json(
+              { error: 'unavailable', message: 'cannot answer' },
+              { status: 503 }
+            )
+          : HttpResponse.json(investigationReportFor(subject));
+      })
+    );
+
+    render(<InvestigationPanel subject={subject} />);
+    await clickInvestigateWhenReady(user);
+
+    expect(await screen.findByTestId('investigation-transient')).toHaveTextContent(
+      'No results were simulated.'
+    );
+    await user.click(screen.getByRole('button', { name: /Try again/ }));
+
+    expect(
+      await screen.findByText('Digest evidence is verified.')
+    ).toBeInTheDocument();
+    expect(investigationPosts).toBe(2);
+  });
+
+  it('preserves the report already read when a later investigation answers 405', async () => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    server.use(
+      http.post('/api/v1/investigations', () =>
+        HttpResponse.json(investigationReportFor(subject))
+      )
+    );
+
+    render(<InvestigationPanel subject={subject} />);
+    await clickInvestigateWhenReady(user);
+    expect(
+      await screen.findByText('Digest evidence is verified.')
+    ).toBeInTheDocument();
+
+    server.use(
+      http.post('/api/v1/investigations', () =>
+        HttpResponse.json(
+          { error: 'indeterminate', message: 'method not allowed' },
+          { status: 405 }
+        )
+      )
+    );
+    await clickInvestigateWhenReady(user);
+
+    expect(await screen.findByTestId('investigation-unknown')).toBeInTheDocument();
+    expect(screen.getByText('Digest evidence is verified.')).toBeInTheDocument();
+    expect(screen.getByText('Deterministic check.')).toBeInTheDocument();
+  });
+
+  it('keeps a 501 freshness answer unknown and preserves the report', async () => {
+    const user = userEvent.setup();
+    const subject = 'hrn:hodei:artifacts:eu:acme:artifact/example';
+    let freshnessPosts = 0;
+    server.use(
+      http.post('/api/v1/investigations', () =>
+        HttpResponse.json(investigationReportFor(subject))
+      ),
+      http.post('/api/v1/investigations/freshness', () => {
+        freshnessPosts += 1;
+        return HttpResponse.json(
+          { error: 'unavailable', message: 'not implemented' },
+          { status: 501 }
+        );
+      })
+    );
+
+    render(<InvestigationPanel subject={subject} />);
+    await clickInvestigateWhenReady(user);
+    expect(
+      await screen.findByText('Digest evidence is verified.')
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Check freshness' }));
+
+    expect(
+      await screen.findByTestId('investigation-freshness-unknown')
+    ).toHaveTextContent('does not prove the service is disabled');
+    expect(screen.getByText('Digest evidence is verified.')).toBeInTheDocument();
+    expect(freshnessPosts).toBe(1);
+  });
+
   it('shows unchecked freshness initially and sends the exact subject and read_set verbatim for current/stale/unknown verdicts', async () => {
     const user = userEvent.setup();
     const verbatimReadSet = {

@@ -10,7 +10,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { failureOf, theReasonsOf } from '../../api/errors';
+import {
+  availabilityOfFailure,
+  failureOf,
+  isTransientFailure,
+  theReasonsOf,
+} from '../../api/errors';
 
 /** The error of a request that failed with a status and a body. */
 const failed = (status: number, data: unknown): unknown => ({
@@ -160,6 +165,44 @@ describe('failureOf', () => {
     expect(failure.kind).toBe('permission');
     expect(failure.message).toBe('You are not allowed to do this.');
     expect(failure.message).not.toMatch(/alice|private-repo/i);
+  });
+});
+
+describe('availabilityOfFailure', () => {
+  it('keeps an isolated 405 or 501 unknown instead of concluding disabled', () => {
+    expect(availabilityOfFailure(failureOf(failed(405, {})))).toBe('unknown');
+    expect(availabilityOfFailure(failureOf(failed(501, {})))).toBe('unknown');
+    // The status decides even when the body names a kind: 501 would
+    // otherwise read as the transient `unavailable`.
+    expect(
+      availabilityOfFailure(failureOf(failed(501, { error: 'unavailable' })))
+    ).toBe('unknown');
+  });
+
+  it('tells denied apart from absence', () => {
+    expect(availabilityOfFailure(failureOf(failed(401, {})))).toBe('denied');
+    expect(availabilityOfFailure(failureOf(failed(403, {})))).toBe('denied');
+    expect(availabilityOfFailure(failureOf(failed(404, {})))).toBe('absence');
+  });
+
+  it('calls only the failures that cannot answer right now transient', () => {
+    expect(availabilityOfFailure(failureOf(failed(503, {})))).toBe('transient');
+    expect(availabilityOfFailure(failureOf(failed(504, {})))).toBe('transient');
+    expect(availabilityOfFailure(failureOf(failed(500, {})))).toBe('transient');
+    expect(availabilityOfFailure(failureOf(new Error('network down')))).toBe(
+      'transient'
+    );
+    expect(availabilityOfFailure(failureOf(failed(400, {})))).toBe('other');
+    expect(availabilityOfFailure(failureOf(failed(409, {})))).toBe('other');
+  });
+
+  it('retries automatically only a transient failure', () => {
+    expect(isTransientFailure(failed(503, {}))).toBe(true);
+    expect(isTransientFailure(new Error('network down'))).toBe(true);
+    expect(isTransientFailure(failed(405, {}))).toBe(false);
+    expect(isTransientFailure(failed(501, {}))).toBe(false);
+    expect(isTransientFailure(failed(403, {}))).toBe(false);
+    expect(isTransientFailure(failed(404, {}))).toBe(false);
   });
 });
 

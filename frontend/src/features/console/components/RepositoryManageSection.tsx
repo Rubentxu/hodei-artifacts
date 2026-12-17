@@ -27,7 +27,11 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Spinner } from '@/components/ui/Spinner';
 
-import { availabilityOfFailure, failureOf, theServerMessageOf } from '../api/errors';
+import {
+  availabilityOfFailure,
+  failureOf,
+  theServerMessageOf,
+} from '../api/errors';
 import { deploymentFeatureReason } from '../lib/deploymentFeatures';
 import type { Failure } from '../api/errors';
 import type {
@@ -376,8 +380,8 @@ const PublishersFailure = ({
       <div className="flex flex-col gap-2">
         <FailureNotice failure={failure} />
         <p className="text-xs text-[var(--hodei-text-muted)]">
-          The repository was not found under your account, or it does not
-          serve trusted publishers. Missing data is not a permission refusal.
+          The repository was not found under your account, or it does not serve
+          trusted publishers. Missing data is not a permission refusal.
         </p>
       </div>
     );

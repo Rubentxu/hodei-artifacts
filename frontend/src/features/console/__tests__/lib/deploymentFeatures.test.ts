@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { deploymentFeatureAvailability } from '../../lib/deploymentFeatures';
+import {
+  deploymentFeatureAvailability,
+  deploymentFeatureReason,
+} from '../../lib/deploymentFeatures';
 
 /**
  * A complete-looking capabilities answer of a deployment that wires
@@ -239,5 +242,92 @@ describe('deploymentFeatureAvailability', () => {
     expect(
       deploymentFeatureAvailability({ capabilities: [] }, 'profileManagement')
     ).toBe('unknown');
+  });
+
+  it('reads the investigations and trusted publishers flags in both directions', () => {
+    const wired = {
+      deployment: {
+        investigations: { available: true },
+        trusted_publishers: {
+          available: false,
+          reason: 'trusted publishers are not configured in this deployment',
+        },
+      },
+    };
+    expect(deploymentFeatureAvailability(wired, 'investigations')).toBe(
+      'available'
+    );
+    expect(deploymentFeatureAvailability(wired, 'trustedPublishers')).toBe(
+      'unavailable'
+    );
+    expect(deploymentFeatureReason(wired, 'trustedPublishers')).toBe(
+      'trusted publishers are not configured in this deployment'
+    );
+    expect(deploymentFeatureReason(wired, 'investigations')).toBeUndefined();
+  });
+
+  it('answers unknown for investigations and publishers on an older or partial answer', () => {
+    // A deployment that predates these flags says nothing about them:
+    // absence in a partial answer proves neither presence nor absence.
+    expect(
+      deploymentFeatureAvailability({ deployment: {} }, 'investigations')
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureAvailability({ formats: [] }, 'trustedPublishers')
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureReason(undefined, 'investigations')
+    ).toBeUndefined();
+  });
+
+  it('reads a served investigation or publisher operation as proof', () => {
+    const offered = {
+      ...completeWithoutFeatures,
+      actions: [
+        {
+          operation_id: 'investigate_artifact',
+          path: '/api/v1/investigations',
+          profile: 'tenant',
+        },
+        {
+          operation_id: 'list_trusted_publishers',
+          path: '/api/v1/trusted-publishers/{repository}',
+          profile: 'tenant',
+        },
+      ],
+    };
+    expect(deploymentFeatureAvailability(offered, 'investigations')).toBe(
+      'available'
+    );
+    expect(deploymentFeatureAvailability(offered, 'trustedPublishers')).toBe(
+      'available'
+    );
+  });
+
+  it('lets an explicit disabled flag win over a served operation', () => {
+    const inconsistent = {
+      deployment: {
+        investigations: { available: false },
+        trusted_publishers: { available: false },
+      },
+      actions: [
+        {
+          operation_id: 'investigate_artifact',
+          path: '/api/v1/investigations',
+          profile: 'tenant',
+        },
+        {
+          operation_id: 'list_trusted_publishers',
+          path: '/api/v1/trusted-publishers/{repository}',
+          profile: 'tenant',
+        },
+      ],
+    };
+    expect(deploymentFeatureAvailability(inconsistent, 'investigations')).toBe(
+      'unavailable'
+    );
+    expect(
+      deploymentFeatureAvailability(inconsistent, 'trustedPublishers')
+    ).toBe('unavailable');
   });
 });

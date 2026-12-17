@@ -28,6 +28,7 @@ import type {
   FreshnessResponse,
   InvestigationCoverage,
   InvestigationFindingKind,
+  InvestigationReport,
   InvestigationFreshnessStatus,
   InvestigationVerificationStatus,
 } from '../api/types';
@@ -375,6 +376,11 @@ export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {
 const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
   const [citation, setCitation] = useState<CitationRequest | null>(null);
   const [question, setQuestion] = useState('');
+  // The last report actually read. A mutation drops its data when it
+  // is run again, so without this a failed re-investigation would
+  // erase what was already consulted instead of preserving it.
+  const [preservedReport, setPreservedReport] =
+    useState<InvestigationReport | null>(null);
   const investigation = useInvestigate();
   const freshness = useInvestigateFreshness();
   // What this deployment declares about investigations, asked before
@@ -392,8 +398,7 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
   const trimmedSubject = subject.trim();
   const trimmedQuestion = question.trim();
   const questionTooLong = question.length > MAX_QUESTION_LENGTH;
-  const serviceDeclared =
-    feature === 'available' || feature === 'unknown';
+  const serviceDeclared = feature === 'available' || feature === 'unknown';
   const canInvestigate =
     trimmedSubject.length > 0 &&
     !questionTooLong &&
@@ -406,13 +411,15 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
     freshness.reset();
     setCitation(null);
     try {
-      await investigation.mutateAsync(
+      const fresh = await investigation.mutateAsync(
         trimmedQuestion.length > 0
           ? { subject: trimmedSubject, question: trimmedQuestion }
           : { subject: trimmedSubject }
       );
+      setPreservedReport(fresh);
     } catch {
-      // Failure state is rendered from `investigation.error`.
+      // Failure state is rendered from `investigation.error`; the
+      // report already read stays on screen below it.
     }
   };
 
@@ -422,7 +429,7 @@ const ScopedInvestigationPanel = ({ subject }: InvestigationPanelProps) => {
   };
 
   const failure = investigation.error ? failureOf(investigation.error) : null;
-  const report = investigation.data;
+  const report = investigation.data ?? preservedReport ?? undefined;
   const freshnessFailure = freshness.error ? failureOf(freshness.error) : null;
   const freshnessResult = freshness.data;
 
