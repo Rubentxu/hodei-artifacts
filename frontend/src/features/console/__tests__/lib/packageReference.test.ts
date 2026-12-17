@@ -13,6 +13,7 @@ import {
   digestsMatch,
   encodeAssetPath,
   formatDigest,
+  normalizeDigestFilter,
 } from '../../lib/packageReference';
 
 describe('packageReference', () => {
@@ -74,6 +75,59 @@ describe('packageReference', () => {
       repository: 'npm hosted',
       path: '@scope/pkg/1.0.0+build 1/foo%2Fbar.tgz',
     });
+  });
+
+  it('reads a digest filter as copied from the rows: bare hex, prefixed, any case', () => {
+    const bare = 'ab'.repeat(32);
+    expect(normalizeDigestFilter('')).toEqual({ kind: 'empty' });
+    expect(normalizeDigestFilter('   ')).toEqual({ kind: 'empty' });
+    expect(normalizeDigestFilter(bare)).toEqual({
+      kind: 'valid',
+      canonical: `sha256:${bare}`,
+    });
+    expect(normalizeDigestFilter(bare.toUpperCase())).toEqual({
+      kind: 'valid',
+      canonical: `sha256:${bare}`,
+    });
+    expect(normalizeDigestFilter(`  ${bare}  `)).toEqual({
+      kind: 'valid',
+      canonical: `sha256:${bare}`,
+    });
+    expect(normalizeDigestFilter(`sha256:${bare}`)).toEqual({
+      kind: 'valid',
+      canonical: `sha256:${bare}`,
+    });
+    expect(normalizeDigestFilter(`SHA256:${bare.toUpperCase()}`)).toEqual({
+      kind: 'valid',
+      canonical: `sha256:${bare}`,
+    });
+    const bare512 = 'cd'.repeat(64);
+    expect(normalizeDigestFilter(bare512)).toEqual({
+      kind: 'valid',
+      canonical: `sha512:${bare512}`,
+    });
+    expect(normalizeDigestFilter(`sha512:${bare512}`)).toEqual({
+      kind: 'valid',
+      canonical: `sha512:${bare512}`,
+    });
+  });
+
+  it('rejects partial or malformed digest filters instead of guessing', () => {
+    for (const bad of [
+      '9cb88759',
+      'sha256:deadbeef',
+      'sha256:',
+      'sha256',
+      'z'.repeat(64),
+      'a'.repeat(63),
+      'a'.repeat(65),
+      `sha1:${'a'.repeat(40)}`,
+      `sha256:${'a'.repeat(63)}`,
+      `sha512:${'a'.repeat(64)}`,
+      'not-a-digest',
+    ]) {
+      expect(normalizeDigestFilter(bad)).toEqual({ kind: 'invalid' });
+    }
   });
 
   it('compares expected digests against actual ContentDigest', () => {

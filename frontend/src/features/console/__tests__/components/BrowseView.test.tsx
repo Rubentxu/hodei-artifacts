@@ -97,7 +97,7 @@ describe('BrowseView', () => {
 
       it.each([
         '?repository=console-fixture',
-        '?repository=libs&package=requests&version=2.32.3&text=requests&format=pypi&digest=sha256%3Afilter&tag=stable&offset=40',
+        `?repository=libs&package=requests&version=2.32.3&text=requests&format=pypi&digest=${encodeURIComponent(`sha256:${'a'.repeat(64)}`)}&tag=stable&offset=40`,
       ])(
         'restores the catalogue query, form and HTTP request after the detail Link: %s',
         async search => {
@@ -838,7 +838,10 @@ describe('BrowseView', () => {
 
     await user.type(screen.getByLabelText('Repository'), 'libs');
     await user.type(screen.getByLabelText('Package'), 'requests');
-    await user.type(screen.getByLabelText('Digest'), 'sha256:deadbeef');
+    await user.type(
+      screen.getByLabelText('Digest'),
+      `sha256:${'A'.repeat(64)}`
+    );
     await user.click(screen.getByRole('button', { name: 'Search' }));
 
     await waitFor(() => {
@@ -847,10 +850,249 @@ describe('BrowseView', () => {
     expect(capturedParams[1]).toEqual({
       repository: 'libs',
       package: 'requests',
-      digest: 'sha256:deadbeef',
+      digest: `sha256:${'a'.repeat(64)}`,
       limit: '20',
       offset: '0',
     });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('finds the artifact by the bare 64-hex digest as shown in the rows, sending the canonical sha256 form', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+
+    const bare = 'aB'.repeat(32);
+    const digestInput = screen.getByLabelText('Digest');
+    await user.type(digestInput, bare);
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    await waitFor(() => {
+      expect(capturedParams).toHaveLength(2);
+    });
+    expect(capturedParams[1]).toEqual({
+      digest: `sha256:${bare.toLowerCase()}`,
+      limit: '20',
+      offset: '0',
+    });
+    expect(digestInput).toHaveValue(`sha256:${bare.toLowerCase()}`);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('finds the artifact by a bare digest carried in the URL, sending the canonical form', async () => {
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    const bare = 'cd'.repeat(32);
+    render(
+      <MemoryRouter initialEntries={[`/console/browse?digest=${bare}`]}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+    expect(capturedParams[0]).toEqual({
+      digest: `sha256:${bare}`,
+      limit: '20',
+      offset: '0',
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['a partial bare digest', '9cb88759'],
+    ['a partial prefixed digest', 'sha256:deadbeef'],
+    ['a non-hex digest of full length', 'z'.repeat(64)],
+  ])(
+    'blocks submission for %s, shows the precise format next to the field and sends nothing',
+    async (_label, badDigest) => {
+      const user = userEvent.setup();
+      const capturedParams: Array<Record<string, string>> = [];
+      server.use(
+        http.get('/api/v1/search', ({ request }) => {
+          const url = new URL(request.url);
+          capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+          return HttpResponse.json({
+            total: 1,
+            more: false,
+            limit: 20,
+            offset: 0,
+            results: [theHit],
+          });
+        })
+      );
+
+      render(
+        <MemoryRouter initialEntries={['/console/browse']}>
+          <BrowseView />
+        </MemoryRouter>
+      );
+
+      expect(await screen.findByText('requests')).toBeInTheDocument();
+      expect(capturedParams).toHaveLength(1);
+
+      const digestInput = screen.getByLabelText('Digest');
+      await user.type(digestInput, badDigest);
+      await user.click(screen.getByRole('button', { name: 'Search' }));
+
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(/full digest/i);
+      expect(alert).toHaveTextContent(/64 hex/);
+      expect(alert.textContent).not.toContain('The request was not understood');
+      expect(digestInput).toHaveAttribute('aria-invalid', 'true');
+      expect(digestInput).toHaveAttribute('aria-describedby', alert.id);
+      expect(capturedParams).toHaveLength(1);
+
+      await user.clear(digestInput);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(digestInput).not.toHaveAttribute('aria-invalid', 'true');
+    }
+  );
+
+  it('does not send the request for a partial digest carried in the URL and lets the field be completed', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse?digest=9cb88759']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    const digestInput = screen.getByLabelText('Digest');
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/full digest/i);
+    expect(digestInput).toHaveValue('9cb88759');
+    expect(digestInput).not.toBeDisabled();
+    expect(digestInput).toHaveAttribute('aria-invalid', 'true');
+    expect(digestInput).toHaveAttribute('aria-describedby', alert.id);
+
+    await waitFor(() => {
+      expect(capturedParams).toHaveLength(0);
+    });
+
+    await user.type(digestInput, 'a'.repeat(56));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(capturedParams).toHaveLength(1);
+    });
+    expect(capturedParams[0]).toEqual({
+      digest: `sha256:9cb88759${'a'.repeat(56)}`,
+      limit: '20',
+      offset: '0',
+    });
+  });
+
+  it('shows the precise server reason next to the digest field on a 400, not the generic notice', async () => {
+    const bare = 'ef'.repeat(32);
+    const canonical = `sha256:${bare}`;
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('digest') === canonical) {
+          return HttpResponse.text(
+            JSON.stringify({
+              error: 'invalid',
+              message: 'the digest sha256:zz is not a digest',
+            }),
+            { status: 400, headers: { 'Content-Type': 'text/plain' } }
+          );
+        }
+        return HttpResponse.json({
+          total: 0,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={[`/console/browse?digest=${bare}`]}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('the digest sha256:zz is not a digest');
+    expect(screen.queryByText(/The request was not understood/)).toBeNull();
+    const digestInput = screen.getByLabelText('Digest');
+    expect(digestInput).toHaveAttribute('aria-invalid', 'true');
+    expect(digestInput).toHaveAttribute('aria-describedby', alert.id);
+  });
+
+  it('aligns the digest placeholder and help with the accepted forms', async () => {
+    server.use(
+      http.get('/api/v1/search', () =>
+        HttpResponse.json({ total: 0, more: false, results: [] })
+      )
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    const digestInput = screen.getByLabelText('Digest');
+    expect(digestInput).toHaveAttribute(
+      'placeholder',
+      expect.stringContaining('sha256:')
+    );
+    expect(digestInput.getAttribute('placeholder')).toMatch(/bare/i);
+    const helpId = digestInput.getAttribute('aria-describedby');
+    expect(helpId).toBeTruthy();
+    const help = document.getElementById(helpId ?? '');
+    expect(help).toHaveTextContent(/prefix optional/i);
+    expect(help).toHaveTextContent(/sha256/);
   });
 });
