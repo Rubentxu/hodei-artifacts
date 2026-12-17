@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
-use hodei_hub::blob::{BlobError, BlobStore, StagingCleanup, the_manifest_sidecar_name};
+use hodei_hub::blob::{BlobError, BlobStore, StagingCleanup, is_a_manifest_sidecar_of};
 use hodei_hub::reclaim::{
     BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
 };
@@ -335,6 +335,54 @@ impl S3BlobStore {
         // age of majority.
         Ok(ages.into_iter().min())
     }
+
+    /// Removes every manifest sidecar of a digest (HSP-510): the
+    /// legacy slot and all its hash-named tables -- standing,
+    /// superseded and never-anchored alike -- symmetric to the file
+    /// store's sweep. Called only when the content itself is being
+    /// reclaimed (or is already gone), under the gate the reclaim
+    /// already holds: versions are kept while their blob lives, and
+    /// die with it -- there is no separate sweeper of live versions.
+    ///
+    /// Best effort, like the legacy removal it replaces: a failed
+    /// listing or an isolated removal failure is not a failure of
+    /// the reclaim (the blob is gone, the verdict stands; an orphan
+    /// sidecar is fail-closed), and the next pass -- the `Gone`
+    /// route sweeps again -- retries. Only keys the shared predicate
+    /// names as this digest's sidecars are removed
+    /// ([`is_a_manifest_sidecar_of`]); the prefix listing also
+    /// brings look-alikes that are not this digest's evidence.
+    async fn remove_the_sidecars_of(&self, digest: &ContentDigest) {
+        let mut token: Option<String> = None;
+        loop {
+            let mut request = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.config.bucket)
+                .prefix(format!("manifests/{}", digest.value))
+                .max_keys(1000);
+            if let Some(token) = &token {
+                request = request.continuation_token(token.clone());
+            }
+            let Ok(page) = request.send().await else {
+                return;
+            };
+            for object in page.contents() {
+                let Some(key) = object.key() else { continue };
+                if !is_a_manifest_sidecar_of(key, digest) {
+                    continue;
+                }
+                let _ = self.remove_sidecar(key).await;
+            }
+            if page.is_truncated() != Some(true) {
+                break;
+            }
+            token = page.next_continuation_token.map(|value| value.to_string());
+            if token.is_none() {
+                break;
+            }
+        }
+    }
 }
 
 /// Whether the service error is the `If-Match` precondition (412): the
@@ -423,6 +471,13 @@ impl ConditionalBlob for S3BlobStore {
             return Ok(ConditionalOutcome::NotApplied);
         }
         let key = self.the_key_of(digest);
+        // The same gate `delete_if_older_than` takes: the
+        // conditional delete and its sidecar sweep happen under the
+        // barrier the reclaim already holds, so no publication of
+        // this digest's evidence races the sweep.
+        let wait_started = std::time::Instant::now();
+        let _barrier = self.gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         match self
             .client
             .delete_object()
@@ -432,10 +487,28 @@ impl ConditionalBlob for S3BlobStore {
             .send()
             .await
         {
-            Ok(_) => Ok(ConditionalOutcome::Applied {
-                length: marker.length,
-            }),
-            Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::Gone),
+            Ok(_) => {
+                // Every sidecar dies with its content (HSP-510):
+                // the standing table, superseded reseals and the
+                // legacy slot are collected here, under the gate
+                // already held -- the same sweep
+                // `delete_if_older_than` runs, so the fenced pass
+                // that collects through this route leaves no orphan
+                // evidence. Best effort, as there: an isolated
+                // failure does not fail the reclaim, and the next
+                // (`Gone`) pass sweeps again.
+                self.remove_the_sidecars_of(digest).await;
+                Ok(ConditionalOutcome::Applied {
+                    length: marker.length,
+                })
+            }
+            Err(error) if is_not_found(&error) => {
+                // Already gone: sweep its orphan sidecars too,
+                // still under the gate, as `delete_if_older_than`
+                // does on its `Gone` route.
+                self.remove_the_sidecars_of(digest).await;
+                Ok(ConditionalOutcome::Gone)
+            }
             Err(error) if is_conditional_mismatch(&error) => Ok(ConditionalOutcome::NotApplied),
             Err(error) => Err(Self::unavailable("delete the blob conditionally", error)),
         }
@@ -601,7 +674,15 @@ impl BlobReclaim for S3BlobStore {
             .await
         {
             Ok(head) => head,
-            Err(error) if is_not_found(&error) => return Ok(Reclaimed::Gone),
+            Err(error) if is_not_found(&error) => {
+                // Already gone (a previous pass reclaimed it, or it
+                // never landed): its sidecars are orphans now, so the
+                // sweep runs here too -- still under the gate already
+                // taken above -- and collects whatever an earlier
+                // pass left behind.
+                self.remove_the_sidecars_of(digest).await;
+                return Ok(Reclaimed::Gone);
+            }
             Err(error) => return Err(Self::unavailable("look up the blob", error)),
         };
         // The age is checked with the barrier held: what is checked here
@@ -625,20 +706,24 @@ impl BlobReclaim for S3BlobStore {
             .await
         {
             Ok(_) => {
-                // The sidecar dies with its content: the
-                // collector's path is the lifecycle of the evidence. An
-                // isolated failure is NOT a failure of the reclaim --
-                // the blob is gone, the verdict stands --: an orphan
-                // sidecar is fail-closed (evidence without content
-                // refuses, and content without evidence takes the
-                // strict route), and `remove_sidecar` stays available
-                // for reconciliation.
-                let _ = self
-                    .remove_sidecar(&the_manifest_sidecar_name(digest))
-                    .await;
+                // Every sidecar dies with its content: the standing
+                // table, superseded reseals and the legacy slot are
+                // kept while the blob lives and collected here, under
+                // the gate already held. An isolated failure is NOT
+                // a failure of the reclaim -- the blob is gone, the
+                // verdict stands --: an orphan sidecar is fail-closed
+                // (evidence without content refuses, and content
+                // without evidence takes the strict route),
+                // `remove_sidecar` stays available for
+                // reconciliation, and the next (`Gone`) pass sweeps
+                // again.
+                self.remove_the_sidecars_of(digest).await;
                 Ok(Reclaimed::Deleted { length })
             }
-            Err(error) if is_not_found(&error) => Ok(Reclaimed::Gone),
+            Err(error) if is_not_found(&error) => {
+                self.remove_the_sidecars_of(digest).await;
+                Ok(Reclaimed::Gone)
+            }
             Err(error) => Err(Self::unavailable("delete the blob", error)),
         }
     }
