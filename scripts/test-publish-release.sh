@@ -305,7 +305,7 @@ DISCOVERED="$(oras discover --format json --distribution-spec v1.1-referrers-tag
 for at in "application/vnd.hodei.sbom.spdx+json" \
           "application/vnd.hodei.sbom.cyclonedx+json" \
           "application/vnd.hodei.provenance.slsa+json"; do
-  printf '%s' "$DISCOVERED" | grep -qF "\"artifactType\": \"$at\"" \
+  grep -qF "\"artifactType\": \"$at\"" <<<"$DISCOVERED" \
     || fail "oras discover does not list attestation $at for $REF"
 done
 ok "oras discover lists SPDX, CycloneDX and provenance referrers by digest"
