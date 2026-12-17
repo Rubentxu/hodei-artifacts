@@ -50,31 +50,44 @@ export const AccountUsageSummary = () => {
         ) : usage.error || !usage.data ? (
           <FailureNotice failure={failureOf(usage.error)} />
         ) : (
-          <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
-            <div>
-              <dt className="text-[var(--hodei-text-muted)]">Account</dt>
-              <dd className="mt-1 font-medium text-[var(--hodei-text)]">
-                {usage.data.account}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[var(--hodei-text-muted)]">Stored</dt>
-              <dd className="mt-1 font-medium text-[var(--hodei-text)]">
-                {formatSize(usage.data.stored_bytes)} /{' '}
-                {usage.data.limits.max_stored_bytes_per_account === null
-                  ? 'No limit configured'
-                  : formatSize(usage.data.limits.max_stored_bytes_per_account)}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[var(--hodei-text-muted)]">Active uploads</dt>
-              <dd className="mt-1 font-medium text-[var(--hodei-text)]">
-                {usage.data.active_uploads} /{' '}
-                {usage.data.limits.max_concurrent_uploads_per_account ??
-                  'No limit configured'}
-              </dd>
-            </div>
-          </dl>
+          <>
+            <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
+              <div>
+                <dt className="text-[var(--hodei-text-muted)]">Account</dt>
+                <dd className="mt-1 font-medium text-[var(--hodei-text)]">
+                  {usage.data.account}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--hodei-text-muted)]">Stored</dt>
+                <dd className="mt-1 font-medium text-[var(--hodei-text)]">
+                  {formatSize(usage.data.stored_bytes)} /{' '}
+                  {usage.data.limits.max_stored_bytes_per_account === null
+                    ? 'No limit configured'
+                    : formatSize(
+                        usage.data.limits.max_stored_bytes_per_account
+                      )}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--hodei-text-muted)]">Active uploads</dt>
+                <dd className="mt-1 font-medium text-[var(--hodei-text)]">
+                  {usage.data.active_uploads} /{' '}
+                  {usage.data.limits.max_concurrent_uploads_per_account ??
+                    'No limit configured'}
+                </dd>
+              </div>
+            </dl>
+            {usage.data.accounting?.durable_storage.durable === false && (
+              <p className="text-xs text-[var(--hodei-text-muted)]">
+                Without a durable quota authority, stored bytes are counted only
+                by the process that served each upload: another replica can
+                answer this page with different numbers, and a restart forgets
+                them. The uploaded content itself lives in the content store;
+                this counter is not derived from it.
+              </p>
+            )}
+          </>
         )}
       </CardContent>
     </Card>
