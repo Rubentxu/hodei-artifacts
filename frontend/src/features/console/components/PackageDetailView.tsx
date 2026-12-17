@@ -244,6 +244,14 @@ export const PackageDetailView = ({
 
   const digest = formatDigest(asset.digest);
 
+  // In Raw the version is the digest itself: showing both would name
+  // the same value twice. Like Blob digest below, Identity omits the
+  // duplicate; a version that says something else stays visible.
+  const versionIsDigest =
+    asset.package_version.trim().toLowerCase() ===
+      asset.digest.value.trim().toLowerCase() ||
+    asset.package_version.trim().toLowerCase() === digest.toLowerCase();
+
   const blobDigest = formatDigest(asset.blob.digest);
   const hasDigestMismatch =
     pinnedDigest.trim().length > 0 && !digestsMatch(pinnedDigest, asset.digest);
@@ -485,7 +493,9 @@ export const PackageDetailView = ({
             <TheFact label="Repository" value={asset.repository} />
             <TheFact label="Path" value={asset.asset_path} mono />
             <TheFact label="Package" value={asset.package_name || '—'} />
-            <TheFact label="Version" value={asset.package_version || '—'} />
+            {!versionIsDigest && (
+              <TheFact label="Version" value={asset.package_version || '—'} />
+            )}
             <TheFact label="Digest" value={digest} mono />
             <TheFact label="Size" value={theSize(asset.size_bytes)} />
             <TheFact label="Updated" value={theMoment(asset.updated_at)} />
