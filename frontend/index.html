@@ -111,44 +111,58 @@
       </div>
     </noscript>
     <script>
-      window.setTimeout(function () {
-        var notice = document.getElementById('hodei-boot-fallback');
-        var root = document.getElementById('root');
-        if (!notice || !root || root.childElementCount !== 0) {
-          return;
-        }
-        notice.hidden = false;
+      // Unmount (never merely hide) the boot fallback once the console
+      // mounts: a hidden notice stayed in every screen's heading
+      // inventory as a second H1 (HSP-548). Teardown is prompt — it
+      // observes #root from parse time, before the bundle arrives —
+      // and the 8s watchdog still owns the failure path: an empty
+      // root at 8s reveals the notice, and a late mount then unmounts
+      // it instead of hiding it.
+      (function () {
         var timer = null;
         var observer = null;
-        var settle = function () {
-          var current = document.getElementById('root');
-          if (current && current !== root) {
-            root = current;
-            if (observer) {
-              observer.observe(root, { childList: true });
-            }
+        var dismissIfMounted = function () {
+          var notice = document.getElementById('hodei-boot-fallback');
+          var root = document.getElementById('root');
+          if (!notice || !root || root.childElementCount === 0) {
+            return false;
           }
-          if (root.childElementCount > 0) {
-            notice.hidden = true;
-            if (observer) {
-              observer.disconnect();
-            }
-            if (timer) {
-              window.clearInterval(timer);
-            }
-            return true;
+          notice.remove();
+          if (observer) {
+            observer.disconnect();
           }
-          return false;
+          if (timer) {
+            window.clearInterval(timer);
+            timer = null;
+          }
+          return true;
         };
-        if (settle()) {
+        if (dismissIfMounted()) {
           return;
         }
-        if (window.MutationObserver) {
-          observer = new MutationObserver(settle);
-          observer.observe(root, { childList: true });
+        var observedRoot = document.getElementById('root');
+        if (observedRoot && window.MutationObserver) {
+          observer = new MutationObserver(function () {
+            var current = document.getElementById('root');
+            if (current && current !== observedRoot) {
+              observedRoot = current;
+              observer.observe(current, { childList: true });
+            }
+            dismissIfMounted();
+          });
+          observer.observe(observedRoot, { childList: true });
         }
-        timer = window.setInterval(settle, 250);
-      }, 8000);
+        window.setTimeout(function () {
+          var notice = document.getElementById('hodei-boot-fallback');
+          if (!notice || dismissIfMounted()) {
+            return;
+          }
+          notice.hidden = false;
+          if (!timer) {
+            timer = window.setInterval(dismissIfMounted, 250);
+          }
+        }, 8000);
+      })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
