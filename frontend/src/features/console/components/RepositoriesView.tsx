@@ -80,6 +80,7 @@ export const RepositoriesView = () => {
       <div
         role="tablist"
         aria-label="Repository console sections"
+        data-testid="repositories-tablist"
         className="flex gap-1 border-b border-[var(--hodei-border)]"
         onKeyDown={event => {
           const currentIndex = SECTION_TABS.findIndex(
@@ -109,6 +110,7 @@ export const RepositoriesView = () => {
             type="button"
             role="tab"
             id={`console-tab-${tab.id}`}
+            data-testid={`repositories-tab-${tab.id}`}
             aria-selected={section === tab.id}
             tabIndex={section === tab.id ? 0 : -1}
             aria-controls={`console-panel-${tab.id}`}
@@ -129,6 +131,7 @@ export const RepositoriesView = () => {
           role="tabpanel"
           id="console-panel-repositories"
           aria-labelledby="console-tab-repositories"
+          data-testid="repositories-panel-repositories"
         >
           <RepositoriesPanel />
         </div>
@@ -137,6 +140,7 @@ export const RepositoriesView = () => {
           role="tabpanel"
           id="console-panel-capabilities"
           aria-labelledby="console-tab-capabilities"
+          data-testid="repositories-panel-capabilities"
         >
           <CapabilityExplorer />
         </div>
@@ -174,13 +178,17 @@ const RepositoriesPanel = () => {
   return (
     <div className="flex flex-col gap-6">
       <div className="flex justify-end">
-        <Button onClick={() => setCreating(true)} leftIcon={<Plus />}>
+        <Button
+          onClick={() => setCreating(true)}
+          leftIcon={<Plus />}
+          data-testid="repository-create-button"
+        >
           New repository
         </Button>
       </div>
 
       {list.length === 0 ? (
-        <Card>
+        <Card data-testid="repository-list-empty">
           <CardContent className="flex flex-col items-center gap-2 py-10 text-center">
             <Server
               className="h-8 w-8 text-[var(--hodei-text-faint)]"
@@ -196,7 +204,10 @@ const RepositoriesPanel = () => {
           </CardContent>
         </Card>
       ) : (
-        <ul className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <ul
+          className="grid gap-4 md:grid-cols-2 xl:grid-cols-3"
+          data-testid="repository-list"
+        >
           {list.map(repository => (
             <RepositoryCard
               key={repository.name}
@@ -225,12 +236,13 @@ interface RepositoryCardProps {
 }
 
 const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
-  <li>
+  <li data-testid="repository-card">
     <Card className="h-full">
       <CardContent className="flex flex-col gap-3">
         <div className="flex items-start justify-between gap-2">
           <Link
             to={`/console/browse?repository=${encodeURIComponent(repository.name)}`}
+            data-testid="repository-browse-link"
             className="flex items-center gap-2 text-base font-semibold text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
           >
             <Package
@@ -277,6 +289,7 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
             leftIcon={<Terminal className="h-3.5 w-3.5" />}
             onClick={onConnect}
             aria-label={`Connect client to ${repository.name}`}
+            data-testid="repository-connect-client"
           >
             Connect client
           </Button>

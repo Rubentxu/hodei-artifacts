@@ -850,6 +850,7 @@ export const RepositoryManageSection = ({
         onClick={toggleOpen}
         aria-expanded={open}
         aria-label={`Manage repository ${repository.name}`}
+        data-testid="repository-manage-toggle"
         leftIcon={
           open ? (
             <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -865,6 +866,7 @@ export const RepositoryManageSection = ({
         <div
           className="flex flex-col gap-5 border-t border-[var(--hodei-border)] pt-4"
           aria-label={`Configuration of ${repository.name}`}
+          data-testid="repository-manage-panel"
         >
           {configuration.isLoading ? (
             <div
@@ -886,6 +888,7 @@ export const RepositoryManageSection = ({
               <section
                 aria-labelledby={`tags-${repository.name}`}
                 className="flex flex-col gap-2"
+                data-testid="repository-manage-tags-section"
               >
                 <h3
                   id={`tags-${repository.name}`}
@@ -931,6 +934,7 @@ export const RepositoryManageSection = ({
                     <OutcomeNotice outcome={tagsOutcome} />
                     <Input
                       label="Tags (comma-separated)"
+                      data-testid="repository-manage-tags-input"
                       value={tagsInput}
                       onChange={event => {
                         setTagsInput(event.target.value);
@@ -947,6 +951,7 @@ export const RepositoryManageSection = ({
                         onClick={saveTags}
                         isLoading={patch.isPending && patchTarget === 'tags'}
                         disabled={tagsUnchanged || patch.isPending}
+                        data-testid="repository-manage-save-tags"
                       >
                         Save tags
                       </Button>
@@ -958,6 +963,7 @@ export const RepositoryManageSection = ({
               <section
                 aria-labelledby={`admission-${repository.name}`}
                 className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-4"
+                data-testid="repository-manage-admission-section"
               >
                 <h3
                   id={`admission-${repository.name}`}
@@ -1044,6 +1050,7 @@ export const RepositoryManageSection = ({
                       <label className="flex items-start gap-2 text-sm">
                         <input
                           type="checkbox"
+                          data-testid="repository-manage-admission-integrity"
                           checked={requireIntegrity}
                           onChange={event => {
                             setRequireIntegrity(event.target.checked);
@@ -1061,6 +1068,7 @@ export const RepositoryManageSection = ({
                       <label className="flex items-start gap-2 text-sm">
                         <input
                           type="checkbox"
+                          data-testid="repository-manage-admission-scan"
                           checked={requireScan}
                           onChange={event => {
                             setRequireScan(event.target.checked);
@@ -1078,6 +1086,7 @@ export const RepositoryManageSection = ({
                     </fieldset>
                     <Input
                       label="Policy version (optional)"
+                      data-testid="repository-manage-admission-policy-version"
                       value={policyVersion}
                       onChange={event => setPolicyVersion(event.target.value)}
                       placeholder="1"
@@ -1086,6 +1095,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Provider URL (optional)"
+                      data-testid="repository-manage-admission-provider-url"
                       value={providerUrl}
                       onChange={event => setProviderUrl(event.target.value)}
                       placeholder="https://scanner.example.org/report"
@@ -1094,6 +1104,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Provider ID"
+                      data-testid="repository-manage-admission-provider-id"
                       value={providerId}
                       onChange={event => setProviderId(event.target.value)}
                       placeholder="scanner"
@@ -1101,6 +1112,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Provider version"
+                      data-testid="repository-manage-admission-provider-version"
                       value={providerVersion}
                       onChange={event => setProviderVersion(event.target.value)}
                       placeholder="7"
@@ -1116,6 +1128,7 @@ export const RepositoryManageSection = ({
                         type="button"
                         size="sm"
                         onClick={saveAdmission}
+                        data-testid="repository-manage-save-admission"
                         isLoading={
                           patch.isPending && patchTarget === 'admission'
                         }
@@ -1134,6 +1147,7 @@ export const RepositoryManageSection = ({
                           size="sm"
                           onClick={() => setRemovingAdmission(true)}
                           disabled={patch.isPending}
+                          data-testid="repository-manage-remove-admission"
                         >
                           Remove admission
                         </Button>
@@ -1146,6 +1160,7 @@ export const RepositoryManageSection = ({
               <section
                 aria-labelledby={`freeze-${repository.name}`}
                 className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-4"
+                data-testid="repository-manage-freeze-section"
               >
                 <h3
                   id={`freeze-${repository.name}`}
@@ -1216,6 +1231,7 @@ export const RepositoryManageSection = ({
                     <label className="flex flex-col gap-1 text-sm font-medium">
                       Scope
                       <select
+                        data-testid="repository-manage-freeze-scope"
                         value={freezeScope}
                         onChange={event =>
                           setFreezeScope(
@@ -1237,6 +1253,7 @@ export const RepositoryManageSection = ({
                     </p>
                     <Input
                       label="Reason"
+                      data-testid="repository-manage-freeze-reason"
                       value={freezeReason}
                       onChange={event => {
                         setFreezeReason(event.target.value);
@@ -1248,6 +1265,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Freeze until (optional)"
+                      data-testid="repository-manage-freeze-until"
                       type="datetime-local"
                       value={freezeUntil}
                       onChange={event => setFreezeUntil(event.target.value)}
@@ -1270,6 +1288,7 @@ export const RepositoryManageSection = ({
                         size="sm"
                         onClick={() => setFreezing(true)}
                         disabled={freezeReasonProblem !== null}
+                        data-testid="repository-manage-freeze-button"
                       >
                         Freeze publications
                       </Button>
@@ -1279,6 +1298,7 @@ export const RepositoryManageSection = ({
                           variant="destructive"
                           size="sm"
                           onClick={() => setReleasing(true)}
+                          data-testid="repository-manage-release-freeze-button"
                         >
                           Release freeze
                         </Button>
@@ -1291,6 +1311,7 @@ export const RepositoryManageSection = ({
               <section
                 aria-labelledby={`other-${repository.name}`}
                 className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-4"
+                data-testid="repository-manage-other-settings-section"
               >
                 <h3
                   id={`other-${repository.name}`}
@@ -1336,6 +1357,7 @@ export const RepositoryManageSection = ({
           <section
             aria-labelledby={`publishers-${repository.name}`}
             className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-4"
+            data-testid="repository-manage-publishers-section"
           >
             <h3
               id={`publishers-${repository.name}`}
@@ -1398,6 +1420,7 @@ export const RepositoryManageSection = ({
                       <li
                         key={publisher.id}
                         className="flex flex-col gap-2 rounded-md border border-[var(--hodei-border)] p-3"
+                        data-testid="repository-publisher-item"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <p className="text-sm font-semibold text-[var(--hodei-text)]">
@@ -1409,6 +1432,7 @@ export const RepositoryManageSection = ({
                               variant="destructive"
                               size="sm"
                               aria-label={`Remove publisher ${publisher.id}`}
+                              data-testid="repository-publisher-remove"
                               onClick={() => {
                                 setRemovingPublisher(publisher);
                                 removePublisher.reset();
@@ -1512,6 +1536,7 @@ export const RepositoryManageSection = ({
                     </p>
                     <Input
                       label="Publisher ID"
+                      data-testid="repository-publisher-id-input"
                       value={publisherId}
                       onChange={event => {
                         setPublisherId(event.target.value);
@@ -1525,6 +1550,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Issuer"
+                      data-testid="repository-publisher-issuer-input"
                       value={publisherIssuer}
                       onChange={event => {
                         setPublisherIssuer(event.target.value);
@@ -1538,6 +1564,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Audience"
+                      data-testid="repository-publisher-audience-input"
                       value={publisherAudience}
                       onChange={event => {
                         setPublisherAudience(event.target.value);
@@ -1551,6 +1578,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="JWKS URL"
+                      data-testid="repository-publisher-jwks-url-input"
                       value={publisherJwksUrl}
                       onChange={event => {
                         setPublisherJwksUrl(event.target.value);
@@ -1564,6 +1592,7 @@ export const RepositoryManageSection = ({
                     />
                     <Input
                       label="Subject"
+                      data-testid="repository-publisher-subject-input"
                       value={publisherSubject}
                       onChange={event => {
                         setPublisherSubject(event.target.value);
@@ -1584,6 +1613,7 @@ export const RepositoryManageSection = ({
                       </label>
                       <textarea
                         id={`publisher-claims-${repository.name}`}
+                        data-testid="repository-publisher-claims-input"
                         value={publisherClaims}
                         onChange={event => {
                           setPublisherClaims(event.target.value);
@@ -1610,6 +1640,7 @@ export const RepositoryManageSection = ({
                       <Button
                         type="button"
                         size="sm"
+                        data-testid="repository-publisher-register-button"
                         onClick={() => {
                           setConfirmingPublisher(true);
                           putPublisher.reset();
