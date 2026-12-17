@@ -43,11 +43,7 @@ import {
 } from '../lib/packageReference';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
-import {
-  QUARANTINED_EXPLANATION,
-  TRUST_LABELS,
-  TRUST_VARIANT,
-} from './trustLabels';
+import { TRUST_EXPLANATIONS, TRUST_LABELS, TRUST_VARIANT } from './trustLabels';
 
 /** How many results the page brings. */
 const PAGE_SIZE = 20;
@@ -609,7 +605,7 @@ const TheResult = ({ hit, browseSearch }: TheResultProps) => (
       </span>
       {hit.trust_state === 'quarantined' && (
         <span className="text-xs text-[var(--hodei-text-muted)]">
-          {QUARANTINED_EXPLANATION}
+          {TRUST_EXPLANATIONS[hit.trust_state]}
         </span>
       )}
     </div>
