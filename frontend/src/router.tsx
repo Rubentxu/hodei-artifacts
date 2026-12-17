@@ -199,14 +199,17 @@ export const routeConfig: RouteObject[] = [
       {
         path: '/openapi-demo',
         handle: { documentTitle: 'OpenAPI demo unavailable' },
+        // No main landmark here: the layout provides the single one
+        // for every route it mounts, and a nested main would announce
+        // two main contents for the same document.
         element: (
-          <main>
+          <>
             <h1>OpenAPI demo unavailable</h1>
             <p>
               This demonstration used simulated data and is not available in the
               production console.
             </p>
-          </main>
+          </>
         ),
       },
       {
