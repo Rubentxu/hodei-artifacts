@@ -20,6 +20,17 @@
 # attestation blobs keep the exact bytes of the files in dist/, so their
 # sha256 still matches the signed manifest.
 #
+# The image is pushed under a throwaway tag named after its own
+# digest, verified against the signed digest and given its
+# attestations before the version tag is applied last from the
+# verified digest, so a divergent digest after the copy cannot burn
+# the version tag. (A digest-addressed first push is not used:
+# skopeo 1.25.1 against registry:2 fails it on a repository that
+# does not exist yet with "determining repository tags: repository
+# name not known to registry".) The throwaway tag may remain in the
+# registry after a successful publication; it points at the same
+# verified digest and carries no version promise.
+#
 # Version tags are immutable by convention in this repository: if the
 # destination tag already resolves to a different digest, publishing fails
 # instead of silently moving the tag. The check fails closed: only an
@@ -123,21 +134,25 @@ DIST_DIR="$(cd "$DIST_DIR" && pwd)"
 # --- Common tool flags -------------------------------------------------------
 
 SKOPEO_DEST_FLAGS=()
+SKOPEO_SRC_FLAGS=()
 SKOPEO_INSPECT_FLAGS=()
 ORAS_FLAGS=()
 if [ "$PLAIN_HTTP" -eq 1 ]; then
   SKOPEO_DEST_FLAGS+=(--dest-tls-verify=false)
+  SKOPEO_SRC_FLAGS+=(--src-tls-verify=false)
   SKOPEO_INSPECT_FLAGS+=(--tls-verify=false)
   ORAS_FLAGS+=(--plain-http)
 fi
 if [ "$INSECURE" -eq 1 ]; then
   SKOPEO_DEST_FLAGS+=(--dest-tls-verify=false)
+  SKOPEO_SRC_FLAGS+=(--src-tls-verify=false)
   SKOPEO_INSPECT_FLAGS+=(--tls-verify=false)
   ORAS_FLAGS+=(--insecure)
 fi
 if [ -n "$AUTH_FILE" ]; then
   [ -f "$AUTH_FILE" ] || { echo "error: --auth-file not found: $AUTH_FILE" >&2; exit 1; }
   SKOPEO_DEST_FLAGS+=(--dest-authfile "$AUTH_FILE")
+  SKOPEO_SRC_FLAGS+=(--src-authfile "$AUTH_FILE")
   SKOPEO_INSPECT_FLAGS+=(--authfile "$AUTH_FILE")
   ORAS_FLAGS+=(--registry-config "$AUTH_FILE")
 fi
@@ -302,14 +317,19 @@ raise SystemExit(1)
 PY
   )" || { rm -rf "$LAYOUT_DIR"; exit 1; }
 
+  # Push under a throwaway tag named after the digest first: the
+  # version tag does not exist yet, so a divergent digest after the
+  # copy burns only the throwaway tag. The version tag is applied
+  # last (below), after the digest check and the attestations.
+  TMP_TAG="tmp-${ARCHIVE_DIGEST#sha256:}"
   skopeo copy --preserve-digests "${SKOPEO_DEST_FLAGS[@]}" \
     "oci:${LAYOUT_DIR}:${LAYOUT_REF}" \
-    "docker://${REPOSITORY}:${IMAGE_TAG}" \
+    "docker://${REPOSITORY}:${TMP_TAG}" \
     >/dev/null
   rm -rf "$LAYOUT_DIR"
 
   REGISTRY_DIGEST="$(skopeo inspect "${SKOPEO_INSPECT_FLAGS[@]}" \
-    --format '{{.Digest}}' "docker://${REPOSITORY}:${IMAGE_TAG}")"
+    --format '{{.Digest}}' "docker://${REPOSITORY}:${TMP_TAG}")"
   if [ "$REGISTRY_DIGEST" != "$ARCHIVE_DIGEST" ]; then
     echo "error: registry digest $REGISTRY_DIGEST does not match the signed archive_manifest_digest $ARCHIVE_DIGEST" >&2
     exit 1
@@ -344,6 +364,25 @@ PY
     ATT_DIGESTS["$kind"]="$att_digest"
     echo "    attestation $kind: ${REPOSITORY}@${att_digest} (file sha256 $sha)"
   done
+
+  # Apply the version tag last, from the verified digest, and
+  # re-resolve it: the tag must point at the signed digest. A tag
+  # moved by another publisher in the TOCTOU window is detected
+  # here after the fact (see the header: accepted limit).
+  skopeo copy --preserve-digests "${SKOPEO_SRC_FLAGS[@]}" "${SKOPEO_DEST_FLAGS[@]}" \
+    "docker://${REPOSITORY}@${REGISTRY_DIGEST}" \
+    "docker://${REPOSITORY}:${IMAGE_TAG}" \
+    >/dev/null
+  TAG_OUTPUT="$(oras resolve "${ORAS_FLAGS[@]}" --no-tty "${REPOSITORY}:${IMAGE_TAG}" 2>&1)" || {
+    echo "error: cannot re-resolve tag ${REPOSITORY}:${IMAGE_TAG} after applying it: $TAG_OUTPUT" >&2
+    exit 1
+  }
+  TAG_DIGEST="$(printf '%s' "$TAG_OUTPUT" | grep -Eo 'sha256:[0-9a-f]{64}' | head -n 1 || true)"
+  if [ "$TAG_DIGEST" != "$ARCHIVE_DIGEST" ]; then
+    echo "error: tag ${REPOSITORY}:${IMAGE_TAG} resolves to ${TAG_DIGEST:-nothing}, expected $ARCHIVE_DIGEST" >&2
+    exit 1
+  fi
+  echo "    tag ok: ${REPOSITORY}:${IMAGE_TAG} -> ${TAG_DIGEST}"
 
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$ARCH" "$VERSION" "$COMMIT" "$IMAGE_TAG" "$REGISTRY_DIGEST" \
