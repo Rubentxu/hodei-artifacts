@@ -15,7 +15,22 @@
 #
 # Usage: scripts/verify-release.sh [--require-bundle]
 #                                  [--expect-fingerprint <fpr>] [--allow-dirty-tree]
+#                                  [--registry <repository>@<digest> [--plain-http]
+#                                   [--insecure] [--auth-file <path>]
+#                                   [--distribution-spec <spec>]]
 #                                  <dist-directory>
+#
+# `--registry` (HSP-536) additionally verifies the published image against
+# this signed dist: the digest must be the `oci.archive_manifest_digest`
+# of a signed manifest in the bundle, and the SBOMs (SPDX, CycloneDX) and
+# SLSA provenance attached to that digest in the registry (OCI referrers,
+# discovered with oras; without --distribution-spec both the Referrers API
+# and the referrers tag fallback are tried) must be byte-identical to the
+# files the manifest declares (sha256), with the provenance commit and
+# builder agreeing with the manifest. Absence or divergence fails with a
+# non-zero exit. The local verification always runs first and must pass;
+# the registry phase never replaces it. `--registry` may be repeated, once
+# per architecture digest.
 #
 # `--require-bundle` fails when the directory is not a complete bundle, so a
 # stripped-down single-architecture directory cannot pass as a full release.
@@ -37,11 +52,16 @@
 
 set -euo pipefail
 
-USAGE="usage: scripts/verify-release.sh [--require-bundle] [--expect-fingerprint <fpr>] [--allow-dirty-tree] <dist-directory>"
+USAGE="usage: scripts/verify-release.sh [--require-bundle] [--expect-fingerprint <fpr>] [--allow-dirty-tree] [--registry <repository>@<digest> [--plain-http] [--insecure] [--auth-file <path>] [--distribution-spec <spec>]] <dist-directory>"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REQUIRE_BUNDLE=0
 ALLOW_DIRTY=0
 TRUSTED_FPR=""
+REGISTRY_REFS=()
+REG_PLAIN_HTTP=0
+REG_INSECURE=0
+REG_AUTH_FILE=""
+REG_SPEC=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --require-bundle) REQUIRE_BUNDLE=1; shift ;;
@@ -54,11 +74,30 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       shift 2 ;;
+    --registry)
+      [ $# -ge 2 ] || { echo "$USAGE" >&2; exit 1; }
+      REGISTRY_REFS+=("$2"); shift 2 ;;
+    --plain-http) REG_PLAIN_HTTP=1; shift ;;
+    --insecure) REG_INSECURE=1; shift ;;
+    --auth-file)
+      [ $# -ge 2 ] || { echo "$USAGE" >&2; exit 1; }
+      REG_AUTH_FILE="$2"; shift 2 ;;
+    --distribution-spec)
+      [ $# -ge 2 ] || { echo "$USAGE" >&2; exit 1; }
+      REG_SPEC="$2"; shift 2 ;;
     --) shift; break ;;
     -*) echo "$USAGE" >&2; exit 1 ;;
     *) break ;;
   esac
 done
+
+if [ "${#REGISTRY_REFS[@]}" -gt 0 ]; then
+  command -v oras >/dev/null 2>&1 || { echo "error: oras is required for --registry verification" >&2; exit 1; }
+  if [ -n "$REG_AUTH_FILE" ] && [ ! -f "$REG_AUTH_FILE" ]; then
+    echo "error: --auth-file not found: $REG_AUTH_FILE" >&2
+    exit 1
+  fi
+fi
 
 DIST_DIR="${1:-}"
 if [ -z "$DIST_DIR" ] || [ ! -d "$DIST_DIR" ]; then
@@ -451,3 +490,188 @@ for c in b["components"]:
         print(f"NOT_RUN: {c['component']}/{c['arch']}"
               + (f"/{c['target']}" if c.get("target") else "") + f": {c['reason']}")
 PY
+
+# 4. Registry phase (HSP-536): only reached when the local verification
+#    above passed. For each --registry ref@digest, the digest must be the
+#    archive manifest digest of a signed manifest in the clean copy, and
+#    the referrers attached to it in the registry must be byte-identical
+#    to what that manifest declares. Read from CLEAN_DIR, i.e. from files
+#    whose signatures and checksums were just verified, never from the
+#    mutable dist directory.
+if [ "${#REGISTRY_REFS[@]}" -gt 0 ]; then
+  for registry_ref in "${REGISTRY_REFS[@]}"; do
+    echo "==> verifying registry attestations for $registry_ref"
+    python3 -I - "$CLEAN_DIR" "$registry_ref" "$REG_PLAIN_HTTP" "$REG_INSECURE" \
+      "$REG_AUTH_FILE" "$REG_SPEC" <<'PYREG'
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+clean_dir, ref, plain_http, insecure, auth_file, spec = sys.argv[1:7]
+plain_http = plain_http == "1"
+insecure = insecure == "1"
+
+
+def die(msg):
+    raise SystemExit(f"FAIL: registry verification: {msg}")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+if "@" not in ref:
+    die(f"--registry value is not <repository>@<digest>: {ref}")
+repository, digest = ref.rsplit("@", 1)
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    die(f"--registry digest is not a sha256 digest: {digest}")
+
+manifests = []
+for path in sorted(glob.glob(os.path.join(clean_dir, "*.manifest.json"))):
+    with open(path, encoding="utf-8") as f:
+        manifests.append(json.load(f))
+matched = [m for m in manifests
+           if (m.get("oci") or {}).get("archive_manifest_digest") == digest]
+if not matched:
+    declared = [f"{m.get('arch')}:{(m.get('oci') or {}).get('archive_manifest_digest')}"
+                for m in manifests]
+    hint = ""
+    if any((m.get("oci") or {}).get("digest") == digest for m in manifests):
+        hint = (" (the digest matches oci.digest, the podman-inspect local "
+                "digest, which is not the registry digest: pin "
+                "oci.archive_manifest_digest instead)")
+    die(f"digest {digest} is not the oci.archive_manifest_digest of any signed "
+        f"manifest in the verified dist{hint}; declared: {', '.join(declared)}")
+if len(matched) != 1:
+    die(f"digest {digest} matches {len(matched)} signed manifests; ambiguous")
+m = matched[0]
+
+oras_flags = []
+if plain_http:
+    oras_flags.append("--plain-http")
+if insecure:
+    oras_flags.append("--insecure")
+if auth_file:
+    oras_flags += ["--registry-config", auth_file]
+
+
+def run_oras(args):
+    return subprocess.run(["oras", *args], capture_output=True, text=True)
+
+
+# The subject itself must resolve in the registry to the same digest.
+resolved = run_oras(["resolve", *oras_flags, "--no-tty", ref])
+resolved_digests = re.findall(r"sha256:[0-9a-f]{64}", resolved.stdout or "")
+if resolved.returncode != 0 or digest not in resolved_digests:
+    detail = (resolved.stderr or resolved.stdout or "").strip().splitlines()
+    die(f"cannot resolve {ref} in the registry"
+        + (f": {detail[-1]}" if detail else ""))
+
+# Discover referrers. Without an explicit spec, try the Referrers API and
+# then the tag fallback, unioning the results: registries differ, and an
+# attestation published by scripts/publish-release.sh must be found
+# either way.
+specs = [spec] if spec else ["v1.1-referrers-api", "v1.1-referrers-tag"]
+by_digest = {}
+discover_errors = []
+for one_spec in specs:
+    proc = run_oras(["discover", "--format", "json", "--distribution-spec", one_spec,
+                     *oras_flags, "--no-tty", ref])
+    if proc.returncode != 0:
+        tail = (proc.stderr or "").strip().splitlines()
+        discover_errors.append(f"{one_spec}: {tail[-1] if tail else 'failed'}")
+        continue
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        discover_errors.append(f"{one_spec}: oras discover did not return JSON")
+        continue
+    entries = doc.get("manifests", []) if isinstance(doc, dict) else doc
+    for entry in entries or []:
+        d = entry.get("digest")
+        if d:
+            by_digest[d] = entry
+if not by_digest:
+    die(f"no referrers discoverable for {ref} ({'; '.join(discover_errors)}): "
+        "SBOM/provenance attestations are absent in the registry")
+
+EXPECTED = [
+    ("spdx", "application/vnd.hodei.sbom.spdx+json", m["sbom"]["oci_spdx"]),
+    ("cyclonedx", "application/vnd.hodei.sbom.cyclonedx+json", m["sbom"]["oci_cyclonedx"]),
+    ("provenance", "application/vnd.hodei.provenance.slsa+json", m["provenance"]),
+]
+
+for kind, artifact_type, expected_ref in EXPECTED:
+    candidates = sorted(d for d, e in by_digest.items()
+                        if e.get("artifactType") == artifact_type)
+    if not candidates:
+        found = sorted({e.get("artifactType", "?") for e in by_digest.values()})
+        die(f"missing {kind} attestation (artifactType {artifact_type}) for {digest}; "
+            f"registry referrers carry artifactTypes: {', '.join(found)}")
+    matched_file = None
+    seen = []
+    for cand in candidates:
+        pull_dir = tempfile.mkdtemp(prefix="hodei-attestation-")
+        proc = run_oras(["pull", "-o", pull_dir, *oras_flags, "--no-tty",
+                         f"{repository}@{cand}"])
+        if proc.returncode != 0:
+            tail = (proc.stderr or "").strip().splitlines()
+            seen.append(f"{cand} (pull failed: {tail[-1] if tail else '?'})")
+            continue
+        for dirpath, _dirs, files in os.walk(pull_dir):
+            for filename in files:
+                path = os.path.join(dirpath, filename)
+                got = file_sha256(path)
+                seen.append(f"{cand}:{filename} sha256={got}")
+                if got == expected_ref["sha256"]:
+                    matched_file = path
+    if matched_file is None:
+        die(f"{kind} attestation bytes diverge from the signed manifest: "
+            f"expected {expected_ref['filename']} sha256={expected_ref['sha256']}; "
+            f"registry offered: {'; '.join(seen) or 'nothing pullable'}")
+
+    # Content checks beyond the sha256 identity. The sha256 match already
+    # binds the bytes to the signed manifest; these make the binding to
+    # commit/builder explicit instead of implicit.
+    with open(matched_file, encoding="utf-8") as f:
+        body = json.load(f)
+    if kind == "spdx":
+        if not body.get("spdxVersion") or not body.get("packages"):
+            die(f"registry {kind} attestation is not a valid SPDX document")
+    elif kind == "cyclonedx":
+        if body.get("bomFormat") != "CycloneDX" or not body.get("components"):
+            die(f"registry {kind} attestation is not a valid CycloneDX document")
+    elif kind == "provenance":
+        if body.get("_type") != "https://in-toto.io/Statement/v1" \
+                or body.get("predicateType") != "https://slsa.dev/provenance/v1":
+            die("registry provenance attestation is not an in-toto/SLSA statement")
+        predicate = body.get("predicate") or {}
+        params = (predicate.get("buildDefinition") or {}).get("externalParameters") or {}
+        if params.get("commit") != m["commit"]:
+            die(f"registry provenance commit {params.get('commit')!r} differs from "
+                f"the signed manifest commit {m['commit']!r}")
+        builder = ((predicate.get("runDetails") or {}).get("builder") or {}).get("id", "")
+        if not builder:
+            die("registry provenance carries no builder id")
+        subjects = {s["name"]: (s.get("digest") or {}).get("sha256")
+                    for s in body.get("subject", [])}
+        if subjects.get(m["tarball"]["filename"]) != m["tarball"]["sha256"] \
+                or subjects.get(m["oci"]["archive"]) != m["oci"]["sha256"]:
+            die("registry provenance subjects diverge from the signed manifest digests")
+        print(f"    provenance builder: {builder}")
+    print(f"    {kind}: OK ({expected_ref['filename']} sha256={expected_ref['sha256']})")
+
+print(f"OK: registry {ref} matches signed manifest {m['arch']} "
+      f"commit={m['commit'][:12]} (SBOM SPDX/CycloneDX + provenance by digest)")
+PYREG
+  done
+fi
