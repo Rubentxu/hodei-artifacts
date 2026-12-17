@@ -5,10 +5,11 @@
  * The palette is additive. It is mounted by the authenticated
  * layout beside the ordinary navigation, which keeps working
  * exactly as it did without it; the only key it ever intercepts
- * is the declared Ctrl-K shortcut (from anywhere, including from
- * an input — that is the shortcut's job), and it intercepts
- * nothing while closed beyond opening on that shortcut. Ordinary
- * typing, and every other browser shortcut, pass untouched.
+ * is the declared Ctrl-K / Cmd-K shortcut (from anywhere,
+ * including from an input — that is the shortcut's job), and it
+ * intercepts nothing while closed beyond opening on that
+ * shortcut. Ordinary typing, and every other browser shortcut,
+ * pass untouched.
  *
  * Pages and actions are read from the single action registry
  * (`../lib/actionRegistry`): the palette holds no title, route or
@@ -31,9 +32,10 @@
  * Focus and dialog behaviour are the ones of the house modal
  * system (Radix): while open, focus is trapped inside; Escape
  * closes; and closing returns focus to the element that had it
- * when Ctrl-K was pressed (on close auto-focus, so every close
- * path returns it; when that element is gone, the main landmark
- * receives it instead of the body). The input carries the combobox role
+ * when the palette shortcut was pressed (on close auto-focus,
+ * so every close path returns it; when that element is gone, the
+ * main landmark receives it instead of the body). The input
+ * carries the combobox role
  * with `aria-activedescendant` over the listbox options, so the
  * arrow keys move the active option without moving DOM focus,
  * and every option has an accessible name that includes its
@@ -236,14 +238,19 @@ export const CommandPalette = () => {
     void navigate(to);
   };
 
-  // The one declared shortcut. While closed, only Ctrl-K is
-  // intercepted — from an input too, which is where a person
-  // typing a name will press it. Every other key, including
-  // plain typing in any field, is left alone.
+  // The one declared shortcut: Ctrl-K, and Cmd-K (metaKey) so
+  // the same press opens it on macOS. Either modifier alone
+  // suffices and both together still open it once; the client
+  // does not distinguish platforms. While closed it is
+  // intercepted from anywhere — from an input too, which is
+  // where a person typing a name will press it, exactly as
+  // Ctrl-K already behaved. Every other key, including plain
+  // typing in any field, is left alone.
   useEffect(() => {
     if (open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.altKey || event.repeat) return;
+      if (!event.ctrlKey && !event.metaKey) return;
       if (event.key.toLowerCase() !== 'k') return;
       // Another modal owns the screen (a confirmation, a form):
       // the palette does not open on top of it, and the shortcut
@@ -352,7 +359,7 @@ export const CommandPalette = () => {
             onChange={event => setQuery(event.target.value)}
             onKeyDown={onInputKeyDown}
             placeholder="Search pages, actions, repositories, artifacts…"
-            className="h-12 w-full bg-transparent pr-10 text-sm text-[var(--hodei-text)] outline-none placeholder:text-[var(--hodei-text-muted)]"
+            className="h-12 w-full bg-transparent pr-10 text-sm text-[var(--hodei-text)] focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--hodei-focus-ring)] placeholder:text-[var(--hodei-text-muted)]"
           />
         </div>
 

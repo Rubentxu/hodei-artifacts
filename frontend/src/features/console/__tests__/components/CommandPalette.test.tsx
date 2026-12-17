@@ -1,5 +1,5 @@
 /**
- * The command palette (Ctrl-K) over the single action registry.
+ * The command palette (Ctrl-K / Cmd-K) over the single action registry.
  *
  * Only the HTTP boundary is mocked (MSW, as in the browser tests):
  * the palette reads repositories and artifacts through the same
@@ -7,7 +7,7 @@
  * and requirements come from the real registry.
  *
  * What is measured is the contract of the task: it opens with
- * Ctrl-K from anywhere authenticated, filters by partial text
+ * Ctrl-K or Cmd-K from anywhere authenticated, filters by partial text
  * across pages, repositories and artifacts, moves with the arrow
  * keys, executes with Enter, closes with Escape returning focus
  * to where it was, traps focus while open, shows blocked entries
@@ -102,6 +102,13 @@ const renderPalette = () =>
 
 const openPalette = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.keyboard('{Control>}k{/Control}');
+  return await screen.findByRole('combobox', {
+    name: /Search pages, actions, repositories and artifacts/,
+  });
+};
+
+const openPaletteWithCmd = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.keyboard('{Meta>}k{/Meta}');
   return await screen.findByRole('combobox', {
     name: /Search pages, actions, repositories and artifacts/,
   });
@@ -585,5 +592,154 @@ describe('CommandPalette', () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('opens with Cmd-K (metaKey), focuses the search input and returns focus on Escape', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const before = screen.getByRole('button', { name: 'Focus before palette' });
+
+    await user.click(before);
+    const input = await openPaletteWithCmd(user);
+
+    expect(input).toHaveFocus();
+    expect(
+      screen.getByRole('dialog', { name: 'Command palette' })
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(before).toHaveFocus());
+  });
+
+  it('opens with Cmd-K from inside an ordinary input, like Ctrl-K', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const field = screen.getByLabelText('Ordinary field');
+
+    await user.click(field);
+    const input = await openPaletteWithCmd(user);
+    expect(input).toHaveFocus();
+  });
+
+  it('opens once when Ctrl and Cmd are both held', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+
+    await user.keyboard('{Control>}{Meta>}k{/Meta}{/Control}');
+
+    const input = await screen.findByRole('combobox', {
+      name: /Search pages, actions, repositories and artifacts/,
+    });
+    expect(input).toHaveFocus();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    expect(
+      screen.getAllByRole('combobox', {
+        name: /Search pages, actions, repositories and artifacts/,
+      })
+    ).toHaveLength(1);
+  });
+
+  it('does not open on Meta with another key or on an Alt-modified K', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+
+    await user.keyboard('{Meta>}x{/Meta}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.keyboard('{Control>}{Alt>}k{/Alt}{/Control}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.keyboard('{Meta>}{Alt>}k{/Alt}{/Meta}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('does not open with Cmd-K on top of another modal that owns the screen', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <CommandPalette />
+        <Modal open>
+          <ModalContent>
+            <ModalTitle>Ordinary modal</ModalTitle>
+            <input aria-label="Modal field" />
+          </ModalContent>
+        </Modal>
+      </MemoryRouter>
+    );
+    await screen.findByRole('dialog', { name: 'Ordinary modal' });
+
+    await user.keyboard('{Meta>}k{/Meta}');
+
+    expect(
+      screen.queryByRole('combobox', { name: /Search pages/ })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('dialog', { name: 'Ordinary modal' })
+    ).toBeInTheDocument();
+  });
+
+  it('carries the visible focus ring on the field itself, with and without results', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPaletteWithCmd(user);
+
+    // The ring is on the field, from the shared focus token, and
+    // inset so the full-bleed search bar cannot clip it. It does
+    // not depend on there being an active option.
+    expect(input.className).toContain('focus:ring-2');
+    expect(input.className).toContain('focus:ring-inset');
+    expect(input.className).toContain('focus:ring-[var(--hodei-focus-ring)]');
+    expect(input.className).toContain('focus:outline-none');
+    expect(input).toHaveFocus();
+    expect(
+      await screen.findByRole('option', { name: /Overview\. Pages/ })
+    ).toBeInTheDocument();
+
+    await user.type(input, 'zzzznope');
+    expect(
+      await screen.findByText(/No results for “zzzznope”/)
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('option')).not.toBeInTheDocument();
+    // Still focused, still ringed, with the list empty.
+    expect(input).toHaveFocus();
+    expect(input.className).toContain('focus:ring-[var(--hodei-focus-ring)]');
+  });
+
+  it('keeps DOM focus on the combobox while the arrows move the active option and Enter opens it', async () => {
+    const user = userEvent.setup();
+    renderPalette();
+    const input = await openPaletteWithCmd(user);
+
+    const overview = await screen.findByRole('option', {
+      name: /Overview\. Pages/,
+    });
+    expect(input).toHaveAttribute('aria-activedescendant', overview.id);
+    expect(input).toHaveFocus();
+
+    await user.keyboard('{ArrowDown}');
+    const repositories = await screen.findByRole('option', {
+      name: /Repositories\. Pages/,
+    });
+    expect(input).toHaveFocus();
+    expect(input).toHaveAttribute('aria-activedescendant', repositories.id);
+    expect(repositories).toHaveAttribute('aria-selected', 'true');
+    expect(overview).toHaveAttribute('aria-selected', 'false');
+
+    await user.keyboard('{ArrowUp}');
+    expect(input).toHaveFocus();
+    expect(input).toHaveAttribute('aria-activedescendant', overview.id);
+    expect(overview).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{ArrowDown}');
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByTestId('palette-location')).toHaveTextContent(
+        '/console/repositories'
+      )
+    );
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });
