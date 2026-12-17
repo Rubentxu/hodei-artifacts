@@ -26,6 +26,7 @@ export type FailureKind =
   | 'absence'
   | 'invalid'
   | 'conflict'
+  | 'limit'
   | 'stale'
   | 'corruption'
   | 'indeterminate'
@@ -50,6 +51,7 @@ const MESSAGES: Record<FailureKind, string> = {
   absence: 'There is nothing here.',
   invalid: 'The request was not understood.',
   conflict: 'It already exists.',
+  limit: 'The maximum number has been reached.',
   stale:
     'The configuration changed since you read it. Nothing was written: read the current configuration and try again.',
   corruption: 'What is stored cannot be read.',
@@ -134,8 +136,12 @@ export const theReasonsOf = (error: unknown): string[] => {
   );
 };
 
-/** The precise message the body declares, when it declares a non-blank one. */
-const theServerMessageOf = (data: unknown): string | undefined => {
+/**
+ * The precise message the body declares, when it declares a non-blank one.
+ * Also read where a section rewords one status with its own precise
+ * motive, as the trusted-publishers registration does with its 409.
+ */
+export const theServerMessageOf = (data: unknown): string | undefined => {
   // Some surfaces answer a validation failure as plain text rather than
   // JSON: the text is the precise reason for this caller's own request.
   if (typeof data === 'string') {

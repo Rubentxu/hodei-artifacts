@@ -30,10 +30,10 @@
  *   configuration, so a linked screen that disappears fails instead
  *   of leaving a confident dead link.
  *
- * When a derived screen lands (repository management, trusted
- * publishers), its entry flips treatment and gains its link in this
- * file — that edit is the extension point, and the tests above are
- * what keep the flip honest.
+ * When a derived screen lands (observability, repository management,
+ * trusted publishers), its entry flips treatment and gains its link
+ * in this file — that edit is the extension point, and the tests
+ * above are what keep the flip honest.
  */
 
 import type { paths } from '@/shared/types/api-contract.generated';
@@ -162,6 +162,19 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
       'This explorer: served, accredited and observed coverage per format and modality.',
   },
   {
+    id: 'trusted-publishers',
+    label: 'Trusted publishers',
+    apiPaths: [
+      '/api/v1/trusted-publishers/{repository}',
+      '/api/v1/trusted-publishers/{repository}/{id}',
+    ],
+    treatment: 'in-console',
+    link: '/console/repositories',
+    linkLabel: 'Open Repositories',
+    reason:
+      'Who may publish to each repository — its exact OIDC issuer, audience, subject and pinned claims — is listed, registered and removed in the management section of the repository card.',
+  },
+  {
     id: 'administration',
     label: 'Administration area',
     apiPaths: [],
@@ -211,9 +224,11 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
       '/api/v1/catalog/repositories/{name}/configuration',
       '/api/v1/catalog/repositories/{name}/freeze',
     ],
-    treatment: 'api-only',
+    treatment: 'in-console',
+    link: '/console/repositories',
+    linkLabel: 'Open Repositories',
     reason:
-      'No console screen yet: reading and changing a repository configuration, and freezing or unfreezing it, are API operations today.',
+      'Reading and changing a repository configuration, and freezing or unfreezing it, happen in the management section of the repository card.',
   },
   {
     id: 'iam-evaluate',
@@ -382,16 +397,12 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
     reason: 'No console screen yet.',
   },
   {
-    id: 'trusted-publishers',
-    label: 'Trusted publishers',
-    apiPaths: [
-      '/api/v1/trusted-publishers/{repository}',
-      '/api/v1/trusted-publishers/{repository}/{id}',
-      '/api/v1/publishers/exchange',
-    ],
+    id: 'publishers-exchange',
+    label: 'Publisher credential exchange',
+    apiPaths: ['/api/v1/publishers/exchange'],
     treatment: 'api-only',
     reason:
-      'No console screen yet: who may publish to each repository is managed by API today.',
+      'API only by design: a publishing client exchanges its OIDC ID token for a short-lived credential; there is no browser screen for it.',
   },
   {
     id: 'advisories',

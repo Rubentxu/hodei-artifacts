@@ -25,6 +25,7 @@ import type { RevokeBody, SearchParams } from '../api/consoleApi';
 import type {
   CreateRepositoryBody,
   PatchRepositoryConfigurationBody,
+  PublisherSpecBody,
   RepositoryFreezeDeclaration,
 } from '../api/types';
 import {
@@ -58,6 +59,8 @@ const KEYS = {
     ['console', session, 'runtime-observations', artifactHrn] as const,
   artifactUsage: (session: string, repository: string, digest: string) =>
     ['console', session, 'artifact-usage', repository, digest] as const,
+  trustedPublishers: (session: string, name: string) =>
+    ['console', session, 'trusted-publishers', name] as const,
 };
 
 /**
@@ -363,6 +366,65 @@ export const useReleaseRepositoryFreeze = (name: string) => {
     mutationFn: (expectedVersion?: number) =>
       runGuardedMutation(signal =>
         api.releaseRepositoryFreeze(name, expectedVersion, signal)
+      ),
+    onSuccess: refresh,
+  });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};
+
+/**
+ * The trusted publishers of a repository.
+ *
+ * They are asked when the management of the repository is opened, and
+ * re-read after every accepted registration or removal: what the card
+ * shows is what the registry serves now.
+ */
+export const useTrustedPublishers = (name: string, enabled = true) => {
+  const session = useConsoleSessionGuard();
+  return useQuery({
+    queryKey: KEYS.trustedPublishers(session, name),
+    queryFn: ({ signal }) => api.listTrustedPublishers(name, signal),
+    enabled: enabled && name.length > 0,
+  });
+};
+
+/** Invalidates the trusted publishers now read, keeping the mutation pending. */
+const useTrustedPublishersRefresh = (name: string) => {
+  const client = useQueryClient();
+  return (_data: unknown, _variables: unknown, context: unknown) => {
+    const captured = context as { epoch: number; session: string } | undefined;
+    if (captured && useAuthStore.getState().sessionEpoch === captured.epoch) {
+      return client.invalidateQueries({
+        queryKey: KEYS.trustedPublishers(captured.session, name),
+      });
+    }
+  };
+};
+
+/** The registration of a trusted publisher of a repository. */
+export const usePutTrustedPublisher = (name: string) => {
+  const refresh = useTrustedPublishersRefresh(name);
+  const mutation = useMutation({
+    onMutate: captureMutationSession,
+    mutationFn: ({ id, body }: { id: string; body: PublisherSpecBody }) =>
+      runGuardedMutation(signal =>
+        api.putTrustedPublisher(name, id, body, signal)
+      ),
+    onSuccess: refresh,
+  });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};
+
+/** The removal of a trusted publisher of a repository. */
+export const useDeleteTrustedPublisher = (name: string) => {
+  const refresh = useTrustedPublishersRefresh(name);
+  const mutation = useMutation({
+    onMutate: captureMutationSession,
+    mutationFn: (id: string) =>
+      runGuardedMutation(signal =>
+        api.deleteTrustedPublisher(name, id, signal)
       ),
     onSuccess: refresh,
   });

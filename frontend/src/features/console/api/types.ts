@@ -259,6 +259,12 @@ export type RepositoryFreezeDeclaration = components['schemas']['FreezeChange'];
 /** The answer of a freeze or release operation. */
 export type RepositoryFreezeResult = components['schemas']['FreezeView'];
 
+/** A trusted publisher, exactly as the registry serves it. */
+export type TrustedPublisher = components['schemas']['TrustedPublisher'];
+
+/** What an administrator sends to register a trusted publisher. */
+export type PublisherSpecBody = components['schemas']['PublisherSpec'];
+
 /** The class of an investigation finding. */
 export type InvestigationFindingKind =
   | 'verified_fact'
