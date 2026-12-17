@@ -162,6 +162,7 @@ const TESTID_CONTRACT: readonly DeclaredView[] = [
       'package-detail-download',
       'package-detail-activity-link',
       'package-detail-promote',
+      'package-detail-promote-reason',
       'package-detail-revoke',
       'package-detail-identity-card',
       'package-detail-copy-digest',
