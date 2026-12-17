@@ -342,6 +342,32 @@ describe('BrowseView', () => {
     expect(screen.getByText('2.32.3')).toBeInTheDocument();
   });
 
+  it('gives each result link a 24px minimum touch target height', async () => {
+    server.use(
+      http.get('/api/v1/search', () =>
+        HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        })
+      )
+    );
+
+    render(
+      <MemoryRouter>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    // WCAG 2.5.8 asks for at least 24 CSS px; the row link reaches it
+    // with a minimum height, not with a larger type size.
+    const result = await screen.findByRole('link', { name: 'requests' });
+    expect(result.classList.contains('min-h-6')).toBe(true);
+    expect(result.classList.contains('inline-flex')).toBe(true);
+  });
+
   it('explains Quarantined in the row, without opening the detail', async () => {
     server.use(
       http.get('/api/v1/search', () =>
