@@ -246,6 +246,33 @@ else
   check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" "$(grep -q 'declared production-auth bundle requires secrets.existingSecret' <<<"$err" && echo ok || echo no)"
 fi
 
+# --- Trusted-publishers credential secret (HSP-534): opt-in by
+# reference. Declared (security.publisherCredentialSecret.existingSecret),
+# it renders HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET from the
+# operator Secret and the product mounts the OIDC exchange (only with
+# the proxy plane; without it the product refuses to boot on purpose,
+# src/bootstrap.rs wire_graph_publishers). Undeclared, nothing renders
+# — byte-identical to the base above — and the handler keeps answering
+# 501 honestly (src/handlers/publishers.rs). The production profile
+# declares it closed. ---
+pubsec=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.publisherCredentialSecret.existingSecret=hodei-runtime)
+check "publishers: a declared credential secret renders its env from the operator Secret by reference, never inline" "$([ -z "$(q "$pubsec" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET\") | .value // \"\"")" ] && [ "$(q "$pubsec" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-runtime ] && [ "$(q "$pubsec" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET\") | .valueFrom.secretKeyRef.key")" = publisher-credential-secret ] && echo ok || echo no)"
+pubcustom=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.publisherCredentialSecret.existingSecret=custom-sec --set security.publisherCredentialSecret.key=mi-clave)
+check "publishers: a declared custom Secret and key are honored verbatim" "$([ "$(q "$pubcustom" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET\") | .valueFrom.secretKeyRef.name")" = custom-sec ] && [ "$(q "$pubcustom" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET\") | .valueFrom.secretKeyRef.key")" = mi-clave ] && echo ok || echo no)"
+check "publishers: undeclared renders no credential env in the base or the production profile (501 surface stays inert)" "$([ -z "$(envof "$base" HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET)" ] && [ -z "$(envof "$prod" HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET)" ] && echo ok || echo no)"
+pubclosed=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set security.publisherCredentialSecret.existingSecret=)
+check "publishers: explicitly closed renders byte-identical to the base" "$([ "$pubclosed" = "$base" ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.publisherCredentialSecret.existingSecret=hodei-runtime --set security.publisherCredentialSecret.key= 2>&1 >/dev/null); then
+  check "publishers: a declared Secret with an empty key fails naming the remedy" no
+else
+  check "publishers: a declared Secret with an empty key fails naming the remedy" "$(grep -q 'publisherCredentialSecret.key is empty' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.publisherCredentialSecre.existingSecret=x 2>&1 >/dev/null); then
+  check "publishers: schema typo publisherCredentialSecre fails naming the key" no
+else
+  check "publishers: schema typo publisherCredentialSecre fails naming the key" "$(grep -q "publisherCredentialSecre" <<<"$err" && echo ok || echo no)"
+fi
+
 # --- Chart-managed Cedar bundle + admin switch (HSP-533.1): the
 # operator declares the bundle content in its own values; the chart
 # renders one ConfigMap and mounts it at the effective authorization
