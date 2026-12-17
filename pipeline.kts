@@ -63,6 +63,13 @@
 // instalador acepta el bundle y rechaza los manipulados. Va en la etapa
 // rápida porque no comparte estado, ni puertos, ni artefactos.
 //
+// La suite de la cadena de publicación (`scripts/test-publish-release.sh`)
+// va en la etapa de infraestructura: hace pull de `registry:2` y levanta
+// un contenedor en loopback, así que comparte el lock exclusivo de Podman
+// de esa etapa y no cabe en la etapa rápida, que no admite contenedores
+// ni puertos. Nunca contacta GHCR: ese push necesita credenciales del
+// operador y sigue siendo manual.
+//
 // La suite de la distribución de la consola
 // (`scripts/test-console-distribution.sh`) NO se ejecuta en la pipeline, y
 // el motivo queda escrito: necesita `podman`, un alpha con ACL y el build del
@@ -559,21 +566,6 @@ pipeline {
                                 "scripts (installer suite)",
                                 "execution",
                                 "bash scripts/test-install.sh",
-                            )
-                        )
-                    }
-                    branch("scripts (publish chain suite)") {
-                        // HSP-536: publishes a signed dist to a loopback
-                        // registry:2 (image by its signed archive manifest
-                        // digest + SPDX/CycloneDX/provenance referrers) and
-                        // verifies the registry against the signed manifest,
-                        // negatives included. It never contacts GHCR: that
-                        // push needs operator credentials and stays manual.
-                        sh(
-                            measureCmd(
-                                "scripts (publish chain suite)",
-                                "execution",
-                                "bash scripts/test-publish-release.sh",
                             )
                         )
                     }
@@ -1446,6 +1438,20 @@ pipeline {
                 // el arbol del binario no enlaza ni surrealdb ni rocksdb se
                 // comprueba contra el propio arbol de dependencias.
                     sh(measureCmd("infrastructure:production-closure", "setup", "bash scripts/check-production-closure.sh"))
+                // HSP-536: la cadena de publicación completa contra un
+                // `registry:2` en loopback (pull de la imagen, contenedor
+                // y puerto efímero): imagen por su digest firmado,
+                // attestations SPDX/CycloneDX/provenance y verificación
+                // del registro contra el manifest firmado, con sus
+                // negativos. Va aquí porque comparte el lock exclusivo
+                // de Podman de esta etapa; nunca contacta GHCR.
+                    sh(
+                        measureCmd(
+                            "infrastructure:publish-chain",
+                            "execution",
+                            "bash scripts/test-publish-release.sh",
+                        )
+                    )
                 // La mitad observable del retiro, con el proceso real: el
                 // binario rechaza el perfil embebido con el mensaje de
                 // migracion (nombra la retirada y el perfil [graph]) y no crea
