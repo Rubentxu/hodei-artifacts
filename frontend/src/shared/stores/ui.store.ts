@@ -53,6 +53,30 @@ interface UIState {
   setIsMobile: (mobile: boolean) => void;
 }
 
+/**
+ * Put the resolved theme on the document root, which is what the
+ * `.dark` token block in index.css keys on. Used both when the theme
+ * changes and when the persisted preference rehydrates after a reload:
+ * zustand restores the stored value into the store on its own, but
+ * nothing paints from the store, so without re-applying the class here
+ * a reload silently fell back to the light palette while the header
+ * toggle still claimed the dark theme (HSP-515).
+ */
+const applyThemeToDocument = (theme: Theme) => {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  if (theme === THEMES.DARK || (theme === THEMES.SYSTEM && prefersDark)) {
+    document.documentElement.classList.add('dark');
+  } else {
+    document.documentElement.classList.remove('dark');
+  }
+};
+
 export const useUIStore = create<UIState>()(
   persist(
     (set, get) => ({
@@ -60,16 +84,7 @@ export const useUIStore = create<UIState>()(
       theme: THEMES.SYSTEM,
       setTheme: theme => {
         set({ theme });
-        // Apply theme to document
-        if (
-          theme === THEMES.DARK ||
-          (theme === THEMES.SYSTEM &&
-            window.matchMedia('(prefers-color-scheme: dark)').matches)
-        ) {
-          document.documentElement.classList.add('dark');
-        } else {
-          document.documentElement.classList.remove('dark');
-        }
+        applyThemeToDocument(theme);
       },
 
       // Loading
@@ -128,6 +143,11 @@ export const useUIStore = create<UIState>()(
         theme: state.theme,
         isSidebarOpen: state.isSidebarOpen,
       }),
+      onRehydrateStorage: () => state => {
+        if (state) {
+          applyThemeToDocument(state.theme);
+        }
+      },
     }
   )
 );

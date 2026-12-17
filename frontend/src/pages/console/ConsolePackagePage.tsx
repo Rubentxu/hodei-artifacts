@@ -40,7 +40,7 @@ const ConsolePackagePage = () => {
         subtitle={
           <Link
             to={{ pathname: '/console/browse', search: browseSearchOf(state) }}
-            className="text-blue-700 hover:underline"
+            className="text-[var(--hodei-link)] hover:underline"
           >
             Back to the browser
           </Link>

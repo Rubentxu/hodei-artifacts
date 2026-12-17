@@ -117,22 +117,24 @@ const CellRow = ({ cell, onCreate, onConnect }: CellRowProps) => {
     <tr data-testid={`capability-cell-${cell.format}-${cell.mode}`}>
       <th
         scope="row"
-        className="border-b border-gray-100 px-3 py-2 text-left align-top text-sm font-medium text-gray-900"
+        className="border-b border-[var(--hodei-border)] px-3 py-2 text-left align-top text-sm font-medium text-[var(--hodei-text)]"
       >
         {formatLabelText}
         {formatLabelText !== cell.format && (
-          <span className="block text-xs font-normal text-gray-400">
+          <span className="block text-xs font-normal text-[var(--hodei-text-faint)]">
             {cell.format}
           </span>
         )}
       </th>
-      <td className="border-b border-gray-100 px-3 py-2 align-top text-sm text-gray-900">
+      <td className="border-b border-[var(--hodei-border)] px-3 py-2 align-top text-sm text-[var(--hodei-text)]">
         {MODE_LABELS[cell.mode] ?? cell.mode}
         {cell.dialect.length > 0 && (
-          <span className="block text-xs text-gray-500">{cell.dialect}</span>
+          <span className="block text-xs text-[var(--hodei-text-muted)]">
+            {cell.dialect}
+          </span>
         )}
       </td>
-      <td className="border-b border-gray-100 px-3 py-2 align-top">
+      <td className="border-b border-[var(--hodei-border)] px-3 py-2 align-top">
         <Badge
           variant={STATE_VARIANT[cell.state]}
           aria-describedby={reason ? stateReasonId(cell) : undefined}
@@ -142,21 +144,21 @@ const CellRow = ({ cell, onCreate, onConnect }: CellRowProps) => {
         {reason && (
           <p
             id={stateReasonId(cell)}
-            className="mt-1 max-w-xs text-xs text-gray-600"
+            className="mt-1 max-w-xs text-xs text-[var(--hodei-text-muted)]"
           >
             {reason}
           </p>
         )}
       </td>
-      <td className="border-b border-gray-100 px-3 py-2 align-top">
+      <td className="border-b border-[var(--hodei-border)] px-3 py-2 align-top">
         <Badge variant={ACCREDITATION_VARIANT[cell.accreditation]}>
           {ACCREDITATION_LABELS[cell.accreditation]}
         </Badge>
       </td>
-      <td className="border-b border-gray-100 px-3 py-2 align-top">
+      <td className="border-b border-[var(--hodei-border)] px-3 py-2 align-top">
         <ObservedVerification cell={cell} />
       </td>
-      <td className="border-b border-gray-100 px-3 py-2 align-top">
+      <td className="border-b border-[var(--hodei-border)] px-3 py-2 align-top">
         {cell.state === 'served' ? (
           <div className="flex flex-wrap gap-2">
             <Button
@@ -179,7 +181,7 @@ const CellRow = ({ cell, onCreate, onConnect }: CellRowProps) => {
             </Button>
           </div>
         ) : (
-          <span className="text-xs text-gray-400">—</span>
+          <span className="text-xs text-[var(--hodei-text-faint)]">—</span>
         )}
       </td>
     </tr>
@@ -191,10 +193,12 @@ const ObservedVerification = ({ cell }: { cell: CapabilityCell }) => {
   const conformance = cell.conformance;
   if (!conformance) {
     if (cell.state === 'unsupported') {
-      return <span className="text-xs text-gray-400">—</span>;
+      return <span className="text-xs text-[var(--hodei-text-faint)]">—</span>;
     }
     return (
-      <span className="text-xs text-gray-500">No observation reported</span>
+      <span className="text-xs text-[var(--hodei-text-muted)]">
+        No observation reported
+      </span>
     );
   }
   return (
@@ -210,18 +214,18 @@ const ObservedVerification = ({ cell }: { cell: CapabilityCell }) => {
       {conformance.reason && (
         <p
           id={observedReasonId(cell)}
-          className="max-w-xs text-xs text-gray-600"
+          className="max-w-xs text-xs text-[var(--hodei-text-muted)]"
         >
           {conformance.reason}
         </p>
       )}
       {conformance.deployment_commit && (
-        <p className="text-xs text-gray-500">
+        <p className="text-xs text-[var(--hodei-text-muted)]">
           Build <code>{conformance.deployment_commit}</code>
         </p>
       )}
       {conformance.cases.length > 0 && (
-        <details className="text-xs text-gray-600">
+        <details className="text-xs text-[var(--hodei-text-muted)]">
           <summary className="cursor-pointer select-none">
             {conformance.cases.length} declared case
             {conformance.cases.length === 1 ? '' : 's'}
@@ -272,7 +276,7 @@ export const CapabilityExplorer = () => {
     return (
       <div className="flex items-center justify-center p-8" role="status">
         <Spinner />
-        <span className="ml-2 text-sm text-gray-600">
+        <span className="ml-2 text-sm text-[var(--hodei-text-muted)]">
           Loading the deployment capabilities…
         </span>
       </div>
@@ -300,11 +304,11 @@ export const CapabilityExplorer = () => {
       <div>
         <h2
           id="capability-explorer-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-[var(--hodei-text)]"
         >
           Capability explorer
         </h2>
-        <p className="mt-1 text-sm text-gray-600">
+        <p className="mt-1 text-sm text-[var(--hodei-text-muted)]">
           The operational coverage of every format this deployment declares, as{' '}
           <code>/api/v1/capabilities</code> answers it. Served, unavailable, and
           not supported are kept apart, and so is what accredits a cell from
@@ -312,7 +316,10 @@ export const CapabilityExplorer = () => {
         </p>
       </div>
 
-      <p className="text-sm text-gray-700" data-testid="capability-summary">
+      <p
+        className="text-sm text-[var(--hodei-text)]"
+        data-testid="capability-summary"
+      >
         {cells.length} cells: {counts.served} served · {counts.degraded}{' '}
         unavailable · {counts.unsupported} not supported
       </p>
@@ -325,7 +332,7 @@ export const CapabilityExplorer = () => {
               value={formatFilter}
               onChange={event => setFormatFilter(event.target.value)}
               aria-label="Filter by format"
-              className="rounded-md border border-gray-300 px-3 py-2 text-sm"
+              className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] px-3 py-2 text-sm"
             >
               <option value={ALL_FILTER_VALUE}>All formats</option>
               {formats.map(format => (
@@ -341,7 +348,7 @@ export const CapabilityExplorer = () => {
               value={modeFilter}
               onChange={event => setModeFilter(event.target.value)}
               aria-label="Filter by modality"
-              className="rounded-md border border-gray-300 px-3 py-2 text-sm"
+              className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] px-3 py-2 text-sm"
             >
               <option value={ALL_FILTER_VALUE}>All modalities</option>
               {modes.map(mode => (
@@ -357,7 +364,7 @@ export const CapabilityExplorer = () => {
               value={stateFilter}
               onChange={event => setStateFilter(event.target.value)}
               aria-label="Filter by status"
-              className="rounded-md border border-gray-300 px-3 py-2 text-sm"
+              className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] px-3 py-2 text-sm"
             >
               <option value={ALL_FILTER_VALUE}>All statuses</option>
               {(
@@ -369,14 +376,20 @@ export const CapabilityExplorer = () => {
               ))}
             </select>
           </label>
-          <p className="ml-auto text-xs text-gray-500" role="status">
+          <p
+            className="ml-auto text-xs text-[var(--hodei-text-muted)]"
+            role="status"
+          >
             Showing {visibleCells.length} of {cells.length} cells
           </p>
         </CardContent>
       </Card>
 
       {visibleCells.length === 0 ? (
-        <p className="py-6 text-center text-sm text-gray-500" role="status">
+        <p
+          className="py-6 text-center text-sm text-[var(--hodei-text-muted)]"
+          role="status"
+        >
           No cell matches the current filters.
         </p>
       ) : (
@@ -390,37 +403,37 @@ export const CapabilityExplorer = () => {
               <tr>
                 <th
                   scope="col"
-                  className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700"
+                  className="border-b border-[var(--hodei-border)] px-3 py-2 text-left text-xs font-semibold text-[var(--hodei-text)]"
                 >
                   Format
                 </th>
                 <th
                   scope="col"
-                  className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700"
+                  className="border-b border-[var(--hodei-border)] px-3 py-2 text-left text-xs font-semibold text-[var(--hodei-text)]"
                 >
                   Modality
                 </th>
                 <th
                   scope="col"
-                  className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700"
+                  className="border-b border-[var(--hodei-border)] px-3 py-2 text-left text-xs font-semibold text-[var(--hodei-text)]"
                 >
                   Status
                 </th>
                 <th
                   scope="col"
-                  className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700"
+                  className="border-b border-[var(--hodei-border)] px-3 py-2 text-left text-xs font-semibold text-[var(--hodei-text)]"
                 >
                   Accreditation
                 </th>
                 <th
                   scope="col"
-                  className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700"
+                  className="border-b border-[var(--hodei-border)] px-3 py-2 text-left text-xs font-semibold text-[var(--hodei-text)]"
                 >
                   Observed verification
                 </th>
                 <th
                   scope="col"
-                  className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700"
+                  className="border-b border-[var(--hodei-border)] px-3 py-2 text-left text-xs font-semibold text-[var(--hodei-text)]"
                 >
                   Actions
                 </th>

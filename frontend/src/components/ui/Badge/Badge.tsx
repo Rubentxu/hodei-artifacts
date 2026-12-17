@@ -7,8 +7,8 @@ export interface BadgeProps extends React.HTMLAttributes<HTMLDivElement> {
 }
 
 const badgeVariants = {
-  default: 'bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-100',
-  secondary: 'bg-gray-200 text-gray-900 dark:bg-gray-700 dark:text-gray-200',
+  default: 'bg-[var(--hodei-surface-muted)] text-[var(--hodei-text)]',
+  secondary: 'bg-[var(--hodei-border)] text-[var(--hodei-text)]',
   success: 'bg-green-100 text-green-800 dark:bg-green-800 dark:text-green-100',
   danger: 'bg-red-100 text-red-800 dark:bg-red-800 dark:text-red-100',
   warning:

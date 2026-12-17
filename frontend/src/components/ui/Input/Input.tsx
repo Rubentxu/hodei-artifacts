@@ -14,8 +14,10 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
 
 const inputVariants = {
   variant: {
-    default: 'border-gray-300 focus:border-blue-500 focus:ring-blue-500',
-    error: 'border-red-500 focus:border-red-500 focus:ring-red-500',
+    default:
+      'border-[var(--hodei-border)] text-[var(--hodei-text)] focus:border-[var(--hodei-focus-ring)] focus:ring-[var(--hodei-focus-ring)]',
+    error:
+      'border-[var(--hodei-danger)] text-[var(--hodei-text)] focus:border-[var(--hodei-danger)] focus:ring-[var(--hodei-danger)]',
   },
   inputSize: {
     sm: 'px-3 py-1.5 text-sm',
@@ -29,10 +31,10 @@ const getInputClasses = (
   inputSize: InputProps['inputSize'] = 'md'
 ) => {
   return cn(
-    'block w-full rounded-md border bg-white shadow-sm transition-colors duration-200',
+    'block w-full rounded-md border bg-[var(--hodei-surface)] shadow-sm transition-colors duration-200',
     'focus:outline-none focus:ring-2 focus:ring-offset-0',
-    'disabled:bg-gray-50 disabled:text-gray-500 disabled:cursor-not-allowed',
-    'placeholder:text-gray-400',
+    'disabled:bg-[var(--hodei-surface-muted)] disabled:text-[var(--hodei-text-muted)] disabled:cursor-not-allowed',
+    'placeholder:text-[var(--hodei-text-faint)]',
     inputVariants.variant[variant],
     inputVariants.inputSize[inputSize]
   );
@@ -63,7 +65,7 @@ const Input = forwardRef<HTMLInputElement, InputProps>(
         {label && (
           <label
             htmlFor={inputId}
-            className="block text-sm font-medium text-gray-700 mb-1"
+            className="block text-sm font-medium text-[var(--hodei-text)] mb-1"
           >
             {label}
           </label>
@@ -72,7 +74,9 @@ const Input = forwardRef<HTMLInputElement, InputProps>(
         <div className="relative">
           {leftIcon && (
             <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <span className="text-gray-400 text-sm">{leftIcon}</span>
+              <span className="text-[var(--hodei-text-faint)] text-sm">
+                {leftIcon}
+              </span>
             </div>
           )}
 
@@ -90,7 +94,9 @@ const Input = forwardRef<HTMLInputElement, InputProps>(
 
           {rightIcon && (
             <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
-              <span className="text-gray-400 text-sm">{rightIcon}</span>
+              <span className="text-[var(--hodei-text-faint)] text-sm">
+                {rightIcon}
+              </span>
             </div>
           )}
         </div>
@@ -99,7 +105,9 @@ const Input = forwardRef<HTMLInputElement, InputProps>(
           <p
             className={cn(
               'mt-1 text-xs',
-              error ? 'text-red-600' : 'text-gray-500'
+              error
+                ? 'text-[var(--hodei-danger-text)]'
+                : 'text-[var(--hodei-text-muted)]'
             )}
           >
             {error || helperText}

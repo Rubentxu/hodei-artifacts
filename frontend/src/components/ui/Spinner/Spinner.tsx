@@ -19,8 +19,8 @@ export const Spinner = ({
   };
 
   const variantClasses = {
-    primary: 'text-blue-600',
-    secondary: 'text-gray-600',
+    primary: 'text-[var(--hodei-link)]',
+    secondary: 'text-[var(--hodei-text-muted)]',
     white: 'text-white',
   };
 
