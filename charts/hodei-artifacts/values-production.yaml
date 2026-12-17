@@ -57,6 +57,25 @@ image:
   # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
   tag: ""
   # Digest del manifiesto publicado en GHCR para el tag
+  # `0.7.0-main-5e000e5` (imagen construida en la aceptacion
+  # final del lote HSP-524..532 desde
+  # 5e000e5cbeed523c15dec96da0a29dd9c9ce5c71, HEAD de origin/main:
+  # sin cambios Rust desde e17353e; binario con cargo-zigbuild
+  # para glibc 2.36 y consola con scripts/build-console.sh.
+  # Desplegada en hodei-lab (rev14) y verificada en navegador:
+  # login con landmarks/H1 y Tab, dashboard sin saltos de
+  # encabezado, redirecciones legacy con parametros, tokens y
+  # perfil gobernados por capacidad, denegado de administracion
+  # que enumera sus secciones, mapa de cobertura en el
+  # explorador, tarjeta de repositorio con configuracion,
+  # freeze denegado con honradez (403 sin afirmar) y publishers
+  # visibles, linea de actividad con denegaciones Cedar
+  # honestas, paleta Ctrl-K solo con teclado (bloqueos con
+  # motivo) y consola sin runtime WebMCP intacta. Resuelto el
+  # 2026-12-17 del registro por dos rutas concordantes
+  # (skopeo inspect y sha256 del manifiesto crudo). Historia
+  # de tags, ninguno sobrescrito.
+  # Anterior: digest del manifiesto publicado en GHCR para el tag
   # `0.7.0-main-e17353e-fix1` (imagen construida en la aceptación
   # final del lote UX-2 HSP-520..523 desde
   # e17353e36b03a2043c04ef456807490c515280df, HEAD de origin/main:
@@ -107,7 +126,7 @@ image:
   # `oci.digest` local de podman inspect (ver «La imagen que instala
   # este chart» en README.md). Fijarlo es la recomendación del chart:
   # la etiqueta sola puede volver a apuntar a otros bytes.
-  digest: sha256:6d0903083058028dadd2b8e7fc75d77b3432f5a1be007468fc0fd92a3248872e
+  digest: sha256:f0e550386c1b342fa9cc95e45b9d3980a2b2e1d35d46b9e885df1baf340b52ae
   pullPolicy: IfNotPresent
 
 # El paquete en GHCR es privado (verificado al resolver el digest):
