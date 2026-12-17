@@ -409,4 +409,40 @@ describe('Header canonical navigation', () => {
       screen.getAllByRole('button', { name: 'Switch to light theme' }).length
     ).toBeGreaterThan(0);
   });
+
+  it.each([320, 375, 768, 1280])(
+    'keeps the full header off the compact layout at %spx and Logout reachable',
+    async width => {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: width,
+      });
+      window.dispatchEvent(new Event('resize'));
+      renderHeader('/');
+
+      // Below the large breakpoint the compact menu owns the
+      // navigation, so the authenticated desktop row (brand, nav,
+      // welcome, Logout) never has to fit a tablet width; from the
+      // large breakpoint up it is the compact row that steps aside.
+      expect(screen.getByTestId('header-nav-desktop').className).toContain(
+        'lg:flex'
+      );
+      expect(
+        screen.getByTestId('header-mobile-menu-toggle').parentElement?.className
+      ).toContain('lg:hidden');
+      expect(
+        document.getElementById('mobile-primary-nav')?.className
+      ).toContain('lg:hidden');
+
+      const logout = screen.getByTestId('header-logout');
+      expect(logout).not.toBeDisabled();
+      logout.focus();
+      expect(logout).toHaveFocus();
+      // The navigation tabs stay reachable by keyboard too.
+      const nav = screen.getByTestId('header-nav-desktop');
+      const firstTab = within(nav).getAllByRole('link')[0] as HTMLElement;
+      firstTab.focus();
+      expect(firstTab).toHaveFocus();
+    }
+  );
 });

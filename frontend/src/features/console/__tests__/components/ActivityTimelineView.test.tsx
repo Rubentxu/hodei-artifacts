@@ -672,4 +672,51 @@ describe('ActivityTimelineView', () => {
     // The permitted reads keep composing the line without the denied ones.
     expect(entryKinds()).toEqual(['risk', 'audit']);
   });
+
+  it.each([320, 375, 768, 1280])(
+    'keeps a long artifact HRN breakable inside the scoped banner at %spx width',
+    async width => {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: width,
+      });
+      window.dispatchEvent(new Event('resize'));
+      server.use(
+        http.get('/api/v1/audit/events', () =>
+          HttpResponse.json(pageOf([auditEvent({})], null))
+        ),
+        http.get('/api/v1/observability/sources', () =>
+          HttpResponse.json(sourcesView)
+        ),
+        http.get('/api/v1/risk/assessments', () => HttpResponse.json(riskView)),
+        http.get('/api/v1/runtime/observations', () =>
+          HttpResponse.json(runtimeView)
+        ),
+        http.get('/api/v1/observability/artifact-usage', () =>
+          HttpResponse.json(usageView)
+        )
+      );
+
+      renderView(scope);
+      await screen.findAllByTestId('activity-entry');
+
+      const hrnShown = screen.getAllByText(ARTIFACT_HRN);
+      expect(
+        hrnShown.some(element => element.getAttribute('title') === ARTIFACT_HRN)
+      ).toBe(true);
+      for (const element of hrnShown) {
+        expect(element.className).toContain('break-all');
+      }
+      for (const element of screen.getAllByText(DIGEST)) {
+        expect(element.className).toContain('break-all');
+      }
+      // Entry facts carry HRNs and digests too: they break anywhere
+      // instead of widening the card.
+      const resourceFact = screen.getByText(
+        'hrn:hodei:artifacts:eu:acme:repository/libs'
+      );
+      expect(resourceFact.className).toContain('break-all');
+      expect(resourceFact.className).toContain('min-w-0');
+    }
+  );
 });

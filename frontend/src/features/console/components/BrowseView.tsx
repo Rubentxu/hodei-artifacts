@@ -702,7 +702,11 @@ const TheResult = ({ hit, index, browseSearch }: TheResultProps) => {
               className="min-h-6 min-w-6 shrink-0 px-1"
               data-testid={`browse-result-${index}-copy-digest`}
             >
-              {digestCopied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+              {digestCopied ? (
+                <Check aria-hidden="true" />
+              ) : (
+                <Copy aria-hidden="true" />
+              )}
             </Button>
           </span>
         )}
