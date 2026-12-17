@@ -88,7 +88,9 @@ esquema `https`.
   que haga cumplir NetworkPolicy** (Calico, Cilium…); sin él, las políticas
   son inertes. Los extremos externos declarados abren solo su puerto
   declarado, y `networkPolicy.additional{Ingress,Egress}` es la vía para
-  lo no derivable (p. ej. los endpoints por defecto de AWS).
+  lo no derivable (p. ej. los endpoints por defecto de AWS). El
+  perfil `values-production.yaml` la activa (HSP-533.2): sin un
+  CNI que la haga cumplir, esas políticas son inertes.
 - **Observabilidad** (opcional, HSP-493.2): `service.annotations` se
   renderiza en el Service cuando se declara (por defecto, nada cambia).
   No hay `ServiceMonitor`: el único endpoint de métricas,
@@ -421,9 +423,10 @@ instalado un entorno de producción.
 > En este perfil, la API habla con el Alpha de Dgraph sin TLS
 > (`graph.tls.enabled: false`) y con Garage por S3 también sin TLS
 > (`s3.tls: false`): ambas rutas viajan **en claro dentro del
-> clúster**. Esta instalación asume una **red interna confiable**,
-> y el supuesto se agrava si la `NetworkPolicy` opt-in del chart
-> queda apagada, como ocurre por defecto en este fichero. Si ese
+> clúster**. Esta instalación asume una **red interna confiable**;
+> la `NetworkPolicy` de este perfil viene activada (abajo) y
+> limita quién puede hablar con quién, pero no cifra ese tráfico.
+> Si ese
 > supuesto no vale para tu clúster, no instales este perfil tal
 > cual: la alternativa soportada es un **Alpha externo con TLS y
 > CA** (`graph.tls` con `caConfigMap`), descrita en el apartado
@@ -440,13 +443,19 @@ instalado un entorno de producción.
 | Persistencia | Claims `Retain` en Dgraph (Zero y Alpha) y en Garage (meta y data) | Borrar el release no borra los datos por defecto (HSP-493.2) |
 | `storageClassName` | Vacío en todo: la clase por defecto del clúster | Su `reclaimPolicy` decide el destino final de los PV; leer el aviso de desinstalación |
 
-Los recursos (requests/límites), las sondas y los contextos de
-seguridad son los defaults del chart (`values.yaml`): este fichero
-solo declara imagen, URL pública, Ingress, topología y referencias
-a secretos. La `NetworkPolicy` queda apagada, como en el chart:
-exige un CNI que la haga cumplir y no se ha probado en vivo
-todavía; activarla a ciegas en producción sería añadir un modo de
-fallo no ensayado (ver «Troubleshooting»).
+Los recursos (requests/límites) y las sondas se declaran
+explícitamente en este fichero con los valores revisados del
+chart (HSP-493.2: todo componente lleva suelo y techo, y las
+sondas usan contratos distintos); los contextos de seguridad
+quedan en los defaults del chart. La `NetworkPolicy` viene
+**activada** en este perfil (HSP-533.2), con un CNI que la haga
+cumplir como requisito declarado de la instalación: sus reglas
+se han verificado por render contra los puertos reales de las
+plantillas (API 3000, Alpha gRPC 9080, Garage S3 3900 y admin
+3903 —incluido el reconciliador `garage-bootstrap`—, mallas
+internas 5080/7080/3901 y DNS 53), y que el tráfico fluya con la
+policy activa en vivo lo ensaya HSP-533.3 en el laboratorio; no
+se da por probado en un clúster real (ver «Troubleshooting»).
 
 ### Prerequisitos
 
@@ -460,6 +469,10 @@ fallo no ensayado (ver «Troubleshooting»).
 - **Un CSI con volúmenes `ReadWriteOnce`** y una `StorageClass` por
   defecto (o fijada a mano en los valores) que los aprovisione:
   Garage pide dos claims RWO por réplica y Dgraph uno por rol.
+- **Un CNI que haga cumplir `NetworkPolicy`** (Calico, Cilium…):
+  este perfil la activa por defecto (HSP-533.2). Sin ese CNI las
+  políticas se renderizan pero son inertes: producción significa
+  red cerrada con el requisito cumplido, no abierta.
 - **DNS público o corporativo que resuelva el host** elegido hacia
   la dirección del Ingress/balanceador. El placeholder
   `artifacts.example.com` **no resuelve** (comprobado): hay que
@@ -605,7 +618,11 @@ los comandos de arriba no escriben los secretos en disco.
 1. **Copia los valores y sustituye los placeholders en tu copia**
    (nunca edites el fichero del repo con el host real si luego lo
    vas a versionar en otro sitio con secretos cerca; las
-   sustituciones aquí son solo el host y el rango de pods):
+   sustituciones son las declaraciones del operador que lista la
+   cabecera del fichero —host, rango de pods, clase de Ingress y
+   certificado si aplican, `storageClass` si la de defecto no
+   sirve, y el bundle `security` de su IdP si la consola debe ser
+   usable—):
 
    ```bash
    cp charts/hodei-artifacts/values-production.yaml /ruta/operador/values.yaml
@@ -731,6 +748,7 @@ kubectl rollout status deploy/hodei-hodei-artifacts -n "$NS" --timeout=300s
 kubectl rollout status statefulset/hodei-hodei-artifacts-garage -n "$NS" --timeout=300s
 kubectl rollout status statefulset/hodei-hodei-artifacts-dgraph-alpha -n "$NS" --timeout=300s
 kubectl get pods,pvc,ingress -n "$NS"   # claims Bound, ADDRESS en el Ingress
+kubectl get networkpolicy -n "$NS"      # esperado: 4 (API, Dgraph Zero/Alpha, Garage)
 ```
 
 Los nombres llevan el release (`hodei` en los ejemplos): con otro
