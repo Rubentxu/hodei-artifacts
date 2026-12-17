@@ -558,11 +558,22 @@ ficheros del bundle —SBOM SPDX
 (`application/vnd.hodei.provenance.slsa+json`)— por el esquema de tags de
 referrers (`sha256-<digest>`), que sirven tanto `registry:2` como GHCR;
 con `--distribution-spec v1.1-referrers-api` se usa la API de referrers
-donde el registro la soporta, y la verificación prueba ambos esquemas.
+donde el registro la soporta; la verificación de registro intenta
+ambos esquemas y los une, pero la suite local solo acredita el de
+tags `sha256-<digest>` contra `registry:2`: el éxito por la API de
+referrers no está probado en la suite.
 El SPDX de Cargo no se adjunta: su sujeto es `Cargo.lock`, no la imagen,
 y viaja en el bundle firmado. Las etiquetas de versión son inmutables
 por convención del repo: si el tag destino ya apunta a otros bytes,
-`publish-release.sh` se niega a moverlo.
+`publish-release.sh` se niega a moverlo. La comprobación previa falla
+cerrada: solo un «no existe» explícito (404) del registro deja
+publicar; cualquier otro error (401, 5xx, red caída) aborta antes de
+copiar nada. La imagen se empuja primero bajo un tag temporal con su
+digest, se verifica y se le adjuntan las attestations, y el tag de
+versión se aplica al final desde el digest verificado. Límite
+aceptado: sin bloqueo del registro, otro publicador podría mover el
+tag entre la comprobación y su aplicación (ventana TOCTOU); la
+re-resolución posterior lo detecta, no lo deshace.
 
 Límites honestos, conservados tal cual: el push a GHCR **no** lo ejerce
 la CI local (sin credenciales en este entorno; los tags publicados son
@@ -570,11 +581,17 @@ inmutables); el mecanismo queda probado extremo a extremo contra un
 `registry:2` en loopback por `scripts/test-publish-release.sh` —que
 acepta `HODEI_PUBLISH_E2E_DIST=<dist>` para publicar un dist real de
 `package-oci.sh`— con negativos reales (digest de otra release, SBOM
-manipulado en el registro, digest inexistente) que fallan. Y la firma:
+manipulado en el registro, digest inexistente, attestation ausente y
+error de registro al comprobar el tag, que aborta sin moverlo) que
+fallan. Y la firma:
 sin `RELEASE_GPG_*` del operador, la clave es efímera por build y la
 verificación prueba integridad, no autenticidad externa; para pinnear
 al firmante, `--expect-fingerprint` con la huella publicada fuera del
-bundle. Un `NOT_RUN` nunca es un éxito, ni en el bundle ni aquí.
+bundle. En la fase de registro, un `NOT_RUN` nunca es un éxito:
+attestations ausentes o no acreditables hacen fallar
+`verify-release.sh --registry`. En la fase local se conserva la
+semántica previa: un `NOT_RUN` de conformidad o de bundle parcial se
+imprime y la verificación local sale 0.
 
 ## Instalación en un cliente
 
