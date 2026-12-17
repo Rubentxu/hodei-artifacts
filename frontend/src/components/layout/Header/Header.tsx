@@ -85,12 +85,16 @@ const Header = () => {
     ].join(' ');
 
   return (
-    <header className="border-b border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] shadow-xs">
+    <header
+      className="border-b border-[var(--hodei-border)] bg-[var(--hodei-surface)] text-[var(--hodei-text)] shadow-xs"
+      data-testid="app-header"
+    >
       <div className="container mx-auto px-4 py-3 sm:px-6">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-6">
             <Link
               to="/"
+              data-testid="header-home-link"
               className={`flex items-center gap-2 rounded-md px-1.5 py-1 text-lg font-bold tracking-tight text-[var(--hodei-text)] ${FOCUS_RING_CLASS}`}
             >
               <span
@@ -105,6 +109,7 @@ const Header = () => {
             <nav
               aria-label="Primary navigation"
               className="hidden md:flex items-center gap-1"
+              data-testid="header-nav-desktop"
             >
               {CANONICAL_NAV_ITEMS.map(item => {
                 const active = isNavItemActive(location.pathname, item.id);
@@ -114,6 +119,7 @@ const Header = () => {
                     to={item.to}
                     aria-current={active ? 'page' : undefined}
                     className={navLinkClass(active)}
+                    data-testid={`header-nav-${item.id}`}
                   >
                     {item.label}
                   </Link>
@@ -125,6 +131,7 @@ const Header = () => {
           <div className="hidden md:flex items-center gap-3">
             <button
               type="button"
+              data-testid="header-theme-toggle-desktop"
               onClick={handleToggleTheme}
               aria-label={
                 isDark ? 'Switch to light theme' : 'Switch to dark theme'
@@ -171,6 +178,7 @@ const Header = () => {
               size="sm"
               onClick={handleLogout}
               className={FOCUS_RING_CLASS}
+              data-testid="header-logout"
             >
               Logout
             </Button>
@@ -179,6 +187,7 @@ const Header = () => {
           <div className="flex items-center gap-2 md:hidden">
             <button
               type="button"
+              data-testid="header-theme-toggle-mobile"
               onClick={handleToggleTheme}
               aria-label={
                 isDark ? 'Switch to light theme' : 'Switch to dark theme'
@@ -194,6 +203,7 @@ const Header = () => {
             <button
               ref={menuButtonRef}
               type="button"
+              data-testid="header-mobile-menu-toggle"
               onClick={() => setMobileMenuOpen(prev => !prev)}
               aria-expanded={mobileMenuOpen}
               aria-controls="mobile-primary-nav"
@@ -238,6 +248,7 @@ const Header = () => {
             <nav
               aria-label="Mobile primary navigation"
               className="flex flex-col gap-1"
+              data-testid="header-nav-mobile"
             >
               {CANONICAL_NAV_ITEMS.map(item => {
                 const active = isNavItemActive(location.pathname, item.id);
@@ -248,6 +259,7 @@ const Header = () => {
                     aria-current={active ? 'page' : undefined}
                     onClick={() => setMobileMenuOpen(false)}
                     className={navLinkClass(active)}
+                    data-testid={`header-nav-mobile-${item.id}`}
                   >
                     {item.label}
                   </Link>
@@ -296,6 +308,7 @@ const Header = () => {
                 size="sm"
                 onClick={handleLogout}
                 className={FOCUS_RING_CLASS}
+                data-testid="header-logout-mobile"
               >
                 Logout
               </Button>

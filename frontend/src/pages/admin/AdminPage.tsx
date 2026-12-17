@@ -13,19 +13,23 @@ const AdminPage = () => {
     item => item.feature === undefined || tokenAvailability !== 'unavailable'
   );
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="admin-page">
       <PageHeader
         title="Administration"
         subtitle="Platform configuration, registry administration, identity, and access controls."
       />
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {destinations.map(item => {
+      <div
+        className="grid grid-cols-1 gap-4 md:grid-cols-2"
+        data-testid="admin-destinations"
+      >
+        {destinations.map((item, index) => {
           const Icon = item.icon;
           return (
             <Link
               key={item.to}
               to={item.to}
+              data-testid={`admin-destination-${index}`}
               className="group flex flex-col justify-between rounded-lg border border-[var(--hodei-border)] bg-[var(--hodei-surface)] p-5 shadow-xs transition-colors hover:border-[var(--hodei-teal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--hodei-focus-ring)] focus-visible:ring-offset-2"
             >
               <div>
