@@ -100,6 +100,92 @@ describe('validateOrigin & resolveValidatedBaseUrl', () => {
 
     expect(resolveValidatedBaseUrl(undefined, 'file://local')).toBeNull();
   });
+
+  it('uses the effective browser port when the configured origin has none for the same host', () => {
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.127-0-0-1.nip.io',
+        'https://artifacts.127-0-0-1.nip.io:30349'
+      )
+    ).toEqual({
+      baseUrl: 'https://artifacts.127-0-0-1.nip.io:30349',
+      authority: 'artifacts.127-0-0-1.nip.io:30349',
+      source: 'browser',
+    });
+  });
+
+  it('keeps an explicit configured port and a different scheme or host over the browser port', () => {
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com:8443',
+        'https://artifacts.example.com:30349'
+      )
+    ).toEqual({
+      baseUrl: 'https://artifacts.example.com:8443',
+      authority: 'artifacts.example.com:8443',
+      source: 'configured',
+    });
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com',
+        'http://artifacts.example.com:8080'
+      )?.baseUrl
+    ).toBe('https://artifacts.example.com');
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com',
+        'https://artifacts.example.com'
+      )
+    ).toEqual({
+      baseUrl: 'https://artifacts.example.com',
+      authority: 'artifacts.example.com',
+      source: 'configured',
+    });
+  });
+
+  it('keeps an explicit standard configured port over the browser port', () => {
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com:443',
+        'https://artifacts.example.com:8443'
+      )
+    ).toEqual({
+      baseUrl: 'https://artifacts.example.com',
+      authority: 'artifacts.example.com',
+      source: 'configured',
+    });
+    expect(
+      resolveValidatedBaseUrl(
+        'https://artifacts.example.com:443/',
+        'https://artifacts.example.com:8443'
+      )?.source
+    ).toBe('configured');
+  });
+
+  it('builds recipes on the effective port so the copied endpoint resolves', () => {
+    const resolved = resolveValidatedBaseUrl(
+      'https://artifacts.127-0-0-1.nip.io',
+      'https://artifacts.127-0-0-1.nip.io:30349'
+    );
+    expect(resolved).not.toBeNull();
+    const raw = buildClientRecipe(
+      { name: 'ux-probe-repo', format: 'raw', mode: 'hosted' },
+      resolved!.baseUrl
+    );
+    expect(raw.endpointUrl).toBe(
+      'https://artifacts.127-0-0-1.nip.io:30349/repository/ux-probe-repo'
+    );
+    expect(raw.steps.map(s => s.command).join('\n')).toContain(
+      'https://artifacts.127-0-0-1.nip.io:30349/repository/ux-probe-repo/<path>'
+    );
+    const npm = buildClientRecipe(
+      { name: 'libs', format: 'npm', mode: 'hosted' },
+      resolved!.baseUrl
+    );
+    expect(npm.steps[0].command).toContain(
+      '//artifacts.127-0-0-1.nip.io:30349/npm/libs/'
+    );
+  });
 });
 
 describe('buildClientRecipe', () => {

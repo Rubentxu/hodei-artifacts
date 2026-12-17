@@ -8,12 +8,11 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter, useRoutes } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { routeConfig } from '@/router';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 
-vi.mock('@/pages/Dashboard', () => ({ Dashboard: () => <div>Overview</div> }));
 const Routes = () => useRoutes(routeConfig);
 
 describe('IAM policy navigation without permission', () => {
@@ -21,6 +20,35 @@ describe('IAM policy navigation without permission', () => {
   it('navigates from overview when list is denied, offers no creation, and keeps admin closed', async () => {
     let creates = 0;
     server.use(
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json({
+          account: 'acme',
+          stored_bytes: 0,
+          in_flight_bytes: 0,
+          active_uploads: 0,
+          limits: {
+            max_stored_bytes_per_account: null,
+            max_concurrent_uploads_per_account: null,
+            retry_after_secs: 1,
+          },
+          accounting: {
+            durable_storage: {
+              authority: 'in-process',
+              durable: false,
+              stored_bytes: 0,
+              limit: null,
+            },
+            in_flight: { authority: 'in-process', durable: false, bytes: 0 },
+            session_counters: {
+              authority: 'in-process',
+              durable: false,
+              active_uploads: 0,
+              note: 'the counters of this process: rate shaping, not accounting',
+            },
+          },
+          note: 'this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book',
+        })
+      ),
       http.get(
         '/api/v1/iam/policies',
         () => new HttpResponse(null, { status: 403 })

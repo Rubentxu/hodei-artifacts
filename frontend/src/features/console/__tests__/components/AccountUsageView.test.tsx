@@ -107,6 +107,41 @@ describe('AccountUsageView', () => {
     expect(screen.getByTestId('upload-limit-value')).toHaveTextContent('5');
     expect(screen.getByText('30s')).toBeInTheDocument();
     expect(screen.getByText(baseUsage.note)).toBeInTheDocument();
+    // HSP-519: without a durable authority the page must say which
+    // process holds the counter, or an immediate 0 after an upload
+    // reads like a delay that does not exist.
+    expect(
+      screen.getByText(/counted only by the process that served each upload/)
+    ).toBeInTheDocument();
+  });
+
+  it('does not warn about per-process counters when a durable authority keeps them', async () => {
+    server.use(
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json<CanonicalUsageResponse>({
+          ...baseUsage,
+          accounting: {
+            ...baseUsage.accounting,
+            durable_storage: {
+              ...baseUsage.accounting.durable_storage,
+              authority: 'the-test-authority',
+              durable: true,
+            },
+          },
+        })
+      )
+    );
+
+    render(
+      <MemoryRouter>
+        <AccountUsageView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('acct-alpha')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/counted only by the process that served each upload/)
+    ).not.toBeInTheDocument();
   });
 
   it('distinguishes null/unconfigured limits from zero limits', async () => {
@@ -145,11 +180,14 @@ describe('AccountUsageView', () => {
     );
 
     expect(await screen.findByTestId('storage-limit-value')).toHaveTextContent(
-      'Unlimited / Not configured'
+      'No limit configured'
     );
     expect(screen.getByTestId('upload-limit-value')).toHaveTextContent(
-      'Unlimited / Not configured'
+      'No limit configured'
     );
+    expect(
+      screen.queryByText(/Unlimited \/ Not configured/)
+    ).not.toBeInTheDocument();
     expect(screen.getByTestId('stored-bytes-value')).toHaveTextContent('0 B');
   });
 
@@ -193,8 +231,9 @@ describe('AccountUsageView', () => {
     );
     expect(screen.getByTestId('upload-limit-value')).toHaveTextContent('0');
     expect(
-      screen.queryByText('Unlimited / Not configured')
+      screen.queryByText(/Unlimited \/ Not configured/)
     ).not.toBeInTheDocument();
+    expect(screen.queryByText(/No limit configured/)).not.toBeInTheDocument();
   });
 
   it('shows permission error on 403 and never renders 0 usage', async () => {

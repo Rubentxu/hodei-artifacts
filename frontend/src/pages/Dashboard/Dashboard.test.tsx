@@ -53,6 +53,9 @@ describe('Dashboard', () => {
       </MemoryRouter>
     );
     expect(await screen.findByText('real-account')).toBeInTheDocument();
+    expect(
+      screen.getByText(/counted only by the process that served each upload/)
+    ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Repositories' })).toHaveAttribute(
       'href',
       '/console/repositories'
@@ -65,8 +68,20 @@ describe('Dashboard', () => {
       '/console/usage'
     );
     expect(
+      screen.getByRole('heading', { name: 'Access management' })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: 'IAM access policies' })
+    ).toHaveAttribute('href', '/settings/policies');
+    expect(
       screen.getByText(/statistics are not available/)
     ).toBeInTheDocument();
+    expect(screen.getAllByText(/No limit configured/).length).toBeGreaterThan(
+      0
+    );
+    expect(
+      screen.queryByText(/Unlimited \/ Not configured/)
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/spring-boot-configs|npm-public|\+12%|\+23%/)
     ).not.toBeInTheDocument();
@@ -74,6 +89,53 @@ describe('Dashboard', () => {
       screen.queryByRole('button', {
         name: /upload artifact|create repository|manage users/i,
       })
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not warn about per-process counters when a durable authority keeps them', async () => {
+    server.use(
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json<CanonicalUsageResponse>({
+          account: 'real-account',
+          stored_bytes: 2048,
+          in_flight_bytes: 0,
+          active_uploads: 2,
+          limits: {
+            max_stored_bytes_per_account: null,
+            max_concurrent_uploads_per_account: null,
+            retry_after_secs: 30,
+          },
+          accounting: {
+            durable_storage: {
+              authority: 'the-test-authority',
+              durable: true,
+              stored_bytes: 2048,
+              limit: null,
+            },
+            in_flight: {
+              authority: 'in-process',
+              durable: false,
+              bytes: 0,
+            },
+            session_counters: {
+              authority: 'in-process',
+              durable: false,
+              active_uploads: 2,
+              note: 'the counters of this process: rate shaping, not accounting',
+            },
+          },
+          note: 'this deployment has no durable quota authority: the ledger is in memory and rate-shaping, a restart forgets it, and it is not a billing book',
+        })
+      )
+    );
+    render(
+      <MemoryRouter>
+        <Dashboard />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('real-account')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/counted only by the process that served each upload/)
     ).not.toBeInTheDocument();
   });
 

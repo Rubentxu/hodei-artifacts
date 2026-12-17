@@ -1347,6 +1347,36 @@ mod tests {
         assert_eq!(gate.usage("alice").stored_bytes, 100);
     }
 
+    /// HSP-519 — without a durable authority there is no accounting
+    /// delay to measure: the settlement lands in the serving
+    /// process's shaping ledger before the upload answers, so that
+    /// process reads it immediately. A second shaping gate -- a
+    /// second replica of a deployment that declared no stored-bytes
+    /// limit, hence opened no authority -- never saw the upload and
+    /// reads zero: the condition is which process answers, not time.
+    #[tokio::test]
+    async fn shaping_gates_as_separate_replicas_do_not_share_stored_bytes() {
+        let serving = QuotaGate::shaping(QuotaLimits::default());
+        let other_replica = QuotaGate::shaping(QuotaLimits::default());
+        let mut ticket = serving.begin("alice", Some(100)).await.expect("admitted");
+        ticket.admit(100).await.expect("pinned");
+        ticket
+            .settle_content("digest-a", 100)
+            .await
+            .expect("settles");
+        assert_eq!(
+            serving.usage("alice").stored_bytes,
+            100,
+            "the serving process counts the upload as soon as it settles"
+        );
+        assert_eq!(
+            other_replica.usage("alice").stored_bytes,
+            0,
+            "a replica that never served the upload has no counter for it"
+        );
+        assert!(!serving.has_durable_authority());
+    }
+
     /// HSP-497 — a crash between the CAS commit and the settlement
     /// loses nothing forever: the retry settles the same digest and
     /// lands the missing charge exactly once (the old caller pattern

@@ -11,6 +11,21 @@ const Dashboard = () => (
     />
     <AccountUsageSummary />
     <Card className="p-6">
+      <h2 className="text-lg font-semibold">Access management</h2>
+      <p className="mt-2 text-sm text-[var(--hodei-text-muted)]">
+        Review and manage the IAM Cedar access control policies for your
+        account.
+      </p>
+      <nav aria-label="Access management" className="mt-4">
+        <Link
+          className="text-[var(--hodei-link)] underline"
+          to="/settings/policies"
+        >
+          IAM access policies
+        </Link>
+      </nav>
+    </Card>
+    <Card className="p-6">
       <h2 className="text-lg font-semibold">Explore the registry</h2>
       <p className="mt-2 text-sm text-[var(--hodei-text-muted)]">
         Activity, popularity and download statistics are not available in this

@@ -107,27 +107,63 @@ export const validateOrigin = (
   };
 };
 
+const originParts = (origin: ValidatedOrigin) => {
+  const parsed = new URL(origin.baseUrl);
+  return {
+    protocol: parsed.protocol,
+    hostname: parsed.hostname,
+    // `URL` normalizes a default port away, so a present port is always a
+    // non-default one the deployment really published.
+    port: parsed.port,
+  };
+};
+
 /**
  * Resolves the base URL from a configured public URL first, falling back to
  * `window.location.origin` only when it passes authority validation.
+ *
+ * One exception: when the configured origin names the same scheme and host
+ * as the browser origin but carries no port, and the browser origin carries
+ * a non-default port, the port the console was actually reached on wins.
+ * The console and the API share one origin in this product, so that port
+ * is the effective published port; a configured origin without a port
+ * would otherwise copy a URL that nothing answers on. An explicit
+ * configured port, a different host, or a different scheme still wins.
  */
 export const resolveValidatedBaseUrl = (
   configuredPublicUrl?: string | null,
   browserOrigin?: string | null
 ): ValidatedBaseUrl | null => {
-  const configured = validateOrigin(configuredPublicUrl);
-  if (configured) {
-    return { ...configured, source: 'configured' };
-  }
-
   const fallbackCandidate =
     browserOrigin !== undefined
       ? browserOrigin
       : typeof window !== 'undefined'
         ? window.location.origin
         : null;
-
   const browser = validateOrigin(fallbackCandidate);
+  // `URL` normalizes an explicit default port (:443/:80) away, so detect it
+  // on the raw configured string before validation loses it.
+  const configuredHasExplicitPort =
+    typeof configuredPublicUrl === 'string' &&
+    /:\d+\/?$/.test(configuredPublicUrl.trim());
+  const configured = validateOrigin(configuredPublicUrl);
+  if (configured) {
+    if (browser) {
+      const configuredParts = originParts(configured);
+      const browserParts = originParts(browser);
+      if (
+        configuredParts.protocol === browserParts.protocol &&
+        configuredParts.hostname === browserParts.hostname &&
+        configuredParts.port === '' &&
+        !configuredHasExplicitPort &&
+        browserParts.port !== ''
+      ) {
+        return { ...browser, source: 'browser' };
+      }
+    }
+    return { ...configured, source: 'configured' };
+  }
+
   if (browser) {
     return { ...browser, source: 'browser' };
   }
