@@ -25,7 +25,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
-import { Search } from 'lucide-react';
+import { Check, Copy, Search } from 'lucide-react';
 
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -39,6 +39,8 @@ import type { SearchHit } from '../api/types';
 import { useCapabilities, useSearch } from '../hooks/useConsole';
 import {
   buildPackageDetailPath,
+  digestsMatch,
+  formatDigest,
   normalizeDigestFilter,
 } from '../lib/packageReference';
 import { FailureNotice } from './FailureNotice';
@@ -344,7 +346,7 @@ export const BrowseView = ({
   );
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex min-w-0 flex-col gap-6">
       <form
         onSubmit={submit}
         className="flex flex-col gap-3"
@@ -533,7 +535,7 @@ export const BrowseView = ({
               </p>
             ) : (
               <ul
-                className="flex flex-col divide-y divide-[var(--hodei-border)]"
+                className="flex min-w-0 flex-col divide-y divide-[var(--hodei-border)]"
                 data-testid="browse-results-list"
               >
                 {search.data?.results.map((hit, index) => (
@@ -548,7 +550,7 @@ export const BrowseView = ({
             )}
 
             <div
-              className="flex items-center justify-between"
+              className="flex min-w-0 flex-wrap items-center justify-between gap-2"
               data-testid="browse-pagination"
             >
               <Button
@@ -628,40 +630,100 @@ interface TheResultProps {
   browseSearch: string;
 }
 
-const TheResult = ({ hit, index, browseSearch }: TheResultProps) => (
-  <li
-    className="flex flex-wrap items-center justify-between gap-3 py-3"
-    data-testid={`browse-result-${index}`}
-  >
-    <div className="flex flex-col">
-      {/* WCAG 2.5.8: a 24px minimum touch target, without enlarging the type. */}
-      <Link
-        to={buildPackageDetailPath(hit.repository, hit.asset_path)}
-        state={{ browseSearch }}
-        className="inline-flex min-h-6 items-center text-sm font-medium text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
-      >
-        {hit.package_name || hit.asset_path}
-      </Link>
-      <span className="text-xs text-[var(--hodei-text-muted)]">
-        {hit.repository} · {hit.format} · {hit.asset_path}
-      </span>
-      {hit.trust_state === 'quarantined' && (
-        <span className="text-xs text-[var(--hodei-text-muted)]">
-          {TRUST_EXPLANATIONS[hit.trust_state]}
-        </span>
-      )}
-    </div>
+const TheResult = ({ hit, index, browseSearch }: TheResultProps) => {
+  const [digestCopied, setDigestCopied] = useState(false);
+  const digestValue = formatDigest(hit.digest);
+  // In Raw the version is the digest itself: naming both would show
+  // the same value twice, once unlabelled as a version. The value is
+  // shown once, labelled as the digest, with its full text recoverable
+  // (title, accessible copy label) and copyable; a version that says
+  // something else stays visible as the version.
+  const versionIsDigest =
+    hit.package_version.trim().length > 0 &&
+    digestsMatch(hit.package_version, hit.digest);
+  const displayName = hit.package_name || hit.asset_path;
+  const contextLine = `${hit.repository} · ${hit.format} · ${hit.asset_path}`;
 
-    <div className="flex items-center gap-3">
-      <span className="text-xs text-[var(--hodei-text-muted)]">
-        {hit.package_version}
-      </span>
-      <span className="text-xs text-[var(--hodei-text-muted)]">
-        {theSize(hit.size_bytes)}
-      </span>
-      <Badge variant={TRUST_VARIANT[hit.trust_state]}>
-        {TRUST_LABELS[hit.trust_state]}
-      </Badge>
-    </div>
-  </li>
-);
+  const copyDigest = async () => {
+    try {
+      await navigator.clipboard.writeText(digestValue);
+      setDigestCopied(true);
+      setTimeout(() => {
+        setDigestCopied(false);
+      }, 2000);
+    } catch {
+      setDigestCopied(false);
+    }
+  };
+
+  return (
+    <li
+      className="flex min-w-0 flex-wrap items-center justify-between gap-3 py-3"
+      data-testid={`browse-result-${index}`}
+    >
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* WCAG 2.5.8: a 24px minimum touch target, without enlarging the type. */}
+        <Link
+          to={buildPackageDetailPath(hit.repository, hit.asset_path)}
+          state={{ browseSearch }}
+          title={displayName}
+          className="inline-flex min-h-6 min-w-0 max-w-full items-center text-sm font-medium text-[var(--hodei-text)] hover:text-[var(--hodei-link)]"
+        >
+          <span className="min-w-0 truncate">{displayName}</span>
+        </Link>
+        <span
+          className="min-w-0 truncate text-xs text-[var(--hodei-text-muted)]"
+          title={contextLine}
+        >
+          {contextLine}
+        </span>
+        {hit.trust_state === 'quarantined' && (
+          <span className="text-xs text-[var(--hodei-text-muted)]">
+            {TRUST_EXPLANATIONS[hit.trust_state]}
+          </span>
+        )}
+        {versionIsDigest && (
+          <span className="flex min-w-0 items-center gap-1 text-xs text-[var(--hodei-text-muted)]">
+            <span className="shrink-0">Digest</span>
+            <span
+              className="min-w-0 truncate font-mono text-[var(--hodei-text)]"
+              title={digestValue}
+            >
+              {digestValue}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                void copyDigest();
+              }}
+              aria-label={`Copy digest ${digestValue}`}
+              className="min-h-6 min-w-6 shrink-0 px-1"
+              data-testid={`browse-result-${index}-copy-digest`}
+            >
+              {digestCopied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+            </Button>
+          </span>
+        )}
+      </div>
+
+      <div className="flex min-w-0 flex-wrap items-center gap-3">
+        {!versionIsDigest && (
+          <span
+            className="min-w-0 max-w-full truncate text-xs text-[var(--hodei-text-muted)]"
+            title={hit.package_version || undefined}
+          >
+            {hit.package_version}
+          </span>
+        )}
+        <span className="shrink-0 text-xs text-[var(--hodei-text-muted)]">
+          {theSize(hit.size_bytes)}
+        </span>
+        <Badge variant={TRUST_VARIANT[hit.trust_state]}>
+          {TRUST_LABELS[hit.trust_state]}
+        </Badge>
+      </div>
+    </li>
+  );
+};
