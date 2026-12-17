@@ -167,11 +167,13 @@ export const RepositoryCreateDialog = ({
     !capabilities.error &&
     !creationBlocked &&
     formats.length > 0;
-  const canSubmit =
-    capabilitiesReady &&
-    name.trim().length > 0 &&
-    Boolean(theFormat) &&
-    Boolean(selectedMode);
+  // What Create is still waiting for, named next to the button.
+  const missingFields = [
+    ...(name.trim().length > 0 ? [] : ['name']),
+    ...(theFormat ? [] : ['format']),
+    ...(selectedMode ? [] : ['modality']),
+  ];
+  const canSubmit = capabilitiesReady && missingFields.length === 0;
 
   const handleClose = () => {
     setName('');
@@ -272,6 +274,10 @@ export const RepositoryCreateDialog = ({
             </div>
           ) : (
             <>
+              <p className="text-sm text-gray-600">
+                A name, a format and a modality are required to create a
+                repository.
+              </p>
               <Input
                 label="Name"
                 value={name}
@@ -435,6 +441,14 @@ export const RepositoryCreateDialog = ({
         </div>
 
         <ModalFooter>
+          {capabilitiesReady && missingFields.length > 0 && (
+            <p
+              aria-live="polite"
+              className="text-sm text-gray-600 sm:mr-auto sm:self-center"
+            >
+              Still needed: {missingFields.join(', ')}.
+            </p>
+          )}
           <Button variant="outline" onClick={handleClose}>
             Cancel
           </Button>

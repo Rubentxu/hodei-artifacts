@@ -612,4 +612,53 @@ describe('RepositoryCreateDialog', () => {
       )
     ).toBeInTheDocument();
   });
+
+  it('announces the three requirements and what is still missing next to Create', async () => {
+    const user = userEvent.setup();
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    await screen.findByRole('option', { name: 'Raw' });
+    expect(
+      screen.getByText(
+        'A name, a format and a modality are required to create a repository.'
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Still needed: name, format, modality.')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    await user.type(await screen.findByLabelText('Name'), 'releases');
+    expect(
+      screen.getByText('Still needed: format, modality.')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    await user.selectOptions(screen.getByRole('combobox'), 'raw');
+    expect(screen.getByText('Still needed: modality.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    await user.click(screen.getByRole('radio', { name: /Hosted/ }));
+    expect(screen.queryByText(/Still needed:/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled();
+  });
+
+  it('announces only the name as missing when format and modality come preselected', async () => {
+    const user = userEvent.setup();
+    render(
+      <RepositoryCreateDialog
+        open
+        onClose={() => {}}
+        initialSelection={{ format: 'npm', mode: 'proxy' }}
+      />
+    );
+
+    await screen.findByRole('option', { name: 'npm' });
+    expect(screen.getByText('Still needed: name.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    await user.type(await screen.findByLabelText('Name'), 'npm-proxy');
+    expect(screen.queryByText(/Still needed:/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled();
+  });
 });
