@@ -54,6 +54,7 @@ const RESERVED_PREFIXES: &[&str] = &[
     "/api-docs",
     "/swagger-ui",
     "/health",
+    "/metrics",
     "/repository",
     "/npm",
     "/pypi",
@@ -742,6 +743,7 @@ mod tests {
         assert!(is_reserved_path("/api/v1"));
         assert!(is_reserved_path("/api/v1/account/usage"));
         assert!(is_reserved_path("/health/ready"));
+        assert!(is_reserved_path("/metrics"));
         assert!(is_reserved_path("/v2/"));
         assert!(is_reserved_path("/.well-known/packslip.json"));
     }

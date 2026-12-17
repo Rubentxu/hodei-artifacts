@@ -53,7 +53,7 @@ const ADMIN_PREFIX: &str = "/api/v1";
 /// count is red: either the extractor lost routes while slicing, or the
 /// served surface changed, and both demand a conscious update here.
 const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
-    ("build_router", "", 4),
+    ("build_router", "", 5),
     ("documentation_routes", "", 1),
     ("admin_v1_routes", ADMIN_PREFIX, 28),
     ("policy_studio_routes", ADMIN_PREFIX, 7),
@@ -129,6 +129,11 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         path: "/swagger-ui",
         methods: &["get"],
         reason: "the documentation UI mounted by SwaggerUi at its prefix, not an API operation",
+    },
+    UnannouncedRoute {
+        path: "/metrics",
+        methods: &["get"],
+        reason: "the Prometheus text exposition scraped in-cluster at the root (DIST-06 / HSP-541): a scrape surface of its own contract, not an API operation; the detailed snapshot remains the gated /api/v1/metrics",
     },
     // The well-known documents of their own contracts.
     UnannouncedRoute {

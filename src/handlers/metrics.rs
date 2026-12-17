@@ -1,6 +1,6 @@
 //! Administrative, process-local readings of the composed data-plane sources.
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, response::IntoResponse};
 use serde::Serialize;
 use std::sync::OnceLock;
 
@@ -40,8 +40,16 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
     )
 )]
 pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
+    Json(snapshot_of(&state))
+}
+
+/// The one snapshot both surfaces read: the gated JSON admin endpoint
+/// above and the root Prometheus exposition below take their readings
+/// from the same retained sources, so the two never disagree about
+/// which sources exist or what they counted.
+fn snapshot_of(state: &AppState) -> Snapshot {
     static PROCESS_INSTANCE_ID: OnceLock<uuid::Uuid> = OnceLock::new();
-    Json(Snapshot {
+    Snapshot {
         scope: Scope::Process,
         process_instance_id: *PROCESS_INSTANCE_ID.get_or_init(uuid::Uuid::new_v4),
         observation_epoch: state.observation_epoch,
@@ -63,7 +71,85 @@ pub(crate) async fn snapshot(State(state): State<AppState>) -> Json<Snapshot> {
             None => S3Snapshot::NotConfigured,
         },
         ledger: Unmeasured::NotMeasured,
-    })
+    }
+}
+
+/// Prometheus text exposition at the root `GET /metrics` (DIST-06 /
+/// HSP-541), the scrape surface the chart's opt-in ServiceMonitor
+/// targets. It is deliberately not the admin snapshot: it carries no
+/// credential check, like the `/health` probes it sits beside, so it
+/// exposes only series that are safe to read in-cluster without
+/// authentication -- the build identity (already public at `/health`)
+/// and aggregate error counters. The detailed readings (budget
+/// gauges and declarations, route counters, identities) stay behind
+/// the gated `/api/v1/metrics` JSON snapshot above. A source that is
+/// not configured emits no series at all: absence is never a
+/// fabricated zero, exactly as in the JSON projection.
+///
+/// The series emitted here are the only ones the chart's
+/// PrometheusRule alerts on; there are no HTTP-by-status counters in
+/// this process, so no error-ratio rule over request status exists.
+pub(crate) async fn prometheus(State(state): State<AppState>) -> axum::response::Response {
+    let body = render_prometheus(&snapshot_of(&state));
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Renders the scrapeable subset of one snapshot in Prometheus
+/// exposition format (version 0.0.4): HELP/TYPE lines followed by
+/// one sample per series, in a fixed order.
+fn render_prometheus(snapshot: &Snapshot) -> String {
+    let mut out = String::new();
+    out.push_str("# HELP hodei_build_info Build identity of this process.\n");
+    out.push_str("# TYPE hodei_build_info gauge\n");
+    out.push_str(&format!(
+        "hodei_build_info{{service=\"hodei-artifacts-api\",version=\"{}\"}} 1\n",
+        escape_label_value(env!("CARGO_PKG_VERSION"))
+    ));
+    if let ProxySnapshot::Configured { counters, .. } = &snapshot.proxy {
+        out.push_str(
+            "# HELP hodei_proxy_upstream_requests_total Egress calls to a proxy upstream.\n",
+        );
+        out.push_str("# TYPE hodei_proxy_upstream_requests_total counter\n");
+        out.push_str(&format!(
+            "hodei_proxy_upstream_requests_total {}\n",
+            counters.upstream_requests
+        ));
+        out.push_str(
+            "# HELP hodei_proxy_upstream_errors_total Egress calls to a proxy upstream that failed.\n",
+        );
+        out.push_str("# TYPE hodei_proxy_upstream_errors_total counter\n");
+        out.push_str(&format!(
+            "hodei_proxy_upstream_errors_total {}\n",
+            counters.upstream_errors
+        ));
+    }
+    if let S3Snapshot::Configured { counters } = &snapshot.s3 {
+        out.push_str(
+            "# HELP hodei_s3_read_route_integrity_failures_total Integrity verdicts raised by the S3 read route.\n",
+        );
+        out.push_str("# TYPE hodei_s3_read_route_integrity_failures_total counter\n");
+        out.push_str(&format!(
+            "hodei_s3_read_route_integrity_failures_total {}\n",
+            counters.read_route.integrity_failures
+        ));
+    }
+    out
+}
+
+/// Escapes a label value for the text exposition format: backslash,
+/// double quote and line feed are backslash-escaped, in that order.
+fn escape_label_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// The closed projection of the sources retained by this application state.
@@ -593,6 +679,84 @@ mod snapshot_pull_tests {
             .await
             .unwrap();
         (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_root_metrics_exposition_is_scrapeable_without_the_admin_gate() {
+        // The Prometheus scrape surface is not the admin surface: with
+        // the administrative API disabled and no credential, the root
+        // exposition still answers, in text format, with the build
+        // identity only. Unconfigured sources emit no series at all,
+        // and no admin-snapshot detail (budget gauges, identities)
+        // leaks into the scrapeable subset.
+        let (status, headers, body) = response(state(Some(EXACT)), false, None, "/metrics").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers["content-type"],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        assert!(body.contains("# TYPE hodei_build_info gauge\n"));
+        assert!(body.contains(&format!(
+            "hodei_build_info{{service=\"hodei-artifacts-api\",version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(!body.contains("hodei_proxy_upstream"), "{body}");
+        assert!(!body.contains("hodei_s3_read_route"), "{body}");
+        assert!(!body.contains("available_pool_bytes"), "{body}");
+        assert!(!body.contains("process_instance_id"), "{body}");
+        assert!(body.ends_with('\n'), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_root_metrics_exposition_carries_the_configured_error_counters() {
+        use hodei_hub_s3::ReadRouteSnapshot;
+
+        let fixture = FixtureS3Store {
+            write_route: Default::default(),
+            read_route: ReadRouteSnapshot {
+                integrity_failures: 2,
+                ..Default::default()
+            },
+            staging_cleanup: Default::default(),
+            settlements: Default::default(),
+        };
+        let fetcher = crate::proxy::fetch::ProxyFetcher::new(
+            crate::proxy::egress::EgressPolicy::default(),
+            crate::proxy::fetch::FetchLimits::default(),
+            4,
+        )
+        .with_offline(true);
+        let plane = Arc::new(crate::proxy::ProxyPlane::new(
+            fetcher,
+            Arc::new(UnusedLedger),
+        ));
+        plane.metrics.record_upstream_request();
+        plane.metrics.record_upstream_request();
+        plane.metrics.record_upstream_error();
+        let state = state(Some(EXACT))
+            .with_proxy_plane(plane)
+            .with_s3_observability(Arc::new(fixture));
+        let (status, _, body) = response(state, false, None, "/metrics").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("# TYPE hodei_proxy_upstream_errors_total counter\n"));
+        assert!(
+            body.contains("hodei_proxy_upstream_requests_total 2\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("hodei_proxy_upstream_errors_total 1\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("hodei_s3_read_route_integrity_failures_total 2\n"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn label_values_escape_backslash_quote_and_line_feed() {
+        assert_eq!(super::escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+        assert_eq!(super::escape_label_value("plain-0.7.0"), "plain-0.7.0");
     }
     use hodei_iam::features::{
         create_policy::{
