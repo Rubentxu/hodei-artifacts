@@ -340,9 +340,6 @@ describe('one main landmark per document through the real routes', () => {
     expect(screen.getAllByRole('main')).toHaveLength(1);
     expect(screen.getByRole('main')).toHaveAttribute('id', 'main-content');
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
-    expect(
-      screen.getByRole('link', { name: 'Go to the overview' })
-    ).toHaveAttribute('href', '/');
   });
 
   it.each(['/', '/console/browse', '/console/repositories'])(

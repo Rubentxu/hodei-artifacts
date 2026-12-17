@@ -1,6 +1,5 @@
 import {
   createBrowserRouter,
-  Link,
   Navigate,
   type RouteObject,
 } from 'react-router-dom';
@@ -209,14 +208,6 @@ export const routeConfig: RouteObject[] = [
             <p>
               This demonstration used simulated data and is not available in the
               production console.
-            </p>
-            <p>
-              <Link
-                to="/"
-                className="mt-4 inline-block rounded-md border border-[var(--hodei-border)] px-3 py-1.5 text-sm font-medium text-[var(--hodei-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--hodei-focus-ring)]"
-              >
-                Go to the overview
-              </Link>
             </p>
           </>
         ),
