@@ -214,6 +214,19 @@ export type DownloadAction =
     }
   | { kind: 'unavailable'; reason: string };
 
+/**
+ * The promotion the service previews for this principal.
+ *
+ * A capability preview: the service evaluated the promotion permission
+ * on the repository, and the answer governs the presentation only. It
+ * grants nothing —the promotion still decides when it is asked— and an
+ * absent field (a payload without a preview) decides nothing either,
+ * so the action keeps its ordinary presentation.
+ */
+export type PromoteAction =
+  | { kind: 'available' }
+  | { kind: 'unavailable'; reason: string };
+
 /** The detail of a package. */
 export interface PackageView {
   repository: string;
@@ -224,6 +237,7 @@ export interface PackageView {
   size_bytes: number;
   updated_at: string;
   download: DownloadAction;
+  promote?: PromoteAction;
   blob: BlobView;
   published: PublishedView;
   lineage: LineageView;

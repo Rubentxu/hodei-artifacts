@@ -114,6 +114,12 @@ pub struct PackageView {
     pub updated_at: DateTime<Utc>,
     /// The operation available to retrieve this asset.
     pub download: DownloadView,
+    /// Whether this principal may ask for the promotion of this asset.
+    ///
+    /// A preview of the `PromoteAsset` decision on the repository: it
+    /// governs how the detail presents the action and grants nothing.
+    /// The promotion itself still decides, with its own evaluation.
+    pub promote: PromoteView,
     /// Where the bytes are.
     pub blob: BlobView,
     /// What was published, as it was published.
@@ -144,6 +150,41 @@ pub enum DownloadView {
         /// A human-readable explanation.
         reason: &'static str,
     },
+}
+
+/// The promotion available to this principal, or its explicit absence.
+///
+/// The preview of the decision the promotion handler will take: the
+/// same `PromoteAsset` evaluation on the same repository, asked here
+/// only so the detail can present the action governed instead of
+/// offering a button that always refuses. A preview that permits
+/// grants nothing —the promotion still evaluates Cedar and the trust
+/// policy— and a preview that cannot be checked does not break the
+/// detail: it answers unavailable with its reason, as a blocked entry
+/// of the console does.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PromoteView {
+    /// This principal may ask for the promotion.
+    Available,
+    /// No promotion may be asked for, with the reason.
+    Unavailable {
+        /// A human-readable explanation.
+        reason: &'static str,
+    },
+}
+
+/// The preview of one `PromoteAsset` evaluation.
+fn promote_preview(outcome: AuthorizationOutcome) -> PromoteView {
+    match outcome {
+        AuthorizationOutcome::Permit => PromoteView::Available,
+        AuthorizationOutcome::Deny(_) => PromoteView::Unavailable {
+            reason: "Your principal may not promote assets in this repository.",
+        },
+        AuthorizationOutcome::Indeterminate(_) => PromoteView::Unavailable {
+            reason: "Promotion permission could not be checked.",
+        },
+    }
 }
 
 fn download_for(format: RepositoryFormat, repository: &str, path: &str) -> DownloadView {
@@ -296,6 +337,21 @@ pub async fn get_package(
         AuthorizationOutcome::Indeterminate(_) => return Err(PackageApiError::Internal),
     }
 
+    // The promotion preview: the same evaluation the promotion makes,
+    // asked to govern the presentation only. A refusal here does not
+    // hide the detail —reading is permitted above— and an authorizer
+    // that cannot answer does not break it either.
+    let promote = match state.authorize_resource.execute_repository(
+        context.clone(),
+        crate::actions::promote_asset(),
+        &descriptor,
+    ) {
+        Ok(outcome) => promote_preview(outcome),
+        Err(_) => PromoteView::Unavailable {
+            reason: "Promotion permission could not be checked.",
+        },
+    };
+
     let asset = reader
         .asset(account, &repository, &path)
         .await
@@ -365,6 +421,7 @@ pub async fn get_package(
                 reason: "The content download surface is disabled in this deployment.",
             }
         },
+        promote,
         blob: BlobView {
             digest: reference.digest,
             scope: reference.scope,
@@ -430,6 +487,8 @@ impl DecisionView {
 
 #[cfg(test)]
 mod download_tests {
+    use hodei_authz::{DenyReason, IndeterminateReason};
+
     use super::*;
 
     #[test]
@@ -455,6 +514,37 @@ mod download_tests {
                 "unavailable"
             );
         }
+    }
+
+    #[test]
+    fn promote_preview_permits_only_on_permit() {
+        let available =
+            serde_json::to_value(promote_preview(AuthorizationOutcome::Permit)).unwrap();
+        assert_eq!(available["kind"], "available");
+
+        let denied = serde_json::to_value(promote_preview(AuthorizationOutcome::Deny(
+            DenyReason::NoMatchingPolicy,
+        )))
+        .unwrap();
+        assert_eq!(denied["kind"], "unavailable");
+        assert!(
+            denied["reason"]
+                .as_str()
+                .unwrap()
+                .contains("may not promote assets")
+        );
+
+        let undetermined = serde_json::to_value(promote_preview(
+            AuthorizationOutcome::Indeterminate(IndeterminateReason::EvaluationError),
+        ))
+        .unwrap();
+        assert_eq!(undetermined["kind"], "unavailable");
+        assert!(
+            undetermined["reason"]
+                .as_str()
+                .unwrap()
+                .contains("could not be checked")
+        );
     }
 }
 

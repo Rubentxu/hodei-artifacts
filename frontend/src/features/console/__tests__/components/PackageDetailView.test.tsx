@@ -47,6 +47,7 @@ const thePackage = {
     repository: 'libs',
     path: 'requests/2.32.3/requests-2.32.3.tar.gz',
   },
+  promote: { kind: 'available' },
   blob: {
     digest: { algorithm: 'sha256', value: theDigest },
     scope: 'global',
@@ -206,6 +207,60 @@ describe('PackageDetailView', () => {
     expect(
       screen.queryByRole('button', { name: 'Download' })
     ).not.toBeInTheDocument();
+  });
+
+  it('shows Promote disabled with its reason when the preview previews no promotion permission', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json({
+          ...thePackage,
+          promote: {
+            kind: 'unavailable',
+            reason:
+              'Your principal may not promote assets in this repository.',
+          },
+        })
+      )
+    );
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="x" />
+      </MemoryRouter>
+    );
+
+    const promote = await screen.findByRole('button', { name: 'Promote' });
+    expect(promote).toBeDisabled();
+    expect(
+      screen.getByText(
+        'Your principal may not promote assets in this repository.'
+      )
+    ).toBeInTheDocument();
+
+    await user.click(promote);
+    expect(
+      screen.queryByText('Promote to the trusted channel')
+    ).not.toBeInTheDocument();
+  });
+
+  it('offers the ordinary Promote flow when the preview permits', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <PackageDetailView repository="libs" path="requests/2.32.3" />
+      </MemoryRouter>
+    );
+
+    const promote = await screen.findByRole('button', { name: 'Promote' });
+    expect(promote).not.toBeDisabled();
+    expect(
+      screen.queryByTestId('package-detail-promote-reason')
+    ).not.toBeInTheDocument();
+
+    await user.click(promote);
+    expect(
+      await screen.findByText('Promote to the trusted channel')
+    ).toBeInTheDocument();
   });
 
   it('says what the asset is in the Overview tab by default', async () => {

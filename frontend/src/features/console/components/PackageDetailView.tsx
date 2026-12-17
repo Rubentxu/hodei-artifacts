@@ -13,7 +13,11 @@
  * The two actions that change what the service serves —the promotion and
  * the revocation— ask before they do it, and the download asks for the
  * bytes from the content surface with the credential of the person, and
- * not from a link with the credential inside it.
+ * not from a link with the credential inside it. The promotion is
+ * presented governed by the preview the detail carries: when the
+ * service previews that this principal may not promote, the control
+ * stays visible, disabled, with its reason —the preview governs the
+ * presentation and grants nothing; the dialog still decides.
  */
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -23,6 +27,7 @@ import {
   Copy,
   Download,
   Link2,
+  Lock,
   ShieldCheck,
   ShieldOff,
 } from 'lucide-react';
@@ -296,6 +301,12 @@ export const PackageDetailView = ({
       ? isSaneText(trimmedDecisionId, 128)
       : CANONICAL_DIGEST_RE.test(trimmedDigest);
   const actionBusy = promote.isPending || revoke.isPending || detail.isFetching;
+  // The promotion preview governs the presentation only, as a blocked
+  // palette entry does: shown, disabled, with its reason. It grants
+  // nothing; the dialog and the service still decide. A payload without
+  // a preview keeps the ordinary presentation.
+  const promoteUnavailable =
+    asset.promote?.kind === 'unavailable' ? asset.promote : null;
 
   const copyText = async (
     key: 'digest' | 'reference' | 'link',
@@ -313,6 +324,7 @@ export const PackageDetailView = ({
   };
 
   const openPromoteDialog = () => {
+    if (promoteUnavailable) return;
     promote.reset();
     setPromoteRefusal(null);
     setPromoting(true);
@@ -431,14 +443,30 @@ export const PackageDetailView = ({
               Revoke
             </Button>
           ) : (
-            <Button
-              onClick={openPromoteDialog}
-              disabled={actionBusy}
-              leftIcon={<ShieldCheck />}
-              data-testid="package-detail-promote"
-            >
-              Promote
-            </Button>
+            <>
+              <Button
+                onClick={openPromoteDialog}
+                disabled={actionBusy || promoteUnavailable !== null}
+                aria-describedby={
+                  promoteUnavailable
+                    ? 'package-detail-promote-reason'
+                    : undefined
+                }
+                leftIcon={promoteUnavailable ? <Lock /> : <ShieldCheck />}
+                data-testid="package-detail-promote"
+              >
+                Promote
+              </Button>
+              {promoteUnavailable && (
+                <span
+                  id="package-detail-promote-reason"
+                  data-testid="package-detail-promote-reason"
+                  className="text-sm text-gray-600"
+                >
+                  {promoteUnavailable.reason}
+                </span>
+              )}
+            </>
           )}
         </div>
       </div>
