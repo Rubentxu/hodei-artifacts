@@ -20,7 +20,7 @@ export const AccountUsageSummary = () => {
   const usage = useAccountUsage();
 
   return (
-    <Card>
+    <Card data-testid="dashboard-usage-card">
       <CardContent className="flex flex-col gap-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -34,6 +34,7 @@ export const AccountUsageSummary = () => {
           </div>
           <Link
             to="/console/usage"
+            data-testid="dashboard-usage-details-link"
             className="text-sm font-medium text-[var(--hodei-link)] hover:underline"
           >
             View details
@@ -54,13 +55,19 @@ export const AccountUsageSummary = () => {
             <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
               <div>
                 <dt className="text-[var(--hodei-text-muted)]">Account</dt>
-                <dd className="mt-1 font-medium text-[var(--hodei-text)]">
+                <dd
+                  className="mt-1 font-medium text-[var(--hodei-text)]"
+                  data-testid="dashboard-usage-account-value"
+                >
                   {usage.data.account}
                 </dd>
               </div>
               <div>
                 <dt className="text-[var(--hodei-text-muted)]">Stored</dt>
-                <dd className="mt-1 font-medium text-[var(--hodei-text)]">
+                <dd
+                  className="mt-1 font-medium text-[var(--hodei-text)]"
+                  data-testid="dashboard-usage-stored-value"
+                >
                   {formatSize(usage.data.stored_bytes)} /{' '}
                   {usage.data.limits.max_stored_bytes_per_account === null
                     ? 'No limit configured'
@@ -71,7 +78,10 @@ export const AccountUsageSummary = () => {
               </div>
               <div>
                 <dt className="text-[var(--hodei-text-muted)]">Active uploads</dt>
-                <dd className="mt-1 font-medium text-[var(--hodei-text)]">
+                <dd
+                  className="mt-1 font-medium text-[var(--hodei-text)]"
+                  data-testid="dashboard-usage-active-uploads-value"
+                >
                   {usage.data.active_uploads} /{' '}
                   {usage.data.limits.max_concurrent_uploads_per_account ??
                     'No limit configured'}
