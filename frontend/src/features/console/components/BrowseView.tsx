@@ -35,7 +35,7 @@ import { Spinner } from '@/components/ui/Spinner';
 
 import type { SearchParams } from '../api/consoleApi';
 import { failureOf } from '../api/errors';
-import type { SearchHit, TrustState } from '../api/types';
+import type { SearchHit } from '../api/types';
 import { useCapabilities, useSearch } from '../hooks/useConsole';
 import {
   buildPackageDetailPath,
@@ -43,6 +43,11 @@ import {
 } from '../lib/packageReference';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
+import {
+  QUARANTINED_EXPLANATION,
+  TRUST_LABELS,
+  TRUST_VARIANT,
+} from './trustLabels';
 
 /** How many results the page brings. */
 const PAGE_SIZE = 20;
@@ -105,18 +110,6 @@ const serverMessageOf = (error: unknown): string | undefined => {
 const isSearchTextTooShort = (raw: string): boolean => {
   const trimmed = raw.trim();
   return trimmed.length > 0 && Array.from(trimmed).length < MIN_SEARCH_TEXT_LEN;
-};
-
-/** The label of a trust state. */
-const TRUST_LABELS: Record<TrustState, string> = {
-  quarantined: 'Quarantined',
-  trusted: 'Trusted',
-};
-
-/** The badge of a trust state. */
-const TRUST_VARIANT: Record<TrustState, 'warning' | 'success'> = {
-  quarantined: 'warning',
-  trusted: 'success',
 };
 
 /** The bytes, in the unit that reads well. */
@@ -593,6 +586,11 @@ const TheResult = ({ hit, browseSearch }: TheResultProps) => (
       <span className="text-xs text-[var(--hodei-text-muted)]">
         {hit.repository} · {hit.format} · {hit.asset_path}
       </span>
+      {hit.trust_state === 'quarantined' && (
+        <span className="text-xs text-[var(--hodei-text-muted)]">
+          {QUARANTINED_EXPLANATION}
+        </span>
+      )}
     </div>
 
     <div className="flex items-center gap-3">
