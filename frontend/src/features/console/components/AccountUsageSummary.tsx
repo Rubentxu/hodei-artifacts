@@ -32,10 +32,11 @@ export const AccountUsageSummary = () => {
               Account Usage &amp; Quotas
             </h2>
           </div>
+          {/* WCAG 2.5.8: a 24px minimum touch target height, without enlarging the type. */}
           <Link
             to="/console/usage"
             data-testid="dashboard-usage-details-link"
-            className="text-sm font-medium text-[var(--hodei-link)] hover:underline"
+            className="inline-flex min-h-6 items-center text-sm font-medium text-[var(--hodei-link)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--hodei-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--hodei-surface)]"
           >
             View details
           </Link>

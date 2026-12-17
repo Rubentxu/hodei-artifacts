@@ -335,6 +335,16 @@ describe('ActivityTimelineView', () => {
     expect(screen.getByText('Artifact usage window')).toBeInTheDocument();
     expect(seen.riskHrn).toBe(ARTIFACT_HRN);
     expect(seen.usageParams).toBe(`libs|${DIGEST}`);
+
+    // WCAG 2.5.8: the way back to the whole account line keeps a 24px
+    // minimum touch target height (min-h-6 = 1.5rem; jsdom cannot
+    // measure pixels, so the class contract is what is pinned here).
+    const wholeActivity = screen.getByRole('link', {
+      name: 'View the whole account activity',
+    });
+    expect(wholeActivity).toHaveAttribute('href', '/console/activity');
+    expect(wholeActivity.classList.contains('min-h-6')).toBe(true);
+    expect(wholeActivity.classList.contains('inline-flex')).toBe(true);
   });
 
   it('filters by kind, text and delivery state over the loaded entries', async () => {
