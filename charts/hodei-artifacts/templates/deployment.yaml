@@ -64,6 +64,14 @@ fails here at render time instead. */}}
 {{- if and (eq $bundleDeclared 4) (not .Values.secrets.existingSecret) -}}
 {{- fail "security: the declared production-auth bundle requires secrets.existingSecret (the JWT secret source, key secrets.jwtSecretKey): declare it or drop the bundle" -}}
 {{- end -}}
+{{- /* Console trap (HSP-516): opt-in hard guard. With the console on and
+no bundle, the deployment is healthy, the console is served and nobody
+can log in (every token is 401, with no first-data path). By default
+the chart only WARNS (NOTES.txt + runbook verification); a profile
+that declares the requirement fails here at render time instead. */}}
+{{- if and .Values.security.requireBundleForConsole .Values.console.enabled (lt $bundleDeclared 4) -}}
+{{- fail "security.requireBundleForConsole is set and console.enabled is true, but the production-auth bundle is not declared: without it no token can be accepted and nobody can log in (every request is 401). Declare the full bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath, security.authorizationSchemaPath, plus secrets.existingSecret and the policy/schema files mounted at those paths), or set console.enabled=false for a headless install, or unset security.requireBundleForConsole to accept a console nobody can log into" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

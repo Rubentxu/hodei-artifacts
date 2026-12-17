@@ -62,6 +62,22 @@ without the IRSA / Pod Identity annotations the provider chain has no credential
 and every content call fails closed. Declare the annotations or switch to
 credentialMode=secretRef with s3.existingSecret.
 {{- end }}
+{{- $secBundle := 0 -}}
+{{- range list .Values.security.authIssuer .Values.security.authAudience .Values.security.authorizationPolicyPath .Values.security.authorizationSchemaPath -}}
+{{- if . }}{{- $secBundle = add $secBundle 1 }}{{- end -}}
+{{- end -}}
+{{- if and .Values.console.enabled (eq $secBundle 0) }}
+
+WARNING (console without the security bundle, HSP-516): console.enabled is true but no
+security.* bundle is declared, so no access token can ever be accepted: the console is
+served and every login attempt fails with 401. This deployment is NOT ready for console
+use; do not hand it over as ready. Remedy: declare the full production-auth bundle
+(security.authIssuer, security.authAudience, security.authorizationPolicyPath,
+security.authorizationSchemaPath, secrets.existingSecret with the JWT secret, and the
+policy/schema files mounted at the declared paths), or set console.enabled=false if this
+install is headless by design. A profile that wants this as a hard render error sets
+security.requireBundleForConsole: true.
+{{- end }}
 
 The API is stateless{{ if eq $binding.backend "s3" }}: the bytes live in S3 and there is no RocksDB or filesystem
 fallback{{ else }}: the bytes live on the filesystem claim {{ $binding.existingClaim }} with exactly one writer

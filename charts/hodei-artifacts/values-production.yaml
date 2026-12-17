@@ -35,6 +35,15 @@
 # - `storageClassName` vacío = la StorageClass por defecto del
 #   clúster; su `reclaimPolicy` decide el destino de los PV al
 #   borrar los claims (ver el aviso de desinstalación en el runbook).
+#
+# Consola sin bundle (HSP-516): este perfil NO declara el bundle
+# `security` (abajo se explica por qué) y el chart sirve la consola
+# por defecto. No es un descuido: la nota de Helm advierte al
+# instalar y la verificación del runbook da esta instalación por
+# NO lista para la consola hasta que el operador declare el bundle
+# completo (fragmento exacto en la verificación del README). Un
+# emisor de laboratorio declarado aquí sin la política real del
+# cliente sería falsa seguridad: no abriría ningún login útil.
 
 profile: graph
 
@@ -141,6 +150,13 @@ s3:
   accessKeyIdKey: access-key-id
   secretAccessKeyKey: secret-access-key
 
+# Guarda opt-in del chart (HSP-516), apagada a propósito en este
+# perfil: con ella activa y sin bundle el render fallaría (ver el
+# aviso de consola de arriba). Se declara explícitamente para que
+# la decisión quede en este fichero y no solo en el default.
+security:
+  requireBundleForConsole: false
+
 # Secret opcional de runtime: `metadata-signer-armor` pasa a
 # HODEI_METADATA_SIGNER_ARMOR con `optional: true` en la plantilla.
 # La clave `auth-jwt-secret` SOLO se consume si se declara el bundle
@@ -153,7 +169,11 @@ s3:
 # sin el resto del bundle (verificado en vivo en DPL-04: el chart lo
 # renderizaba incondicionalmente y ningún pod de la API arrancaba).
 # El Secret se crea igualmente con las dos claves según el runbook;
-# la del JWT queda inerte hasta declarar el bundle.
+# la del JWT queda inerte hasta declarar el bundle. Si tu instalación
+# debe servir la consola usable, el siguiente paso no es borrar este
+# comentario: es declarar el bundle completo (fragmento en la
+# verificación del README) o exigirlo en el render con
+# `security.requireBundleForConsole: true` una vez declarado.
 secrets:
   existingSecret: hodei-runtime
 

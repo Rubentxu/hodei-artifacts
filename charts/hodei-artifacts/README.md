@@ -300,6 +300,19 @@ declaradas los monta el operador con
 `extraVolumes`/`extraVolumeMounts`; el chart no renderiza su
 contenido.
 
+La consecuencia práctica (HSP-516): con `console.enabled` (el valor
+por defecto) y **sin** el bundle declarado, la instalación arranca
+sana, la consola se sirve y **nadie puede iniciar sesión** —ningún
+token es aceptable, todo responde `401` y no hay camino de primer
+dato—. El chart lo avisa en la nota de Helm al instalar
+(`WARNING (console without the security bundle…)`) y la verificación
+tras la instalación lo da por no listo, con el remedio exacto. Un
+perfil que prefiera el error duro declara además
+`security.requireBundleForConsole: true`: el render falla con el
+remedio en el mensaje. El valor por defecto es `false` para no
+romper los perfiles actuales sin consola o con la superficie
+administrativa cerrada, que siguen renderizando igual que antes.
+
 ## TLS hacia Dgraph
 
 `graph.endpoint` es `host:puerto` sin esquema. Con `graph.tls.enabled: true`
@@ -740,6 +753,107 @@ curl -fsS "https://$HOST/api-docs/openapi.json" \
 kubectl logs -n "$NS" deploy/hodei-hodei-artifacts -c api --tail=100
 ```
 
+**La consola servida no es la consola usable: comprueba el login
+(HSP-516).** Que `GET /` responda 200 solo prueba que el Service
+sirve la página; no prueba que nadie pueda entrar. Sin el bundle
+`security` declarado no hay autenticador configurado: ningún token
+es aceptable, todo responde `401` y no existe camino de primer
+dato, aunque la API esté sana y Ready (verificado en vivo en el
+laboratorio: todo parecía listo y la consola era inusable). Haz
+esta comprobación **en este paso**, antes de dar el despliegue por
+bueno:
+
+```bash
+# ¿Está declarado el bundle en lo instalado? (sin imprimir secretos)
+kubectl exec -n "$NS" deploy/hodei-hodei-artifacts -c api -- printenv \
+  | grep -c '^HODEI_SECURITY__AUTH_JWT_SECRET='    # 0 = sin bundle
+helm get values hodei -n "$NS" --all | grep -A6 '^security:'
+# (con el bundle declarado, la segunda lectura muestra los cuatro
+#  valores de security.*; sin declarar, se ven vacíos.)
+```
+
+- **Sin bundle (`0`): el despliegue NO está listo para la consola**,
+  aunque todo lo anterior responda. No lo des por bueno ni lo
+  entregues como listo. El remedio exacto es declarar el bundle
+  completo y actualizar:
+
+  ```yaml
+  # Fragmento sobre tu copia de valores. Los ficheros los crea el
+  # operador: el schema.json y la policies.cedar de
+  # config/community/, con el principal real de tu política, en un
+  # ConfigMap (aquí, el nombre del laboratorio); el chart no
+  # renderiza su contenido.
+  security:
+    authIssuer: "https://issuer.hodei-lab.example"  # el emisor que firmará los tokens
+    authAudience: "hodei-artifacts"
+    authorizationPolicyPath: "/etc/hodei/policies.cedar"
+    authorizationSchemaPath: "/etc/hodei/schema.json"
+  secrets:
+    existingSecret: hodei-runtime        # clave auth-jwt-secret (el perfil de producción ya lo declara)
+  extraVolumes:
+    - name: cedar
+      configMap: {name: hodei-lab-cedar}
+  extraVolumeMounts:
+    - name: cedar
+      mountPath: /etc/hodei
+      readOnly: true
+  ```
+
+  ```bash
+  helm upgrade hodei charts/hodei-artifacts -n "$NS" \
+    -f /ruta/operador/values.yaml --wait --timeout 20m
+  ```
+
+  La alternativa honesta, si la instalación es sin consola a
+  propósito, es `console.enabled: false` (sin bundle y sin consola
+  no hay trampa); y un perfil que quiera el error en el render en
+  vez del aviso declara además
+  `security.requireBundleForConsole: true` (el render falla con el
+  remedio en el mensaje). La nota de Helm al instalar ya avisa de
+  este caso; esta comprobación es la que lo convierte en «no
+  listo».
+
+- **Con bundle declarado: prueba de login con un token de
+  laboratorio.** No hay endpoint de login: la consola pide un token
+  y la API lo verifica en cada llamada, así que la prueba es una
+  llamada autenticada. Acuña un HS256 con el secreto del Secret
+  (mismo algoritmo que `scripts/community-quickstart.sh`), con
+  `iss`/`aud` iguales a los declarados arriba y `sub`/`account`
+  iguales al principal que concede tu política (aquí, el ejemplo de
+  laboratorio `lab`/`ux-tester`; sustituye por los de tu bundle):
+
+  ```bash
+  JWT_SECRET=$(kubectl get secret hodei-runtime -n "$NS" \
+    -o jsonpath='{.data.auth-jwt-secret}' | base64 -d)
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  mint_token() {
+    local secret="$1" account="$2" user="$3" issuer="$4" audience="$5" ttl="$6"
+    local now expires header payload signature
+    now="$(date +%s)"; expires=$(( now + ttl ))
+    header="$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)"
+    payload="$(printf '{"sub":"hrn:hodei:iam::%s:User/%s","account":"%s","iss":"%s","aud":"%s","exp":%s}' \
+      "$account" "$user" "$account" "$issuer" "$audience" "$expires" | b64url)"
+    signature="$(printf '%s' "$header.$payload" \
+      | openssl dgst -sha256 -mac HMAC -macopt "key:$secret" -binary | b64url)"
+    printf '%s.%s.%s' "$header" "$payload" "$signature"
+  }
+  TOKEN=$(mint_token "$JWT_SECRET" lab ux-tester \
+    "https://issuer.hodei-lab.example" "hodei-artifacts" 3600)
+  unset JWT_SECRET
+  curl -sS -o /dev/null -w '%{http_code}\n' \
+    -H "Authorization: Bearer $TOKEN" \
+    "https://$HOST/api/v1/catalog/repositories"   # esperado: 200
+  ```
+
+  `200` = el token verifica y la política concede la lectura: el
+  login funciona (pega ese token en la consola y entra). `403`
+  también prueba que el login funciona —el secreto, el emisor y la
+  audiencia verificaron; lo que falta es el permiso en la política—.
+  `401` con bundle declarado significa que el secreto, el `iss`/`aud`
+  o la caducidad no coinciden con lo declarado: no es un problema
+  de permisos (un `401` nunca lo es). Y `401` sin bundle es el caso
+  de arriba: ningún token servirá hasta declararlo.
+
 Si el Ingress aún no tiene IP pública o `ADDRESS` sale vacío, eso
 es del controlador/balanceador, no del chart: ver
 «Troubleshooting». El ConfigMap `<release>-storage-binding` lleva
@@ -758,9 +872,12 @@ mantiene la superficie cerrada y el OpenAPI desplegado no expone
 ni rutas de creación ni esquemas de seguridad), y no existe
 endpoint de login, token de bootstrap ni primer usuario en
 ningún value. Publicar por la superficie raw sin credenciales
-responde `401`. Para poblar por API hace falta, fuera de este
-fichero de valores: declarar el bundle `security` completo con
-política y esquema reales montados, y habilitar
+responde `401`. Esto es el mismo caso sin bundle del paso de
+verificación anterior (HSP-516): allí está el remedio de valores
+completo, y aquí solo se constata que, sin declararlo, tampoco hay
+primer dato. Para poblar por API hace falta lo que ese paso
+describe para el login —declarar el bundle `security` completo con
+política y esquema reales montados— y además habilitar
 `admin_api_enabled` en tu capa de configuración de la imagen.
 Hasta entonces, el testigo de persistencia de una instalación
 recién hecha es a nivel de almacén —un objeto en el bucket de
