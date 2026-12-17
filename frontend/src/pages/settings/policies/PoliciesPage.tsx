@@ -120,7 +120,7 @@ const PoliciesPage = () => {
       }
     });
   return (
-    <div>
+    <div data-testid="access-policies-page">
       <PageHeader
         title="Access Policies"
         subtitle="Manage IAM Cedar access control policies, separate from trust policies"
@@ -129,9 +129,9 @@ const PoliciesPage = () => {
         {error && <p role="alert">{error}</p>}
         {notice && <p role="status">{notice}</p>}
         <h2>IAM policies</h2>
-        <ul>
-          {policies.map(policy => (
-            <li key={policy.hrn}>
+        <ul data-testid="access-policies-list">
+          {policies.map((policy, index) => (
+            <li key={policy.hrn} data-testid={`access-policy-item-${index}`}>
               <span>
                 {policy.name} — {policy.hrn}
               </span>{' '}
@@ -139,6 +139,7 @@ const PoliciesPage = () => {
                 type="button"
                 disabled={busy}
                 onClick={() => select(policy.hrn)}
+                data-testid={`access-policy-edit-${index}`}
               >
                 Edit
               </button>{' '}
@@ -146,6 +147,7 @@ const PoliciesPage = () => {
                 type="button"
                 disabled={busy}
                 onClick={() => remove(policy.hrn)}
+                data-testid={`access-policy-delete-${index}`}
               >
                 Delete
               </button>
@@ -158,7 +160,7 @@ const PoliciesPage = () => {
             form is not available.
           </p>
         ) : loaded ? (
-          <form onSubmit={save}>
+          <form onSubmit={save} data-testid="access-policy-form">
             <h3>{hrn ? `Edit ${hrn}` : 'Create IAM policy'}</h3>
             {!hrn && (
               <label>
@@ -167,6 +169,7 @@ const PoliciesPage = () => {
                   required
                   value={id}
                   onChange={e => setId(e.target.value)}
+                  data-testid="access-policy-id-input"
                 />
               </label>
             )}
@@ -176,6 +179,7 @@ const PoliciesPage = () => {
                 required
                 value={content}
                 onChange={e => setContent(e.target.value)}
+                data-testid="access-policy-content-input"
               />
             </label>
             <label>
@@ -183,6 +187,7 @@ const PoliciesPage = () => {
               <input
                 value={description}
                 onChange={e => setDescription(e.target.value)}
+                data-testid="access-policy-description-input"
               />
             </label>
             {!hrn && (
@@ -191,6 +196,7 @@ const PoliciesPage = () => {
                 <textarea
                   value={principals}
                   onChange={e => setPrincipals(e.target.value)}
+                  data-testid="access-policy-principals-input"
                 />
               </label>
             )}
@@ -203,12 +209,17 @@ const PoliciesPage = () => {
                 does not change attachments.
               </p>
             )}
-            <button disabled={busy} type="submit">
+            <button
+              disabled={busy}
+              type="submit"
+              data-testid="access-policy-submit"
+            >
               {hrn ? 'Update' : 'Create'}
             </button>{' '}
             {hrn && (
               <button
                 type="button"
+                data-testid="access-policy-cancel"
                 onClick={() => {
                   setHrn('');
                   setContent('');

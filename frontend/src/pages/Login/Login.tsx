@@ -142,9 +142,14 @@ const Login = () => {
           </div>
 
           <Card className="px-8 py-6">
-            <form className="space-y-6" onSubmit={handleSubmit}>
+            <form
+              className="space-y-6"
+              onSubmit={handleSubmit}
+              data-testid="login-form"
+            >
               <Input
                 id="access-token"
+                data-testid="login-token-input"
                 label="Access token"
                 type="password"
                 value={token}
@@ -159,6 +164,7 @@ const Login = () => {
                 type="submit"
                 className="w-full relative"
                 disabled={isLoading}
+                data-testid="login-submit"
               >
                 {isLoading ? (
                   <>
