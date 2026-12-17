@@ -106,7 +106,7 @@ describe('deploymentFeatureAvailability', () => {
     );
   });
 
-  it('lets a served operation win over a flag that says otherwise', () => {
+  it('lets an explicit deployment flag win over a served token operation', () => {
     const inconsistent = {
       ...completeWithoutFeatures,
       deployment: {
@@ -122,7 +122,102 @@ describe('deploymentFeatureAvailability', () => {
       ],
     };
     expect(deploymentFeatureAvailability(inconsistent, 'tokenManagement')).toBe(
-      'available'
+      'unavailable'
+    );
+  });
+
+  it('answers unknown for a partial payload that carries no flag for the feature', () => {
+    // A lone `deployment` record or a lone `actions` array is not a
+    // complete answer: absence in a partial payload proves nothing,
+    // so the gate keeps the previous behaviour (mount the page).
+    expect(
+      deploymentFeatureAvailability({ deployment: {} }, 'tokenManagement')
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureAvailability({ deployment: {} }, 'profileManagement')
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureAvailability({ actions: [] }, 'tokenManagement')
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureAvailability({ actions: [] }, 'profileManagement')
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureAvailability(
+        { deployment: { repository_creation: { available: true } } },
+        'tokenManagement'
+      )
+    ).toBe('unknown');
+    expect(
+      deploymentFeatureAvailability(
+        {
+          actions: [
+            {
+              operation_id: 'list_api_tokens',
+              path: '/api/v1/auth/tokens',
+              profile: 'tenant',
+            },
+          ],
+        },
+        'tokenManagement'
+      )
+    ).toBe('unknown');
+  });
+
+  it('lets an explicit flag decide even on a partial payload without actions', () => {
+    expect(
+      deploymentFeatureAvailability(
+        { deployment: { token_management: { available: false } } },
+        'tokenManagement'
+      )
+    ).toBe('unavailable');
+    expect(
+      deploymentFeatureAvailability(
+        { deployment: { token_management: { available: true } } },
+        'tokenManagement'
+      )
+    ).toBe('available');
+    // The flag of the other feature does not decide this one.
+    expect(
+      deploymentFeatureAvailability(
+        { deployment: { profile_management: { available: true } } },
+        'tokenManagement'
+      )
+    ).toBe('unknown');
+  });
+
+  it('does not read token introspection as token management', () => {
+    // Introspection checks a token; it does not manage tokens. A
+    // singular `token` word without `tokens` or `management` proves
+    // nothing, even in a complete answer with no flag.
+    const introspectionOnly = {
+      ...completeWithoutFeatures,
+      actions: [
+        {
+          operation_id: 'token_introspection',
+          path: '/api/v1/auth/token/introspect',
+          profile: 'tenant',
+        },
+      ],
+    };
+    expect(
+      deploymentFeatureAvailability(introspectionOnly, 'tokenManagement')
+    ).toBe('unavailable');
+  });
+
+  it('does not match a feature name fused inside another word', () => {
+    const fused = {
+      ...completeWithoutFeatures,
+      actions: [
+        {
+          operation_id: 'upload_profilepic',
+          path: '/api/v1/account/profilepic',
+          profile: 'tenant',
+        },
+      ],
+    };
+    expect(deploymentFeatureAvailability(fused, 'profileManagement')).toBe(
+      'unavailable'
     );
   });
 

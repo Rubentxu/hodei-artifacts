@@ -18,12 +18,20 @@
  *   served contract — whose `operation_id` or `path` names the
  *   feature.
  *
- * When a complete-looking answer declares neither, the feature is
- * `unavailable` in this deployment. When the answer is absent or
- * does not look like a capabilities answer at all (still loading,
- * failed, or a partial payload), the verdict is `unknown` and the
- * caller keeps the previous behaviour instead of guessing: the
- * console must not break because the capabilities call did.
+ * An explicit flag decides on its own: when the deployment declares
+ * the feature either way, that declaration mandates over whatever
+ * the actions heuristic might add — `available: false` stays
+ * `unavailable` even if some operation mentions tokens.
+ *
+ * Without a flag for the feature, absence is only believable from a
+ * complete answer, which means both keys present: a `deployment`
+ * record *and* an `actions` array. When such an answer declares
+ * neither flag nor operation, the feature is `unavailable` in this
+ * deployment. When the answer is absent or partial (still loading,
+ * failed, or only one of the two keys present), a partial payload
+ * without a flag for the feature is `unknown`: the caller keeps the
+ * previous behaviour instead of guessing, because the console must
+ * not break because the capabilities call did.
  *
  * The `profiles` list of the answer is deliberately not consulted:
  * those are deployment profiles of other kinds (for example the MCP
@@ -50,15 +58,44 @@ const DEPLOYMENT_KEYS: Record<DeploymentFeature, readonly string[]> = {
 };
 
 /**
- * Substrings that name the feature in an operation identity or path.
- * Only `operation_id` and `path` are matched: the `profile` field of
- * an action names the surface (`admin`/`tenant`/`public`), not this
- * feature, and matching it would mark every tenant operation as
- * profile management.
+ * Words of an operation identity or path, split on every
+ * non-alphanumeric separator (`_`, `-`, `/`, ...) and on camelCase
+ * boundaries. Matching works on these whole words —never on bare
+ * substrings— so `profilepic` is not `profile`, and a path segment
+ * is a word of its own. Only `operation_id` and `path` are matched:
+ * the `profile` field of an action names the surface
+ * (`admin`/`tenant`/`public`), not this feature, and matching it
+ * would mark every tenant operation as profile management.
  */
-const ACTION_MARKERS: Record<DeploymentFeature, readonly string[]> = {
-  tokenManagement: ['token'],
-  profileManagement: ['profile'],
+const wordsOf = (value: string): string[] =>
+  value
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+
+/**
+ * Whether one identity string names the feature as a management
+ * operation. Profile management is the whole word `profile`.
+ * Token management needs the plural `tokens`, or the pair
+ * `token` + `management` (`token_management`, a `token-management`
+ * segment): a singular `token` alone —`token_introspection`, an
+ * auth endpoint— checks or carries a token but does not manage
+ * tokens, so it proves nothing.
+ */
+const identityDeclaresFeature = (
+  identity: string,
+  feature: DeploymentFeature
+): boolean => {
+  const words = wordsOf(identity);
+  if (feature === 'profileManagement') {
+    return words.includes('profile');
+  }
+  return (
+    words.includes('tokens') ||
+    (words.includes('token') && words.includes('management'))
+  );
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -90,16 +127,19 @@ const actionsDeclare = (
   if (!Array.isArray(actions)) {
     return false;
   }
-  const markers = ACTION_MARKERS[feature];
   for (const action of actions) {
     if (!isRecord(action)) {
       continue;
     }
-    const identity = [action.operation_id, action.path]
-      .filter((value): value is string => typeof value === 'string')
-      .join(' ')
-      .toLowerCase();
-    if (markers.some(marker => identity.includes(marker))) {
+    // Each identity string is judged on its own words, so a
+    // `token` in the operation_id cannot borrow a `management`
+    // from the path (or the other way round).
+    const identities = [action.operation_id, action.path].filter(
+      (value): value is string => typeof value === 'string'
+    );
+    if (
+      identities.some(identity => identityDeclaresFeature(identity, feature))
+    ) {
       return true;
     }
   }
@@ -108,9 +148,12 @@ const actionsDeclare = (
 
 /**
  * Whether this deployment declares `feature`, from one capabilities
- * answer. An operation the contract serves proves the feature even
- * when no deployment flag spells it; an explicit absent flag is
- * only believed when no operation backs the feature either.
+ * answer. An explicit deployment flag for the feature mandates
+ * over the actions heuristic. Without such a flag, an operation
+ * the contract serves proves the feature —but only a complete
+ * answer (both `deployment` and `actions` present) may declare
+ * the feature `unavailable` by absence; anything partial without
+ * a flag is `unknown`.
  */
 export const deploymentFeatureAvailability = (
   capabilities: unknown,
@@ -119,17 +162,17 @@ export const deploymentFeatureAvailability = (
   if (!isRecord(capabilities)) {
     return 'unknown';
   }
+  const declared = deploymentDeclares(capabilities.deployment, feature);
+  if (declared !== undefined) {
+    return declared ? 'available' : 'unavailable';
+  }
   const looksComplete =
-    isRecord(capabilities.deployment) || Array.isArray(capabilities.actions);
+    isRecord(capabilities.deployment) && Array.isArray(capabilities.actions);
   if (!looksComplete) {
     return 'unknown';
   }
   if (actionsDeclare(capabilities.actions, feature)) {
     return 'available';
-  }
-  const declared = deploymentDeclares(capabilities.deployment, feature);
-  if (declared !== undefined) {
-    return declared ? 'available' : 'unavailable';
   }
   return 'unavailable';
 };
