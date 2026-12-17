@@ -1500,15 +1500,18 @@ export const RepositoryManageSection = ({
                 <Spinner />
                 <span>Loading the trusted publishers…</span>
               </div>
-            ) : publishers.error ? (
-              <PublishersFailure
-                failure={failureOf(publishers.error)}
-                onRetry={() => void publishers.refetch()}
-                retryPending={publishers.isFetching}
-              />
             ) : publishers.data ? (
               <>
                 <OutcomeNotice outcome={publishersOutcome} />
+                {/* A failed re-read keeps the list already read, beside
+                    the notice; writes wait until a re-read succeeds. */}
+                {publishers.error && (
+                  <PublishersFailure
+                    failure={failureOf(publishers.error)}
+                    onRetry={() => void publishers.refetch()}
+                    retryPending={publishers.isFetching}
+                  />
+                )}
                 {publishersDenied && (
                   <div className="flex flex-col gap-2">
                     <FailureNotice
@@ -1545,7 +1548,7 @@ export const RepositoryManageSection = ({
                           <p className="text-sm font-semibold text-[var(--hodei-text)]">
                             {publisher.id}
                           </p>
-                          {!publishersDenied && (
+                          {!publishersDenied && !publishers.error && (
                             <Button
                               type="button"
                               variant="destructive"
@@ -1644,7 +1647,7 @@ export const RepositoryManageSection = ({
                     ))}
                   </ul>
                 )}
-                {!publishersDenied && (
+                {!publishersDenied && !publishers.error && (
                   <div className="flex flex-col gap-2 border-t border-[var(--hodei-border)] pt-3">
                     <h4 className="text-sm font-medium text-[var(--hodei-text)]">
                       Register a publisher
@@ -1776,6 +1779,12 @@ export const RepositoryManageSection = ({
                   </div>
                 )}
               </>
+            ) : publishers.error ? (
+              <PublishersFailure
+                failure={failureOf(publishers.error)}
+                onRetry={() => void publishers.refetch()}
+                retryPending={publishers.isFetching}
+              />
             ) : null}
           </section>
         </div>

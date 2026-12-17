@@ -1327,4 +1327,69 @@ describe('repository management from the card', () => {
     ).toBeInTheDocument();
     expect(publisherGets).toBe(5);
   }, 20000);
+
+  it('keeps the publishers already read when the re-read after a registration fails', async () => {
+    const user = await renderRepositories([RELEASES]);
+    let failReads = false;
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        failReads
+          ? HttpResponse.json(
+              { error: 'unavailable', message: 'cannot answer' },
+              { status: 503 }
+            )
+          : HttpResponse.json([storedPublisher()])
+      ),
+      http.put(
+        '/api/v1/trusted-publishers/:repository/:id',
+        async ({ params, request }) => {
+          const putBody = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            storedPublisher({
+              id: params.id,
+              issuer: putBody.issuer,
+              audience: putBody.audience,
+              jwks_url: putBody.jwks_url,
+              subject: putBody.subject,
+              claims: putBody.claims,
+            })
+          );
+        }
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    expect(await within(card).findByText('ci-release')).toBeInTheDocument();
+    await fillPublisherForm(user, card, { id: 'nightly' });
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    // The registration is answered, but every re-read from now on
+    // fails: the settle after the write cannot confirm the new state.
+    failReads = true;
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    expect(
+      await within(card).findByTestId(
+        'trusted-publishers-transient',
+        {},
+        { timeout: 20000 }
+      )
+    ).toBeInTheDocument();
+    // What was already read stays visible beside the notice, and no
+    // write is offered while the registry cannot be re-read.
+    expect(within(card).getByText('ci-release')).toBeInTheDocument();
+    expect(
+      within(card).queryByLabelText(/Publisher ID/)
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /Remove publisher/ })
+    ).not.toBeInTheDocument();
+  }, 30000);
 });
