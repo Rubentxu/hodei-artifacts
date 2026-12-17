@@ -2681,6 +2681,11 @@ impl crate::reclaim::ConditionalBlob for FileBlobStore {
         let metadata = match tokio::fs::metadata(&path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Already gone (a previous pass reclaimed it, or it
+                // never landed): its sidecars are orphans now, so the
+                // sweep runs here too -- still under the gate -- as
+                // `delete_if_older_than` does on its `Gone` route.
+                self.remove_the_sidecars_of(digest).await;
                 return Ok(ConditionalOutcome::Gone);
             }
             Err(error) => return Err(BlobError::Unavailable(error.to_string())),
@@ -2698,11 +2703,22 @@ impl crate::reclaim::ConditionalBlob for FileBlobStore {
                 {
                     let _ = directory.sync_all().await;
                 }
+                // Every sidecar dies with its content (HSP-510):
+                // the standing table, superseded reseals and the
+                // legacy slot are collected here, under the gate
+                // already held -- the same sweep
+                // `delete_if_older_than` runs, so the fenced pass
+                // that collects through this route leaves no orphan
+                // evidence. Best effort, as there: an isolated
+                // failure does not fail the reclaim, and the next
+                // (`Gone`) pass sweeps again.
+                self.remove_the_sidecars_of(digest).await;
                 Ok(ConditionalOutcome::Applied {
                     length: metadata.len(),
                 })
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.remove_the_sidecars_of(digest).await;
                 Ok(ConditionalOutcome::Gone)
             }
             Err(error) => Err(BlobError::Unavailable(error.to_string())),

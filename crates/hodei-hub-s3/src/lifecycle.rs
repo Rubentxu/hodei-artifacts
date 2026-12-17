@@ -471,6 +471,13 @@ impl ConditionalBlob for S3BlobStore {
             return Ok(ConditionalOutcome::NotApplied);
         }
         let key = self.the_key_of(digest);
+        // The same gate `delete_if_older_than` takes: the
+        // conditional delete and its sidecar sweep happen under the
+        // barrier the reclaim already holds, so no publication of
+        // this digest's evidence races the sweep.
+        let wait_started = std::time::Instant::now();
+        let _barrier = self.gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         match self
             .client
             .delete_object()
@@ -480,10 +487,28 @@ impl ConditionalBlob for S3BlobStore {
             .send()
             .await
         {
-            Ok(_) => Ok(ConditionalOutcome::Applied {
-                length: marker.length,
-            }),
-            Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::Gone),
+            Ok(_) => {
+                // Every sidecar dies with its content (HSP-510):
+                // the standing table, superseded reseals and the
+                // legacy slot are collected here, under the gate
+                // already held -- the same sweep
+                // `delete_if_older_than` runs, so the fenced pass
+                // that collects through this route leaves no orphan
+                // evidence. Best effort, as there: an isolated
+                // failure does not fail the reclaim, and the next
+                // (`Gone`) pass sweeps again.
+                self.remove_the_sidecars_of(digest).await;
+                Ok(ConditionalOutcome::Applied {
+                    length: marker.length,
+                })
+            }
+            Err(error) if is_not_found(&error) => {
+                // Already gone: sweep its orphan sidecars too,
+                // still under the gate, as `delete_if_older_than`
+                // does on its `Gone` route.
+                self.remove_the_sidecars_of(digest).await;
+                Ok(ConditionalOutcome::Gone)
+            }
             Err(error) if is_conditional_mismatch(&error) => Ok(ConditionalOutcome::NotApplied),
             Err(error) => Err(Self::unavailable("delete the blob conditionally", error)),
         }

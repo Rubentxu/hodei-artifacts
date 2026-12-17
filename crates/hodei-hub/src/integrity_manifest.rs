@@ -3191,7 +3191,7 @@ mod hsp430_manifest_authority_tests {
 mod hsp501_publication_tests {
     use super::*;
     use crate::blob::{BlobReadSession, FileBlobStore, InMemoryBlobStore};
-    use crate::reclaim::Reclaimed;
+    use crate::reclaim::{ConditionalOutcome, Reclaimed};
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -3925,6 +3925,162 @@ mod hsp501_publication_tests {
         .await
         .expect("the live content still serves after the collection");
         assert_eq!(window.bytes, live_content[..100]);
+    }
+
+    /// HSP-510 AC1 on the production GC route: the fenced pass
+    /// collects through `delete_if_untouched`, not through
+    /// `delete_if_older_than`, so the conditional delete must run
+    /// the same sidecar sweep -- the standing hash table, a
+    /// superseded reseal's table and the legacy slot of the
+    /// collected blob all die with it, while a live blob keeps its
+    /// table. A second conditional pass over the dead digest
+    /// answers `Gone` and sweeps an orphan left behind.
+    #[tokio::test]
+    async fn hsp510_the_conditional_collector_removes_every_sidecar_of_the_reclaimed_blob() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+
+        // The blob the conditional collector will take: legacy
+        // slot, superseded hash table and standing hash table all
+        // present at once.
+        let content = the_content();
+        let dead = store.put(&content).await.expect("the content is stored");
+        seal_registered(&store, &authority, &dead, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the first seal is registered");
+        let superseded = authority
+            .the_manifest_record(&dead)
+            .await
+            .expect("the authority answers")
+            .expect("the first registration stands")
+            .manifest_digest;
+        seal_registered(&store, &authority, &dead, content.len() as u64, BLOCK_V2)
+            .await
+            .expect("the reseal is registered");
+        let standing = authority
+            .the_manifest_record(&dead)
+            .await
+            .expect("the authority answers")
+            .expect("the reseal stands")
+            .manifest_digest;
+        seal(&store, &dead, content.len() as u64, BLOCK_V1)
+            .await
+            .expect("the legacy seal");
+        let dead_sidecars = [
+            the_manifest_sidecar_name(&dead),
+            the_manifest_table_name(&dead, &superseded),
+            the_manifest_table_name(&dead, &standing),
+        ];
+        for name in &dead_sidecars {
+            assert!(
+                store
+                    .get_sidecar(name)
+                    .await
+                    .expect("the sidecar reads")
+                    .is_some(),
+                "every sidecar is there before the collection: {name}"
+            );
+        }
+
+        // A live blob beside it, sealed and registered the same way.
+        let live_content = vec![0x5au8; CONTENT_LEN];
+        let live = store
+            .put(&live_content)
+            .await
+            .expect("the live content is stored");
+        seal_registered(
+            &store,
+            &authority,
+            &live,
+            live_content.len() as u64,
+            BLOCK_V1,
+        )
+        .await
+        .expect("the live seal is registered");
+        let live_digest = authority
+            .the_manifest_record(&live)
+            .await
+            .expect("the authority answers")
+            .expect("the live registration stands")
+            .manifest_digest;
+        let live_table = the_manifest_table_name(&live, &live_digest);
+
+        // The fenced pass collects the dead blob conditionally:
+        // mark its current version, then delete it untouched.
+        let conditional = store
+            .conditional()
+            .expect("the file store is conditional");
+        let marker = conditional
+            .head_marker(&dead)
+            .await
+            .expect("head works")
+            .expect("the dead blob is there");
+        let outcome = conditional
+            .delete_if_untouched(&dead, &marker)
+            .await
+            .expect("the conditional delete answers");
+        assert!(
+            matches!(outcome, ConditionalOutcome::Applied { .. }),
+            "the dead blob is collected conditionally: {outcome:?}"
+        );
+        assert!(
+            !store.exists(&dead).await.expect("the store answers"),
+            "the dead blob is gone"
+        );
+        for name in &dead_sidecars {
+            assert!(
+                store
+                    .get_sidecar(name)
+                    .await
+                    .expect("the sidecar reads")
+                    .is_none(),
+                "the sidecar died with its content: {name}"
+            );
+        }
+
+        // The live blob is untouched: content and table.
+        assert!(
+            store.exists(&live).await.expect("the store answers"),
+            "the live blob stays"
+        );
+        assert!(
+            store
+                .get_sidecar(&live_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the live table stays"
+        );
+
+        // The `Gone` route sweeps again: an orphan sidecar left
+        // behind after the collection is collected by a second
+        // conditional pass over the dead digest.
+        store
+            .put_sidecar(&dead_sidecars[0], b"orphan evidence")
+            .await
+            .expect("the orphan lands");
+        let outcome = conditional
+            .delete_if_untouched(&dead, &marker)
+            .await
+            .expect("the second conditional delete answers");
+        assert_eq!(outcome, ConditionalOutcome::Gone, "a second pass finds it gone");
+        assert!(
+            store
+                .get_sidecar(&dead_sidecars[0])
+                .await
+                .expect("the sidecar reads")
+                .is_none(),
+            "the Gone route swept the orphan"
+        );
+        assert!(
+            store
+                .get_sidecar(&live_table)
+                .await
+                .expect("the sidecar reads")
+                .is_some(),
+            "the live table stays after the Gone sweep"
+        );
     }
 
     /// HSP-510 AC2: a cleanup concurrent with a publication held at
