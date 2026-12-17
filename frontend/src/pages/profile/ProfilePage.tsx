@@ -9,7 +9,7 @@ const ProfilePage = () => {
         subtitle="Manage your account settings and preferences"
       />
       <Card className="p-6">
-        <h3 className="text-lg font-semibold mb-4">Profile Settings</h3>
+        <h2 className="text-lg font-semibold mb-4">Profile Settings</h2>
         <p className="text-gray-600">
           Profile management is not available in this deployment.
         </p>

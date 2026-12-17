@@ -494,7 +494,7 @@ export const BrowseView = ({
       )}
 
       {search.error && !digestServerError && (
-        <FailureNotice failure={failureOf(search.error)} />
+        <FailureNotice failure={failureOf(search.error)} headingLevel={2} />
       )}
 
       {/* The page says nothing about how much there is until it has

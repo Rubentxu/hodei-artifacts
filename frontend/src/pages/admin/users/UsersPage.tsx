@@ -9,7 +9,7 @@ const UsersPage = () => {
         subtitle="Manage system users and their permissions"
       />
       <Card className="p-6">
-        <h3 className="text-lg font-semibold mb-4">Users</h3>
+        <h2 className="text-lg font-semibold mb-4">Users</h2>
         <p className="text-gray-600">
           User management is not available in this deployment.
         </p>

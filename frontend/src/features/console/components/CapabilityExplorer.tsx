@@ -284,7 +284,9 @@ export const CapabilityExplorer = () => {
   }
 
   if (capabilities.error) {
-    return <FailureNotice failure={failureOf(capabilities.error)} />;
+    return (
+      <FailureNotice failure={failureOf(capabilities.error)} headingLevel={2} />
+    );
   }
 
   const connectionRepository: RepositorySummary | null = connectionCell
