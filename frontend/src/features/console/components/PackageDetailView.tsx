@@ -49,7 +49,9 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { FailureNotice } from './FailureNotice';
 import { InvestigationPanel } from './InvestigationPanel';
 import {
-  QUARANTINED_EXPLANATION,
+  PROMOTE_CONSEQUENCE,
+  REVOKE_CONSEQUENCE,
+  TRUST_EXPLANATIONS,
   TRUST_LABELS,
   TRUST_VARIANT,
 } from './trustLabels';
@@ -331,7 +333,9 @@ export const PackageDetailView = ({
             {asset.repository} · {asset.asset_path}
           </p>
           {asset.trust.state === 'quarantined' && (
-            <p className="text-sm text-gray-600">{QUARANTINED_EXPLANATION}</p>
+            <p className="text-sm text-gray-600">
+              {TRUST_EXPLANATIONS[asset.trust.state]}
+            </p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -577,7 +581,7 @@ export const PackageDetailView = ({
       <ConfirmDialog
         open={promoting}
         title="Promote to the trusted channel"
-        description="The server evaluates your permission and trust policy before granting trusted distribution for this asset."
+        description={PROMOTE_CONSEQUENCE}
         confirmLabel="Promote"
         pending={promote.isPending}
         onClose={() => {
@@ -646,7 +650,7 @@ export const PackageDetailView = ({
       <ConfirmDialog
         open={revoking}
         title="Revoke the concession"
-        description="The content will stop being served as trusted. The repository keeps it, but nobody may read it as trusted anymore."
+        description={REVOKE_CONSEQUENCE}
         confirmLabel="Revoke"
         destructive
         pending={revoke.isPending || checkingDecision}
@@ -962,9 +966,7 @@ const TrustTab = ({ asset }: { asset: PackageView }) => {
             </Badge>
           </div>
           <p className="text-sm text-gray-700">
-            {trust.state === 'trusted'
-              ? 'This content is granted and served on the trusted channel.'
-              : 'This content is quarantined and is not served on the trusted channel.'}
+            {TRUST_EXPLANATIONS[trust.state]}
           </p>
         </CardContent>
       </Card>
