@@ -8,10 +8,12 @@
  * service really serves, the service answers for the account the
  * credential belongs to, and only then does the browser hold a session.
  *
- * The credential stays in the memory of the page. It is not written to a
- * storage, it is not put in the address bar and it is not put in a cookie:
- * what a page can read from a cookie or from a query string is what a
- * third party can take from it.
+ * This client holds no credential between calls. The session it opens is
+ * kept by the auth store, bounded to the tab storage (`sessionStorage`)
+ * so a reload or a direct link keeps it and closing the tab ends it; it
+ * is never written to `localStorage`, the address bar or a cookie: what a
+ * page can read from a cookie or from a query string is what a third
+ * party can take from it.
  */
 
 import axios, {

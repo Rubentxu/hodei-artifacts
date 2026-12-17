@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { STORAGE_KEYS } from '@/shared/constants';
 import {
+  consumeReturnTo,
   createAuthStore,
+  peekReturnTo,
+  rememberReturnTo,
   selectPrincipalSessionKey,
   useAuthStore,
 } from '@/shared/stores/auth.store';
@@ -46,7 +49,7 @@ const createBackingStorage = () => {
   };
 };
 
-describe('auth store in-memory credential hardening (HSP-337)', () => {
+describe('auth store tab-scoped session persistence (HSP-513, ex HSP-337)', () => {
   const originalLocalStorage = globalThis.localStorage;
   const originalSessionStorage = globalThis.sessionStorage;
 
@@ -70,7 +73,7 @@ describe('auth store in-memory credential hardening (HSP-337)', () => {
     globalThis.sessionStorage = originalSessionStorage;
   });
 
-  it('keeps bearer credentials strictly in memory and never writes tokens to localStorage or sessionStorage', () => {
+  it('persists the session to sessionStorage only, never to localStorage', () => {
     const initialEpoch = useAuthStore.getState().sessionEpoch;
     const secretToken = 'eyJhbGciOiJSUzI1NiJ9.super-sensitive-bearer.sig';
 
@@ -82,24 +85,85 @@ describe('auth store in-memory credential hardening (HSP-337)', () => {
     expect(state.token).toBe(secretToken);
     expect(state.sessionEpoch).toBe(initialEpoch + 1);
 
+    // The tab storage holds the session so a reload keeps it; the
+    // long-lived storage never holds the credential (HSP-337, HSP-513).
     expect(localMock.storage.setItem).not.toHaveBeenCalled();
-    expect(sessionMock.storage.setItem).not.toHaveBeenCalled();
     expect(localMock.backing.get(STORAGE_KEYS.AUTH_TOKEN)).toBeUndefined();
     expect(
       Array.from(localMock.backing.values()).some(v => v.includes(secretToken))
     ).toBe(false);
+    expect(sessionMock.backing.get(STORAGE_KEYS.AUTH_SESSION)).toContain(
+      secretToken
+    );
     expect(
-      Array.from(sessionMock.backing.values()).some(v =>
-        v.includes(secretToken)
-      )
-    ).toBe(false);
+      JSON.parse(sessionMock.backing.get(STORAGE_KEYS.AUTH_SESSION)!)
+    ).toEqual({ user: alice, token: secretToken });
 
-    // Updating the token directly must also stay strictly in memory.
-    useAuthStore.getState().setToken('rotated-in-memory-token');
-    expect(useAuthStore.getState().token).toBe('rotated-in-memory-token');
+    // Rotating the token directly rotates the persisted session too.
+    useAuthStore.getState().setToken('rotated-token');
+    expect(useAuthStore.getState().token).toBe('rotated-token');
     expect(useAuthStore.getState().sessionEpoch).toBe(initialEpoch + 2);
+    expect(sessionMock.backing.get(STORAGE_KEYS.AUTH_SESSION)).toContain(
+      'rotated-token'
+    );
     expect(localMock.storage.setItem).not.toHaveBeenCalled();
     expect(localMock.backing.size).toBe(0);
+  });
+
+  it('restores the session in a fresh store, as a reload would (HSP-513)', () => {
+    useAuthStore.getState().login(alice, 'reload-surviving-token');
+
+    const reloaded = createAuthStore();
+    const state = reloaded.getState();
+
+    expect(state.isAuthenticated).toBe(true);
+    expect(state.user).toEqual(alice);
+    expect(state.token).toBe('reload-surviving-token');
+    expect(localMock.backing.size).toBe(0);
+  });
+
+  it('starts anonymous and forgets a persisted payload that is not a session', () => {
+    sessionMock.backing.set(STORAGE_KEYS.AUTH_SESSION, '{not json');
+
+    const freshStore = createAuthStore();
+    const state = freshStore.getState();
+
+    expect(state.user).toBeNull();
+    expect(state.token).toBeNull();
+    expect(state.isAuthenticated).toBe(false);
+    expect(sessionMock.backing.has(STORAGE_KEYS.AUTH_SESSION)).toBe(false);
+  });
+
+  it('clears the persisted session when the token is cleared directly', () => {
+    useAuthStore.getState().login(alice, 'active-token');
+    expect(sessionMock.backing.has(STORAGE_KEYS.AUTH_SESSION)).toBe(true);
+
+    useAuthStore.getState().setToken(null);
+
+    expect(sessionMock.backing.has(STORAGE_KEYS.AUTH_SESSION)).toBe(false);
+    const reloaded = createAuthStore();
+    expect(reloaded.getState().isAuthenticated).toBe(false);
+    expect(reloaded.getState().token).toBeNull();
+  });
+
+  it('remembers a return-to destination until sign-in consumes it', () => {
+    rememberReturnTo('/console/repositories?sort=name#selected');
+    expect(sessionMock.backing.get(STORAGE_KEYS.RETURN_TO)).toBe(
+      '/console/repositories?sort=name#selected'
+    );
+    expect(peekReturnTo()).toBe('/console/repositories?sort=name#selected');
+
+    expect(consumeReturnTo()).toBe(
+      '/console/repositories?sort=name#selected'
+    );
+    expect(peekReturnTo()).toBeNull();
+    expect(sessionMock.backing.has(STORAGE_KEYS.RETURN_TO)).toBe(false);
+
+    // The sign-in page itself and addresses elsewhere are never remembered.
+    rememberReturnTo('/login');
+    rememberReturnTo('//evil.example/phish');
+    rememberReturnTo('console/repositories');
+    expect(peekReturnTo()).toBeNull();
   });
 
   it('does not rehydrate legacy tokens stored in localStorage and purges them on initialization', () => {
@@ -130,6 +194,8 @@ describe('auth store in-memory credential hardening (HSP-337)', () => {
   it('clears in-memory credentials, bumps sessionEpoch, and purges legacy storage on logout', () => {
     useAuthStore.getState().login(alice, 'active-token');
     const loggedInEpoch = useAuthStore.getState().sessionEpoch;
+    expect(sessionMock.backing.has(STORAGE_KEYS.AUTH_SESSION)).toBe(true);
+    rememberReturnTo('/console/usage');
 
     // Simulate an external stale entry left in localStorage.
     localMock.backing.set(STORAGE_KEYS.AUTH_TOKEN, '{"token":"stale"}');
@@ -146,6 +212,14 @@ describe('auth store in-memory credential hardening (HSP-337)', () => {
       STORAGE_KEYS.AUTH_TOKEN
     );
     expect(localMock.backing.has(STORAGE_KEYS.AUTH_TOKEN)).toBe(false);
+    // The persisted session and any remembered destination die with it:
+    // a reload after logout starts anonymous (HSP-513).
+    expect(sessionMock.storage.removeItem).toHaveBeenCalledWith(
+      STORAGE_KEYS.AUTH_SESSION
+    );
+    expect(sessionMock.backing.has(STORAGE_KEYS.AUTH_SESSION)).toBe(false);
+    expect(peekReturnTo()).toBeNull();
+    expect(createAuthStore().getState().isAuthenticated).toBe(false);
   });
 
   it('bumps sessionEpoch and derives a credential-free principal session key across principal switches', () => {

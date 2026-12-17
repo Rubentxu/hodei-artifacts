@@ -69,7 +69,14 @@ export type Theme = (typeof THEMES)[keyof typeof THEMES];
 // Storage Keys
 export const STORAGE_KEYS = {
   THEME: 'hodei-theme',
+  // Legacy `localStorage` auth payload (HSP-337): purged on sight, never read.
   AUTH_TOKEN: 'hodei-auth-token',
+  // Current session (user + credential), bounded to `sessionStorage` so it
+  // survives a reload or a direct link within the tab but dies with the tab.
+  AUTH_SESSION: 'hodei-auth-session',
+  // Destination remembered when a protected route sends the session to the
+  // sign-in page, so sign-in can return there (return-to).
+  RETURN_TO: 'hodei-return-to',
   USER_PREFERENCES: 'hodei-user-preferences',
   RECENT_SEARCHES: 'hodei-recent-searches',
 } as const;

@@ -23,6 +23,7 @@ import ConsolePolicyStudioPage from '@/pages/console/ConsolePolicyStudioPage';
 
 import { readRuntimeConfig } from '@/shared/lib/runtimeConfig';
 import { setApiRedirectHandler } from '@/shared/api/client';
+import { rememberReturnTo } from '@/shared/stores/auth.store';
 import { MainLayout } from '@/components/templates/MainLayout';
 import {
   AdministrativeRequired,
@@ -193,5 +194,10 @@ setApiRedirectHandler(path => {
       : location.pathname.slice(basename.length) || '/';
   const from =
     pathname === path ? location.state?.from : { ...location, pathname };
+  if (pathname !== path) {
+    rememberReturnTo(
+      `${pathname}${location.search}${location.hash}`
+    );
+  }
   void router.navigate(path, { replace: true, state: { from } });
 });
