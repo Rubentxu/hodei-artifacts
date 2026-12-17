@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 
 import {
+  availabilityOfFailure,
   offersSupportSummary,
   supportSummaryOf,
   type Failure,
@@ -74,6 +75,12 @@ const RECOVERY_HINTS: Partial<Record<FailureKind, string>> = {
     'You can try again in a moment; if it keeps failing, copy the summary below and send it to support.',
 };
 
+// A 405 or 501 classified unknown will answer the same way until the
+// deployment changes: retrying it only repeats the refusal, so the
+// next step is the summary and the deployment, never a blind retry.
+const UNKNOWN_AVAILABILITY_HINT =
+  'Retrying will not change this answer. Copy the summary below and check that this deployment offers this function.';
+
 export interface FailureNoticeProps {
   failure: Failure;
   /**
@@ -89,6 +96,99 @@ export interface FailureNoticeProps {
    */
   operation?: string;
 }
+
+export interface CopySupportSummaryProps {
+  /** The closed summary to copy, built by `supportSummaryOf`. */
+  summary: string;
+  /** Which notice colours the copy affordance: danger or warning. */
+  tone: 'danger' | 'warning';
+}
+
+/**
+ * The copy affordance of a support summary, shared by every notice
+ * that offers one. A second attempt while one is in flight is
+ * ignored, so a held Enter key cannot announce twice; when the
+ * clipboard refuses, the summary stays as selectable text, already
+ * selected, so it can still be copied by hand.
+ */
+export const CopySupportSummary = ({
+  summary,
+  tone,
+}: CopySupportSummaryProps) => {
+  const [copyOutcome, setCopyOutcome] = useState<
+    'copied' | 'failed' | undefined
+  >(undefined);
+  const copyingRef = useRef(false);
+  const summaryFieldRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (copyOutcome !== 'failed') return;
+    const field = summaryFieldRef.current;
+    if (field !== null) {
+      field.focus();
+      field.select();
+    }
+  }, [copyOutcome]);
+
+  const copySummary = async () => {
+    if (copyingRef.current) return;
+    copyingRef.current = true;
+    try {
+      // No clipboard in this context is a failed copy, not a copied
+      // one: answering success here would lose the summary.
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(summary);
+      setCopyOutcome('copied');
+    } catch {
+      setCopyOutcome('failed');
+    } finally {
+      copyingRef.current = false;
+    }
+  };
+
+  const borderClass =
+    tone === 'danger'
+      ? 'border-[var(--hodei-danger-border)]'
+      : 'border-[var(--hodei-warning-border)]';
+  const textClass =
+    tone === 'danger'
+      ? 'text-[var(--hodei-danger-text)]'
+      : 'text-[var(--hodei-warning-text)]';
+
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        onClick={copySummary}
+        className={`inline-flex items-center gap-1.5 rounded border ${borderClass} px-2 py-1 text-xs font-medium ${textClass} focus-visible:outline-2 focus-visible:outline-offset-2`}
+      >
+        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+        Copy support summary
+      </button>
+      {copyOutcome !== undefined && (
+        <p role="status" className={`mt-1 text-xs ${textClass}`}>
+          {copyOutcome === 'copied'
+            ? 'Support summary copied.'
+            : 'Copying failed: select the summary below and copy it manually.'}
+        </p>
+      )}
+      {copyOutcome === 'failed' && (
+        <label className={`mt-2 block text-xs font-medium ${textClass}`}>
+          Support summary
+          <textarea
+            ref={summaryFieldRef}
+            readOnly
+            value={summary}
+            rows={4}
+            className={`mt-1 block w-full rounded border ${borderClass} bg-transparent px-2 py-1 font-mono text-xs`}
+          />
+        </label>
+      )}
+    </div>
+  );
+};
 
 // One error, one phrase: trailing punctuation, spacing and case do not
 // make a second statement out of the first one.
@@ -130,47 +230,15 @@ export const FailureNotice = ({
   const summary = offersSupportSummary(failure)
     ? supportSummaryOf(failure, operation)
     : undefined;
+  const unknownAvailability =
+    availabilityOfFailure(failure) === 'unknown' &&
+    (failure.kind === 'indeterminate' || failure.kind === 'unavailable');
   const recoveryHint =
-    summary !== undefined ? RECOVERY_HINTS[failure.kind] : undefined;
-
-  // The outcome of the last copy attempt, announced once through the
-  // status region below. A second attempt while one is in flight is
-  // ignored, so a held Enter key cannot announce twice.
-  const [copyOutcome, setCopyOutcome] = useState<
-    'copied' | 'failed' | undefined
-  >(undefined);
-  const copyingRef = useRef(false);
-  const summaryFieldRef = useRef<HTMLTextAreaElement | null>(null);
-
-  // When the clipboard refuses, the summary stays on the page as
-  // selectable text, already selected, so the person can copy it by
-  // hand with the keyboard they are already using.
-  useEffect(() => {
-    if (copyOutcome !== 'failed') return;
-    const field = summaryFieldRef.current;
-    if (field !== null) {
-      field.focus();
-      field.select();
-    }
-  }, [copyOutcome]);
-
-  const copySummary = async () => {
-    if (summary === undefined || copyingRef.current) return;
-    copyingRef.current = true;
-    try {
-      // No clipboard in this context is a failed copy, not a copied
-      // one: answering success here would lose the summary.
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(summary);
-      setCopyOutcome('copied');
-    } catch {
-      setCopyOutcome('failed');
-    } finally {
-      copyingRef.current = false;
-    }
-  };
+    summary !== undefined
+      ? unknownAvailability
+        ? UNKNOWN_AVAILABILITY_HINT
+        : RECOVERY_HINTS[failure.kind]
+      : undefined;
 
   return (
     <div
@@ -196,38 +264,7 @@ export const FailureNotice = ({
           </p>
         )}
         {summary !== undefined && (
-          <div className="mt-2">
-            <button
-              type="button"
-              onClick={copySummary}
-              className="inline-flex items-center gap-1.5 rounded border border-[var(--hodei-danger-border)] px-2 py-1 text-xs font-medium text-[var(--hodei-danger-text)] focus-visible:outline-2 focus-visible:outline-offset-2"
-            >
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              Copy support summary
-            </button>
-            {copyOutcome !== undefined && (
-              <p
-                role="status"
-                className="mt-1 text-xs text-[var(--hodei-danger-text)]"
-              >
-                {copyOutcome === 'copied'
-                  ? 'Support summary copied.'
-                  : 'Copying failed: select the summary below and copy it manually.'}
-              </p>
-            )}
-            {copyOutcome === 'failed' && (
-              <label className="mt-2 block text-xs font-medium text-[var(--hodei-danger-text)]">
-                Support summary
-                <textarea
-                  ref={summaryFieldRef}
-                  readOnly
-                  value={summary}
-                  rows={4}
-                  className="mt-1 block w-full rounded border border-[var(--hodei-danger-border)] bg-transparent px-2 py-1 font-mono text-xs"
-                />
-              </label>
-            )}
-          </div>
+          <CopySupportSummary summary={summary} tone="danger" />
         )}
       </div>
     </div>

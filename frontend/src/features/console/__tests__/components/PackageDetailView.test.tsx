@@ -1529,7 +1529,11 @@ describe('PackageDetailView', () => {
       http.post('/api/v1/investigations', () => {
         investigationPosts += 1;
         return HttpResponse.json(
-          { error: 'indeterminate', message: 'method not allowed' },
+          {
+            error: 'indeterminate',
+            message: 'method not allowed',
+            correlation_id: 'req-inv-405',
+          },
           { status: 405 }
         );
       })
@@ -1546,6 +1550,28 @@ describe('PackageDetailView', () => {
       screen.queryByRole('button', { name: /Try again/ })
     ).not.toBeInTheDocument();
     expect(investigationPosts).toBe(1);
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    await user.click(
+      within(screen.getByTestId('investigation-unknown')).getByRole('button', {
+        name: /Copy support summary/,
+      })
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        'Hodei console failure',
+        'Operation: Investigating the artifact',
+        'Status: 405',
+        'Reference: req-inv-405',
+      ].join('\n')
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
   });
 
   it('tells a denied investigation apart from a missing subject, with its next step and no retry', async () => {

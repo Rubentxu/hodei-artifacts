@@ -43,7 +43,11 @@ export const AccountUsageView = () => {
   if (usage.error || !usage.data) {
     return (
       <div className="flex flex-col gap-4">
-        <FailureNotice failure={failureOf(usage.error)} headingLevel={2} />
+        <FailureNotice
+          failure={failureOf(usage.error)}
+          headingLevel={2}
+          operation="Loading account usage"
+        />
         <div>
           <Button
             variant="outline"

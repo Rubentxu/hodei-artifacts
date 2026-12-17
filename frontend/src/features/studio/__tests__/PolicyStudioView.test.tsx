@@ -10,7 +10,7 @@
 import { http, HttpResponse } from 'msw';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
@@ -604,6 +604,46 @@ describe('PolicyStudioView', () => {
       'no durable store'
     );
     expect(screen.queryByTestId('studio-editor')).not.toBeInTheDocument();
+  });
+
+  it('copies a support summary with the correlation of a failed load', async () => {
+    server.use(
+      http.get(`${BASE}/head`, () =>
+        HttpResponse.json(
+          {
+            error: 'unavailable',
+            message: 'cannot answer',
+            correlation_id: 'req-studio-9',
+          },
+          { status: 503 }
+        )
+      )
+    );
+    render(<PolicyStudioView />);
+    await screen.findByTestId('studio-failure');
+
+    const user = userEvent.setup();
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    await user.click(
+      screen.getByRole('button', { name: /Copy support summary/ })
+    );
+
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        'Hodei console failure',
+        'Operation: Loading the Policy Studio',
+        'Status: 503',
+        'Reference: req-studio-9',
+      ].join('\n')
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
   });
 
   it('refuses to send a draft that is not JSON', async () => {

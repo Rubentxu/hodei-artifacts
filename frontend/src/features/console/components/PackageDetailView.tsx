@@ -262,7 +262,13 @@ export const PackageDetailView = ({
   }
 
   if (detail.error) {
-    return <FailureNotice failure={failureOf(detail.error)} headingLevel={2} />;
+    return (
+      <FailureNotice
+        failure={failureOf(detail.error)}
+        headingLevel={2}
+        operation="Loading the artifact"
+      />
+    );
   }
 
   const asset = detail.data;
@@ -507,7 +513,10 @@ export const PackageDetailView = ({
       )}
 
       {downloadFailure !== null && (
-        <FailureNotice failure={failureOf(downloadFailure)} />
+        <FailureNotice
+          failure={failureOf(downloadFailure)}
+          operation="Downloading the file"
+        />
       )}
 
       {hasDigestMismatch && (
@@ -714,7 +723,10 @@ export const PackageDetailView = ({
             <TheFact label="Digest" value={digest} mono />
           </dl>
           {promote.error && (
-            <FailureNotice failure={failureOf(promote.error)} />
+            <FailureNotice
+              failure={failureOf(promote.error)}
+              operation="Promoting the artifact"
+            />
           )}
           {promoteRefusal && (
             <div
@@ -881,7 +893,12 @@ export const PackageDetailView = ({
               {revokeRefusal}
             </div>
           )}
-          {revoke.error && <FailureNotice failure={failureOf(revoke.error)} />}
+          {revoke.error && (
+            <FailureNotice
+              failure={failureOf(revoke.error)}
+              operation="Revoking the trust grant"
+            />
+          )}
         </div>
       </ConfirmDialog>
     </div>

@@ -73,6 +73,9 @@ export const useStudio = () => {
   const [validation, setValidation] = useState<ValidateResponse | null>(null);
   const [simulation, setSimulation] = useState<SimulateResponse | null>(null);
   const [failure, setFailure] = useState<StudioFailure | null>(null);
+  const [failureOperation, setFailureOperation] = useState<string | undefined>(
+    undefined
+  );
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -134,15 +137,21 @@ export const useStudio = () => {
   const editable = draftPolicy === null || isStudioEditable(draftPolicy);
   const dirty = revision !== null && draftText !== savedText;
 
-  /** Runs one action: it clears the last failure and says that it is busy. */
-  const run = async (action: () => Promise<void>) => {
+  /**
+   * Runs one action: it clears the last failure and says that it is busy.
+   * The operation is a closed label of the action, kept with its
+   * failure so a support summary names what actually failed.
+   */
+  const run = async (action: () => Promise<void>, operation: string) => {
     setBusy(true);
     setFailure(null);
+    setFailureOperation(undefined);
     setNotice(null);
     try {
       await action();
     } catch (error) {
       setFailure(studioFailureOf(error));
+      setFailureOperation(operation);
     } finally {
       setBusy(false);
     }
@@ -176,14 +185,14 @@ export const useStudio = () => {
         tone: 'info',
         text: `Revision ${loaded.sequence} loaded into the editor.`,
       });
-    });
+    }, 'Opening the revision');
 
   const validate = () =>
     run(async () => {
       const policy = readDraft();
       if (!policy) return;
       setValidation(await api.validateDraft(policy));
-    });
+    }, 'Validating the draft');
 
   const simulate = () =>
     run(async () => {
@@ -195,7 +204,7 @@ export const useStudio = () => {
         return;
       }
       setSimulation(await api.simulateDraft(policy, subjects.value));
-    });
+    }, 'Simulating the draft');
 
   const save = () =>
     run(async () => {
@@ -212,7 +221,7 @@ export const useStudio = () => {
         text: `Revision ${saved.revision.sequence} saved. It does not decide until it is activated.`,
       });
       void fetchHistory(historyOffset);
-    });
+    }, 'Saving the revision');
 
   /** What a conflict does: read the head again and keep the draft. */
   const keepDraftOnConflict = async (failed: StudioFailure) => {
@@ -240,7 +249,8 @@ export const useStudio = () => {
    */
   const move = (
     call: () => Promise<{ head: { sequence: number } }>,
-    said: (head: number) => string
+    said: (head: number) => string,
+    operation: string
   ) =>
     run(async () => {
       try {
@@ -254,7 +264,7 @@ export const useStudio = () => {
         if (known.kind !== 'stale_head') throw error;
         await keepDraftOnConflict(known);
       }
-    });
+    }, operation);
 
   const activate = () => {
     if (revision === null) return Promise.resolve();
@@ -265,7 +275,8 @@ export const useStudio = () => {
           expectedHead,
           reason.trim() || `activated revision ${revision} from the studio`
         ),
-      sequence => `Revision ${sequence} is the head. It decides from now on.`
+      sequence => `Revision ${sequence} is the head. It decides from now on.`,
+      'Activating the revision'
     );
   };
 
@@ -278,7 +289,8 @@ export const useStudio = () => {
           reason.trim() || `rolled back to revision ${target} from the studio`
         ),
       sequence =>
-        `Rolled back to revision ${target}: revision ${sequence} is the head.`
+        `Rolled back to revision ${target}: revision ${sequence} is the head.`,
+      'Rolling back the revision'
     );
 
   return {
@@ -301,6 +313,7 @@ export const useStudio = () => {
     validation,
     simulation,
     failure,
+    failureOperation,
     notice,
     busy,
     history,

@@ -2,7 +2,7 @@ import { http, HttpResponse } from 'msw';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
@@ -24,6 +24,49 @@ const CONNECT_REPOSITORIES: RepositorySummary[] = [
 ];
 
 describe('RepositoriesView', () => {
+  afterEach(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    vi.restoreAllMocks();
+  });
+
+  it('copies a support summary naming the repositories load', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async () => undefined);
+    server.use(
+      http.get('/api/v1/catalog/repositories', () =>
+        HttpResponse.json(
+          {
+            error: 'unavailable',
+            message: 'cannot answer',
+            correlation_id: 'req-repos-1',
+          },
+          { status: 503 }
+        )
+      )
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    renderRepositoriesView();
+
+    await user.click(
+      await screen.findByRole('button', { name: /Copy support summary/ })
+    );
+
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        'Hodei console failure',
+        'Operation: Loading repositories',
+        'Status: 503',
+        'Reference: req-repos-1',
+      ].join('\n')
+    );
+  });
+
   beforeEach(() => {
     server.use(
       http.get('/api/v1/catalog/repositories', () =>

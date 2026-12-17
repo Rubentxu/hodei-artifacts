@@ -265,4 +265,61 @@ describe('FailureNotice support summary', () => {
     );
     expect(screen.queryByRole('button')).toBeNull();
   });
+
+  it('does not promise a retry for a 405 answered as indeterminate', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async () => undefined);
+    stubClipboard(writeText);
+    render(
+      <FailureNotice
+        operation="Investigating the artifact"
+        failure={{
+          kind: 'indeterminate',
+          message: 'The decision could not be taken.',
+          status: 405,
+          correlationId: 'req-405-1',
+        }}
+      />
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Retrying will not change this answer. Copy the summary below and check that this deployment offers this function.'
+    );
+    expect(alert.textContent).not.toContain('You can try again');
+    await user.click(
+      screen.getByRole('button', { name: /Copy support summary/ })
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        'Hodei console failure',
+        'Operation: Investigating the artifact',
+        'Status: 405',
+        'Reference: req-405-1',
+      ].join('\n')
+    );
+  });
+
+  it('does not promise a retry for a 501 answered as unavailable', () => {
+    render(
+      <FailureNotice
+        operation="Loading the trusted publishers"
+        failure={{
+          kind: 'unavailable',
+          message: 'The service cannot answer right now.',
+          status: 501,
+          correlationId: 'req-501-1',
+        }}
+      />
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(
+      'check that this deployment offers this function'
+    );
+    expect(alert.textContent).not.toContain('You can try again');
+    expect(
+      screen.getByRole('button', { name: /Copy support summary/ })
+    ).toBeInTheDocument();
+  });
 });

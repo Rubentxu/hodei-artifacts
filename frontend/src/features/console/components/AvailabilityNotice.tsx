@@ -8,6 +8,13 @@
  * to fix a thing that is not broken. Only the transient state offers
  * a retry: retrying a declared absence, a denial or an unconfirmed
  * 405/501 only repeats the same answer.
+ *
+ * When the notice is born of a failure that offers a support
+ * summary, it also offers the same copyable summary as
+ * `FailureNotice`, built by `supportSummaryOf` from closed fields.
+ * A notice with no failure behind it — a service the capabilities
+ * contract declares disabled — invents no summary: there is no
+ * failed request to reference.
  */
 
 import type { ReactNode } from 'react';
@@ -20,6 +27,13 @@ import {
 } from 'lucide-react';
 
 import { Button } from '@/components/ui/Button';
+
+import {
+  offersSupportSummary,
+  supportSummaryOf,
+  type Failure,
+} from '../api/errors';
+import { CopySupportSummary } from './FailureNotice';
 
 /** The availability a panel notice can explain. */
 export type AvailabilityNoticeState =
@@ -52,6 +66,16 @@ export interface AvailabilityNoticeProps {
   retryPending?: boolean;
   /** Test hook for the panel that renders the notice. */
   testId?: string;
+  /**
+   * The failure behind the notice, when there is one. When it
+   * offers a support summary, the notice offers the same copy.
+   */
+  failure?: Failure;
+  /**
+   * Closed label of the operation that failed, written by the
+   * calling component (never from the request or the answer).
+   */
+  operation?: string;
 }
 
 export const AvailabilityNotice = ({
@@ -63,8 +87,14 @@ export const AvailabilityNotice = ({
   retryLabel = 'Try again',
   retryPending = false,
   testId,
+  failure,
+  operation,
 }: AvailabilityNoticeProps) => {
   const Icon = ICONS[state];
+  const summary =
+    failure !== undefined && offersSupportSummary(failure)
+      ? supportSummaryOf(failure, operation)
+      : undefined;
   return (
     <div
       role={state === 'transient' || state === 'denied' ? 'alert' : 'status'}
@@ -85,6 +115,9 @@ export const AvailabilityNotice = ({
           <span className="font-medium">Next step: </span>
           {nextStep}
         </p>
+        {summary !== undefined && (
+          <CopySupportSummary summary={summary} tone="warning" />
+        )}
         {onRetry && (
           <div className="mt-1">
             <Button

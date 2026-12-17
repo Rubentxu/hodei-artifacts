@@ -354,6 +354,8 @@ const PublishersFailure = ({
         title="Trusted publisher availability could not be confirmed"
         motive={`The service answered ${failure.status ?? 'an error'} without declaring trusted publishers unavailable in its capabilities. That answer alone does not prove the service is disabled.`}
         nextStep="Check that this deployment configures trusted publishers, or open this section again once the deployment declares them. No publisher is listed, registered or removed from here in the meantime."
+        failure={failure}
+        operation="Loading the trusted publishers"
         testId="trusted-publishers-unknown"
       />
     );
@@ -368,6 +370,8 @@ const PublishersFailure = ({
         nextStep="Try again; nothing was registered or removed."
         onRetry={onRetry}
         retryPending={retryPending}
+        failure={failure}
+        operation="Loading the trusted publishers"
         testId="trusted-publishers-transient"
       />
     );
@@ -376,7 +380,10 @@ const PublishersFailure = ({
   if (availability === 'denied') {
     return (
       <div className="flex flex-col gap-2">
-        <FailureNotice failure={failure} />
+        <FailureNotice
+          failure={failure}
+          operation="Loading the trusted publishers"
+        />
         <p className="text-xs text-[var(--hodei-text-muted)]">
           {failure.kind === 'unauthenticated'
             ? 'Sign in again and open the trusted publishers of this repository from here.'
@@ -389,7 +396,10 @@ const PublishersFailure = ({
   if (availability === 'absence') {
     return (
       <div className="flex flex-col gap-2">
-        <FailureNotice failure={failure} />
+        <FailureNotice
+          failure={failure}
+          operation="Loading the trusted publishers"
+        />
         <p className="text-xs text-[var(--hodei-text-muted)]">
           The repository was not found under your account, or it does not serve
           trusted publishers. Missing data is not a permission refusal.
@@ -398,7 +408,12 @@ const PublishersFailure = ({
     );
   }
 
-  return <FailureNotice failure={failure} />;
+  return (
+    <FailureNotice
+      failure={failure}
+      operation="Loading the trusted publishers"
+    />
+  );
 };
 
 /** A served setting value, as text: scalars plainly, structures as JSON. */
@@ -1024,7 +1039,10 @@ export const RepositoryManageSection = ({
               <span>Loading the configuration…</span>
             </div>
           ) : configuration.error ? (
-            <FailureNotice failure={failureOf(configuration.error)} />
+            <FailureNotice
+              failure={failureOf(configuration.error)}
+              operation="Loading the repository configuration"
+            />
           ) : data ? (
             <>
               <p className="text-xs text-[var(--hodei-text-muted)]">
@@ -1068,6 +1086,7 @@ export const RepositoryManageSection = ({
                               message: 'You are not allowed to do this.',
                             }
                       }
+                      operation="Saving the tags"
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
                       Editing tags is not offered while the service refuses it.
@@ -1097,7 +1116,10 @@ export const RepositoryManageSection = ({
                 ) : (
                   <>
                     {patchFailure && patchTarget === 'tags' && (
-                      <FailureNotice failure={patchFailure} />
+                      <FailureNotice
+                        failure={patchFailure}
+                        operation="Saving the tags"
+                      />
                     )}
                     <OutcomeNotice outcome={tagsOutcome} />
                     <Input
@@ -1199,6 +1221,7 @@ export const RepositoryManageSection = ({
                               message: 'You are not allowed to do this.',
                             }
                       }
+                      operation="Saving the admission settings"
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
                       Editing admission is not offered while the service refuses
@@ -1241,7 +1264,10 @@ export const RepositoryManageSection = ({
                 ) : (
                   <>
                     {patchFailure && patchTarget === 'admission' && (
-                      <FailureNotice failure={patchFailure} />
+                      <FailureNotice
+                        failure={patchFailure}
+                        operation="Saving the admission settings"
+                      />
                     )}
                     <OutcomeNotice outcome={admissionOutcome} />
                     <fieldset className="flex flex-col gap-2">
@@ -1420,6 +1446,7 @@ export const RepositoryManageSection = ({
                               message: 'You are not allowed to do this.',
                             }
                       }
+                      operation="Managing the publication freeze"
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
                       Freezing and releasing the freeze are not offered while
@@ -1663,6 +1690,7 @@ export const RepositoryManageSection = ({
                               message: 'You are not allowed to do this.',
                             }
                       }
+                      operation="Managing the trusted publishers"
                     />
                     <p className="text-xs text-[var(--hodei-text-muted)]">
                       Registering and removing publishers is not offered while
@@ -1968,7 +1996,12 @@ export const RepositoryManageSection = ({
               </div>
             )}
           </dl>
-          {freeze.error && <FailureNotice failure={failureOf(freeze.error)} />}
+          {freeze.error && (
+            <FailureNotice
+              failure={failureOf(freeze.error)}
+              operation="Freezing the repository"
+            />
+          )}
         </div>
       </ConfirmDialog>
 
@@ -2017,7 +2050,10 @@ export const RepositoryManageSection = ({
             </dl>
           )}
           {release.error && (
-            <FailureNotice failure={failureOf(release.error)} />
+            <FailureNotice
+              failure={failureOf(release.error)}
+              operation="Releasing the publication freeze"
+            />
           )}
         </div>
       </ConfirmDialog>
@@ -2038,7 +2074,10 @@ export const RepositoryManageSection = ({
       >
         <div className="flex flex-col gap-3">
           {patch.error && patchTarget === 'removeAdmission' && (
-            <FailureNotice failure={failureOf(patch.error)} />
+            <FailureNotice
+              failure={failureOf(patch.error)}
+              operation="Removing the admission"
+            />
           )}
         </div>
       </ConfirmDialog>
@@ -2109,6 +2148,7 @@ export const RepositoryManageSection = ({
           {putPublisher.error && (
             <FailureNotice
               failure={publisherRegistrationFailureOf(putPublisher.error)}
+              operation="Registering the publisher"
             />
           )}
         </div>
@@ -2168,7 +2208,10 @@ export const RepositoryManageSection = ({
             </dl>
           )}
           {removePublisher.error && (
-            <FailureNotice failure={failureOf(removePublisher.error)} />
+            <FailureNotice
+              failure={failureOf(removePublisher.error)}
+              operation="Removing the publisher"
+            />
           )}
         </div>
       </ConfirmDialog>
