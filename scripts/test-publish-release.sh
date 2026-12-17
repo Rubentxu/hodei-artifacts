@@ -376,6 +376,31 @@ if "$VERIFY" --registry "${REPO}@${ZERO_DIGEST}" --plain-http "$DIST" \
 fi
 ok "negative: unknown digest fails"
 
+# --- Negative 4: image published with no attestation attached ---------------------
+
+DIST4="$WORK/dist-noatt"
+DIGEST4="$(build_dist "$DIST4" noatt)"
+LAYOUT4="$WORK/layout-noatt"
+mkdir -p "$LAYOUT4"
+python3 -I - "$DIST4/$PREFIX-oci.tar" "$LAYOUT4" <<'PY' || fail "could not extract the no-attestation OCI archive"
+import sys
+import tarfile
+with tarfile.open(sys.argv[1]) as tf:
+    for m in tf.getmembers():
+        assert not m.name.startswith("/") and ".." not in m.name.split("/"), m.name
+    tf.extractall(sys.argv[2], filter="data")
+PY
+skopeo copy --preserve-digests --dest-tls-verify=false \
+  "oci:${LAYOUT4}:${VERSION}" "docker://${REPO}:noatt" >/dev/null 2>&1 \
+  || fail "could not push the no-attestation image (setup)"
+if "$VERIFY" --registry "${REPO}@${DIGEST4}" --plain-http "$DIST4" \
+    > "$WORK/verify-noatt.log" 2>&1; then
+  fail "verify-release accepted a digest with no attestation attached"
+fi
+grep -Eq 'no referrers discoverable|attestations are absent|missing .* attestation' "$WORK/verify-noatt.log" \
+  || { cat "$WORK/verify-noatt.log" >&2; fail "missing-attestation negative failed for the wrong reason"; }
+ok "negative: a digest with no attestation attached fails registry verification"
+
 # --- Version tags are immutable -----------------------------------------------------
 
 if "$PUBLISH" --registry "$REPO" --plain-http "$DIST2" > "$WORK/republish.log" 2>&1; then
@@ -384,6 +409,35 @@ fi
 grep -q "version tags are immutable" "$WORK/republish.log" \
   || { cat "$WORK/republish.log" >&2; fail "tag-immutability refusal had the wrong reason"; }
 ok "negative: re-publishing different bytes under the version tag is refused"
+
+# --- Negative 5: tag check fails closed on a resolve error (401-shaped) -------------
+
+REAL_ORAS="$(command -v oras)" || fail "oras not found (setup)"
+mkdir -p "$WORK/fakebin"
+cat > "$WORK/fakebin/oras" <<EOF
+#!/usr/bin/env bash
+# Deterministic stand-in for a failing registry resolve: every other
+# oras call delegates to the real binary. The reference is the last
+# argument publish-release.sh passes to resolve.
+if [ "\${1:-}" = "resolve" ]; then
+  ref="\${@: -1}"
+  echo "Error response from registry: failed to resolve digest: \${ref}: unauthorized" >&2
+  exit 1
+fi
+exec "$REAL_ORAS" "\$@"
+EOF
+chmod +x "$WORK/fakebin/oras"
+if PATH="$WORK/fakebin:$PATH" "$PUBLISH" --registry "$REPO" --plain-http "$DIST2" \
+    > "$WORK/failclosed.log" 2>&1; then
+  fail "publish-release treated a resolve error as a free tag and moved it"
+fi
+grep -q "fail-closed" "$WORK/failclosed.log" \
+  || { cat "$WORK/failclosed.log" >&2; fail "fail-closed refusal had the wrong reason"; }
+TAG_DIGEST_AFTER="$(skopeo inspect --tls-verify=false --format '{{.Digest}}' \
+  "docker://${REPO}:${VERSION}")"
+[ "$TAG_DIGEST_AFTER" = "$DIGEST" ] \
+  || fail "tag moved despite the failed resolve: $TAG_DIGEST_AFTER != $DIGEST"
+ok "negative: a resolve error (401-shaped) aborts before copying and the tag does not move"
 
 echo
 echo "PASS: $PASS checks (publish + registry verification + negatives)"

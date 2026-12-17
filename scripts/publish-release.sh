@@ -22,7 +22,13 @@
 #
 # Version tags are immutable by convention in this repository: if the
 # destination tag already resolves to a different digest, publishing fails
-# instead of silently moving the tag. The cargo SPDX SBOM is not attached:
+# instead of silently moving the tag. The check fails closed: only an
+# explicit registry "not found" (404, "...: not found" from oras) means
+# the tag is free; any other resolve error (401/403, 5xx, network)
+# aborts before anything is copied. Accepted limit (TOCTOU): without a
+# registry-side lock, another publisher could still move the tag
+# between the check and its application; the post-copy re-check
+# detects that after the fact but cannot undo it. The cargo SPDX SBOM is not attached:
 # its subject is Cargo.lock, not the image; it travels in the signed local
 # bundle like the license matrix.
 #
@@ -223,8 +229,37 @@ PY
   echo "==> publishing $ARCH image ${REPOSITORY}:${IMAGE_TAG} (expected digest $ARCHIVE_DIGEST)"
 
   # Version tags are immutable here: refuse to move a tag that already
-  # points at different bytes.
-  EXISTING_DIGEST="$(oras resolve "${ORAS_FLAGS[@]}" --no-tty "${REPOSITORY}:${IMAGE_TAG}" 2>/dev/null || true)"
+  # points at different bytes. Fail-closed: only an explicit registry
+  # "not found" (404) means the tag is free. Any other resolve error
+  # (401/403, 5xx, network failure) aborts BEFORE anything is copied,
+  # because reading it as "free" could silently move an existing tag.
+  # oras surfaces a registry 404 on stderr as "...: not found" with
+  # exit 1 (verified against registry:2 with oras 1.2.0; an
+  # unreachable registry reads "connection refused" instead).
+  # TOCTOU limit, accepted and documented: between this check and the
+  # tag application another publisher could still move the tag, since
+  # the registry offers no lock here. The post-copy re-check below
+  # detects a moved tag after the fact; it cannot undo it.
+  RESOLVE_OUTPUT=""
+  if RESOLVE_OUTPUT="$(oras resolve "${ORAS_FLAGS[@]}" --no-tty "${REPOSITORY}:${IMAGE_TAG}" 2>&1)"; then
+    EXISTING_DIGEST="$(printf '%s' "$RESOLVE_OUTPUT" | grep -Eo 'sha256:[0-9a-f]{64}' | head -n 1 || true)"
+    if [ -z "$EXISTING_DIGEST" ]; then
+      echo "error: oras resolve reported no digest for ${REPOSITORY}:${IMAGE_TAG}; refusing to publish (fail-closed)" >&2
+      [ -n "$RESOLVE_OUTPUT" ] && printf '%s\n' "$RESOLVE_OUTPUT" >&2
+      exit 1
+    fi
+  else
+    case "$RESOLVE_OUTPUT" in
+      *": not found"*|*"404 Not Found"*|*"MANIFEST_UNKNOWN"*|*"NAME_UNKNOWN"*|*"manifest unknown"*)
+        EXISTING_DIGEST=""
+        ;;
+      *)
+        echo "error: cannot check whether tag ${REPOSITORY}:${IMAGE_TAG} already exists; refusing to publish instead of risking moving it (fail-closed):" >&2
+        [ -n "$RESOLVE_OUTPUT" ] && printf '%s\n' "$RESOLVE_OUTPUT" >&2
+        exit 1
+        ;;
+    esac
+  fi
   if [ -n "$EXISTING_DIGEST" ] && [ "$EXISTING_DIGEST" != "$ARCHIVE_DIGEST" ]; then
     echo "error: tag ${REPOSITORY}:${IMAGE_TAG} already exists at $EXISTING_DIGEST, expected $ARCHIVE_DIGEST: version tags are immutable, refusing to move it" >&2
     exit 1
