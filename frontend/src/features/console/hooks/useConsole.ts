@@ -17,7 +17,11 @@ import {
 } from '@/shared/stores/auth.store';
 import * as api from '../api/consoleApi';
 import type { RevokeBody, SearchParams } from '../api/consoleApi';
-import type { CreateRepositoryBody } from '../api/types';
+import type {
+  CreateRepositoryBody,
+  PatchRepositoryConfigurationBody,
+  RepositoryFreezeDeclaration,
+} from '../api/types';
 import {
   deploymentFeatureAvailability,
   type DeploymentFeature,
@@ -37,6 +41,8 @@ const KEYS = {
     ['console', session, 'search', params] as const,
   package: (session: string, repository: string, path: string) =>
     ['console', session, 'package', repository, path] as const,
+  repositoryConfiguration: (session: string, name: string) =>
+    ['console', session, 'repository-configuration', name] as const,
 };
 
 /**
@@ -204,6 +210,86 @@ export const useCreateRepository = () => {
         });
       }
     },
+  });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};
+
+/**
+ * The effective configuration of a repository.
+ *
+ * It is asked when the management of the repository is opened, and
+ * re-read after every accepted edit: what the card shows is what the
+ * service serves now, never what an edit hoped to leave behind.
+ */
+export const useRepositoryConfiguration = (name: string, enabled = true) => {
+  const session = useConsoleSessionGuard();
+  return useQuery({
+    queryKey: KEYS.repositoryConfiguration(session, name),
+    queryFn: ({ signal }) => api.repositoryConfiguration(name, signal),
+    enabled: enabled && name.length > 0,
+  });
+};
+
+/** Invalidates the configuration now read, keeping the mutation pending. */
+const useConfigurationRefresh = (name: string) => {
+  const client = useQueryClient();
+  return (_data: unknown, _variables: unknown, context: unknown) => {
+    const captured = context as { epoch: number; session: string } | undefined;
+    if (captured && useAuthStore.getState().sessionEpoch === captured.epoch) {
+      return client.invalidateQueries({
+        queryKey: KEYS.repositoryConfiguration(captured.session, name),
+      });
+    }
+  };
+};
+
+/** An edit of the declared configuration of a repository. */
+export const usePatchRepositoryConfiguration = (name: string) => {
+  const refresh = useConfigurationRefresh(name);
+  const mutation = useMutation({
+    onMutate: captureMutationSession,
+    mutationFn: (body: PatchRepositoryConfigurationBody) =>
+      runGuardedMutation(signal =>
+        api.patchRepositoryConfiguration(name, body, signal)
+      ),
+    onSuccess: refresh,
+  });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};
+
+/** The declaration of a publication freeze of a repository. */
+export const useFreezeRepository = (name: string) => {
+  const refresh = useConfigurationRefresh(name);
+  const mutation = useMutation({
+    onMutate: captureMutationSession,
+    mutationFn: ({
+      declaration,
+      expectedVersion,
+    }: {
+      declaration: RepositoryFreezeDeclaration;
+      expectedVersion?: number;
+    }) =>
+      runGuardedMutation(signal =>
+        api.freezeRepository(name, declaration, expectedVersion, signal)
+      ),
+    onSuccess: refresh,
+  });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};
+
+/** The release of the publication freeze of a repository. */
+export const useReleaseRepositoryFreeze = (name: string) => {
+  const refresh = useConfigurationRefresh(name);
+  const mutation = useMutation({
+    onMutate: captureMutationSession,
+    mutationFn: (expectedVersion?: number) =>
+      runGuardedMutation(signal =>
+        api.releaseRepositoryFreeze(name, expectedVersion, signal)
+      ),
+    onSuccess: refresh,
   });
   useSessionMutationGuard(mutation.reset);
   return mutation;

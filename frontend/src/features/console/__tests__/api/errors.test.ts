@@ -81,7 +81,9 @@ describe('failureOf', () => {
   });
 
   it('says that the service is not there when there was no answer', () => {
-    expect(failureOf(new Error('the network is down')).kind).toBe('unavailable');
+    expect(failureOf(new Error('the network is down')).kind).toBe(
+      'unavailable'
+    );
     expect(failureOf(undefined).kind).toBe('unavailable');
   });
 
@@ -128,6 +130,23 @@ describe('failureOf', () => {
     expect(
       failureOf(failed(400, { error: 'invalid', message: '   ' })).message
     ).toBe('The request was not understood.');
+  });
+
+  it('tells a stale conditional write apart from an undecided one', () => {
+    const stale = failureOf(failed(412, 'the configuration moved'));
+    expect(stale.kind).toBe('stale');
+    expect(stale.status).toBe(412);
+    expect(stale.message).toMatch(/Nothing was written/);
+  });
+
+  it('keeps the precise message of a plain-text validation failure', () => {
+    const failure = failureOf(
+      failed(400, 'freeze is only supported on hosted raw and npm repositories')
+    );
+    expect(failure.kind).toBe('invalid');
+    expect(failure.message).toBe(
+      'freeze is only supported on hosted raw and npm repositories'
+    );
   });
 
   it('does not pass the server message of other kinds through', () => {

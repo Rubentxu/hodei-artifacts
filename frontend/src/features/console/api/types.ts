@@ -238,7 +238,26 @@ export type PromotionResult = components['schemas']['PromoteResponse'];
 export type RevokeResult = components['schemas']['RevokeResponse'];
 
 /** The body of a creation of a repository. */
-export type CreateRepositoryBody = components['schemas']['CreateRepositoryBody'];
+export type CreateRepositoryBody =
+  components['schemas']['CreateRepositoryBody'];
+
+/** The effective configuration of a repository, redacted, as served. */
+export type RepositoryConfiguration =
+  components['schemas']['ConfigurationView'];
+
+/** The body of an edit of the configuration: tags, admission, freeze and the read version. */
+export type PatchRepositoryConfigurationBody =
+  components['schemas']['PatchConfigurationBody'];
+
+/** The admission declaration an edit may declare. */
+export type RepositoryAdmissionDeclaration =
+  components['schemas']['AdmissionChange'];
+
+/** The freeze declaration of the dedicated freeze operations. */
+export type RepositoryFreezeDeclaration = components['schemas']['FreezeChange'];
+
+/** The answer of a freeze or release operation. */
+export type RepositoryFreezeResult = components['schemas']['FreezeView'];
 
 /** The class of an investigation finding. */
 export type InvestigationFindingKind =

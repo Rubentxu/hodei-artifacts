@@ -39,6 +39,7 @@ import { ClientConnectDialog } from './ClientConnectDialog';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
 import { RepositoryCreateDialog } from './RepositoryCreateDialog';
+import { RepositoryManageSection } from './RepositoryManageSection';
 
 /** The sections of the view, and the tab each one answers to. */
 type ConsoleSection = 'repositories' | 'capabilities';
@@ -280,6 +281,8 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
             Connect client
           </Button>
         </div>
+
+        <RepositoryManageSection repository={repository} />
       </CardContent>
     </Card>
   </li>
