@@ -234,8 +234,11 @@ export const COVERAGE_MAP: readonly CoverageArea[] = [
     id: 'iam-evaluate',
     label: 'IAM policy evaluation',
     apiPaths: ['/api/v1/iam/evaluate'],
-    treatment: 'api-only',
-    reason: 'No console screen: evaluating an IAM policy is an API operation.',
+    treatment: 'requires-administration',
+    link: '/settings/policies',
+    linkLabel: 'Open Access Policies',
+    reason:
+      'Simulate an IAM decision (principal, action and resource) against the policies attached to the principal: the Access Policies screen asks the service and shows its answer as it came. The simulation saves nothing and grants nothing; the service refuses principals without the permission.',
   },
   {
     id: 'policies',

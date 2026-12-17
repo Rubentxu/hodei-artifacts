@@ -145,6 +145,19 @@ describe('console coverage map', () => {
     if (administration.treatment === 'api-only') throw new Error('unreachable');
     expect(administration.link).toBe('/admin');
     expect(administration.reason).toContain('administrator');
+
+    // IAM evaluation is simulated in the Access Policies screen, under
+    // the same administrative admission as the policy management above.
+    const iamEvaluate = areaOf('iam-evaluate');
+    expect(iamEvaluate.treatment).toBe('requires-administration');
+    if (iamEvaluate.treatment === 'api-only') throw new Error('unreachable');
+    expect(iamEvaluate.link).toBe('/settings/policies');
+    expect(iamEvaluate.linkLabel).toBe('Open Access Policies');
+    expect(iamEvaluate.apiPaths).toEqual(['/api/v1/iam/evaluate']);
+
+    // Evaluating inline Cedar content and validating policy content
+    // stay API-only: neither decides over the stored policies.
+    expect(areaOf('policies').treatment).toBe('api-only');
   });
 
   it('counts every area exactly once', () => {
