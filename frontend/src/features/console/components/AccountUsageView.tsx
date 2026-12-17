@@ -186,11 +186,11 @@ export const AccountUsageView = () => {
       )}
       {data.accounting?.durable_storage.durable === false && (
         <p className="text-xs text-gray-600">
-          Without a durable quota authority, stored bytes are counted only
-          by the process that served each upload: another replica can
-          answer this page with different numbers, and a restart forgets
-          them. The uploaded content itself lives in the content store;
-          this counter is not derived from it.
+          Without a durable quota authority, stored bytes are counted only by
+          the process that served each upload: another replica can answer this
+          page with different numbers, and a restart forgets them. The uploaded
+          content itself lives in the content store; this counter is not derived
+          from it.
         </p>
       )}
     </div>
