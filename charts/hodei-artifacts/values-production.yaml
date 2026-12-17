@@ -48,13 +48,19 @@ image:
   # `repository@digest` y la etiqueta `0.7.0` (appVersion) no interviene.
   tag: ""
   # Digest del manifiesto publicado en GHCR para el tag
-  # `0.7.0-main-ed0406e-fix1` (imagen construida en HSP-512 desde
-  # origin/main ed0406e, corte AUD16+REV16 integrado; el tag
-  # `0.7.0-main-ed0406e` sin sufijo conserva la primera construccion,
+  # `0.7.0-main-4930971-fix1` (imagen construida en HSP-512 desde
+  # 4930971b033eb91fccc4d4b36bb0ffcccfb078b3: el corte AUD16+REV16
+  # ed0406e con los tipos del contrato regenerados y commiteados, sin
+  # lo cual `check:api-types` salía rojo. Historia de tags, ninguno
+  # sobrescrito: `0.7.0-main-ed0406e` conserva la primera construccion,
   # cuyo binario enlazaba el glibc del host y crasheo en el primer
-  # upgrade (rev4 fallida, rollback a rev3): la imagen valida es la
-  # `-fix1`, recompilada con cargo-zigbuild para glibc 2.36 como
-  # hace package-oci.sh; sirve el contrato 1.0.0), resuelto el
+  # upgrade (rev4 fallida, rollback a rev3); queda publicado y sin
+  # fijar en este chart. `0.7.0-main-ed0406e-fix1` (rev7) es la
+  # recompilada con cargo-zigbuild para glibc 2.36 desde el árbol
+  # limpio ed0406e sin regenerar los tipos, así que no correspondía al
+  # árbol aceptado; la imagen fijada ahora es su reedición desde el
+  # SHA con los tipos commiteados (suite frontend y type-check
+  # completos en verde; sirve el contrato 1.0.0). Resuelto el
   # 2026-12-17 del registro (flujo token+manifest con curl) y
   # corroborado con el digest del manifiesto del archivo OCI
   # exportado.
@@ -62,7 +68,7 @@ image:
   # `oci.digest` local de podman inspect (ver «La imagen que instala
   # este chart» en README.md). Fijarlo es la recomendación del chart:
   # la etiqueta sola puede volver a apuntar a otros bytes.
-  digest: sha256:a84f9509b4fdd08587e247060c2ea876d02b4ad9b542c1a47132341517762ab5
+  digest: sha256:010a919f119b4656cb888e21802bd74cc71fa655280f56b4f11914f6d4c7e853
   pullPolicy: IfNotPresent
 
 # El paquete en GHCR es privado (verificado al resolver el digest):
