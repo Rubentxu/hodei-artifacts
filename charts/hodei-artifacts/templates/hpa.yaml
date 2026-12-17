@@ -1,0 +1,55 @@
+{{- /* API HorizontalPodAutoscaler (DIST-05 / HSP-540): opt-in
+(autoscaling.enabled, off by default; off renders nothing, so the
+render stays byte-identical). On, the HPA owns the replica count —
+deployment.yaml then renders no `replicas` and replicaCount is
+ignored — and targets CPU utilization over the API Deployment.
+Fail-closed guards: the filesystem authority is single-writer (the
+binding derives the Recreate strategy for it), so enabling the HPA
+there fails the render instead of scaling a second writer onto the
+CAS; a maxReplicas below minReplicas fails instead of rendering an
+object the controller would reject. Needs a metrics-server in the
+cluster: without one the object renders but CPU utilization stays
+unknown and no scaling decision is taken. */}}
+{{- $as := .Values.autoscaling | default dict -}}
+{{- if and (ne (toString ($as.enabled | default false)) "true") (ne (toString ($as.enabled | default false)) "false") -}}
+{{- fail (printf "autoscaling.enabled must be true or false (got %q): set autoscaling.enabled: true to render the API HorizontalPodAutoscaler or false to keep replicaCount governing the Deployment" (toString $as.enabled)) -}}
+{{- end -}}
+{{- if eq (toString ($as.enabled | default false)) "true" -}}
+{{- $min := int ($as.minReplicas | default 1) -}}
+{{- $max := int ($as.maxReplicas | default $min) -}}
+{{- $cpu := int ($as.targetCPUUtilizationPercentage | default 80) -}}
+{{- $binding := include "hodei.storage.binding" . | fromJson -}}
+{{- if eq $binding.backend "filesystem" -}}
+{{- fail "autoscaling.enabled is true but storageBinding.provider=filesystem is the single-writer authority (one writer, Recreate rollout): an HPA would scale the API past one writer against the same CAS; set autoscaling.enabled=false and govern the single replica with replicaCount=1, or move the bytes authority to garage or s3External (storageBinding.provider) to scale horizontally" -}}
+{{- end -}}
+{{- if lt $min 1 -}}
+{{- fail (printf "autoscaling.minReplicas (%d) must be at least 1: the HPA floor cannot be zero replicas; declare autoscaling.minReplicas >= 1 or set autoscaling.enabled=false" $min) -}}
+{{- end -}}
+{{- if lt $max $min -}}
+{{- fail (printf "autoscaling.maxReplicas (%d) cannot be below autoscaling.minReplicas (%d): the controller would reject the object; declare autoscaling.maxReplicas >= autoscaling.minReplicas" $max $min) -}}
+{{- end -}}
+{{- if or (lt $cpu 1) (gt $cpu 100) -}}
+{{- fail (printf "autoscaling.targetCPUUtilizationPercentage (%d) must be between 1 and 100: declare the CPU utilization target as a percentage or set autoscaling.enabled=false" $cpu) -}}
+{{- end -}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "hodei.fullname" . }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "hodei.fullname" . }}
+  minReplicas: {{ $min }}
+  maxReplicas: {{ $max }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $cpu }}
+{{- end }}

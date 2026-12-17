@@ -67,6 +67,20 @@ profile: graph
 # nodos (el chart nunca la exige: un solo nodo sigue agendando).
 replicaCount: 2
 
+# PDB de la API (DIST-05 / HSP-540): ACTIVO en producción con
+# maxUnavailable 1. Con replicaCount 2, un drenaje de nodo o un
+# despliegue voluntario sacan un pod y el otro sigue sirviendo: el
+# presupuesto nunca bloquea el drenaje. Con replicaCount 1 el chart no
+# lo renderiza (el mismo patrón que el PDB de Garage): sin una segunda
+# réplica no hay nada que proteger y el único pod drena libre en
+# mantenimiento. El HPA queda apagado (el defecto del chart es
+# autoscaling.enabled: false): activarlo —con metrics-server en el
+# clúster— es decisión del operador; ver «Escalado horizontal de la
+# API» en el README del chart.
+pdb:
+  enabled: true
+  maxUnavailable: 1
+
 image:
   repository: ghcr.io/rubentxu/hodei-artifacts-api
   # Sin etiqueta: con digest declarado, el chart renderiza

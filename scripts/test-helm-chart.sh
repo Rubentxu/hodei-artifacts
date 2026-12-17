@@ -152,7 +152,8 @@ prod_garage='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-
 check "production: Garage balanced with 2 replicas" "$([ "$(q "$prod" "$prod_garage | .spec.replicas")" = 2 ] && echo ok || echo no)"
 check "production: Garage replication_factor 2" "$(grep -q 'replication_factor = 2' <<<"$prod" && echo ok || echo no)"
 check "production: Garage claims keep Retain" "$([ "$(q "$prod" "$prod_garage | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && echo ok || echo no)"
-check "production: Garage PDB at the write quorum 2" "$([ "$(q "$prod" 'select(.kind=="PodDisruptionBudget") | .spec.minAvailable')" = 2 ] && echo ok || echo no)"
+check "production: Garage PDB at the write quorum 2" "$([ "$(q "$prod" 'select(.kind=="PodDisruptionBudget" and .metadata.name=="t-hodei-artifacts-garage") | .spec.minAvailable')" = 2 ] && echo ok || echo no)"
+check "production: API PDB with maxUnavailable 1 on the API pods (one of the two replicas may leave; drains never block)" "$([ "$(q "$prod" 'select(.kind=="PodDisruptionBudget" and .metadata.name=="t-hodei-artifacts") | .spec.maxUnavailable')" = 1 ] && [ "$(q "$prod" 'select(.kind=="PodDisruptionBudget" and .metadata.name=="t-hodei-artifacts") | .spec.selector.matchLabels."app.kubernetes.io/component"')" = api ] && echo ok || echo no)"
 check "production: Garage engine secret hodei-garage" "$([ "$(q "$prod" "$prod_garage | .spec.template.spec.containers[0].env[] | select(.name==\"GARAGE_RPC_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-garage ] && echo ok || echo no)"
 check "production: S3 credentials from hodei-s3, never inline" "$([ "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"AWS_ACCESS_KEY_ID\") | .valueFrom.secretKeyRef.name")" = hodei-s3 ] && [ -z "$(q "$prod" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"AWS_ACCESS_KEY_ID\") | .value // \"\"")" ] && echo ok || echo no)"
 
@@ -646,7 +647,8 @@ check "signing: still no Secret rendered" "$([ -z "$(q "$sig" 'select(.kind=="Se
 sig2=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set signing.existingSecret=hodei-signing --set 'signing.keys[0].id=b' --set 'signing.keys[0].secretKey=kb' --set 'signing.keys[1].id=a' --set 'signing.keys[1].secretKey=ka')
 check "signing: a ring of two keys keeps the order (index 0 signs)" "$([ "$(q "$sig2" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SIGNING__KEYS__1__ID\") | .value")" = a ] && echo ok || echo no)"
 
-# --- Productive hardening (HSP-493.2): values schema, PDB absence, Dgraph
+# --- Productive hardening (HSP-493.2): values schema, API PDB/HPA opt-in
+# (DIST-05), Dgraph
 # retention/limits/liveness/rootfs, API CPU limit and preferred
 # anti-affinity, NetworkPolicy opt-in, Service annotations, and the
 # retired ServiceMonitor (the metrics endpoint is a JSON snapshot) ---
@@ -698,8 +700,43 @@ if err=$(helm template t "$chart" -f "$chart/fixtures/invalid-content-family.yam
 else
   check "schema: unknown content family fixture fails naming contentFamily" "$(grep -q "storageBinding/contentFamily" <<<"$err" && echo ok || echo no)"
 fi
-check "pdb: templates/pdb.yaml no longer exists (the empty file is removed; HSP-407 stands)" "$([ ! -e "$chart/templates/pdb.yaml" ] && echo ok || echo no)"
-check "pdb: the API render carries no PodDisruptionBudget" "$([ -z "$(q "$base" 'select(.kind=="PodDisruptionBudget") | .kind')" ] && echo ok || echo no)"
+# --- API PDB and HPA opt-in (DIST-05 / HSP-540) ---
+# The API PDB follows the Garage pattern above: an opt-in knob, off by
+# default (the base render carries none), on in production with
+# maxUnavailable 1 (checked in the production block). At replicaCount 1
+# nothing renders — like the Garage PDB at one replica — so the sole
+# pod drains freely; an HPA that may scale past one does render it. The
+# HPA is off by default (byte-identical render), owns the replica
+# count when on, and fails the render under the filesystem
+# single-writer authority.
+check "pdb: the default render carries no API PodDisruptionBudget (opt-in, off by default)" "$([ -z "$(q "$base" 'select(.kind=="PodDisruptionBudget") | .kind')" ] && echo ok || echo no)"
+pdb1=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCount=1 --set pdb.enabled=true)
+check "pdb: replicaCount 1 renders no API PDB (nothing to protect; the sole pod drains freely)" "$([ -z "$(q "$pdb1" 'select(.kind=="PodDisruptionBudget") | .kind')" ] && echo ok || echo no)"
+pdb3=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set replicaCount=3 --set pdb.enabled=true --set pdb.maxUnavailable=2)
+check "pdb: enabled with 3 replicas renders maxUnavailable as declared, selecting the API pods" "$([ "$(q "$pdb3" 'select(.kind=="PodDisruptionBudget" and .metadata.name=="t-hodei-artifacts") | .spec.maxUnavailable')" = 2 ] && [ "$(q "$pdb3" 'select(.kind=="PodDisruptionBudget" and .metadata.name=="t-hodei-artifacts") | .spec.selector.matchLabels."app.kubernetes.io/component"')" = api ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set pdb.enabled=true --set pdb.maxUnavailable=0 2>&1 >/dev/null); then
+  check "pdb: maxUnavailable 0 fails naming the value (it would hang every drain)" no
+else
+  check "pdb: maxUnavailable 0 fails naming the value (it would hang every drain)" "$(grep -q "pdb/maxUnavailable" <<<"$err" && echo ok || echo no)"
+fi
+hpaoff=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set autoscaling.enabled=false)
+check "hpa: explicitly off renders byte-identical to the default render" "$([ "$hpaoff" = "$base" ] && echo ok || echo no)"
+hpa=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set autoscaling.enabled=true --set autoscaling.minReplicas=2 --set autoscaling.maxReplicas=7 --set autoscaling.targetCPUUtilizationPercentage=65)
+hpasel='select(.kind=="HorizontalPodAutoscaler")'
+check "hpa: enabled renders autoscaling/v2 on the API Deployment with the declared min/max/CPU" "$([ "$(q "$hpa" "$hpasel | .apiVersion")" = autoscaling/v2 ] && [ "$(q "$hpa" "$hpasel | .spec.scaleTargetRef.kind")" = Deployment ] && [ "$(q "$hpa" "$hpasel | .spec.scaleTargetRef.name")" = t-hodei-artifacts ] && [ "$(q "$hpa" "$hpasel | .spec.minReplicas")" = 2 ] && [ "$(q "$hpa" "$hpasel | .spec.maxReplicas")" = 7 ] && [ "$(q "$hpa" "$hpasel | .spec.metrics[0].resource.target.averageUtilization")" = 65 ] && echo ok || echo no)"
+check "hpa: enabled renders no replicas on the Deployment (the HPA owns the count; replicaCount ignored)" "$([ "$(q "$hpa" "$dep | .spec.replicas")" = null ] && echo ok || echo no)"
+hpamin=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set autoscaling.enabled=true --set replicaCount=1 --set pdb.enabled=true)
+check "hpa+pdb: an HPA over replicaCount 1 still renders the API PDB (it may scale past one)" "$([ "$(q "$hpamin" 'select(.kind=="PodDisruptionBudget") | .spec.maxUnavailable')" = 1 ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set autoscaling.enabled=true --set autoscaling.minReplicas=5 --set autoscaling.maxReplicas=2 2>&1 >/dev/null); then
+  check "hpa: maxReplicas below minReplicas fails naming the values" no
+else
+  check "hpa: maxReplicas below minReplicas fails naming the values" "$(grep -q "autoscaling.maxReplicas" <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" -f "$chart/fixtures/profile-nano.yaml" --set autoscaling.enabled=true 2>&1 >/dev/null); then
+  check "hpa: enabling it under the filesystem single-writer authority fails naming the remedy" no
+else
+  check "hpa: enabling it under the filesystem single-writer authority fails naming the remedy" "$(grep -q "single-writer" <<<"$err" && grep -q "autoscaling.enabled=false" <<<"$err" && echo ok || echo no)"
+fi
 dzs='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-zero")'
 das='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha")'
 check "dgraph: Zero claims retained by default (whenDeleted/whenScaled Retain)" "$([ "$(q "$ext" "$dzs | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && [ "$(q "$ext" "$dzs | .spec.persistentVolumeClaimRetentionPolicy.whenScaled")" = Retain ] && echo ok || echo no)"
