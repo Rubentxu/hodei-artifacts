@@ -73,12 +73,22 @@ describe('CoverageMap', () => {
     }
   });
 
-  it('declares trusted publishers API-only with its motive and no link', () => {
+  it('declares trusted publishers in the console, linked to the repository card', () => {
     renderMap();
 
     const row = rowOf('trusted-publishers');
+    expect(within(row).getByText('In the console')).toBeInTheDocument();
+    expect(
+      within(row).getByRole('link', { name: 'Open Repositories' })
+    ).toHaveAttribute('href', '/console/repositories');
+  });
+
+  it('declares the publisher exchange API-only by design, with no link', () => {
+    renderMap();
+
+    const row = rowOf('publishers-exchange');
     expect(within(row).getByText('API only')).toBeInTheDocument();
-    expect(within(row).getByText(/managed by API today/)).toBeInTheDocument();
+    expect(within(row).getByText(/by design/)).toBeInTheDocument();
     expect(within(row).queryByRole('link')).not.toBeInTheDocument();
   });
 

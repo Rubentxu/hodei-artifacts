@@ -15,9 +15,10 @@
  *
  * The specific declarations asserted below are the honest ones of
  * today: promotions and investigations are covered by the artifact
- * detail, repository configuration and trusted publishers have no
- * screen, MCP and metrics are API-only by design, and administration
- * requires the administrator role.
+ * detail, trusted publishers are covered by the repository card,
+ * repository configuration has no screen, MCP and metrics are
+ * API-only by design, and administration requires the administrator
+ * role.
  */
 
 import { readFileSync } from 'node:fs';
@@ -86,15 +87,39 @@ describe('console coverage map', () => {
     expect(areaOf('investigations').treatment).toBe('in-console');
     expect(areaOf('account-usage').treatment).toBe('in-console');
     expect(areaOf('capabilities').treatment).toBe('in-console');
+    expect(areaOf('trusted-publishers').treatment).toBe('in-console');
 
     const promotions = areaOf('promotions');
     if (promotions.treatment === 'api-only') throw new Error('unreachable');
     expect(promotions.link).toBe('/console/browse');
+
+    // Trusted publishers live in the management section of the
+    // repository card, on the Repositories screen.
+    const trustedPublishers = areaOf('trusted-publishers');
+    if (trustedPublishers.treatment === 'api-only') {
+      throw new Error('unreachable');
+    }
+    expect(trustedPublishers.link).toBe('/console/repositories');
+    expect(trustedPublishers.apiPaths).toEqual([
+      '/api/v1/trusted-publishers/{repository}',
+      '/api/v1/trusted-publishers/{repository}/{id}',
+    ]);
   });
 
-  it('declares repository configuration, observability and trusted publishers API-only', () => {
-    expect(areaOf('catalog-configuration').treatment).toBe('api-only');
-    expect(areaOf('trusted-publishers').treatment).toBe('api-only');
+  it('declares observability and the publisher exchange API-only', () => {
+    // Repository configuration lives in the repository card since HSP-525.
+    const catalogConfiguration = areaOf('catalog-configuration');
+    expect(catalogConfiguration.treatment).toBe('in-console');
+    if (catalogConfiguration.treatment !== 'in-console') {
+      throw new Error('unreachable');
+    }
+    expect(catalogConfiguration.link).toBe('/console/repositories');
+    // The exchange is the publishing client surface, not a screen:
+    // management is in the console, the exchange stays API-only.
+    expect(areaOf('publishers-exchange').treatment).toBe('api-only');
+    expect(areaOf('publishers-exchange').apiPaths).toEqual([
+      '/api/v1/publishers/exchange',
+    ]);
     for (const id of ['audit', 'risk', 'runtime', 'observability']) {
       expect(areaOf(id).treatment).toBe('api-only');
     }

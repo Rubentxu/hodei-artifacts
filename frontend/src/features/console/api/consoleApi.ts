@@ -35,6 +35,7 @@ import type {
   PackageView,
   PatchRepositoryConfigurationBody,
   PromotionResult,
+  PublisherSpecBody,
   RepositoryConfiguration,
   RepositoryFreezeDeclaration,
   RepositoryFreezeResult,
@@ -42,6 +43,7 @@ import type {
   RepositorySummary,
   RevokeResult,
   SearchPage,
+  TrustedPublisher,
 } from './types';
 
 /** The filters of the search, as the client writes them. */
@@ -352,6 +354,59 @@ export const releaseRepositoryFreeze = async (
     { signal, headers: versionHeader(expectedVersion) }
   );
   return response.data;
+};
+
+/** The trusted publishers path of a repository, as the client writes it. */
+const trustedPublishersPath = (repository: string): string =>
+  `/trusted-publishers/${encodeURIComponent(repository)}`;
+
+/** The path of one trusted publisher, as the client writes it. */
+const trustedPublisherPath = (repository: string, id: string): string =>
+  `${trustedPublishersPath(repository)}/${encodeURIComponent(id)}`;
+
+/** The trusted publishers registered for a repository of the account. */
+export const listTrustedPublishers = async (
+  repository: string,
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/trusted-publishers/{repository}']['get']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.get<TrustedPublisher[]>(
+    trustedPublishersPath(repository),
+    { signal }
+  );
+  return response.data;
+};
+
+/**
+ * The registration of a trusted publisher under a caller-chosen id.
+ *
+ * Registering an id that already exists replaces its binding; the
+ * answer is the publisher exactly as it was stored.
+ */
+export const putTrustedPublisher = async (
+  repository: string,
+  id: string,
+  body: PublisherSpecBody,
+  signal?: AbortSignal
+): Promise<
+  paths['/api/v1/trusted-publishers/{repository}/{id}']['put']['responses'][200]['content']['application/json']
+> => {
+  const response = await client.put<TrustedPublisher>(
+    trustedPublisherPath(repository, id),
+    body,
+    { signal }
+  );
+  return response.data;
+};
+
+/** The removal of a trusted publisher: its OIDC identity stops publishing here. */
+export const deleteTrustedPublisher = async (
+  repository: string,
+  id: string,
+  signal?: AbortSignal
+): Promise<void> => {
+  await client.delete(trustedPublisherPath(repository, id), { signal });
 };
 
 /** A page of the search of the catalog. */
