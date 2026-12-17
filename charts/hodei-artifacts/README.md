@@ -876,7 +876,7 @@ su override de ciclo de vida; nunca un fichero de producción distinto:
 | Dimensión | Laboratorio `hodei-lab` | Staging | Producción (cliente) |
 | --- | --- | --- | --- |
 | Fichero | `values-production.yaml` + `values-production-lab.yaml` | `values-production.yaml` + `values-staging.yaml` | `values-production.yaml` solo |
-| Host | `artifacts.127-0-0-1.nip.io` (efectivo, vía NodePort del controlador) | Marcador `artifacts.staging.example.com` → sustituir por el host real del entorno | Marcador `artifacts.example.com` → sustituir por el host real del cliente |
+| Host | `artifacts.127-0-0-1.nip.io` (origen efectivo publicado **con** NodePort: `https://…:30349`; el puerto es solo de este clúster) | Marcador `artifacts.staging.example.com` → sustituir por el host real del entorno | Marcador `artifacts.example.com` → sustituir por el host real del cliente |
 | Retención de claims | `Retain` (reenganche entre reinstalaciones) | `Delete` en los cuatro claims (efímero: datos sintéticos recreables) | `Retain` |
 | Recursos | Heredados de producción (API con 2 réplicas) | API con 1 réplica; límites a la mitad, `requests` de producción heredados intactos | `requests`/`limits` revisados declarados en el perfil |
 | Topología Garage según nodos | 1 nodo Ready → `lean`, rf 1 (un nodo no agenda `balanced`) | Hereda `balanced`, rf 2 (≥2 nodos; con 1 nodo, el operador declara `lean` en su copia, con ese motivo) | `balanced`, rf 2 |
@@ -1972,7 +1972,12 @@ del controlador, como documenta el paso 4 de abajo.) Por eso el
 (`https://$HOST_LAB:$NP`): es el origen que la consola anuncia en
 «Connect client» y el que las URL copiadas deben resolver tal
 cual; sin puerto apuntarían al 443, que desde fuera del nodo no
-alcanza el Ingress.
+alcanza el Ingress. El perfil versionado
+`values-production-lab.yaml` declara ese mismo origen con puerto
+(`https://artifacts.127-0-0-1.nip.io:30349`), así que una
+reinstalación desde el repo anuncia el mismo destino que este
+apéndice; los requisitos para usarlo desde la estación del cliente
+están en la subsección siguiente.
 
 **4. Resto igual a producción, a propósito**: API con 2 réplicas
 (su anti-afinidad es preferida: agenda en un nodo), Dgraph del
@@ -2077,6 +2082,75 @@ del Secret); solo cambia el puerto de entrada. Con el puerto en
 el `publicBaseUrl`, los fragmentos de «Connect client» copian una
 URL que funciona tal cual desde fuera del nodo; sin él, copiarían
 el origen sin puerto y no resolverían.
+
+#### Desde la estación del cliente: origen publicado, túnel y diagnóstico por fases
+
+Hay dos orígenes que no hay que confundir:
+
+| Origen | Ejemplo | Para quién vale |
+| --- | --- | --- |
+| **Publicado efectivo** (el que anuncian las recetas) | `https://artifacts.127-0-0-1.nip.io:30349` | Cualquier estación que cumpla los requisitos de abajo; es la dirección que se comparte |
+| **Túnel local** (comodidad del operador en este equipo) | `http://127.0.0.1:<puerto-local>` vía `ssh -L` | Solo este equipo; nunca se comparte ni se anuncia como destino |
+
+Cuando la consola se abre por el túnel, el diálogo «Connect client»
+mantiene el origen publicado configurado (con su puerto explícito) y
+lo explica en pantalla: el destino de la receta no cambia porque
+cambie el origen del navegador. Tampoco se convierte `localhost` en
+dirección compartida: sin origen publicado configurado, la receta
+solo puede anunciar el origen del navegador, y ese aviso es la señal
+de que falta declarar `publicBaseUrl`, no de que haya que copiar el
+túnel a otro equipo.
+
+Requisitos de la estación del cliente (todos declarados, ninguno
+implícito):
+
+1. **Resolución.** `artifacts.127-0-0-1.nip.io` resuelve por nip.io a
+   `127.0.0.1`. Desde la estación eso es *su propio* loopback, así que
+   hace falta una de dos vías: un túnel que reenvíe el puerto local
+   30349 al NodePort del nodo
+   (`ssh -L 30349:<ip-del-nodo>:30349 …`), o una entrada en
+   `/etc/hosts` que fije el host a la IP del nodo y alcance directo a
+   su NodePort. Sin una de las dos, la petición ni siquiera sale de
+   la estación.
+2. **Conexión.** El puerto 30349 del nodo debe ser alcanzable desde
+   la estación (red y cortafuegos del laboratorio). El 443 no sirve
+   fuera del nodo en este clúster: por eso el puerto forma parte del
+   origen publicado de laboratorio, y solo de él — producción y
+   staging siguen sin puerto porque su Ingress sí responde en 443.
+3. **Confianza TLS.** El certificado del laboratorio es autofirmado
+   (`artifacts-tls`, SAN para el host nip.io). La estación debe
+   confiar en él de verdad: exporta `tls.crt` desde el Secret
+   (`kubectl get secret artifacts-tls -n "$NS" -o
+   jsonpath='{.data.tls.crt}' | base64 -d > hodei-lab.crt`), instálalo
+   en el almacén de confianza de la estación o úsalo con
+   `curl --cacert hodei-lab.crt`. Verificar una receta con `-k` /
+   `--insecure` no cuenta como verificación: enmascara exactamente
+   la fase que se quiere comprobar. En el navegador, el aviso con el
+   certificado autofirmado es esperado hasta importar ese certificado.
+
+Recorrido de aceptación desde la estación (receta Raw de
+«Connect client», repositorio `ux-acceptance`): abre la consola por
+la dirección publicada, copia el paso de descarga y sustituye solo
+los parámetros previstos (`<path>`, `<file>` y el entorno
+`${HODEI_TOKEN}`, que el operador facilita sin imprimirlo):
+
+```bash
+export HODEI_TOKEN="…"   # lo facilita el operador; no se imprime ni se pega en el comando
+curl -fsSL -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  "https://artifacts.127-0-0-1.nip.io:30349/repository/ux-acceptance/<path>" \
+  -o <file>              # con el certificado del laboratorio: --cacert hodei-lab.crt
+sha256sum <file>       # debe coincidir con el SHA-256 de la subida/consola
+```
+
+Si algo falla, la evidencia se recoge por fases, en este orden —
+cada fase que pasa descarta las anteriores como causa:
+
+| Fase | Comando (lectura) | Si falla ahí |
+| --- | --- | --- |
+| Resolución | `getent hosts artifacts.127-0-0-1.nip.io` | Sin respuesta: DNS sin salida o host fijado a otra IP |
+| Conexión | `curl -v --max-time 5 -o /dev/null "https://artifacts.127-0-0-1.nip.io:30349/health/ready"` | `Could not connect` / `Connection refused`: falta la vía de la estación (túnel o alcance al 30349); en el laboratorio sin túnel, 127.0.0.1 es la propia estación |
+| TLS | `openssl s_client -connect artifacts.127-0-0-1.nip.io:30349 -servername artifacts.127-0-0-1.nip.io </dev/null` | `Verify return code` distinto de 0 o SAN que no cubre el host: la estación no confía en el certificado del laboratorio (nunca «arreglar» con `-k`) |
+| HTTP | `curl -sS -o /dev/null -w '%{http_code}\n' "https://artifacts.127-0-0-1.nip.io:30349/health/ready"` | Distinto de `200`: la red y el TLS están bien; el fallo es del servicio (revisa pods y `kubectl logs`) |
 
 Notas del laboratorio: el aviso del navegador con el certificado
 autofirmado es esperado (es de laboratorio; en producción manda

@@ -179,6 +179,7 @@ lab_digest=$(yq -r '.image.digest // ""' "$lab_file")
 check "lab override: API image renders with the lab digest pin" "$([ "$(q "$lab" "$dep | .spec.template.spec.containers[0].image")" = "ghcr.io/rubentxu/hodei-artifacts-api@$lab_digest" ] && echo ok || echo no)"
 check "lab override: Garage runs lean with one replica" "$([ "$(q "$lab" "$prod_garage | .spec.replicas")" = 1 ] && grep -q 'replication_factor = 1' <<<"$lab" && echo ok || echo no)"
 check "lab override: ingress class traefik on the lab host" "$([ "$(q "$lab" "$ing | .spec.ingressClassName")" = traefik ] && [ "$(q "$lab" "$ing | .spec.rules[0].host")" = artifacts.127-0-0-1.nip.io ] && echo ok || echo no)"
+check "lab override: publicBaseUrl carries the effective NodePort (recipes copied anywhere announce a live origin)" "$([ "$(envval "$lab" HODEI_PUBLIC_URL__PUBLIC_BASE_URL)" = https://artifacts.127-0-0-1.nip.io:30349 ] && [ "$(envval "$prod" HODEI_PUBLIC_URL__PUBLIC_BASE_URL)" = https://artifacts.example.com ] && echo ok || echo no)"
 check "lab override: NetworkPolicy stays on from production" "$([ "$(grep -c 'kind: NetworkPolicy' <<<"$lab")" = 4 ] && echo ok || echo no)"
 
 # DIST-08 (HSP-543): the staging override over production declares
