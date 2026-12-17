@@ -24,6 +24,7 @@ import type { RepositorySummary } from '../api/types';
 import {
   buildClientRecipe,
   isRepositoryMode,
+  recipeOriginNote,
   resolveValidatedBaseUrl,
 } from '../clientConnect/recipes';
 import { useCapabilities } from '../hooks/useConsole';
@@ -55,6 +56,8 @@ export const ClientConnectDialog = ({
           }
         })()
       : null;
+
+  const originNote = resolvedBase ? recipeOriginNote(resolvedBase) : null;
 
   const copyCommand = async (index: number, text: string) => {
     try {
@@ -130,6 +133,15 @@ export const ClientConnectDialog = ({
                 <code>{resolvedBase.baseUrl}</code>
               </span>
             </div>
+
+            {originNote && (
+              <p
+                className="rounded-md border border-[var(--hodei-warning-border)] bg-[var(--hodei-warning-surface)] p-3 text-xs text-[var(--hodei-warning-text)]"
+                role="status"
+              >
+                {originNote}
+              </p>
+            )}
 
             <div className="rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface-muted)] p-3 text-xs text-[var(--hodei-text-muted)]">
               <div className="font-semibold text-[var(--hodei-text)]">

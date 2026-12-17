@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import type { RepositoryFormat, RepositoryMode } from '../../api/types';
 import {
   buildClientRecipe,
+  recipeOriginNote,
   resolveValidatedBaseUrl,
   validateOrigin,
 } from '../../clientConnect/recipes';
@@ -185,6 +186,50 @@ describe('validateOrigin & resolveValidatedBaseUrl', () => {
     expect(npm.steps[0].command).toContain(
       '//artifacts.127-0-0-1.nip.io:30349/npm/libs/'
     );
+  });
+
+  it('keeps the published origin over a local tunnel and explains the destination', () => {
+    const resolved = resolveValidatedBaseUrl(
+      'https://artifacts.127-0-0-1.nip.io:30349',
+      'http://127.0.0.1:18080'
+    );
+    expect(resolved).toEqual({
+      baseUrl: 'https://artifacts.127-0-0-1.nip.io:30349',
+      authority: 'artifacts.127-0-0-1.nip.io:30349',
+      source: 'configured',
+    });
+    const raw = buildClientRecipe(
+      { name: 'ux-acceptance', format: 'raw', mode: 'hosted' },
+      resolved!.baseUrl
+    );
+    expect(raw.endpointUrl).toBe(
+      'https://artifacts.127-0-0-1.nip.io:30349/repository/ux-acceptance'
+    );
+    const note = recipeOriginNote(resolved!, 'http://127.0.0.1:18080');
+    expect(note).toContain('http://127.0.0.1:18080');
+    expect(note).toContain('https://artifacts.127-0-0-1.nip.io:30349');
+    expect(note).toContain('only works on this machine');
+  });
+
+  it('stays silent when the browser already shows the recipe origin', () => {
+    const published = resolveValidatedBaseUrl(
+      'https://artifacts.127-0-0-1.nip.io:30349',
+      'https://artifacts.127-0-0-1.nip.io:30349'
+    );
+    expect(
+      recipeOriginNote(published!, 'https://artifacts.127-0-0-1.nip.io:30349')
+    ).toBeNull();
+    const borrowedPort = resolveValidatedBaseUrl(
+      'https://artifacts.127-0-0-1.nip.io',
+      'https://artifacts.127-0-0-1.nip.io:30349'
+    );
+    expect(
+      recipeOriginNote(
+        borrowedPort!,
+        'https://artifacts.127-0-0-1.nip.io:30349'
+      )
+    ).toBeNull();
+    expect(recipeOriginNote(published!, 'file://local')).toBeNull();
   });
 });
 

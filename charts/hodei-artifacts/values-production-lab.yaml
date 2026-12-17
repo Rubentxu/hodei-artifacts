@@ -30,11 +30,23 @@
 image:
   digest: sha256:2805216c7738905adf961df05304619933ca7c168860a13ec5debd67f6d2707b
 
-# URL publica: el host efectivo del laboratorio, el mismo que anunciaba
-# la revision anterior (sin puerto: el :30349 es el NodePort de traefik
-# en este host, no parte de la identidad publica del producto).
+# URL publica: el origen EFECTIVO y publicado del laboratorio, con el
+# NodePort `websecure` de traefik de ESTE cluster (:30349 vigente; se
+# deriva con el comando del apendice del README del chart). Sin puerto,
+# el origen anunciaria el 443, que desde la estacion del cliente no
+# alcanza el Ingress (el Service del controlador no publica 443 fuera
+# del nodo): las recetas de «Connect client» copiarian una direccion
+# muerta, tambien cuando la consola se consulta por un tunel local de
+# origen distinto. Con puerto explicito, la receta respeta el puerto
+# declarado en cualquier origen del navegador. Este puerto es solo
+# del laboratorio: values-production.yaml y values-staging.yaml
+# siguen sin puerto, porque alli el Ingress si responde en 443. El
+# host nip.io no se convierte en localhost compartido: es el nombre
+# bajo el que el certificado artifacts-tls se emite; los requisitos
+# de resolucion, alcance y confianza TLS de la estacion del cliente
+# estan declarados en el README del chart (anexo de laboratorio).
 config:
-  publicBaseUrl: https://artifacts.127-0-0-1.nip.io
+  publicBaseUrl: https://artifacts.127-0-0-1.nip.io:30349
 
 # Ingress del laboratorio: unica clase del cluster (traefik) y TLS por
 # referencia al Secret artifacts-tls existente, con el host publico.
