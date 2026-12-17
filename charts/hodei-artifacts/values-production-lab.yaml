@@ -1,0 +1,572 @@
+# Override de laboratorio hodei-lab sobre values-production.yaml (HSP-533.3).
+#
+# Instalacion fresca de cliente en este cluster, con SOLO lo propio del
+# laboratorio; cada bloque declara su motivo. Se aplica DESPUES del perfil
+# de produccion, nunca en su lugar:
+#
+#   helm install hodei charts/hodei-artifacts -n hodei-artifacts \
+#     -f charts/hodei-artifacts/values-production.yaml \
+#     -f charts/hodei-artifacts/values-production-lab.yaml
+#
+# Ningun secreto vive en este fichero: todo secreto se referencia por
+# nombre de Secret existente (hodei-runtime, hodei-s3, hodei-garage,
+# hodei-dgraph-acl, hodei-dgraph-credentials, hodei-image-pull,
+# artifacts-tls), como en el perfil de produccion.
+
+# Imagen: construida desde f677351 (HEAD de origin/main al instalar) y
+# publicada en GHCR con el tag 0.7.0-main-f677351. El digest es el del
+# manifiesto OCI que el registro reproduce, resuelto el 2026-12-17 por
+# dos rutas concordantes (skopeo inspect y sha256 del manifiesto crudo
+# del registro). La etiqueta de revision de la imagen es el SHA completo
+# f677351b15e93e8987a00db0e08ddff3a0ed56b6. El pin de
+# values-production.yaml (tag 0.7.0-main-5e000e5) no se toca aqui: entre
+# 5e000e5 y f677351 solo hay cambios del chart (sin Rust ni consola),
+# asi que el binario anterior era codigo-aplicacion identico; este
+# override fija la imagen construida desde el HEAD declarado para que
+# la instalacion de laboratorio corra exactamente el codigo de
+# origin/main que dice correr. Compilacion: cargo-zigbuild para glibc
+# 2.36 y scripts/build-console.sh, misma via que las publicaciones
+# anteriores (etapa de imagen de scripts/package-oci.sh).
+image:
+  digest: sha256:2805216c7738905adf961df05304619933ca7c168860a13ec5debd67f6d2707b
+
+# URL publica: el host efectivo del laboratorio, el mismo que anunciaba
+# la revision anterior (sin puerto: el :30349 es el NodePort de traefik
+# en este host, no parte de la identidad publica del producto).
+config:
+  publicBaseUrl: https://artifacts.127-0-0-1.nip.io
+
+# Ingress del laboratorio: unica clase del cluster (traefik) y TLS por
+# referencia al Secret artifacts-tls existente, con el host publico.
+ingress:
+  className: traefik
+  hosts:
+    - host: artifacts.127-0-0-1.nip.io
+      path: /
+      pathType: Prefix
+  tls:
+    - hosts:
+        - artifacts.127-0-0-1.nip.io
+      secretName: artifacts-tls
+
+# StorageClass unica de este cluster (microk8s-hostpath, la del defecto)
+# en los cuatro claims. La retencion Retain del perfil de produccion NO
+# se toca: al desinstalar, los claims sobreviven (persistentVolumeClaim-
+# RetentionPolicy Retain) y esta reinstalacion los reengancha; la
+# reclaimPolicy Delete de la clase solo actuaria si alguien borrara los
+# claims a mano, y eso no se hace.
+dgraph:
+  # Rango de pods real de este cluster (los pods viven en 10.1.0.0/16):
+  # el guardian ACL de Dgraph solo acepta el login de la API desde el
+  # rango declarado, y el placeholder de produccion (10.244.0.0/16) no
+  # cubre este cluster.
+  securityWhitelist: 10.1.0.0/16
+  alpha:
+    persistence:
+      storageClass: microk8s-hostpath
+  zero:
+    persistence:
+      storageClass: microk8s-hostpath
+
+# Topologia lean en lugar de la balanced de produccion, por imposibilidad
+# fisica de este cluster: `kubectl get nodes` muestra UN solo nodo Ready
+# (dca41a23-90fe-42c0-9c72-1b49897b5c00; el historico hodei-lab esta
+# NotReady). Balanced exige 2 replicas de Garage con anti-afinidad
+# obligatoria por hostname y dispersion de topologia (el render lo
+# valida), y dos replicas obligadas a nodos distintos no agendan en un
+# solo nodo: Garage quedaria Pending y el bootstrap de la API nunca
+# convergeria. Es el mismo fallo ya registrado en vivo en la revision
+# 10 (ver el comentario de la imagen en values-production.yaml). Lean
+# declara honestamente una sola copia: 1 replica, rf 1, perfil lean.
+storageBinding:
+  profile: lean
+  redundancy:
+    storeReplicas: 1
+
+garage:
+  replicas: 1
+  replicationFactor: 1
+  persistence:
+    meta:
+      storageClass: microk8s-hostpath
+    data:
+      storageClass: microk8s-hostpath
+
+# Autenticacion y bundle Cedar del laboratorio. Issuer/audience son los
+# valores efectivos que ya corrian en hodei-lab (verificados en el
+# Deployment antes de desinstalar: HODEI_SECURITY__AUTH_ISSUER y
+# HODEI_SECURITY__AUTH_AUDIENCE); los tokens de laboratorio (ux-tester,
+# ux-admin) se firman con el secreto del Secret existente hodei-runtime
+# (clave auth-jwt-secret), que el perfil de produccion ya referencia.
+# El bundle lo renderiza el chart (ConfigMap propio con checksum de
+# contenido): sustituye al ConfigMap manual hodei-lab-cedar, que no
+# declaraba Admin::AccessAdminApi. El esquema es
+# config/examples/schema.json verbatim (declara las 24 acciones del
+# servicio mas Admin::AccessAdminApi, sin ajuste de tipos). Las
+# policies siembran dos principales: ux-tester con el minimo de la
+# comunidad (identico al ConfigMap manual: crear/leer repositorios
+# propios y subir/descargar contenido) y ux-admin con ese minimo mas
+# la gestion declarada de este laboratorio: configuracion
+# (ManageRepositoryConfiguration), freeze de repositorio y de
+# dependencias (ManageRepositoryFreeze, ManageDependencyFreeze),
+# publishers de confianza (ManageTrustedPublishers), lectura de
+# historial y actividad (ExploreRepositoryHistory, Investigate) y la
+# puerta de la API administrativa (Admin::AccessAdminApi). Nada mas:
+# sin promocion, sin borrado, sin gestion de almacenamiento ni de
+# policies IAM. La superficie administrativa se enciende solo con ese
+# permiso sembrado (adminApiEnabled), nunca por el interruptor solo.
+security:
+  authIssuer: https://issuer.hodei-lab.example
+  authAudience: hodei-artifacts
+  authorizationPolicyPath: /etc/hodei/policies.cedar
+  authorizationSchemaPath: /etc/hodei/schema.json
+  adminApiEnabled: true
+  authorizationBundle:
+    enabled: true
+    policiesCedar: |
+      // Laboratory Cedar bundle for hodei-lab (HSP-533.3), rendered by the chart
+      // from values-production-lab.yaml. Two principals are seeded:
+      //
+      //   - ux-tester: the community minimum (create and read repositories,
+      //     upload and download content in them). Nothing else: every
+      //     management path denies for this principal, exactly as under the
+      //     former hand-made ConfigMap this bundle replaces.
+      //   - ux-admin: the same community minimum plus the declared management
+      //     surface of this lab - repository configuration, repository and
+      //     dependency freezes, trusted publishers, the history and audit
+      //     reads (ExploreRepositoryHistory, Investigate) and the
+      //     administrative API gate (Admin::AccessAdminApi). Promotion,
+      //     deletion, storage repair/migration/tiering and IAM policy
+      //     administration are NOT granted: no permit below names them.
+      //
+      // Every permit names one exact principal; there is no group, role or
+      // wildcard grant. The schema declared next to this policy is
+      // config/examples/schema.json verbatim, which declares every action
+      // the service authorizes with, Admin::AccessAdminApi included.
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-tester",
+          action == Artifacts::Action::"CreateRepository",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-tester",
+          action == Artifacts::Action::"ReadRepository",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-tester",
+          action == Artifacts::Action::"UploadAsset",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-tester",
+          action == Artifacts::Action::"DownloadAsset",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"CreateRepository",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"ReadRepository",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"UploadAsset",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"DownloadAsset",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"ManageRepositoryConfiguration",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"ManageRepositoryFreeze",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"ManageDependencyFreeze",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"ManageTrustedPublishers",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"ExploreRepositoryHistory",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Artifacts::Action::"Investigate",
+          resource
+      );
+
+      permit(
+          principal == Iam::User::"hrn:hodei:iam::lab:User/ux-admin",
+          action == Admin::Action::"AccessAdminApi",
+          resource
+      );
+
+    schemaJson: |
+      {
+        "": {
+          "entityTypes": {},
+          "actions": {}
+        },
+        "Iam": {
+          "entityTypes": {
+            "User": {
+              "shape": {
+                "type": "Record",
+                "attributes": {}
+              }
+            }
+          },
+          "actions": {}
+        },
+        "Artifacts": {
+          "entityTypes": {
+            "Repository": {
+              "memberOfTypes": [
+                "Artifacts::Repository"
+              ],
+              "shape": {
+                "type": "Record",
+                "attributes": {
+                  "namespace": {
+                    "type": "String",
+                    "required": false
+                  },
+                  "tags": {
+                    "type": "Set",
+                    "element": {
+                      "type": "String"
+                    },
+                    "required": false
+                  }
+                }
+              }
+            },
+            "Artifact": {
+              "memberOfTypes": [
+                "Artifacts::Artifact"
+              ],
+              "shape": {
+                "type": "Record",
+                "attributes": {}
+              }
+            }
+          },
+          "actions": {
+            "CreateRepository": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ReadRepository": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "DeleteAsset": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "IngestExecutionReceipt": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "PromoteAsset": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "RevokePromotion": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ReadCapsule": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Artifact"
+                ]
+              }
+            },
+            "Investigate": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Artifact"
+                ]
+              }
+            },
+            "UploadAsset": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "DownloadAsset": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageRepositoryTags": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageRepositoryConfiguration": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageRepositoryAdmission": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageDependencyFreeze": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ExploreRepositoryHistory": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageStorageRepair": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageStorageTieringPlans": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "PlaceStorageTiering": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageTrustReevaluation": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageStorageMigration": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageStorageRelocation": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ExploreStorageTiering": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageMirrorMetadata": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageRepositoryFreeze": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "ManageTrustedPublishers": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            },
+            "VerifyTrustPassport": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Artifacts::Repository"
+                ]
+              }
+            }
+          }
+        },
+        "Admin": {
+          "entityTypes": {
+            "AdminApi": {
+              "shape": {
+                "type": "Record",
+                "attributes": {}
+              }
+            }
+          },
+          "actions": {
+            "AccessAdminApi": {
+              "appliesTo": {
+                "principalTypes": [
+                  "Iam::User"
+                ],
+                "resourceTypes": [
+                  "Admin::AdminApi"
+                ]
+              }
+            }
+          }
+        }
+      }
