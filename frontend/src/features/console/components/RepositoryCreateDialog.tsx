@@ -251,7 +251,10 @@ export const RepositoryCreateDialog = ({
             </div>
           ) : capabilities.error ? (
             <div className="flex flex-col gap-2">
-              <FailureNotice failure={failureOf(capabilities.error)} />
+              <FailureNotice
+                failure={failureOf(capabilities.error)}
+                operation="Loading deployment capabilities"
+              />
               <p className="text-sm text-[var(--hodei-text-muted)]">
                 Repository creation is unavailable until deployment capabilities
                 can be loaded.
@@ -434,7 +437,10 @@ export const RepositoryCreateDialog = ({
               )}
 
               {create.error && (
-                <FailureNotice failure={failureOf(create.error)} />
+                <FailureNotice
+                  failure={failureOf(create.error)}
+                  operation="Creating the repository"
+                />
               )}
             </>
           )}

@@ -47,7 +47,14 @@ const OUTCOME_VARIANT = {
   'success' | 'danger' | 'warning' | 'info' | 'secondary'
 >;
 
-/** The failure of the studio, in the kinds the console notice knows. */
+/**
+ * The failure of the studio, in the kinds the console notice knows.
+ *
+ * The correlation id travels with it, trimmed as `failureOf` read
+ * it; `supportSummaryOf` still applies the reliable-reference rule
+ * (bounded visible ASCII, and only when a response arrived) before
+ * quoting it, so an id that fails the rule is never cited.
+ */
 const asConsoleFailure = (failure: StudioFailure): Failure => ({
   kind:
     failure.kind === 'stale_head' ||
@@ -61,6 +68,9 @@ const asConsoleFailure = (failure: StudioFailure): Failure => ({
           : failure.kind,
   message: failure.message,
   status: failure.status,
+  ...(failure.correlationId?.trim()
+    ? { correlationId: failure.correlationId.trim() }
+    : {}),
 });
 
 /** A list of identifiers as text, or what to say when there is none. */
@@ -231,6 +241,7 @@ export const PolicyStudioView = () => {
           <FailureNotice
             failure={asConsoleFailure(studio.load.failure)}
             headingLevel={2}
+            operation="Loading the Policy Studio"
           />
         </div>
         <div>
@@ -281,7 +292,10 @@ export const PolicyStudioView = () => {
           />
         ) : (
           <div data-testid="studio-failure">
-            <FailureNotice failure={asConsoleFailure(failure)} />
+            <FailureNotice
+              failure={asConsoleFailure(failure)}
+              operation={studio.failureOperation}
+            />
           </div>
         ))}
       {studio.notice && (

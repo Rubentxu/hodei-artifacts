@@ -18,7 +18,7 @@ import { http, HttpResponse } from 'msw';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
@@ -1475,16 +1475,23 @@ describe('repository management from the card', () => {
     expect(
       within(card).queryByRole('button', { name: 'Register publisher' })
     ).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /Copy support summary/ })
+    ).not.toBeInTheDocument();
   });
 
   it('keeps a 501 publisher answer unknown: not disabled, no retry offered, no automatic repetition', async () => {
     let publisherGets = 0;
-    const { card } = await renderReleasesWithPublishers(
+    const { user, card } = await renderReleasesWithPublishers(
       publishersAvailable,
       () => {
         publisherGets += 1;
         return HttpResponse.json(
-          { error: 'unavailable', message: 'not implemented' },
+          {
+            error: 'unavailable',
+            message: 'not implemented',
+            correlation_id: 'req-pub-501',
+          },
           { status: 501 }
         );
       }
@@ -1493,6 +1500,26 @@ describe('repository management from the card', () => {
     expect(
       await within(card).findByTestId('trusted-publishers-unknown')
     ).toHaveTextContent('does not prove the service is disabled');
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    await user.click(
+      within(card).getByRole('button', { name: /Copy support summary/ })
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        'Hodei console failure',
+        'Operation: Loading the trusted publishers',
+        'Status: 501',
+        'Reference: req-pub-501',
+      ].join('\n')
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
     expect(
       within(card).queryByTestId('trusted-publishers-service-disabled')
     ).toBeNull();

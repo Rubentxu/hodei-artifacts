@@ -513,7 +513,11 @@ export const BrowseView = ({
       )}
 
       {search.error && !digestServerError && (
-        <FailureNotice failure={failureOf(search.error)} headingLevel={2} />
+        <FailureNotice
+          failure={failureOf(search.error)}
+          headingLevel={2}
+          operation="Searching artifacts"
+        />
       )}
 
       {/* The page says nothing about how much there is until it has

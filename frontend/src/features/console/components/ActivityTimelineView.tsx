@@ -86,15 +86,17 @@ const formatWhen = (iso: string): string =>
 /** One refusal or failure, with the sentence that names its permission. */
 const SourceFailure = ({
   failure,
+  operation,
   permissionSentence,
   onRetry,
 }: {
   failure: Failure;
+  operation: string;
   permissionSentence?: string;
   onRetry: () => void;
 }) => (
   <div className="flex flex-col gap-2">
-    <FailureNotice failure={failure} />
+    <FailureNotice failure={failure} operation={operation} />
     {failure.kind === 'permission' && permissionSentence && (
       <p className="text-sm text-gray-700">{permissionSentence}</p>
     )}
@@ -371,6 +373,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {audit.error && (
             <SourceFailure
               failure={failureOf(audit.error)}
+              operation="Loading the activity timeline"
               permissionSentence="Reading your account audit history requires the Investigate permission on its audit-history resource."
               onRetry={() => {
                 void audit.refetch();
@@ -380,6 +383,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {scoped && risk.error && (
             <SourceFailure
               failure={failureOf(risk.error)}
+              operation="Loading the risk assessment"
               permissionSentence="Reading the risk assessment of this artifact requires the Investigate permission on it."
               onRetry={() => {
                 void risk.refetch();
@@ -389,6 +393,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {scoped && runtime.error && (
             <SourceFailure
               failure={failureOf(runtime.error)}
+              operation="Loading the runtime observations"
               permissionSentence="Reading the runtime observations of this artifact requires the Investigate permission on it."
               onRetry={() => {
                 void runtime.refetch();
@@ -398,6 +403,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {usageScoped && usage.error && (
             <SourceFailure
               failure={failureOf(usage.error)}
+              operation="Loading the artifact usage"
               permissionSentence="Reading the usage of this artifact requires the ReadRepository permission on its repository."
               onRetry={() => {
                 void usage.refetch();
@@ -552,6 +558,7 @@ export const ActivityTimelineView = ({ scope }: ActivityTimelineViewProps) => {
           {sources.error && (
             <SourceFailure
               failure={failureOf(sources.error)}
+              operation="Loading the audit delivery sources"
               permissionSentence="Reading the audit delivery sources requires the AccessAdminApi permission on the administrative surface."
               onRetry={() => {
                 void sources.refetch();

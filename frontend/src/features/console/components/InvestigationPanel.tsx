@@ -119,13 +119,18 @@ const FreshnessDetails = ({
           title="Freshness availability could not be confirmed"
           motive={`The service answered ${failure.status ?? 'an error'} without declaring the investigation service unavailable. That answer alone does not prove the service is disabled.`}
           nextStep="Check that this deployment enables artifact investigations. The existing investigation report is preserved above, and its freshness remains unverified."
+          failure={failure}
+          operation="Checking the investigation freshness"
           testId="investigation-freshness-unknown"
         />
       );
     }
     return (
       <div className="flex flex-col gap-2">
-        <FailureNotice failure={failure} />
+        <FailureNotice
+          failure={failure}
+          operation="Checking the investigation freshness"
+        />
         <p className="text-xs text-gray-600">
           Freshness check failed; the existing investigation report is preserved
           above, and its freshness remains unverified.
@@ -248,7 +253,7 @@ const CitationViewer = ({ request, close }: {
       <Button type="button" variant="outline" size="sm" onClick={close}>Close citation</Button>
       {!view && !error && <p role="status">Loading authorized evidence…</p>}
       {error !== null && <div role="alert">
-        <FailureNotice failure={failureOf(error)} />
+        <FailureNotice failure={failureOf(error)} operation="Reading the citation evidence" />
         <p>{citationErrorText(failureOf(error))} No foreign evidence is disclosed. If the revision changed, investigate again.</p>
       </div>}
       {view && <>
@@ -321,6 +326,8 @@ const InvestigationFailure = ({
             ? `Sign in again and investigate this artefact from here.${preserved}`
             : `Ask an administrator for access to investigate this subject.${preserved} No investigation was run and no result was simulated.`
         }
+        failure={failure}
+        operation="Investigating the artifact"
         testId="investigation-denied"
       />
     );
@@ -333,6 +340,8 @@ const InvestigationFailure = ({
         title="Investigation availability could not be confirmed"
         motive={`The service answered ${failure.status ?? 'an error'} without declaring artifact investigations unavailable in its capabilities. That answer alone does not prove the service is disabled.`}
         nextStep={`Check that this deployment enables artifact investigations, or try again once the deployment declares it.${preserved} No results were simulated.`}
+        failure={failure}
+        operation="Investigating the artifact"
         testId="investigation-unknown"
       />
     );
@@ -347,6 +356,8 @@ const InvestigationFailure = ({
         nextStep="Try again from this artefact; your place is kept."
         onRetry={onRetry}
         retryPending={retryPending}
+        failure={failure}
+        operation="Investigating the artifact"
         testId="investigation-transient"
       />
     );
@@ -355,7 +366,10 @@ const InvestigationFailure = ({
   if (availability === 'absence') {
     return (
       <div className="flex flex-col gap-2">
-        <FailureNotice failure={failure} />
+        <FailureNotice
+          failure={failure}
+          operation="Investigating the artifact"
+        />
         <p className="text-sm text-gray-600">
           No artefact with this subject was found under your account; missing
           data is not a permission refusal. Open the artefact from the
@@ -365,7 +379,9 @@ const InvestigationFailure = ({
     );
   }
 
-  return <FailureNotice failure={failure} />;
+  return (
+    <FailureNotice failure={failure} operation="Investigating the artifact" />
+  );
 };
 
 export const InvestigationPanel = ({ subject }: InvestigationPanelProps) => {

@@ -169,7 +169,11 @@ const RepositoriesPanel = () => {
 
   if (repositories.error) {
     return (
-      <FailureNotice failure={failureOf(repositories.error)} headingLevel={2} />
+      <FailureNotice
+        failure={failureOf(repositories.error)}
+        headingLevel={2}
+        operation="Loading repositories"
+      />
     );
   }
 
