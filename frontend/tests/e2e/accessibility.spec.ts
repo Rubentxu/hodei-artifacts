@@ -90,11 +90,51 @@ test.describe('the console with the keyboard', () => {
     await expect(page.getByRole('dialog')).toHaveCount(0);
   });
 
+  test('the wide-screen header exposes one primary navigation and no mobile one', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await openConsole(page, '/');
+
+    const header = page.locator('header');
+    await expect(
+      header.getByRole('navigation', { name: 'Primary navigation' })
+    ).toBeVisible();
+    // The collapsed mobile drawer stays mounted in the DOM, but inert:
+    // no second navigation landmark reaches the accessibility tree and
+    // its links cannot be reached by tabbing or by role.
+    await expect(
+      page.getByRole('navigation', { name: 'Mobile primary navigation' })
+    ).toHaveCount(0);
+    await expect(header.getByRole('link', { name: 'Overview' })).toHaveCount(1);
+    await expect(
+      page.getByRole('button', { name: 'Open navigation menu' })
+    ).toHaveCount(0);
+    const mobileDrawerInert = await page
+      .locator('#mobile-primary-nav')
+      .evaluate(element => element.hasAttribute('inert'));
+    expect(mobileDrawerInert).toBe(true);
+  });
+
   test('the narrow-screen navigation dialog contains tab focus and restores its trigger', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openConsole(page, '/');
+
+    // Collapsed, the mobile navigation is out of the accessibility tree
+    // and the tab order: at this width the desktop navigation is hidden
+    // too, so the header exposes no navigation link until it opens.
+    await expect(
+      page.getByRole('navigation', { name: 'Mobile primary navigation' })
+    ).toHaveCount(0);
+    await expect(
+      page.locator('header').getByRole('link', { name: 'Overview' })
+    ).toHaveCount(0);
+    const collapsedDrawerInert = await page
+      .locator('#mobile-primary-nav')
+      .evaluate(element => element.hasAttribute('inert'));
+    expect(collapsedDrawerInert).toBe(true);
 
     const trigger = page.getByRole('button', { name: 'Open navigation menu' });
     await trigger.click();
@@ -131,6 +171,15 @@ test.describe('the console with the keyboard', () => {
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
     await expect(trigger).toBeFocused();
+    // Closing puts the drawer back out of the accessibility tree and
+    // the tab order, inert again, not merely visually closed.
+    await expect(
+      page.getByRole('navigation', { name: 'Mobile primary navigation' })
+    ).toHaveCount(0);
+    const closedDrawerInert = await page
+      .locator('#mobile-primary-nav')
+      .evaluate(element => element.hasAttribute('inert'));
+    expect(closedDrawerInert).toBe(true);
   });
 
   test('the repositories are reachable with the keyboard', async ({ page }) => {
