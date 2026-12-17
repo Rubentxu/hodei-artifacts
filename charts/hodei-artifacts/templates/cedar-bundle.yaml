@@ -1,0 +1,21 @@
+{{- /* Chart-managed Cedar bundle (HSP-533.1): renders ONLY when the
+operator declares the content in its own values under
+security.authorizationBundle and enables it. The chart ships no
+policy of its own, so no default content here can grant anything.
+The Deployment mounts these two keys at the effective
+authorization paths (see deployment.yaml). */}}
+{{- $bundle := .Values.security.authorizationBundle | default dict -}}
+{{- if eq (toString ($bundle.enabled | default false)) "true" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hodei.cedar.fullname" . }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cedar-bundle
+data:
+  policies.cedar: |
+{{- toString ($bundle.policiesCedar | default "") | nindent 4 }}
+  schema.json: |
+{{- toString ($bundle.schemaJson | default "") | nindent 4 }}
+{{- end }}

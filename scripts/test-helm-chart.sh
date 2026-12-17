@@ -222,6 +222,51 @@ else
   check "runtime: a complete production-auth bundle without secrets.existingSecret fails the render" "$(grep -q 'declared production-auth bundle requires secrets.existingSecret' <<<"$err" && echo ok || echo no)"
 fi
 
+# --- Chart-managed Cedar bundle + admin switch (HSP-533.1): the
+# operator declares the bundle content in its own values; the chart
+# renders one ConfigMap and mounts it at the effective authorization
+# paths, and security.adminApiEnabled renders the product switch.
+# Disabled, nothing of this renders and the operator's own
+# ConfigMap/Secret via extraVolumes remains the way. ---
+cedarbundle=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.adminApiEnabled=true --set security.authorizationBundle.enabled=true --set-file security.authorizationBundle.policiesCedar="$root/config/examples/policies.cedar" --set-file security.authorizationBundle.schemaJson="$root/config/examples/schema.json")
+cedarcm='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-cedar")'
+check "cedar bundle: the chart renders the declared bundle as a ConfigMap with both keys" "$([ -n "$(q "$cedarbundle" "$cedarcm | .data.\"policies.cedar\"")" ] && [ -n "$(q "$cedarbundle" "$cedarcm | .data.\"schema.json\"")" ] && grep -q 'AccessAdminApi' <<<"$(q "$cedarbundle" "$cedarcm | .data.\"policies.cedar\"")" && grep -q 'AccessAdminApi' <<<"$(q "$cedarbundle" "$cedarcm | .data.\"schema.json\"")" && echo ok || echo no)"
+check "cedar bundle: the Deployment mounts both keys at the default effective paths and renders the admin switch" "$([ "$(q "$cedarbundle" "$dep | .spec.template.spec.volumes[] | select(.name==\"cedar-bundle\") | .configMap.name")" = t-hodei-artifacts-cedar ] && [ "$(q "$cedarbundle" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"cedar-bundle\" and .subPath==\"policies.cedar\") | .mountPath")" = /etc/hodei/policies.cedar ] && [ "$(q "$cedarbundle" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"cedar-bundle\" and .subPath==\"schema.json\") | .mountPath")" = /etc/hodei/schema.json ] && [ "$(q "$cedarbundle" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"cedar-bundle\" and .subPath==\"policies.cedar\") | .readOnly")" = true ] && [ "$(envval "$cedarbundle" HODEI_SECURITY__AUTHORIZATION_POLICY_PATH)" = /etc/hodei/policies.cedar ] && [ "$(envval "$cedarbundle" HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH)" = /etc/hodei/schema.json ] && [ "$(envval "$cedarbundle" HODEI_SECURITY__ADMIN_API_ENABLED)" = true ] && echo ok || echo no)"
+cedarcustom=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/cedar/pol.cedar --set security.authorizationSchemaPath=/etc/cedar/sch.json --set security.authorizationBundle.enabled=true --set-file security.authorizationBundle.policiesCedar="$root/config/examples/policies.cedar" --set-file security.authorizationBundle.schemaJson="$root/config/examples/schema.json")
+check "cedar bundle: declared authorization paths drive both the env and the mounts" "$([ "$(envval "$cedarcustom" HODEI_SECURITY__AUTHORIZATION_POLICY_PATH)" = /etc/cedar/pol.cedar ] && [ "$(q "$cedarcustom" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"cedar-bundle\" and .subPath==\"policies.cedar\") | .mountPath")" = /etc/cedar/pol.cedar ] && [ "$(q "$cedarcustom" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"cedar-bundle\" and .subPath==\"schema.json\") | .mountPath")" = /etc/cedar/sch.json ] && echo ok || echo no)"
+check "cedar bundle: disabled by default renders no ConfigMap, no volume and no admin env" "$([ -z "$(q "$base" "$cedarcm | .metadata.name")" ] && [ -z "$(q "$base" "$dep | .spec.template.spec.volumes[] | select(.name==\"cedar-bundle\") | .name")" ] && [ -z "$(envof "$base" HODEI_SECURITY__ADMIN_API_ENABLED)" ] && echo ok || echo no)"
+extcedar=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set graph.tls.enabled=false --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json --set extraVolumes[0].name=cedar --set extraVolumes[0].configMap.name=hodei-lab-cedar --set extraVolumeMounts[0].name=cedar --set extraVolumeMounts[0].mountPath=/etc/hodei)
+check "cedar bundle: the external operator ConfigMap via extraVolumes still renders without the chart bundle" "$([ -z "$(q "$extcedar" "$cedarcm | .metadata.name")" ] && [ "$(q "$extcedar" "$dep | .spec.template.spec.volumes[] | select(.name==\"cedar\") | .configMap.name")" = hodei-lab-cedar ] && [ "$(envval "$extcedar" HODEI_SECURITY__AUTHORIZATION_POLICY_PATH)" = /etc/hodei/policies.cedar ] && echo ok || echo no)"
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authAudience=hodei-artifacts --set security.authorizationBundle.enabled=true 2>&1 >/dev/null); then
+  check "cedar bundle: enabled without content fails naming the missing content" no
+else
+  check "cedar bundle: enabled without content fails naming the missing content" "$(grep -q 'policiesCedar' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set-file security.authorizationBundle.policiesCedar="$root/config/examples/policies.cedar" 2>&1 >/dev/null); then
+  check "cedar bundle: content without enabled fails naming the switch" no
+else
+  check "cedar bundle: content without enabled fails naming the switch" "$(grep -q 'authorizationBundle.enabled is false' <<<"$err" && echo ok || echo no)"
+fi
+if err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set secrets.existingSecret=hodei-runtime --set security.authIssuer=https://issuer.example --set security.authorizationBundle.enabled=true --set-file security.authorizationBundle.policiesCedar="$root/config/examples/policies.cedar" --set-file security.authorizationBundle.schemaJson="$root/config/examples/schema.json" 2>&1 >/dev/null); then
+  check "cedar bundle: a partial production-auth bundle (issuer only) fails naming the remedy" no
+else
+  check "cedar bundle: a partial production-auth bundle (issuer only) fails naming the remedy" "$(grep -q 'authIssuer and security.authAudience' <<<"$err" && echo ok || echo no)"
+fi
+check "cedar bundle: config/examples/schema.json declares every action of src/actions.rs (Admin::AccessAdminApi and scope attributes included)" "$(python3 -c '
+import json,re,sys
+root=sys.argv[1]
+src=open(root+"/src/actions.rs").read()
+acts=sorted(set(re.findall(r"ActionId::new\(\"(admin|artifacts)\",\s*\"([A-Za-z]+)\"\)",src)))
+sch=json.load(open(root+"/config/examples/schema.json"))
+missing=[]
+for svc,name in acts:
+    ns="Admin" if svc=="admin" else "Artifacts"
+    if name not in sch.get(ns,{}).get("actions",{}): missing.append(ns+"::"+name)
+attrs=sch["Artifacts"]["entityTypes"]["Repository"]["shape"]["attributes"]
+if not {"namespace","tags"} <= set(attrs): missing.append("Artifacts::Repository scope attributes")
+print("ok" if not missing else "missing:"+",".join(missing))
+' "$root")"
+
 # --- Console trap (HSP-516): console on + no bundle renders by default
 # (the NOTES warn and the runbook verification fails the deployment),
 # but a profile that sets security.requireBundleForConsole fails the

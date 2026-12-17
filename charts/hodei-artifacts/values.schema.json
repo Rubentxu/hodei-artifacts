@@ -189,10 +189,20 @@
       "additionalProperties": false,
       "properties": {
         "requireBundleForConsole": {"type": "boolean"},
+        "adminApiEnabled": {"type": "boolean"},
         "authIssuer": {"type": "string"},
         "authAudience": {"type": "string"},
         "authorizationPolicyPath": {"type": "string"},
-        "authorizationSchemaPath": {"type": "string"}
+        "authorizationSchemaPath": {"type": "string"},
+        "authorizationBundle": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "policiesCedar": {"type": "string"},
+            "schemaJson": {"type": "string"}
+          }
+        }
       }
     },
     "signing": {

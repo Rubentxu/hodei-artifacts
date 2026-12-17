@@ -296,9 +296,12 @@ JWT suelto, sin el bundle, hacía rechazar el arranque al validador de
 configuración del producto — ningún pod arrancaba —, así que la
 plantilla solo lo renderiza dentro de un bundle completo (verificado
 en vivo en DPL-04). Los ficheros de política y esquema en las rutas
-declaradas los monta el operador con
-`extraVolumes`/`extraVolumeMounts`; el chart no renderiza su
-contenido.
+declaradas llegan por una de dos vías: los monta el operador con
+`extraVolumes`/`extraVolumeMounts` desde su propio ConfigMap/Secret,
+o los renderiza y monta el chart desde
+`security.authorizationBundle` (HSP-533.1, siguiente apartado). En
+ambos casos el contenido lo declara el operador; el chart no trae
+política por defecto.
 
 La consecuencia práctica (HSP-516): con `console.enabled` (el valor
 por defecto) y **sin** el bundle declarado, la instalación arranca
@@ -312,6 +315,80 @@ perfil que prefiera el error duro declara además
 remedio en el mensaje. El valor por defecto es `false` para no
 romper los perfiles actuales sin consola o con la superficie
 administrativa cerrada, que siguen renderizando igual que antes.
+
+### Bundle Cedar gestionado por el chart y superficie administrativa (HSP-533.1)
+
+Además de montar tu propio ConfigMap/Secret con
+`extraVolumes`/`extraVolumeMounts` (la vía que ya existía y no
+cambia), el chart puede **renderizar y montar el bundle Cedar**
+desde el contenido que declaras en tus valores:
+
+```yaml
+security:
+  adminApiEnabled: true          # interruptor de la superficie administrativa
+  authIssuer: "https://issuer.example"
+  authAudience: "hodei-artifacts"
+  authorizationBundle:
+    enabled: true
+    policiesCedar: |-
+      permit(principal == Iam::User::"hrn:hodei:iam::acme:User/operator", action == Admin::Action::"AccessAdminApi", resource);
+      permit(principal == Iam::User::"hrn:hodei:iam::acme:User/operator", action == Artifacts::Action::"CreateRepository", resource);
+      permit(principal == Iam::User::"hrn:hodei:iam::acme:User/operator", action == Artifacts::Action::"ManageRepositoryConfiguration", resource);
+    schemaJson: |-
+      { … contenido literal completo de config/examples/schema.json … }
+secrets:
+  existingSecret: hodei-runtime   # clave auth-jwt-secret
+```
+
+- Con `enabled: true` el chart renderiza el ConfigMap
+  `<release>-cedar` (claves `policies.cedar` y `schema.json`, con
+  owner de Helm) y monta cada fichero en su ruta efectiva:
+  `authorizationPolicyPath`/`authorizationSchemaPath` si los
+  declaras, o `/etc/hodei/policies.cedar` y `/etc/hodei/schema.json`
+  en caso contrario; esas mismas rutas son las que se renderizan
+  en `HODEI_SECURITY__AUTHORIZATION_POLICY_PATH` y
+  `HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH`. No necesitas
+  `extraVolumes` para el bundle. Si pegar el contenido en values
+  te resulta incómodo, puedes pasarlo al instalar con
+  `--set-file security.authorizationBundle.policiesCedar=<tu fichero>`
+  y `--set-file security.authorizationBundle.schemaJson=<tu fichero>`;
+  el contenido sigue siendo el tuyo, nunca uno del chart.
+- `enabled: true` sin ambos contenidos, o contenido con
+  `enabled: false`, falla el render con el remedio en el mensaje.
+  El bundle de producción sigue exigiendo el conjunto completo:
+  `authIssuer`, `authAudience` y `secrets.existingSecret`.
+- El esquema que declares debe cubrir **todas** las acciones que
+  el servicio autoriza (`src/actions.rs`): si falta alguna, el
+  servicio no arranca. `config/examples/schema.json` declara las
+  26 acciones `Artifacts` y también el namespace `Admin` con
+  `AccessAdminApi` (las comprobaciones de arranque exigen además,
+  cuando el cableado está presente, `ManageTrustedPublishers`,
+  `VerifyTrustPassport` y `PromoteAsset`/`RevokePromotion`, todas
+  incluidas), así que es la base correcta para `schemaJson`. El
+  esquema de `config/community/` **no** declara el namespace
+  `Admin`: con la superficie administrativa abierta, ese esquema
+  no sirve.
+- `security.adminApiEnabled: true` renderiza
+  `HODEI_SECURITY__ADMIN_API_ENABLED=true`; con `false` (el valor
+  por defecto) no se renderiza nada y gobierna el defecto de la
+  imagen (`false`). El interruptor por sí solo no concede nada:
+  la puerta administrativa exige además autenticador/autorizador
+  configurados (el bundle completo) y un permit Cedar de
+  `Admin::AccessAdminApi` para el principal llamante en cada ruta.
+- **Cómo se siembra el primer principal.** No hay endpoint de
+  login ni usuario en base de datos: el principal es la entidad
+  Cedar `Iam::User` cuyo identificador coincide con el `sub` del
+  token (`hrn:hodei:iam::<account>:User/<usuario>`) y con su claim
+  `account`. Sembrar el primer operador es, en orden: crear el
+  Secret con el secreto JWT, darle a ese principal los permits
+  necesarios en `policiesCedar` (empieza por `AccessAdminApi` y
+  las acciones de gestión que vayas a ejercer, y amplía con
+  criterio de mínimo privilegio desde `src/actions.rs`;
+  `config/examples/policies.cedar` es una plantilla de ejemplo
+  con otro principal), y acuñar tokens con ese `sub`/`account` y
+  el `iss`/`aud` declarados. El ejemplo mínimo de arriba deja a
+  `operator` listo para abrir la superficie administrativa y
+  crear/configurar el primer repositorio.
 
 ## TLS hacia Dgraph
 
@@ -780,25 +857,35 @@ helm get values hodei -n "$NS" --all | grep -A6 '^security:'
   completo y actualizar:
 
   ```yaml
-  # Fragmento sobre tu copia de valores. Los ficheros los crea el
-  # operador: el schema.json y la policies.cedar de
-  # config/community/, con el principal real de tu política, en un
-  # ConfigMap (aquí, el nombre del laboratorio); el chart no
-  # renderiza su contenido.
+  # Fragmento sobre tu copia de valores (HSP-533.1): el chart
+  # renderiza y monta el bundle desde TU contenido declarado en
+  # values — no trae política por defecto. Parte de
+  # config/examples/ (el schema de examples declara las 26 acciones
+  # Artifacts más Admin::AccessAdminApi; el de config/community/
+  # no declara el namespace Admin y no sirve con la superficie
+  # administrativa abierta), sustituye el principal por el real y
+  # extiende los permits según src/actions.rs. Si no quieres pegar
+  # el contenido en values, pásalo al ejecutar helm con
+  # --set-file security.authorizationBundle.policiesCedar=<fichero>
+  # --set-file security.authorizationBundle.schemaJson=<fichero>
+  # (ver el apartado del bundle en «Secretos»). La vía externa —
+  # tu ConfigMap/Secret montado con extraVolumes, como el histórico
+  # hodei-lab-cedar del laboratorio — sigue funcionando igual, con
+  # security.authorizationBundle desactivado.
   security:
     authIssuer: "https://issuer.hodei-lab.example"  # el emisor que firmará los tokens
     authAudience: "hodei-artifacts"
-    authorizationPolicyPath: "/etc/hodei/policies.cedar"
-    authorizationSchemaPath: "/etc/hodei/schema.json"
+    # Sin declarar authorizationPolicyPath/authorizationSchemaPath,
+    # el chart monta sus ficheros en /etc/hodei/policies.cedar y
+    # /etc/hodei/schema.json y renderiza esas rutas en el entorno.
+    authorizationBundle:
+      enabled: true
+      policiesCedar: |-
+        permit(principal == Iam::User::"hrn:hodei:iam::lab:User/ux-tester", action == Artifacts::Action::"ReadRepository", resource);
+      schemaJson: |-
+        { … contenido literal completo de config/examples/schema.json … }
   secrets:
     existingSecret: hodei-runtime        # clave auth-jwt-secret (el perfil de producción ya lo declara)
-  extraVolumes:
-    - name: cedar
-      configMap: {name: hodei-lab-cedar}
-  extraVolumeMounts:
-    - name: cedar
-      mountPath: /etc/hodei
-      readOnly: true
   ```
 
   ```bash
@@ -868,7 +955,8 @@ perfil (verificado en vivo en DPL-04).** Una instalación recién
 hecha con `values-production.yaml` no ofrece ninguna vía
 documentada para dar de alta el primer dato por API: la
 superficie administrativa queda cerrada (la configuración de la
-imagen declara `admin_api_enabled = false`), el chart no declara
+imagen declara `admin_api_enabled = false` y el perfil no activa
+`security.adminApiEnabled`), este perfil no declara
 el bundle `security` (sin autenticador configurado, el gate
 mantiene la superficie cerrada y el OpenAPI desplegado no expone
 ni rutas de creación ni esquemas de seguridad), y no existe
@@ -879,8 +967,18 @@ verificación anterior (HSP-516): allí está el remedio de valores
 completo, y aquí solo se constata que, sin declararlo, tampoco hay
 primer dato. Para poblar por API hace falta lo que ese paso
 describe para el login —declarar el bundle `security` completo con
-política y esquema reales montados— y además habilitar
-`admin_api_enabled` en tu capa de configuración de la imagen.
+política y esquema reales (renderizados y montados por el chart
+con `security.authorizationBundle`, o montados por ti con
+`extraVolumes`)— y además habilitar el interruptor con
+`security.adminApiEnabled: true` en tus valores del chart
+(HSP-533.1; sin ese value, el equivalente sigue siendo el env
+`HODEI_SECURITY__ADMIN_API_ENABLED` vía `extraEnv` o tu capa de
+configuración de la imagen). Con el bundle y el interruptor
+declarados, el principal operador del apartado del bundle puede
+ejercer la superficie administrativa (incluido
+`Admin::AccessAdminApi` en su política) y crear el primer dato;
+el esquema debe ser el completo de `config/examples/`, que sí
+declara el namespace `Admin`.
 Hasta entonces, el testigo de persistencia de una instalación
 recién hecha es a nivel de almacén —un objeto en el bucket de
 Garage escrito y releído con el par S3 del operador (la
@@ -1183,8 +1281,10 @@ con `ADDRESS` vacío, o `curl` da 404/timeout en el host).
   los pods (`kubectl rollout restart deploy/…`): las variables
   de entorno solo se inyectan al crear el contenedor. Para la
   superficie JWT, además, declara el bundle `security` completo
-  en tus valores y monta los ficheros de política y esquema en
-  las rutas declaradas (`extraVolumes`/`extraVolumeMounts`).
+  en tus valores y pon los ficheros de política y esquema en las
+  rutas declaradas: los renderiza y monta el chart con
+  `security.authorizationBundle` (HSP-533.1) o los montas tú con
+  `extraVolumes`/`extraVolumeMounts`.
 
 **Multi-Attach / `FailedAttachVolume` en claims RWO** (pod en
 `ContainerCreating` tras perder un nodo, con eventos de

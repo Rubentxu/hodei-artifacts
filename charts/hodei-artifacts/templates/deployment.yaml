@@ -1,5 +1,45 @@
 {{- $profile := include "hodei.profile" . -}}
 {{- $binding := include "hodei.storage.binding" . | fromJson -}}
+{{- /* Chart-managed Cedar bundle (HSP-533.1): the operator declares
+the content in its own values; the effective paths default to
+/etc/hodei/policies.cedar and /etc/hodei/schema.json when the
+authorization*Path values stay empty. Content without enabled (or
+enabled without content) fails here instead of being silently
+ignored or rendering an empty bundle. */}}
+{{- $sec := .Values.security -}}
+{{- $cedarBundle := $sec.authorizationBundle | default dict -}}
+{{- $cedarEnabled := eq (toString ($cedarBundle.enabled | default false)) "true" -}}
+{{- $cedarPolicies := toString ($cedarBundle.policiesCedar | default "") -}}
+{{- $cedarSchema := toString ($cedarBundle.schemaJson | default "") -}}
+{{- $effectivePolicyPath := default "/etc/hodei/policies.cedar" $sec.authorizationPolicyPath -}}
+{{- $effectiveSchemaPath := default "/etc/hodei/schema.json" $sec.authorizationSchemaPath -}}
+{{- if and (not $cedarEnabled) (or (trim $cedarPolicies) (trim $cedarSchema)) -}}
+{{- fail "security.authorizationBundle: policiesCedar/schemaJson are declared but authorizationBundle.enabled is false: set security.authorizationBundle.enabled: true to render the chart-managed bundle, or remove the content (with the bundle disabled, the operator's own ConfigMap/Secret via extraVolumes remains the way)" -}}
+{{- end -}}
+{{- if $cedarEnabled -}}
+{{- if or (not (trim $cedarPolicies)) (not (trim $cedarSchema)) -}}
+{{- fail "security.authorizationBundle.enabled is true but the bundle content is incomplete: declare both security.authorizationBundle.policiesCedar and security.authorizationBundle.schemaJson (the chart ships no policy by default; the content lives in the operator's values) or set security.authorizationBundle.enabled: false" -}}
+{{- end -}}
+{{- if not (regexMatch "^/" (toString $effectivePolicyPath)) -}}
+{{- fail (printf "security.authorizationPolicyPath %q must be an absolute path: it is where the chart mounts the rendered policies.cedar" (toString $effectivePolicyPath)) -}}
+{{- end -}}
+{{- if not (regexMatch "^/" (toString $effectiveSchemaPath)) -}}
+{{- fail (printf "security.authorizationSchemaPath %q must be an absolute path: it is where the chart mounts the rendered schema.json" (toString $effectiveSchemaPath)) -}}
+{{- end -}}
+{{- if eq $effectivePolicyPath $effectiveSchemaPath -}}
+{{- fail (printf "security.authorizationPolicyPath and security.authorizationSchemaPath must be distinct paths (both are %q): the chart mounts policies.cedar and schema.json as separate files" (toString $effectivePolicyPath)) -}}
+{{- end -}}
+{{- range .Values.extraVolumes -}}
+{{- if eq (get . "name") "cedar-bundle" -}}
+{{- fail "extraVolumes declares a volume named cedar-bundle, which the chart reserves for the chart-managed Cedar bundle: rename the operator volume or disable security.authorizationBundle" -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.extraVolumeMounts -}}
+{{- if eq (get . "name") "cedar-bundle" -}}
+{{- fail "extraVolumeMounts declares a mount named cedar-bundle, which the chart reserves for the chart-managed Cedar bundle: rename the operator mount or disable security.authorizationBundle" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.graph.tls.enabled -}}
 {{- if not (trim (toString .Values.graph.tls.caConfigMap)) -}}
 {{- fail "graph.tls.caConfigMap is required when graph.tls.enabled: provide an existing ConfigMap with key ca.crt" -}}
@@ -23,6 +63,10 @@
 {{- end -}}
 {{- range .Values.extraVolumeMounts -}}
 {{- $mounts = append $mounts (dict "name" .name "path" .mountPath) -}}
+{{- end -}}
+{{- if $cedarEnabled -}}
+{{- $mounts = append $mounts (dict "name" "cedar-bundle" "path" $effectivePolicyPath) -}}
+{{- $mounts = append $mounts (dict "name" "cedar-bundle" "path" $effectiveSchemaPath) -}}
 {{- end -}}
 {{- range $mounts -}}
 {{- $path := clean (toString .path) -}}
@@ -53,15 +97,27 @@ JWT secret from secrets.existingSecret, which crashed every API pod
 of a runbook install (verified live in DPL-04) — so the JWT secret
 renders only inside a complete bundle, and a partial declaration
 fails here at render time instead. */}}
-{{- $sec := .Values.security -}}
 {{- $bundleDeclared := 0 -}}
 {{- range list $sec.authIssuer $sec.authAudience $sec.authorizationPolicyPath $sec.authorizationSchemaPath -}}
 {{- if . }}{{- $bundleDeclared = add $bundleDeclared 1 }}{{- end -}}
 {{- end -}}
-{{- if and (gt $bundleDeclared 0) (lt $bundleDeclared 4) -}}
+{{- /* With the chart-managed bundle the two paths always have an
+effective value (declared or the /etc/hodei defaults), so only the
+issuer and the audience can still be missing. */}}
+{{- $effectiveBundleDeclared := $bundleDeclared -}}
+{{- if $cedarEnabled -}}
+{{- $effectiveBundleDeclared = 2 -}}
+{{- range list $sec.authIssuer $sec.authAudience -}}
+{{- if . }}{{- $effectiveBundleDeclared = add $effectiveBundleDeclared 1 }}{{- end -}}
+{{- end -}}
+{{- if lt $effectiveBundleDeclared 4 -}}
+{{- fail "security.authorizationBundle.enabled: the chart declares the policy/schema paths (security.authorizationPolicyPath/security.authorizationSchemaPath, or the /etc/hodei defaults), but the production-auth bundle is partial: declare security.authIssuer and security.authAudience together with the bundle content and secrets.existingSecret, or disable the chart-managed bundle" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (not $cedarEnabled) (gt $bundleDeclared 0) (lt $bundleDeclared 4) -}}
 {{- fail "security: declare the full production-auth bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath and security.authorizationSchemaPath together) or none of them: the product refuses to boot with a partial bundle, and the JWT secret is only rendered inside a complete one" -}}
 {{- end -}}
-{{- if and (eq $bundleDeclared 4) (not .Values.secrets.existingSecret) -}}
+{{- if and (eq $effectiveBundleDeclared 4) (not .Values.secrets.existingSecret) -}}
 {{- fail "security: the declared production-auth bundle requires secrets.existingSecret (the JWT secret source, key secrets.jwtSecretKey): declare it or drop the bundle" -}}
 {{- end -}}
 {{- /* Console trap (HSP-516): opt-in hard guard. With the console on and
@@ -69,7 +125,7 @@ no bundle, the deployment is healthy, the console is served and nobody
 can log in (every token is 401, with no first-data path). By default
 the chart only WARNS (NOTES.txt + runbook verification); a profile
 that declares the requirement fails here at render time instead. */}}
-{{- if and .Values.security.requireBundleForConsole .Values.console.enabled (lt $bundleDeclared 4) -}}
+{{- if and .Values.security.requireBundleForConsole .Values.console.enabled (lt $effectiveBundleDeclared 4) -}}
 {{- fail "security.requireBundleForConsole is set and console.enabled is true, but the production-auth bundle is not declared: without it no token can be accepted and nobody can log in (every request is 401). Declare the full bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath, security.authorizationSchemaPath, plus secrets.existingSecret and the policy/schema files mounted at those paths), or set console.enabled=false for a headless install, or unset security.requireBundleForConsole to accept a console nobody can log into" -}}
 {{- end -}}
 apiVersion: apps/v1
@@ -327,9 +383,12 @@ spec:
             production-auth bundle (declared at the top of this
             template): alone it trips the product's fail-closed
             config validator and no pod boots. The policy/schema
-            files at the declared paths are mounted by the operator
-            via extraVolumes/extraVolumeMounts. */}}
-            {{- if eq $bundleDeclared 4 }}
+            files at the effective paths are mounted by the operator
+            via extraVolumes/extraVolumeMounts, or rendered and
+            mounted by the chart from security.authorizationBundle
+            (HSP-533.1); the paths rendered here are the effective
+            ones in both cases. */}}
+            {{- if eq $effectiveBundleDeclared 4 }}
             - name: HODEI_SECURITY__AUTH_JWT_SECRET
               valueFrom:
                 secretKeyRef:
@@ -341,9 +400,9 @@ spec:
             - name: HODEI_SECURITY__AUTH_AUDIENCE
               value: {{ $sec.authAudience | quote }}
             - name: HODEI_SECURITY__AUTHORIZATION_POLICY_PATH
-              value: {{ $sec.authorizationPolicyPath | quote }}
+              value: {{ $effectivePolicyPath | quote }}
             - name: HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH
-              value: {{ $sec.authorizationSchemaPath | quote }}
+              value: {{ $effectiveSchemaPath | quote }}
             {{- end }}
             - name: HODEI_METADATA_SIGNER_ARMOR
               valueFrom:
@@ -351,6 +410,17 @@ spec:
                   name: {{ .Values.secrets.existingSecret }}
                   key: {{ .Values.secrets.metadataSignerKey }}
                   optional: true
+            {{- end }}
+            {{- /* The administrative-surface switch (HSP-533.1):
+            opt-in, absent from the environment when off — the image
+            default (false) governs, exactly like the other opt-in
+            envs of this chart. On, it only opens the product switch:
+            the gate still requires a configured authenticator and
+            authorizer plus a Cedar permit of Admin::AccessAdminApi
+            for the principal on every admin route. */}}
+            {{- if eq (toString ($sec.adminApiEnabled | default false)) "true" }}
+            - name: HODEI_SECURITY__ADMIN_API_ENABLED
+              value: "true"
             {{- end }}
             {{- if .Values.signing.existingSecret }}
             - name: HODEI_SIGNING__TTL_SECS
@@ -432,6 +502,20 @@ spec:
               mountPath: /etc/hodei/s3
               readOnly: true
             {{- end }}
+            {{- /* The chart-managed Cedar bundle (HSP-533.1): each
+            rendered key is mounted as a single file (subPath) at its
+            effective authorization path, so both paths may live in
+            the same directory or in different ones. */}}
+            {{- if $cedarEnabled }}
+            - name: cedar-bundle
+              mountPath: {{ $effectivePolicyPath | quote }}
+              subPath: policies.cedar
+              readOnly: true
+            - name: cedar-bundle
+              mountPath: {{ $effectiveSchemaPath | quote }}
+              subPath: schema.json
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -479,6 +563,17 @@ spec:
             name: {{ . }}
             items:
               - {key: ca.crt, path: ca.crt}
+        {{- end }}
+        {{- /* The chart-managed Cedar bundle (HSP-533.1): the
+        ConfigMap the operator content declared in values renders
+        into (templates/cedar-bundle.yaml). */}}
+        {{- if $cedarEnabled }}
+        - name: cedar-bundle
+          configMap:
+            name: {{ include "hodei.cedar.fullname" . }}
+            items:
+              - {key: policies.cedar, path: policies.cedar}
+              - {key: schema.json, path: schema.json}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

@@ -66,6 +66,15 @@ credentialMode=secretRef with s3.existingSecret.
 {{- range list .Values.security.authIssuer .Values.security.authAudience .Values.security.authorizationPolicyPath .Values.security.authorizationSchemaPath -}}
 {{- if . }}{{- $secBundle = add $secBundle 1 }}{{- end -}}
 {{- end -}}
+{{- $cedarB := .Values.security.authorizationBundle | default dict -}}
+{{- if eq (toString ($cedarB.enabled | default false)) "true" -}}
+{{- /* The chart declares both paths itself (declared or defaulted), so
+issuer + audience complete the bundle. */}}
+{{- $secBundle = 2 -}}
+{{- range list .Values.security.authIssuer .Values.security.authAudience -}}
+{{- if . }}{{- $secBundle = add $secBundle 1 }}{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.console.enabled (eq $secBundle 0) }}
 
 WARNING (console without the security bundle, HSP-516): console.enabled is true but no
@@ -74,7 +83,8 @@ served and every login attempt fails with 401. This deployment is NOT ready for 
 use; do not hand it over as ready. Remedy: declare the full production-auth bundle
 (security.authIssuer, security.authAudience, security.authorizationPolicyPath,
 security.authorizationSchemaPath, secrets.existingSecret with the JWT secret, and the
-policy/schema files mounted at the declared paths), or set console.enabled=false if this
+policy/schema files at the declared paths — mounted by you via extraVolumes or rendered
+by the chart from security.authorizationBundle), or set console.enabled=false if this
 install is headless by design. A profile that wants this as a hard render error sets
 security.requireBundleForConsole: true.
 {{- end }}
