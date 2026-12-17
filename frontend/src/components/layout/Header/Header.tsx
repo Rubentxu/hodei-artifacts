@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Menu, Moon, Sun, X } from 'lucide-react';
 import { useAuth } from '@/shared/stores/auth.store';
@@ -58,7 +58,10 @@ const Header = () => {
   }, [location.pathname]);
 
   // Use the browser's modal-dialog behavior for inertness and tab containment.
-  useEffect(() => {
+  // A layout effect, not a passive one: closing flips the drawer inert
+  // (below) while its first link may still hold focus, so the dialog must
+  // close and return focus before anything paints in between.
+  useLayoutEffect(() => {
     const dialog = mobileMenuDialogRef.current;
     if (!dialog) {
       return;
@@ -214,6 +217,13 @@ const Header = () => {
           ref={mobileMenuDialogRef}
           id="mobile-primary-nav"
           aria-label="Mobile navigation menu"
+          // Inert while collapsed, not just visually closed: an inert
+          // subtree leaves the tab order, hit testing and the
+          // accessibility tree even if author CSS ever overrides the
+          // closed dialog's `display: none`. `aria-hidden` alone would
+          // not leave the tab order, and warns while a closing link
+          // still holds focus; inert blur is the behaviour we want.
+          inert={!mobileMenuOpen}
           onCancel={event => {
             event.preventDefault();
             setMobileMenuOpen(false);

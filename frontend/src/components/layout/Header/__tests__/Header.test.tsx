@@ -322,6 +322,77 @@ describe('Header canonical navigation', () => {
       screen.queryByRole('navigation', { name: 'Mobile primary navigation' })
     ).not.toBeInTheDocument();
     expect(toggleButton).toHaveFocus();
+    // Closing re-applies the collapsed concealment: the dialog subtree
+    // is inert again and only the primary navigation exposes its links.
+    expect(dialog).toHaveAttribute('inert');
+    expect(screen.getAllByRole('link', { name: 'Overview' })).toHaveLength(1);
+  });
+
+  it('keeps the collapsed mobile navigation out of the accessibility tree and tab order', async () => {
+    const user = userEvent.setup();
+    const { container } = renderHeader('/');
+
+    const toggleButton = screen.getByRole('button', {
+      name: 'Open navigation menu',
+    });
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false');
+
+    const dialog = container.querySelector('#mobile-primary-nav');
+    expect(dialog).not.toBeNull();
+    expect(dialog).toHaveAttribute('inert');
+
+    // One exposed navigation landmark, and no duplicate mobile links:
+    // the collapsed drawer must not compete with the primary nav.
+    expect(
+      screen.queryByRole('navigation', { name: 'Mobile primary navigation' })
+    ).toBeNull();
+    const landmarks = screen.getAllByRole('navigation');
+    expect(landmarks).toHaveLength(1);
+    expect(landmarks[0]).toHaveAttribute('aria-label', 'Primary navigation');
+    expect(screen.getAllByRole('link', { name: 'Overview' })).toHaveLength(1);
+    expect(
+      screen.getAllByRole('link', { name: 'Administration' })
+    ).toHaveLength(1);
+
+    // Tabbing through the header never lands inside the collapsed drawer.
+    for (let step = 0; step < 10; step++) {
+      await user.tab();
+      expect(dialog?.contains(document.activeElement)).not.toBe(true);
+    }
+  });
+
+  it('removes inert while the mobile menu is open and reapplies it when the toggle closes it', async () => {
+    const user = userEvent.setup();
+    const { container } = renderHeader('/');
+    const dialog = container.querySelector('#mobile-primary-nav');
+    expect(dialog).toHaveAttribute('inert');
+
+    const toggleButton = screen.getByRole('button', {
+      name: 'Open navigation menu',
+    });
+    await user.click(toggleButton);
+
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'true');
+    expect(dialog).not.toHaveAttribute('inert');
+    const mobileNav = screen.getByRole('navigation', {
+      name: 'Mobile primary navigation',
+    });
+    const mobileLinks = within(mobileNav).getAllByRole('link');
+    expect(mobileLinks[0]).toHaveFocus();
+    await user.tab();
+    expect(mobileLinks[1]).toHaveFocus();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Close navigation menu' })
+    );
+
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false');
+    expect(dialog).toHaveAttribute('inert');
+    expect(
+      screen.queryByRole('navigation', { name: 'Mobile primary navigation' })
+    ).toBeNull();
+    expect(screen.getAllByRole('link', { name: 'Overview' })).toHaveLength(1);
+    expect(toggleButton).toHaveFocus();
   });
 
   it('toggles light and dark theme classes on the document root', async () => {
