@@ -29,6 +29,54 @@ import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import type { User } from '@/shared/types';
 
+/** A complete package detail answer, for the document-title route test. */
+const detailPackage = {
+  repository: 'libs',
+  asset_path: 'requests/2.32.3/requests-2.32.3.tar.gz',
+  package_name: 'requests',
+  package_version: '2.32.3',
+  digest: { algorithm: 'sha256', value: 'a'.repeat(64) },
+  size_bytes: 2048,
+  updated_at: '2026-11-17T00:00:00Z',
+  download: {
+    kind: 'direct',
+    surface: 'repository',
+    repository: 'libs',
+    path: 'requests/2.32.3/requests-2.32.3.tar.gz',
+  },
+  blob: {
+    digest: { algorithm: 'sha256', value: 'a'.repeat(64) },
+    scope: 'global',
+    size_bytes: 2048,
+    updated_at: '2026-11-17T00:00:00Z',
+  },
+  published: {
+    package_name: 'requests',
+    package_version: '2.32.3',
+    digest: { algorithm: 'sha256', value: 'a'.repeat(64) },
+    size_bytes: 2048,
+    published_at: '2026-11-17T00:00:00Z',
+  },
+  lineage: { subject: null, referrers: [] },
+  capsule: {
+    subject: 'hrn:hodei:artifacts:eu:acme:repository/libs',
+    version: '1',
+    content_hash: 'b'.repeat(64),
+    profile: {
+      subject: {
+        partition: 'hodei',
+        service: 'artifacts',
+        region: 'eu',
+        account_id: 'acme',
+        resource_type: 'repository',
+        resource_id: 'libs',
+      },
+      dimensions: [{ name: 'integrity', state: 'verified', evidence: [] }],
+    },
+  },
+  trust: { state: 'quarantined', decision: null },
+};
+
 const authenticatedUser: User = {
   id: 'principal-router-test',
   email: 'router@example.org',
@@ -448,6 +496,9 @@ describe('Route authentication guard', () => {
 });
 
 describe('Published browser router', () => {
+  afterEach(() => {
+    document.title = 'Hodei Artifacts';
+  });
   it('redirects the legacy repository address to the scoped catalog browser inside the published prefix', async () => {
     act(() => useAuthStore.getState().login(authenticatedUser, 'token-router'));
     const queryClient = new QueryClient({
@@ -727,5 +778,181 @@ describe('Published browser router', () => {
     expect(links.length).toBeGreaterThan(0);
     for (const href of links) expect(href).toMatch(/^\/portal\/tools(?:\/|$)/);
     act(() => useAuthStore.getState().logout());
+  });
+
+  it('titles the document per route through the published router (HSP-549)', async () => {
+    server.use(
+      http.get('/api/v1/iam/policies', () =>
+        HttpResponse.json({ policies: [] })
+      ),
+      http.get('/api/v1/account/usage', () =>
+        HttpResponse.json({ account: 'acme' })
+      )
+    );
+    act(() => useAuthStore.getState().login(authenticatedUser, 'token-router'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    );
+    const navigateTo = async (path: string) => {
+      await act(async () => {
+        await router.navigate(path);
+      });
+    };
+    try {
+      await navigateTo('/console/repositories');
+      expect(
+        await screen.findByTestId('catalog-repositories-page')
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Repositories · Hodei Artifacts')
+      );
+
+      await navigateTo('/console/browse');
+      expect(
+        await screen.findByTestId('catalog-browse-page')
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Browse · Hodei Artifacts')
+      );
+
+      await navigateTo('/');
+      expect(await screen.findByTestId('overview-page')).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Dashboard · Hodei Artifacts')
+      );
+
+      // An alias announces the screen it lands on, not itself.
+      await navigateTo('/dashboard');
+      expect(await screen.findByTestId('overview-page')).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Dashboard · Hodei Artifacts')
+      );
+
+      // The retired repository address lands on the scoped browser:
+      // the document and the screen agree.
+      await navigateTo('/repositories/repo-1');
+      expect(
+        await screen.findByTestId('catalog-browse-page')
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/portal/tools/console/browse');
+      await waitFor(() =>
+        expect(document.title).toBe('Browse · Hodei Artifacts')
+      );
+
+      await navigateTo('/settings/policies');
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Access Policies',
+          level: 1,
+        })
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Access Policies · Hodei Artifacts')
+      );
+
+      // A gated address still titles its own screen.
+      await navigateTo('/settings/tokens');
+      expect(
+        await screen.findByTestId('capability-unavailable')
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('API Tokens · Hodei Artifacts')
+      );
+
+      await navigateTo('/admin');
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Administration',
+          level: 1,
+        })
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Administration · Hodei Artifacts')
+      );
+
+      await navigateTo('/definitely-not-a-route');
+      expect(
+        await screen.findByRole('heading', { name: 'Page not found' })
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Page not found · Hodei Artifacts')
+      );
+
+      act(() => useAuthStore.getState().logout());
+      await navigateTo('/login');
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Sign in · Hodei Artifacts')
+      );
+    } finally {
+      view.unmount();
+      act(() => useAuthStore.getState().logout());
+    }
+  });
+
+  it('titles the artifact detail with the loaded artifact path, then yields the title to the next route (HSP-549)', async () => {
+    server.use(
+      http.get('/api/v1/packages/:repository/*', () =>
+        HttpResponse.json(detailPackage)
+      )
+    );
+    act(() => useAuthStore.getState().login(authenticatedUser, 'token-router'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    );
+    try {
+      await act(async () => {
+        await router.navigate(
+          '/console/packages/libs/requests/2.32.3/requests-2.32.3.tar.gz'
+        );
+      });
+      // The page H1 names the artifact from the route; the detail
+      // view below it keeps its own H2 name.
+      expect(
+        await screen.findByRole('heading', {
+          name: 'requests/2.32.3/requests-2.32.3.tar.gz',
+          level: 1,
+        })
+      ).toBeInTheDocument();
+      expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+      expect(
+        await screen.findByRole('heading', { name: 'requests', level: 2 })
+      ).toBeInTheDocument();
+      // The document title is the loaded artifact's path: the route
+      // declares no interim generic name for this screen.
+      await waitFor(() =>
+        expect(document.title).toBe(
+          'requests/2.32.3/requests-2.32.3.tar.gz · Hodei Artifacts'
+        )
+      );
+      expect(document.title).not.toContain('Asset ·');
+
+      await act(async () => {
+        await router.navigate('/console/browse');
+      });
+      expect(
+        await screen.findByTestId('catalog-browse-page')
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(document.title).toBe('Browse · Hodei Artifacts')
+      );
+    } finally {
+      view.unmount();
+      act(() => useAuthStore.getState().logout());
+    }
   });
 });
