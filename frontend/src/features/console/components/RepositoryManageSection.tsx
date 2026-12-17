@@ -27,7 +27,8 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Spinner } from '@/components/ui/Spinner';
 
-import { failureOf } from '../api/errors';
+import { failureOf, theServerMessageOf } from '../api/errors';
+import type { Failure } from '../api/errors';
 import type {
   PatchRepositoryConfigurationBody,
   PublisherSpecBody,
@@ -271,6 +272,40 @@ const publisherRegistered = (
     found.subject === spec.subject &&
     sameClaims(claimsOf(found.claims), claimsOf(spec.claims))
   );
+};
+
+/** The body of a failed request, when there was one. */
+const responseDataOf = (error: unknown): unknown => {
+  if (typeof error !== 'object' || error === null) return undefined;
+  return (error as { response?: { data?: unknown } }).response?.data;
+};
+
+/** What this section says when the registry is full and the server said no motive. */
+const PUBLISHER_LIMIT_MESSAGE =
+  'This repository has reached the maximum number of trusted publishers. Remove an existing publisher before registering a new one.';
+
+/**
+ * What a refused publisher registration says in this section.
+ *
+ * On this endpoint a 409 never means a duplicate: the service answers
+ * it only when the registry already holds the maximum number of
+ * trusted publishers and the ID is new — replacing an existing ID
+ * never counts against the maximum — and it carries that precise
+ * motive as plain text. The generic conflict wording ("It already
+ * exists.") would say the opposite of the truth, so a 409 here is
+ * read as the specific `limit` failure, with the server motive when
+ * it brought one and the quota sentence when it did not. Every other
+ * answer keeps the generic translation of `failureOf`, unchanged.
+ */
+const publisherRegistrationFailureOf = (error: unknown): Failure => {
+  const failure = failureOf(error);
+  if (failure.status !== 409) return failure;
+  return {
+    ...failure,
+    kind: 'limit',
+    message:
+      theServerMessageOf(responseDataOf(error)) ?? PUBLISHER_LIMIT_MESSAGE,
+  };
 };
 
 /** A served setting value, as text: scalars plainly, structures as JSON. */
@@ -752,6 +787,11 @@ export const RepositoryManageSection = ({
             publisherSubject.trim().length === 0
           ? 'Issuer, audience, JWKS URL and subject are all required.'
           : publisherClaimsParsed.error;
+  // The read binding this registration would replace, when the typed ID
+  // is already in the registry as read.
+  const existingPublisher =
+    publishers.data?.find(publisher => publisher.id === publisherId.trim()) ??
+    null;
 
   const parsedTags = parseTagsInput(tagsInput);
   const tagsUnchanged = sameJson(parsedTags, currentTags ?? []);
@@ -1720,6 +1760,13 @@ export const RepositoryManageSection = ({
         onConfirm={confirmRegisterPublisher}
       >
         <div className="flex flex-col gap-3">
+          {existingPublisher && (
+            <p className="text-xs font-medium text-[var(--hodei-warning-text)]">
+              An existing publisher with this ID will be replaced. Its current
+              binding is issuer {existingPublisher.issuer}, subject{' '}
+              {existingPublisher.subject}.
+            </p>
+          )}
           <dl className="grid gap-2 rounded-md border border-[var(--hodei-border)] bg-[var(--hodei-surface-muted)] p-3 text-sm">
             <div>
               <dt className="inline text-[var(--hodei-text-muted)]">
@@ -1763,7 +1810,9 @@ export const RepositoryManageSection = ({
             )}
           </dl>
           {putPublisher.error && (
-            <FailureNotice failure={failureOf(putPublisher.error)} />
+            <FailureNotice
+              failure={publisherRegistrationFailureOf(putPublisher.error)}
+            />
           )}
         </div>
       </ConfirmDialog>

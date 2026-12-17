@@ -734,6 +734,10 @@ describe('repository management from the card', () => {
     expect(
       within(dialog).getByText(/will let the identity with issuer/)
     ).toBeInTheDocument();
+    // The ID is new in the re-read registry: no replacement is warned.
+    expect(
+      within(dialog).queryByText(/will be replaced/i)
+    ).not.toBeInTheDocument();
     expect(
       within(dialog).getByText('repo:owner/repo:ref:refs/tags/v1')
     ).toBeInTheDocument();
@@ -762,6 +766,101 @@ describe('repository management from the card', () => {
     expect(within(card).getByText('ci-release')).toBeInTheDocument();
     // The confirmed form is cleared: the binding now lives in the list.
     expect(within(card).getByLabelText(/Publisher ID/)).toHaveValue('');
+  });
+
+  it('warns that an existing publisher ID will be replaced in the confirmation dialog', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.get('/api/v1/trusted-publishers/releases', () =>
+        HttpResponse.json([
+          storedPublisher({
+            issuer: 'https://old-issuer.example.org',
+            subject: 'repo:owner/repo:ref:refs/heads/old',
+          }),
+        ])
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText('ci-release');
+    await fillPublisherForm(user, card);
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+
+    // The final confirmation says expressly that the read binding is
+    // replaced, and names its current issuer and subject, not the typed ones.
+    const dialog = await screen.findByRole('dialog');
+    const warning = await within(dialog).findByText(/will be replaced/i);
+    expect(warning).toHaveTextContent(
+      'An existing publisher with this ID will be replaced'
+    );
+    expect(warning).toHaveTextContent('https://old-issuer.example.org');
+    expect(warning).toHaveTextContent('repo:owner/repo:ref:refs/heads/old');
+  });
+
+  it('shows the maximum-publishers motive on a 409 instead of saying it already exists', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      // The backend motive for a full registry, as plain text (the
+      // publishers handler answers it verbatim with the 409).
+      http.put('/api/v1/trusted-publishers/:repository/:id', () =>
+        HttpResponse.text(
+          'the repository has the maximum number of trusted publishers',
+          { status: 409 }
+        )
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText(/No trusted publisher is registered/);
+    await fillPublisherForm(user, card);
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'the repository has the maximum number of trusted publishers'
+    );
+    expect(alert.textContent).not.toContain('It already exists');
+  });
+
+  it('shows the maximum-publishers motive on a 409 with no server text', async () => {
+    const user = await renderRepositories([RELEASES]);
+    server.use(
+      http.get('/api/v1/catalog/repositories/releases/configuration', () =>
+        HttpResponse.json(storedConfiguration())
+      ),
+      http.put('/api/v1/trusted-publishers/:repository/:id', () =>
+        HttpResponse.text('', { status: 409 })
+      )
+    );
+
+    const card = await openManage(user, 'releases');
+    await within(card).findByText(/No trusted publisher is registered/);
+    await fillPublisherForm(user, card);
+    await user.click(
+      within(card).getByRole('button', { name: 'Register publisher' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Register publisher' })
+    );
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('maximum number of trusted publishers');
+    expect(alert.textContent).not.toContain('It already exists');
   });
 
   it('does not claim a registration that the re-read contradicts', async () => {
