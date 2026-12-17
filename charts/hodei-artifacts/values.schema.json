@@ -338,6 +338,38 @@
         "additionalEgress": {"type": "array", "items": {"type": "object"}}
       }
     },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {"type": "string"},
+            "tag": {"type": "string"},
+            "digest": {"type": "string"},
+            "pullPolicy": {"type": "string", "enum": ["Always", "Never", "IfNotPresent"]}
+          }
+        },
+        "timeoutSeconds": {"type": "integer"},
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": {"type": ["string", "number"]}
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": {"type": ["string", "number"]}
+            }
+          }
+        }
+      }
+    },
     "garage": {
       "type": "object",
       "additionalProperties": false,

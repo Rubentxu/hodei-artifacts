@@ -273,14 +273,16 @@ security:
   # claro en values— renderiza
   # `HODEI_SECURITY__PUBLISHER_CREDENTIAL_SECRET` y monta el
   # intercambio OIDC de trusted publishers, gobernado por el
-  # permiso Cedar `ManageTrustedPublishers` de su bundle. OJO:
-  # con el secreto declarado el arranque exige además el proxy
-  # plane (el egress que obtiene los JWKS de los emisores); sin
-  # él, el producto no arranca, a propósito — una superficie
-  # que solo puede fallar cerrada es un error de despliegue, no
-  # un arranque degradado. Sin declararlo (este perfil), nada
-  # se renderiza y el handler responde 501 «trusted publishers
-  # are not configured»: la superficie queda inerte y honesta.
+  # permiso Cedar `ManageTrustedPublishers` de su bundle. Los
+  # JWKS de los emisores se obtienen por el egress configurado
+  # (`HODEI_PROXY__ALLOWED_HOSTS`): el perfil de grafo siempre
+  # construye el proxy plane, así que sin egress declarado la
+  # obtención falla cerrada en tiempo de petición, no en el
+  # arranque. Si declaras el secreto, el preflight exige además
+  # que exista con su clave antes de crear la API. Sin
+  # declararlo (este perfil), nada se renderiza y el handler
+  # responde 501 «trusted publishers are not configured»: la
+  # superficie queda inerte y honesta.
   # Es un secreto distinto del JWT de usuario (`secrets`): un
   # token de usuario nunca vale como credencial de publisher.
   publisherCredentialSecret:
@@ -435,4 +437,24 @@ networkPolicy:
   # Esta verificación es de diseño por render; que el tráfico
   # fluya con la policy activa en vivo lo ensaya HSP-533.3 en el
   # laboratorio antes de darlo por probado en un clúster real.
+  enabled: true
+
+# Preflight de instalación (DIST-07, HSP-542): ENCENDIDO en este
+# perfil. Un hook Helm pre-install/pre-upgrade (Job acotado, imagen
+# curlimages/curl del propio chart) comprueba contra el clúster —
+# antes de crear la API — que cada Secret declarado aquí existe en
+# el namespace con las claves que el despliegue consume:
+# `hodei-dgraph-credentials` (password), `hodei-dgraph-acl`
+# (hmac-secret), `hodei-s3` (access-key-id, secret-access-key),
+# `hodei-garage` (rpc-secret, admin-token) y `hodei-runtime`
+# (metadata-signer-armor; la clave JWT solo se exige si declaras
+# el bundle `security` completo, que es cuando se consume). La
+# lista la genera la plantilla desde estos valores, no a mano en
+# el script, y el hook solo lee nombres de claves, nunca valores:
+# si falta algo, la instalación falla con el remedio (el comando
+# de creación orientativo) en el log del Job. No crea ningún
+# secreto: crearlos sigue siendo el paso previo del operador (ver
+# «Secretos y CA» en el README). En laboratorios efímeros se salta
+# con `--set preflight.enabled=false`.
+preflight:
   enabled: true
