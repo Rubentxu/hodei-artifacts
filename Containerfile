@@ -12,7 +12,7 @@
 
 FROM docker.io/library/debian:bookworm-slim
 
-ARG VERSION=0.2.0
+ARG VERSION=0.7.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=1970-01-01T00:00:00Z
 
