@@ -103,7 +103,9 @@ fn duplicate_remote_delivery_has_no_double_effect() {
     )
     .with_decision_id("dec-local-dup");
     memory.record(&local).expect("first delivery records");
-    memory.record(&local).expect("same-fact redelivery is tolerated");
+    memory
+        .record(&local)
+        .expect("same-fact redelivery is tolerated");
     assert_eq!(memory.events(), vec![local.clone()]);
     let conflicting_local = AuditEvent::new(
         "evt-local-dup",
