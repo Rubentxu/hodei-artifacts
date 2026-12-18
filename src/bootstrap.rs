@@ -1077,20 +1077,24 @@ fn configure_production_security(
     // The embedded gate runs the mandatory guarantees around the Cedar
     // evaluation (authoritative local freshness; caller/binding providers
     // arrive with the IAM wiring). Failures block as Indeterminate, never
-    // as a permit.
-    let guaranteed = Arc::new(
-        crate::effective_authorization::GuaranteedAuthorizerPort::new(
-            Arc::new(SharedAuthorizer::new(Arc::new(cedar))),
-            |_| {
-                crate::effective_authorization::GuaranteeContext::authoritative_now(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_secs() as i64)
-                        .unwrap_or(0),
-                )
-            },
-        ),
-    );
+    // as a permit. Production holds no decision cache: the canonical
+    // GuaranteedAuthorizer wraps the Cedar Authorizer directly (through
+    // SharedAuthorizer), and retiring a permission propagates by
+    // publishing a new bundle and reloading/rolling out. The cached,
+    // ordered-invalidation path is the one proven in tests.
+    let guaranteed = Arc::new(SharedAuthorizer::new(Arc::new(
+        crate::effective_authorization::GuaranteedAuthorizer::new(Arc::new(cedar), |_| {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs() as i64)
+                .unwrap_or(0);
+            crate::effective_authorization::GuaranteeContext::new(
+                hodei_authz::FreshnessPolicy::authoritative(),
+                now_secs,
+                now_secs,
+            )
+        }),
+    )));
     Ok(state
         .with_authenticator(authenticator)
         .with_credential_expiry(credential_expiry)

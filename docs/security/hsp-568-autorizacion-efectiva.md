@@ -9,7 +9,7 @@ aquí como no ejecutado debe presentarse como soporte.
 
 | Perfil | Modo (`security.authorization.mode`) | Ejecución | Autoridad de datos | Estado real |
 |---|---|---|---|---|
-| Embebido | `embedded` (defecto) | Bibliotecas en el binario; evaluación Cedar en proceso sobre el bundle local | Almacén local del despliegue (Dgraph sigue siendo la autoridad de metadatos de Artifacts; el modo embebido no lo elimina) | **Soportado y probado**: el recorrido asignar → permitir → retirar → denegar se ejecuta sobre el evaluador Cedar real (`hodei-authz`), la puerta de garantías y la caché con invalidación |
+| Embebido | `embedded` (defecto) | Bibliotecas en el binario; evaluación Cedar en proceso sobre el bundle local | Almacén local del despliegue (Dgraph sigue siendo la autoridad de metadatos de Artifacts; el modo embebido no lo elimina) | **Soportado y probado**: el recorrido asignar → permitir → retirar → denegar se ejecuta sobre el evaluador Cedar real (`hodei-authz`), la puerta de garantías (el recorrido de retirada se prueba con la caché e invalidación ordenada del test; en producción el bootstrap envuelve `SharedAuthorizer` directo y la retirada se propaga por recarga/rollout del bundle) |
 | Remoto (gRPC/HVP) | `grpc` | Decisiones en el servicio HVP; el consumidor usa el adaptador tras `AuthorizationPort` | Stores del servicio central | **Contrato declarado, ejecución NOT_RUN**: el chart exige endpoint, referencia de store, identidad de transporte (SecretRef), CA y plazo; el binario compila la capacidad `hvp` y la puerta de arranque la exige, pero el transporte gRPC real no está cableado (el repositorio `hodei-verified-permissions` no está clonado en este workspace). Un pod `grpc` se niega a arrancar con error explícito; **no** cae en silencio a evaluación local |
 | Snapshot / proyección local | `snapshot` | — | — | **No soportado**: el schema del chart y el validador del producto rechazan el modo. No existe proyección local con vigencia declarada en este binario |
 
@@ -31,9 +31,13 @@ Todo cambio de permisos atraviesa tres revisiones monótonas
 
 Retirar un permiso es publicar una revisión nueva sin ese permiso:
 la misma petición, con el mismo llamante y en el mismo instante, pasa
-de `Permit` a denegación sobre el camino real (evaluador + caché
-invalidada en orden: primero se intercambian las políticas, después
-se invalida). Un permiso ya emitido (`Permit`) queda vinculado a
+de `Permit` a denegación sobre el evaluador real con la puerta de
+garantías. El test ejercita ese recorrido con la caché invalidada en
+orden (primero se intercambian las políticas, después se invalida);
+en producción no hay caché de decisiones: el bootstrap envuelve
+`SharedAuthorizer` directo sobre el evaluador Cedar y retirar un
+permiso se propaga publicando el bundle nuevo y recargando/rodando
+los pods (el chart rueda por checksum del bundle, ver Operación). Un permiso ya emitido (`Permit`) queda vinculado a
 cuenta, HRN y generación del recurso, acción y revisión efectiva; el
 caso de uso re-verifica esa vinculación al actuar
 (`execute_bound`/`verify_at_use`) y cualquier deriva bloquea como
@@ -65,7 +69,9 @@ existe fallback a política antigua ni a evaluación local.
 `MutationLedger` da a cada mutación reintentable una sola ejecución
 por clave de idempotencia (ligada a cuenta y huella del contenido) en
 una revisión esperada: un reintento tras timeout devuelve el
-resultado durable almacenado sin duplicar el grant; la misma clave
+resultado almacenado en memoria de proceso (persistencia real
+pendiente del adaptador del almacén propietario, ver abajo) sin
+duplicar el grant; la misma clave
 con otro contenido o una revisión esperada distinta se rechaza sin
 efectos. El registro de auditoría exigible se añade en el mismo paso
 atómico que la mutación en el almacén propietario: ambos existen o
@@ -135,10 +141,13 @@ de datos.
 
 ## Evidencia de esta entrega
 
-- Recorrido embebido sobre el evaluador Cedar real con caché e
-  invalidación ordenada; mismo contrato embebido/remoto-simulado con
-  iguales entradas y tiempo; fallo de transporte y timeout ⇒
-  `Indeterminate` bloqueante sin fallback.
+- Recorrido embebido sobre el evaluador Cedar real con la caché e
+  invalidación ordenada del test (camino probado en test; en
+  producción el bootstrap envuelve `SharedAuthorizer` directo y la
+  retirada se propaga por recarga/rollout del bundle); mismo
+  contrato embebido/remoto-simulado con iguales entradas y tiempo;
+  fallo de transporte y timeout ⇒ `Indeterminate` bloqueante sin
+  fallback.
 - Tests negativos: permiso de otro recurso/generación/acción/
   cuenta/revisión no sirve al actuar; atributos inyectados por el
   llamante no se aceptan; llamante ausente o ajeno bloquea.

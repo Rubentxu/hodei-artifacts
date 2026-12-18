@@ -1,6 +1,10 @@
 //! Effective authorization wiring for Artifacts (embedded and remote).
 //!
-//! This module wires the `hodei-authz` contract into the real gate:
+//! This module wires the canonical `hodei-authz` 0.1.4 contract into the
+//! real gate. The revision/permit/guarantee types come from its
+//! `effective` module and the remote adapter types from its `remote`
+//! module (behind the real `hvp` feature); both are re-exported here so
+//! Artifacts names one contract:
 //!
 //! - [`EffectiveRevision`] names the written/published/effective lifecycle
 //!   of a policy change. Removing a permission publishes a new revision
@@ -9,42 +13,52 @@
 //! - [`Permit`] binds an outcome to account, resource HRN and generation,
 //!   action and effective revision. [`AuthorizeResourceUseCase`] re-verifies
 //!   the binding at the moment of acting instead of trusting a past allow.
-//! - [`GuaranteedAuthorizerPort`] applies the mandatory guarantees
+//! - [`GuaranteedAuthorizer`] applies the mandatory guarantees
 //!   (caller, account scope, resource generation/binding, freshness,
 //!   revocation, policy revision) computed from trusted sources only.
-//!   The invoking client contributes none of those facts: the use-case
-//!   entry points take no caller attributes and no store choice.
-//! - [`RemoteAuthorizationPort`] is the `hvp` adapter behind the common
-//!   `hodei_authz::AuthorizationPort`: deadline enforced, transport
-//!   failures mapped to blocking `Indeterminate`, no fallback to a local
-//!   or stale decision. The real gRPC transport lives with the HVP SDKs;
-//!   until that repository is wired in, the profile gate refuses to boot
-//!   in `grpc` mode rather than pretending (see [`profile_gate`]).
-//! - [`MutationLedger`] gives retriable mutations one durable result per
-//!   idempotency key at an expected revision, with the audit record
-//!   appended in the same atomic step as the mutation itself.
-//!
-//! The revision/permit/guarantee types mirror `hodei-authz` 0.1.4
-//! (`effective` module) so both adapters apply one contract; they are
-//! lived here against the published 0.1.3 core until 0.1.4 is published
-//! and pinned, at which point these become re-exports.
+//!   In production bootstrap it wraps the Cedar `Authorizer` directly
+//!   (through [`crate::authorization::SharedAuthorizer`]); the invoking
+//!   client contributes none of those facts: the use-case entry points
+//!   take no caller attributes and no store choice.
+//! - [`RemoteAuthorizationPort`] is the canonical `hvp` adapter behind
+//!   the common `hodei_authz::AuthorizationPort`, generic over its
+//!   transport: deadline enforced, transport failures mapped to
+//!   blocking `Indeterminate`, no fallback to a local or stale decision.
+//!   The real gRPC transport lives with the HVP SDKs; until that
+//!   repository is wired in, the profile gate refuses to boot in `grpc`
+//!   mode rather than pretending (see [`profile_gate`]).
+//! - [`MutationLedger`] keeps retriable mutations in process memory:
+//!   one stored result per idempotency key at an expected revision,
+//!   with the audit record appended under the same lock as the mutation
+//!   itself. That state does not survive a restart; real durability
+//!   (and cross-replica exactly-once) is pending the proprietary-store
+//!   (Dgraph) adapter, as the delivery doc states.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
-use async_trait::async_trait;
 use thiserror::Error;
 
 use hodei_authz::hodei_hrn::Hrn;
 use hodei_authz::{
-    AccountId, ActionId, AuthorizationOutcome, AuthorizationPort, AuthorizationRequest, CallerId,
+    ActionId, AuthorizationOutcome, AuthorizationPort, AuthorizationRequest,
     DataAuthorityPlacement, DeploymentManager, ExecutionProfile, FreshnessPolicy,
-    IndeterminateReason, PolicyBinding, PolicyRevision, ResourceGeneration, ResourceRef,
-    SecurityConfig, StartupValidationError, apply_mandatory_guarantees,
+    IndeterminateReason, ResourceRef, SecurityConfig, StartupValidationError,
 };
 
-use crate::authorization::{AuthorizeResourceUseCase, AuthorizerPort};
+use crate::authorization::AuthorizeResourceUseCase;
+
+/// Canonical effective-authorization types from `hodei-authz` 0.1.4,
+/// re-exported so Artifacts wiring names the published contract instead
+/// of a local mirror. `GuaranteedAuthorizer` wraps a canonical
+/// `Authorizer`; `RemoteAuthorizationPort` is generic over its
+/// `AuthorizationTransport` (`new(transport, deadline)`).
+pub use hodei_authz::effective::mandatory_failures;
+pub use hodei_authz::{
+    AuthorizationTransport, EffectiveRevision, EffectiveRevisionError, GuaranteeContext,
+    GuaranteedAuthorizer, Permit, PermitError, RawDecision, RemoteAuthorizationPort,
+    TransportError,
+};
 
 /// Build the `hodei-authz` security configuration for an Artifacts
 /// authorization mode and run the startup gate against this binary.
@@ -90,306 +104,6 @@ pub enum ProfileGateError {
     Startup(String),
     #[error(transparent)]
     StartupValidation(#[from] StartupValidationError),
-}
-
-/// The three revisions of one policy change, in lifecycle order:
-/// `written` is persisted (a draft grants nothing), `published` is the
-/// validated set activated for evaluation, `effective` is the revision
-/// consumers have converged on. Monotonic: effective <= published <= written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EffectiveRevision {
-    written: PolicyRevision,
-    published: PolicyRevision,
-    effective: PolicyRevision,
-}
-
-impl EffectiveRevision {
-    pub fn new(
-        written: PolicyRevision,
-        published: PolicyRevision,
-        effective: PolicyRevision,
-    ) -> Result<Self, EffectiveRevisionError> {
-        if published > written || effective > published {
-            return Err(EffectiveRevisionError::OutOfOrder);
-        }
-        Ok(Self {
-            written,
-            published,
-            effective,
-        })
-    }
-
-    #[must_use]
-    pub fn converged(revision: PolicyRevision) -> Self {
-        Self {
-            written: revision,
-            published: revision,
-            effective: revision,
-        }
-    }
-
-    pub fn written(&self) -> PolicyRevision {
-        self.written
-    }
-
-    pub fn published(&self) -> PolicyRevision {
-        self.published
-    }
-
-    pub fn effective(&self) -> PolicyRevision {
-        self.effective
-    }
-
-    #[must_use]
-    pub fn reaches(&self, minimum: PolicyRevision) -> bool {
-        self.effective >= minimum
-    }
-}
-
-/// Why three revisions are not a lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum EffectiveRevisionError {
-    #[error(
-        "policy revisions out of order: effective must not exceed published, nor published written"
-    )]
-    OutOfOrder,
-}
-
-/// One bound permission: an evaluation outcome tied to exactly the account,
-/// resource HRN and generation, action and effective revision it was
-/// decided for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Permit {
-    account: AccountId,
-    resource: Hrn,
-    generation: Option<ResourceGeneration>,
-    action: ActionId,
-    revision: EffectiveRevision,
-}
-
-impl Permit {
-    pub fn issue(
-        account: AccountId,
-        resource: &ResourceRef,
-        action: ActionId,
-        revision: EffectiveRevision,
-    ) -> Self {
-        Self {
-            account,
-            resource: resource.hrn().clone(),
-            generation: resource.generation(),
-            action,
-            revision,
-        }
-    }
-
-    pub fn account(&self) -> &AccountId {
-        &self.account
-    }
-
-    pub fn resource(&self) -> &Hrn {
-        &self.resource
-    }
-
-    pub fn generation(&self) -> Option<ResourceGeneration> {
-        self.generation
-    }
-
-    pub fn action(&self) -> &ActionId {
-        &self.action
-    }
-
-    pub fn revision(&self) -> EffectiveRevision {
-        self.revision
-    }
-
-    /// Re-verify the binding against the operation being performed now.
-    /// Silence is not equality: a permit recorded without a generation
-    /// matches only a resource that also records none.
-    pub fn verify_at_use(
-        &self,
-        account: &AccountId,
-        resource: &ResourceRef,
-        action: &ActionId,
-        current_effective: EffectiveRevision,
-    ) -> Result<(), PermitError> {
-        if &self.account != account {
-            return Err(PermitError::AccountMismatch);
-        }
-        if &self.resource != resource.hrn() {
-            return Err(PermitError::ResourceMismatch);
-        }
-        if self.generation != resource.generation() {
-            return Err(PermitError::GenerationMismatch);
-        }
-        if &self.action != action {
-            return Err(PermitError::ActionMismatch);
-        }
-        if self.revision.effective() != current_effective.effective() {
-            return Err(PermitError::RevisionMismatch);
-        }
-        Ok(())
-    }
-}
-
-/// Why a permit no longer binds to the operation it is presented for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum PermitError {
-    #[error("permit was issued for another account")]
-    AccountMismatch,
-    #[error("permit was issued for another resource")]
-    ResourceMismatch,
-    #[error("permit was issued for another resource generation")]
-    GenerationMismatch,
-    #[error("permit was issued for another action")]
-    ActionMismatch,
-    #[error("permit was issued at another effective policy revision")]
-    RevisionMismatch,
-}
-
-/// Trusted facts the mandatory guarantees are computed from. Every field
-/// comes from its authorized source; the invoking client contributes none.
-#[derive(Debug, Clone)]
-pub struct GuaranteeContext {
-    expected_callers: Vec<CallerId>,
-    binding: Option<PolicyBinding>,
-    effective_revision: Option<EffectiveRevision>,
-    freshness: FreshnessPolicy,
-    facts_at_secs: i64,
-    now_secs: i64,
-    revoked: bool,
-}
-
-impl GuaranteeContext {
-    pub fn new(freshness: FreshnessPolicy, facts_at_secs: i64, now_secs: i64) -> Self {
-        Self {
-            expected_callers: Vec::new(),
-            binding: None,
-            effective_revision: None,
-            freshness,
-            facts_at_secs,
-            now_secs,
-            revoked: false,
-        }
-    }
-
-    /// Authoritative local evaluation at `now_secs`: facts are current by
-    /// construction and no staleness margin is accepted.
-    #[must_use]
-    pub fn authoritative_now(now_secs: i64) -> Self {
-        Self::new(FreshnessPolicy::authoritative(), now_secs, now_secs)
-    }
-
-    #[must_use]
-    pub fn with_expected_callers(mut self, callers: Vec<CallerId>) -> Self {
-        self.expected_callers = callers;
-        self
-    }
-
-    #[must_use]
-    pub fn with_binding(
-        mut self,
-        binding: PolicyBinding,
-        effective_revision: EffectiveRevision,
-    ) -> Self {
-        self.binding = Some(binding);
-        self.effective_revision = Some(effective_revision);
-        self
-    }
-
-    #[must_use]
-    pub fn with_revoked(mut self, revoked: bool) -> Self {
-        self.revoked = revoked;
-        self
-    }
-}
-
-/// Compute the mandatory-guarantee failures for one request. The verified
-/// identity guarantee needs no computation: a request already carries a
-/// `VerifiedContext`, constructible only through `verify_principal`.
-#[must_use]
-pub fn mandatory_failures(
-    request: &AuthorizationRequest,
-    guarantees: &GuaranteeContext,
-) -> Vec<IndeterminateReason> {
-    let mut failures = Vec::new();
-
-    if !guarantees.expected_callers.is_empty() {
-        let caller_ok = request
-            .context()
-            .caller()
-            .is_some_and(|caller| guarantees.expected_callers.contains(caller));
-        if !caller_ok {
-            failures.push(IndeterminateReason::MissingContext);
-        }
-    }
-
-    if !request.is_same_account() {
-        failures.push(IndeterminateReason::Other(
-            "account scope mismatch".to_string(),
-        ));
-    }
-
-    if let Some(binding) = &guarantees.binding {
-        if !binding.applies_to_resource(request.resource()) {
-            failures.push(IndeterminateReason::Other(
-                "policy binding does not apply to this resource generation".to_string(),
-            ));
-        }
-        if let Some(revision) = guarantees.effective_revision
-            && revision.effective() != binding.policy_revision()
-        {
-            failures.push(IndeterminateReason::Other(
-                "effective policy revision is not the bound revision".to_string(),
-            ));
-        }
-    }
-
-    if let Err(reason) = guarantees
-        .freshness
-        .check(guarantees.facts_at_secs, guarantees.now_secs)
-    {
-        failures.push(reason);
-    }
-    if guarantees.revoked {
-        failures.push(IndeterminateReason::Revoked);
-    }
-
-    failures
-}
-
-/// Shared provider of per-request guarantee contexts. The provider is
-/// composition code reading authoritative sources; it never sees client
-/// attributes as facts.
-pub type GuaranteeProvider = Arc<dyn Fn(&AuthorizationRequest) -> GuaranteeContext + Send + Sync>;
-
-/// [`AuthorizerPort`] wrapper applying the mandatory guarantees around an
-/// inner evaluator. A failure dominates any engine outcome, including
-/// `Deny`, exactly as the decision table requires.
-pub struct GuaranteedAuthorizerPort {
-    inner: Arc<dyn AuthorizerPort>,
-    guarantees: GuaranteeProvider,
-}
-
-impl GuaranteedAuthorizerPort {
-    pub fn new(
-        inner: Arc<dyn AuthorizerPort>,
-        guarantees: impl Fn(&AuthorizationRequest) -> GuaranteeContext + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            inner,
-            guarantees: Arc::new(guarantees),
-        }
-    }
-}
-
-impl AuthorizerPort for GuaranteedAuthorizerPort {
-    fn authorize(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
-        let failures = mandatory_failures(request, &(self.guarantees)(request));
-        apply_mandatory_guarantees(self.inner.authorize(request), &failures)
-    }
 }
 
 impl AuthorizeResourceUseCase {
@@ -444,114 +158,6 @@ impl AuthorizeResourceUseCase {
     }
 }
 
-/// What the wire can say, before this adapter interprets it. `Unknown`
-/// carries the raw numeric decision value exactly as received.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RawDecision {
-    Permit,
-    Deny(hodei_authz::DenyReason),
-    Unknown(i32),
-}
-
-/// Typed transport failures, mapped by the adapter's transport without
-/// leaking native error types into the common contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TransportError {
-    DeadlineExceeded,
-    Unavailable(String),
-    Unauthenticated,
-    PermissionDenied,
-    Malformed(String),
-}
-
-impl TransportError {
-    fn indeterminate_reason(&self) -> IndeterminateReason {
-        match self {
-            Self::DeadlineExceeded => {
-                IndeterminateReason::Other("remote decision deadline exceeded".to_string())
-            }
-            Self::Unavailable(_) => {
-                IndeterminateReason::Other("remote decision service unavailable".to_string())
-            }
-            Self::Unauthenticated | Self::PermissionDenied => IndeterminateReason::MissingContext,
-            Self::Malformed(_) => IndeterminateReason::UnrecognizedDecision,
-        }
-    }
-}
-
-/// The remote decision transport seam. The gRPC implementation will live
-/// with the HVP SDKs and implement this trait against the service's
-/// Data-plane RPC with a deadline and workload call credentials; tests
-/// drive scripted doubles through the same contract.
-#[async_trait]
-pub trait AuthorizationTransport: Send + Sync {
-    async fn decide(
-        &self,
-        request: &AuthorizationRequest,
-        deadline: Duration,
-    ) -> Result<RawDecision, TransportError>;
-}
-
-/// `hvp` adapter: deadline enforced here, every transport failure a
-/// blocking `Indeterminate`, unknown decision values never permit, and
-/// the mandatory guarantees applied over the remote answer. No fallback
-/// to a local or stale decision exists in this type.
-pub struct RemoteAuthorizationPort {
-    transport: Arc<dyn AuthorizationTransport>,
-    deadline: Duration,
-    guarantees: Option<GuaranteeProvider>,
-}
-
-impl RemoteAuthorizationPort {
-    pub fn new(transport: Arc<dyn AuthorizationTransport>, deadline: Duration) -> Self {
-        Self {
-            transport,
-            deadline,
-            guarantees: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_guarantees(
-        mut self,
-        guarantees: impl Fn(&AuthorizationRequest) -> GuaranteeContext + Send + Sync + 'static,
-    ) -> Self {
-        self.guarantees = Some(Arc::new(guarantees));
-        self
-    }
-}
-
-#[async_trait]
-impl AuthorizationPort for RemoteAuthorizationPort {
-    async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
-        let raw =
-            tokio::time::timeout(self.deadline, self.transport.decide(request, self.deadline))
-                .await;
-
-        let outcome = match raw {
-            Err(_elapsed) => AuthorizationOutcome::indeterminate(
-                TransportError::DeadlineExceeded.indeterminate_reason(),
-            ),
-            Ok(Err(error)) => AuthorizationOutcome::indeterminate(error.indeterminate_reason()),
-            Ok(Ok(RawDecision::Unknown(_))) => {
-                AuthorizationOutcome::indeterminate(IndeterminateReason::UnrecognizedDecision)
-            }
-            Ok(Ok(RawDecision::Permit)) => AuthorizationOutcome::Permit,
-            Ok(Ok(RawDecision::Deny(reason))) => AuthorizationOutcome::deny(reason),
-        };
-
-        match &self.guarantees {
-            Some(provider) => {
-                let failures = mandatory_failures(request, &provider(request));
-                apply_mandatory_guarantees(outcome, &failures)
-            }
-            None => outcome,
-        }
-    }
-}
-
 /// Idempotency key of a retriable mutation, bound by the caller to its
 /// account and payload fingerprint at the call site.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -571,7 +177,8 @@ impl IdempotencyKey {
     }
 }
 
-/// Durable result of one applied mutation.
+/// Result of one applied mutation, held in process memory by
+/// [`MutationLedger`] (not yet persisted across restarts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMutation {
     pub key: IdempotencyKey,
@@ -579,7 +186,8 @@ pub struct StoredMutation {
     pub result: String,
 }
 
-/// One audit record, appended in the same atomic step as its mutation.
+/// One audit record, appended under the same lock as its mutation
+/// (in-process atomicity only; see [`MutationLedger`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     pub key: IdempotencyKey,
@@ -607,12 +215,16 @@ struct LedgerState {
     audit: Vec<AuditRecord>,
 }
 
-/// One-writer ledger for retriable mutations: each idempotency key lands
-/// exactly once at an expected revision, and the audit record required
-/// with the mutation is appended under the same lock, so a change and its
-/// durable audit either both exist or neither does. A retry after a lost
+/// One-writer ledger for retriable mutations, in process memory only:
+/// each idempotency key lands exactly once at an expected revision
+/// within this process, and the audit record required with the mutation
+/// is appended under the same lock, so a change and its audit record
+/// either both exist in memory or neither does. A retry after a lost
 /// response returns the stored result without re-running the mutation;
-/// a timeout therefore never duplicates a grant.
+/// a timeout therefore never duplicates a grant within one process
+/// lifetime. Nothing here survives a restart and replicas do not share
+/// it: real durability is pending the proprietary-store (Dgraph)
+/// adapter, as the delivery doc states.
 pub struct MutationLedger {
     state: Mutex<LedgerState>,
 }
@@ -642,8 +254,9 @@ impl MutationLedger {
     /// key with a different fingerprint is refused. `expected_revision`
     /// must equal the ledger revision for a new key. On success the
     /// stored result, the bumped revision and the audit record commit
-    /// together; if `mutate` fails, nothing is stored and no audit is
-    /// appended.
+    /// together in memory; if `mutate` fails, nothing is stored and no
+    /// audit is appended. Committing to a durable store is the pending
+    /// proprietary-store adapter's job, not this type's.
     pub fn apply(
         &self,
         key: IdempotencyKey,
@@ -701,17 +314,20 @@ impl Default for MutationLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authorization::{CachedAuthorizer, SharedAuthorizer};
+    use crate::authorization::{AuthorizerPort, CachedAuthorizer, SharedAuthorizer};
     use async_trait::async_trait;
     use cedar_policy::Entities;
     use hodei_authz::cedar::CedarAuthorizer;
     use hodei_authz::hrn_mapper::HrnCedarMapper;
     use hodei_authz::{
-        AccountId, AuthenticationError, Credentials, DenyReason, PrincipalAuthenticator,
-        PrincipalClaims, PrincipalId, UnverifiedPrincipalInput, VerifiedContext, verify_principal,
+        AccountId, AuthenticationError, Authorizer, CallerId, Credentials, DenyReason,
+        PolicyRevision, PrincipalAuthenticator, PrincipalClaims, PrincipalId, ResourceGeneration,
+        UnverifiedPrincipalInput, VerifiedContext, verify_principal,
     };
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     struct TestAuthenticator;
 
@@ -785,8 +401,23 @@ mod tests {
         resource
     );"#;
 
-    /// Swappable inner evaluator so retirement can publish a new set
-    /// through the same cache the production gate would invalidate.
+    /// Bridges a local [`AuthorizerPort`] stack to the canonical
+    /// `Authorizer` so [`GuaranteedAuthorizer`] can wrap it. Test-only:
+    /// production bootstrap wraps the Cedar `Authorizer` directly and
+    /// holds no decision cache.
+    struct AuthorizerPortAdapter(Arc<dyn AuthorizerPort>);
+
+    impl Authorizer for AuthorizerPortAdapter {
+        fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            self.0.authorize(request)
+        }
+    }
+
+    /// Swappable inner evaluator for the retirement test: publishing a
+    /// new set goes through the cache's ordered invalidation
+    /// (`replace_policies`). That cache is the test-proven path;
+    /// production bootstrap wraps `SharedAuthorizer` directly and
+    /// retirement propagates by bundle reload/rollout.
     struct SwapAuthorizer {
         current: Mutex<Arc<dyn AuthorizerPort>>,
     }
@@ -809,10 +440,11 @@ mod tests {
         let swap_port: Arc<dyn AuthorizerPort> = swap.clone();
         let cached = Arc::new(CachedAuthorizer::new(swap_port, 16));
         let cached_port: Arc<dyn AuthorizerPort> = cached.clone();
-        let use_case = AuthorizeResourceUseCase::new(Arc::new(GuaranteedAuthorizerPort::new(
-            cached_port,
-            |_| GuaranteeContext::authoritative_now(100),
-        )));
+        let use_case = AuthorizeResourceUseCase::new(Arc::new(SharedAuthorizer::new(Arc::new(
+            GuaranteedAuthorizer::new(Arc::new(AuthorizerPortAdapter(cached_port)), |_| {
+                GuaranteeContext::new(FreshnessPolicy::authoritative(), 100, 100)
+            }),
+        ))));
 
         let ctx = context(None).await;
         let account = ctx.account().clone();
@@ -931,10 +563,13 @@ mod tests {
         // Even with a permitting engine and a forged admin context
         // attribute on the request, an absent/foreign caller blocks:
         // guarantees come from the trusted provider, not the request.
-        let guaranteed = GuaranteedAuthorizerPort::new(cedar(PERMIT_POLICY), |_| {
-            GuaranteeContext::authoritative_now(100)
-                .with_expected_callers(vec![CallerId::new("artifacts-api").unwrap()])
-        });
+        let guaranteed = GuaranteedAuthorizer::new(
+            Arc::new(AuthorizerPortAdapter(cedar(PERMIT_POLICY))),
+            |_| {
+                GuaranteeContext::new(FreshnessPolicy::authoritative(), 100, 100)
+                    .with_expected_callers(vec![CallerId::new("artifacts-api").unwrap()])
+            },
+        );
 
         let principal = verify_principal(&TestAuthenticator, &Credentials::bearer("token"))
             .await
@@ -949,17 +584,14 @@ mod tests {
             hodei_authz::AttributeValue::String("admin".to_string()),
         )]));
         assert_eq!(
-            guaranteed.authorize(&forged),
+            guaranteed.decide(&forged),
             AuthorizationOutcome::indeterminate(IndeterminateReason::MissingContext)
         );
 
         // The admitted caller passes the same request shape.
         let admitted_ctx = context(Some("artifacts-api")).await;
         let admitted = AuthorizationRequest::new(admitted_ctx, read_action(), resource());
-        assert_eq!(
-            guaranteed.authorize(&admitted),
-            AuthorizationOutcome::Permit
-        );
+        assert_eq!(guaranteed.decide(&admitted), AuthorizationOutcome::Permit);
     }
 
     struct ScriptedTransport(RawDecision);
@@ -1007,10 +639,12 @@ mod tests {
     #[tokio::test]
     async fn remote_matches_local_contract_and_failures_block() {
         let use_case = AuthorizeResourceUseCase::new(cedar(PERMIT_POLICY));
-        let guarantees = |_: &AuthorizationRequest| GuaranteeContext::authoritative_now(100);
+        let guarantees = |_: &AuthorizationRequest| {
+            GuaranteeContext::new(FreshnessPolicy::authoritative(), 100, 100)
+        };
 
         let permitting = RemoteAuthorizationPort::new(
-            Arc::new(ScriptedTransport(RawDecision::Permit)),
+            ScriptedTransport(RawDecision::Permit),
             Duration::from_secs(1),
         )
         .with_guarantees(guarantees);
@@ -1025,21 +659,20 @@ mod tests {
 
         // Transport failure blocks even though local evaluation permits:
         // there is no silent fallback to the embedded decision.
-        let failing =
-            RemoteAuthorizationPort::new(Arc::new(FailingTransport), Duration::from_secs(1));
+        let failing = RemoteAuthorizationPort::new(FailingTransport, Duration::from_secs(1));
         let outcome = use_case
             .execute_async(context(None).await, read_action(), resource(), &failing)
             .await;
         assert!(matches!(outcome, AuthorizationOutcome::Indeterminate(_)));
 
-        let slow = RemoteAuthorizationPort::new(Arc::new(SlowTransport), Duration::from_millis(50));
+        let slow = RemoteAuthorizationPort::new(SlowTransport, Duration::from_millis(50));
         let outcome = use_case
             .execute_async(context(None).await, read_action(), resource(), &slow)
             .await;
         assert!(matches!(outcome, AuthorizationOutcome::Indeterminate(_)));
 
         let unknown = RemoteAuthorizationPort::new(
-            Arc::new(ScriptedTransport(RawDecision::Unknown(42))),
+            ScriptedTransport(RawDecision::Unknown(42)),
             Duration::from_secs(1),
         );
         assert_eq!(
