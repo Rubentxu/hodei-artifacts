@@ -182,6 +182,12 @@ pub struct DeploymentCapabilities {
     /// (`catalog_reader` + `content_store`): the pending descriptors and
     /// their full detail, which a decision of the review is bound to.
     pub mcp_mirror_review: DeploymentFeatureCapability,
+    /// Whether IAM administration is wired
+    /// (`security.iam_admin_enabled` with bootstrap): the
+    /// `/iam-admin/*` endpoints exist and, with browser login, the
+    /// IAM link authority resolves identities. Absent means no IAM
+    /// administration surface is mounted.
+    pub iam_admin: DeploymentFeatureCapability,
 }
 
 /// Operational status of one `(format, mode)` cell in this deployment.
@@ -593,6 +599,11 @@ pub(crate) struct DeploymentWiring {
     pub investigation_api_enabled: bool,
     pub content_store: bool,
     pub mcp_mirror: bool,
+    /// Whether the IAM administration authority is wired. The
+    /// endpoints alone do not make the feature consumable: without
+    /// the authority every route answers 404, so the declared
+    /// availability requires the wiring.
+    pub iam_admin: bool,
 }
 
 impl DeploymentWiring {
@@ -612,6 +623,7 @@ impl DeploymentWiring {
             investigation_api_enabled: state.investigation_api_enabled,
             content_store: state.content_store.is_some(),
             mcp_mirror: state.mirror.is_some(),
+            iam_admin: state.iam_admin().is_some(),
         }
     }
 }
@@ -836,6 +848,10 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
         mcp_mirror_review: DeploymentFeatureCapability::from_flag(
             wiring.catalog_reader && wiring.content_store,
             "the catalog and the content store are not configured in this deployment",
+        ),
+        iam_admin: DeploymentFeatureCapability::from_flag(
+            wiring.iam_admin,
+            "IAM administration is not configured in this deployment",
         ),
     }
 }
@@ -1845,6 +1861,7 @@ mod tests {
             investigation_api_enabled: true,
             content_store: true,
             mcp_mirror: true,
+            iam_admin: true,
         }
     }
 
@@ -1889,6 +1906,7 @@ mod tests {
                 investigation_api_enabled: true,
                 content_store: missing != "content_store",
                 mcp_mirror: true,
+                iam_admin: true,
             };
             let caps = capabilities_for_wiring(wiring, None, None, None, None);
             let profile = caps

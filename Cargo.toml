@@ -79,6 +79,18 @@ hodei-authz = { version = "=0.1.4", features = ["hvp"] }
 # token-endpoint and JWKS adapters; the crate core stays framework-free
 # for consumers that wire only the flow.
 hodei-authn = { version = "=0.2.0", features = ["http", "axum"] }
+# IAM administration (HSP-572): the published reusable authority
+# (identities, issuer-subject links, groups, memberships and
+# assignments) from the hodei-authz repository, consumed from the
+# registry with no path/git dependency to a sibling checkout. The
+# dependency key is renamed (`hodei-iam-admin`) because the in-repo
+# legacy crate `crates/hodei-iam` (the vertical-slice schema/policy
+# registration wiring consumed by `composition_root` under the plain
+# `hodei-iam` key) already owns that name in the root package: both
+# packages are named hodei-iam 0.1.0, from different sources. When
+# the legacy crate is retired or renamed, this key can become the
+# plain `hodei-iam`.
+hodei-iam-admin = { package = "hodei-iam", version = "=0.1.0" }
 
 # Core async & runtime
 tokio = { version = "^1.47", features = ["full"] }
@@ -188,6 +200,11 @@ pkg-fmt = "tgz"
 
 [dependencies]
 kernel = { path = "crates/kernel" }
+# Legacy in-repo IAM: the vertical-slice schema/policy registration
+# slices `composition_root` wires. The HSP-572 administration
+# authority is the published registry crate (workspace key
+# `hodei-iam-admin`, package hodei-iam 0.1.0); see the note in
+# [workspace.dependencies] on why its key is renamed.
 hodei-iam = { path = "crates/hodei-iam", default-features = false }
 hodei-policies = { path = "crates/hodei-policies" }
 # The adapters of the evidence context: the operator command that declares
@@ -243,6 +260,9 @@ hodei-authz = { workspace = true }
 # Browser human login (HSP-570): the published flow, mounted by
 # `crate::login` when `security.authentication` is declared.
 hodei-authn = { workspace = true }
+# IAM administration (HSP-572): the published authority, wired by
+# `crate::iam_admin` when `security.iam_admin_enabled` is declared.
+hodei-iam-admin = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
@@ -786,3 +806,10 @@ path = "tests/hsp387_mcp_pagination_it.rs"
 [[test]]
 name = "hsp570_oidc_login_it"
 path = "tests/hsp570_oidc_login_it.rs"
+
+# HSP-572: IAM administration traversal over the artifacts gate
+# (embedded Cedar + simulated remote port). Loopback-free, no
+# environment gate: always runs.
+[[test]]
+name = "hsp572_iam_admin_it"
+path = "tests/hsp572_iam_admin_it.rs"

@@ -3080,6 +3080,10 @@
             "$ref": "#/components/schemas/DeploymentFeatureCapability",
             "description": "Whether catalog search is available (`catalog_search` wired)."
           },
+          "iam_admin": {
+            "$ref": "#/components/schemas/DeploymentFeatureCapability",
+            "description": "Whether IAM administration is wired\n(`security.iam_admin_enabled` with bootstrap): the\n`/iam-admin/*` endpoints exist and, with browser login, the\nIAM link authority resolves identities. Absent means no IAM\nadministration surface is mounted."
+          },
           "investigations": {
             "$ref": "#/components/schemas/DeploymentFeatureCapability",
             "description": "Whether artifact investigations are configured."
@@ -3143,7 +3147,8 @@
           "mcp_registry",
           "mcp_mirror",
           "repository_configuration",
-          "mcp_mirror_review"
+          "mcp_mirror_review",
+          "iam_admin"
         ],
         "type": "object"
       },

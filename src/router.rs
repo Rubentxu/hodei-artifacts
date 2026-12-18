@@ -1741,8 +1741,62 @@ mod cors_tests {
     }
 }
 
+/// IAM administration routes (HSP-572): mounted only when the IAM
+/// authority is wired (`security.iam_admin_enabled`), exactly like
+/// the login surface — an unwired deployment answers 404 here and
+/// announces no IAM administration capability. Bootstrap is never
+/// among these routes.
+fn iam_admin_routes(app_state: AppState) -> Router {
+    if app_state.iam_admin().is_none() {
+        return Router::new();
+    }
+    Router::new()
+        .route(
+            "/iam-admin/identities",
+            post(crate::handlers::iam_admin::create_identity),
+        )
+        .route(
+            "/iam-admin/identities/link",
+            post(crate::handlers::iam_admin::link_identity),
+        )
+        .route(
+            "/iam-admin/identities/suspend",
+            post(crate::handlers::iam_admin::suspend_identity),
+        )
+        .route(
+            "/iam-admin/identities/reinstate",
+            post(crate::handlers::iam_admin::reinstate_identity),
+        )
+        .route(
+            "/iam-admin/groups",
+            post(crate::handlers::iam_admin::create_group),
+        )
+        .route(
+            "/iam-admin/memberships",
+            post(crate::handlers::iam_admin::add_membership),
+        )
+        .route(
+            "/iam-admin/memberships/remove",
+            post(crate::handlers::iam_admin::remove_membership),
+        )
+        .route(
+            "/iam-admin/assignments",
+            post(crate::handlers::iam_admin::assign_policy),
+        )
+        .route(
+            "/iam-admin/assignments/remove",
+            post(crate::handlers::iam_admin::unassign_policy),
+        )
+        .route(
+            "/iam-admin/audit",
+            get(crate::handlers::iam_admin::audit_trail),
+        )
+        .with_state(app_state)
+}
+
 /// API v1 routes
 fn admin_v1_routes(app_state: AppState) -> Router {
+    iam_admin_routes(app_state.clone()).merge(
     Router::new()
         .route("/metrics", get(crate::handlers::metrics::snapshot))
         // Schema management
@@ -1869,7 +1923,7 @@ fn admin_v1_routes(app_state: AppState) -> Router {
         // .route("/users", post(crate::handlers::users::create_user))
         // .route("/users/:id", get(crate::handlers::users::get_user))
         // .route("/groups", post(crate::handlers::groups::create_group))
-        .with_state(app_state)
+        .with_state(app_state))
 }
 
 /// The routes of the OCI distribution surface.

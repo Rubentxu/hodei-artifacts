@@ -147,6 +147,7 @@ export const handlers = [
         mcp_mirror: { available: true },
         repository_configuration: { available: true },
         mcp_mirror_review: { available: true },
+        iam_admin: { available: false },
       },
       actions: [],
     });

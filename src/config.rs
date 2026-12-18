@@ -3378,6 +3378,29 @@ pub struct SecurityConfig {
     /// Secret reference. Never logged or serialized.
     #[serde(default, skip_serializing)]
     pub authentication_hs256_secret: Option<String>,
+
+    /// Whether IAM administration (HSP-572) is served: identities,
+    /// `(issuer, subject)` links, groups, memberships and
+    /// assignments through the gate, and the login link authority
+    /// behind them. Default `false`: no `/iam-admin/*` route is
+    /// mounted and browser login resolves no link (fail closed).
+    /// Enabling it requires the authorization bundle to declare
+    /// the `Iam` actions the service decides with (checked at
+    /// startup), and the first administrator to arrive by the
+    /// audited bootstrap declaration below — never by an endpoint.
+    #[serde(default)]
+    pub iam_admin_enabled: bool,
+    /// Bootstrap administrator subject HRN (IAM User/ServiceAccount
+    /// in the deployment account). All-or-none with the two fields
+    /// below, and only meaningful with `iam_admin_enabled`.
+    #[serde(default)]
+    pub iam_bootstrap_admin_subject: Option<String>,
+    /// Bootstrap administrator's verified external issuer.
+    #[serde(default)]
+    pub iam_bootstrap_admin_issuer: Option<String>,
+    /// Bootstrap administrator's external subject at that issuer.
+    #[serde(default)]
+    pub iam_bootstrap_admin_external_subject: Option<String>,
 }
 
 /// The default value of the security configuration.
@@ -3419,6 +3442,10 @@ impl Default for SecurityConfig {
             authentication_rotation: None,
             authentication_client_secret: None,
             authentication_hs256_secret: None,
+            iam_admin_enabled: false,
+            iam_bootstrap_admin_subject: None,
+            iam_bootstrap_admin_issuer: None,
+            iam_bootstrap_admin_external_subject: None,
         }
     }
 }
@@ -3474,6 +3501,19 @@ impl std::fmt::Debug for SecurityConfig {
                     .as_ref()
                     .map(|_| "<redacted>"),
             )
+            .field("iam_admin_enabled", &self.iam_admin_enabled)
+            .field(
+                "iam_bootstrap_admin_subject",
+                &self.iam_bootstrap_admin_subject,
+            )
+            .field(
+                "iam_bootstrap_admin_issuer",
+                &self.iam_bootstrap_admin_issuer,
+            )
+            .field(
+                "iam_bootstrap_admin_external_subject",
+                &self.iam_bootstrap_admin_external_subject,
+            )
             .finish()
     }
 }
@@ -3527,7 +3567,60 @@ impl SecurityConfig {
                 crate::auth::MIN_HS256_SECRET_BYTES,
             )));
         }
-        self.validate_authentication_login()
+        self.validate_authentication_login()?;
+        self.validate_iam_admin()
+    }
+
+    /// Validate the IAM administration declaration (HSP-572). The
+    /// bootstrap trio is all-or-none and requires the surface to be
+    /// enabled: a partial bootstrap or a bootstrap for a closed
+    /// surface is a startup error naming the exact cause, never a
+    /// silently open administration.
+    ///
+    /// Decision (HSP-572 corrective): `iam_admin_enabled` without
+    /// the bootstrap trio is also rejected at startup. Enabling the
+    /// surface without declaring the first administrator would wire
+    /// an authority nobody can use (no identity holds an `Iam`
+    /// permit) while capabilities announce `iam_admin` available —
+    /// an announced dead surface. Rejecting the declaration is
+    /// safer than mounting it: declare the audited bootstrap trio
+    /// or disable IAM administration.
+    pub fn validate_iam_admin(&self) -> Result<(), ConfigError> {
+        fn present(value: &Option<String>) -> bool {
+            value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        }
+        let declared = [
+            ("iam_bootstrap_admin_subject", &self.iam_bootstrap_admin_subject),
+            ("iam_bootstrap_admin_issuer", &self.iam_bootstrap_admin_issuer),
+            (
+                "iam_bootstrap_admin_external_subject",
+                &self.iam_bootstrap_admin_external_subject,
+            ),
+        ];
+        let missing: Vec<&str> = declared
+            .iter()
+            .filter(|(_, value)| !present(value))
+            .map(|(name, _)| *name)
+            .collect();
+        let any = missing.len() != declared.len();
+        if any && !missing.is_empty() {
+            return Err(ConfigError::Message(format!(
+                "IAM bootstrap (security.iam_bootstrap_admin_*): the subject, issuer and external subject are required together. Missing: {}. Set all three (or the keys in [security] of config/default.toml), or remove every iam_bootstrap_admin_* key",
+                missing.join(", ")
+            )));
+        }
+        if any && !self.iam_admin_enabled {
+            return Err(ConfigError::Message(
+                "IAM bootstrap declared but security.iam_admin_enabled is false: enable IAM administration or remove the iam_bootstrap_admin_* keys".to_string(),
+            ));
+        }
+        if self.iam_admin_enabled && !missing.is_empty() {
+            return Err(ConfigError::Message(format!(
+                "security.iam_admin_enabled is true but the IAM bootstrap administrator is not declared (missing: {}). An enabled IAM surface without its first administrator is dead on arrival: declare the audited bootstrap trio (iam_bootstrap_admin_subject, iam_bootstrap_admin_issuer, iam_bootstrap_admin_external_subject), or set security.iam_admin_enabled to false",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
     }
 
     /// Validate a declared browser human-login bundle (HSP-570). Any

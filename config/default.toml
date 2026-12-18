@@ -55,6 +55,15 @@ raw_api_enabled = false
 # authentication_key_source = "remote-jwks"
 # authentication_jwks_url = "https://idp.example.test/jwks"
 # authentication_rotation = "reload"
+# IAM administration (HSP-572): enable together with a bundle that
+# declares the Iam actions, and declare the first administrator by
+# the audited bootstrap trio (all-or-none; never an endpoint). The
+# authority is process-local until the proprietary-store adapter
+# lands: links and memberships do not survive a restart.
+# iam_admin_enabled = true
+# iam_bootstrap_admin_subject = "hrn:hodei:iam::acme:User/root"
+# iam_bootstrap_admin_issuer = "https://idp.example.test"
+# iam_bootstrap_admin_external_subject = "sub-root"
 # Empty means no cross-origin access. List explicit origins; '*' is rejected.
 cors_allowed_origins = []
 

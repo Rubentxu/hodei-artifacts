@@ -399,6 +399,63 @@ async fn bootstrap_graph_profile(
         );
     }
     let app_state = configure_production_security(app_state, config)?;
+    // IAM administration (HSP-572): when declared, build the
+    // gate-checked IAM authority over the very authorizer this
+    // deployment configured, run the audited one-shot bootstrap
+    // from configuration when declared (never an endpoint), and
+    // hand its link resolver to the login wiring below. The
+    // authority is process-local until the proprietary-store
+    // adapter lands (declared at the wiring log below).
+    let app_state = if config.security.iam_admin_enabled {
+        let service = std::sync::Arc::new(crate::iam_admin::IamAdminService::with_in_memory_store(
+            crate::iam_admin::authorization_port(app_state.authorization.clone()),
+        ));
+        if let (
+            Some(subject),
+            Some(issuer),
+            Some(external_subject),
+        ) = (
+            config.security.iam_bootstrap_admin_subject.as_deref(),
+            config.security.iam_bootstrap_admin_issuer.as_deref(),
+            config.security.iam_bootstrap_admin_external_subject.as_deref(),
+        ) {
+            let subject_id = hodei_authz::PrincipalId::new(subject.to_string()).map_err(|error| {
+                BootstrapError::Security(format!(
+                    "IAM bootstrap administrator subject is invalid: {error}"
+                ))
+            })?;
+            let hrn: hodei_authz::hodei_hrn::Hrn = subject_id.as_str().parse().map_err(|error| {
+                BootstrapError::Security(format!(
+                    "IAM bootstrap administrator subject must be an HRN: {error}"
+                ))
+            })?;
+            let account = hodei_authz::AccountId::new(hrn.account().to_string()).map_err(|error| {
+                BootstrapError::Security(format!(
+                    "IAM bootstrap administrator account is invalid: {error}"
+                ))
+            })?;
+            let external_id =
+                hodei_authz::PrincipalId::new(external_subject.to_string()).map_err(|error| {
+                    BootstrapError::Security(format!(
+                        "IAM bootstrap administrator external subject is invalid: {error}"
+                    ))
+                })?;
+            let admin_group = hodei_authz::GroupId::new("iam-admins").map_err(|error| {
+                BootstrapError::Security(format!("IAM bootstrap group is invalid: {error}"))
+            })?;
+            service
+                .bootstrap_admin(account, subject_id, issuer, external_id, admin_group)
+                .map_err(|error| {
+                    BootstrapError::Security(format!("IAM bootstrap administrator: {error}"))
+                })?;
+            info!(
+                "IAM bootstrap administrator created (audited one-shot bootstrap from configuration; group iam-admins)"
+            );
+        }
+        app_state.with_iam_admin(service)
+    } else {
+        app_state
+    };
     // Browser human login (HSP-570) with observable sessions
     // (HSP-571): when `security.authentication` is declared,
     // discovery is fetched and verified now (a mismatch or an
@@ -415,20 +472,37 @@ async fn bootstrap_graph_profile(
             Arc::new(hodei_authn::SystemClock),
             session_policy,
         ));
+        // The link authority is IAM when wired (HSP-572): the same
+        // resolver instance backs login resolution and every
+        // session re-validation. Without IAM administration it
+        // stays the deny-all resolver and the gap is logged below.
+        let resolver: Arc<dyn hodei_authn::IdentityLinkResolver> =
+            match app_state.iam_admin() {
+                Some(service) => Arc::new(service.link_resolver()),
+                None => Arc::new(crate::login::NoLinkTableResolver),
+            };
         let wiring = crate::login::wire_oidc_login_with_sessions(
             &config.security,
-            Arc::new(crate::login::NoLinkTableResolver),
+            resolver,
             Arc::new(crate::login::ConsoleLoginSink),
             session_policy,
             session_store,
         )
         .await
         .map_err(BootstrapError::Security)?;
-        tracing::error!(
+        if app_state.iam_admin().is_some() {
+            info!(
+                idle_ttl_secs = session_policy.idle_ttl_secs,
+                absolute_ttl_secs = session_policy.absolute_ttl_secs,
+                "browser OIDC login declared and wired with login sessions (discovery verified at startup; /auth/login, /auth/callback, /me and POST /auth/logout mounted; login transaction and session stores are process-local/in-memory: serve from a single replica; session freshness is authoritative: every session validation re-resolves the (issuer, subject) link through the IAM authority wired by security.iam_admin_enabled and compares subject/account/groups/attributes, so a suspended identity or withdrawn membership invalidates the session on that request with no cache window). The IAM authority itself is process-local/in-memory until the proprietary-store adapter lands: links and memberships do not survive a restart, and the first administrator is re-created by the audited configuration bootstrap on each boot"
+            );
+        } else {
+            tracing::error!(
             idle_ttl_secs = session_policy.idle_ttl_secs,
             absolute_ttl_secs = session_policy.absolute_ttl_secs,
-            "browser OIDC login declared and wired with login sessions (discovery verified at startup; /auth/login, /auth/callback, /me and POST /auth/logout mounted; login transaction and session stores are process-local/in-memory: serve from a single replica; session freshness is authoritative: every session validation re-resolves the (issuer, subject) link and compares subject/account/groups/attributes, so a withdrawn link or changed evidence invalidates the session on that request with no cache window) but IAM still has no (issuer, subject) link authority: every callback fails closed as unlinked and no session is minted until links exist. No link is invented, least of all by email. Membership revocation beyond the link resolver arrives with the IAM link authority (HSP-572), which plugs into this same resolver port"
+            "browser OIDC login declared and wired with login sessions (discovery verified at startup; /auth/login, /auth/callback, /me and POST /auth/logout mounted; login transaction and session stores are process-local/in-memory: serve from a single replica; session freshness is authoritative: every session validation re-resolves the (issuer, subject) link and compares subject/account/groups/attributes, so a withdrawn link or changed evidence invalidates the session on that request with no cache window) and IAM administration is not enabled (security.iam_admin_enabled), so there is no (issuer, subject) link authority: every callback fails closed as unlinked and no session is minted. No link is invented, least of all by email. Enable IAM administration and declare the audited bootstrap administrator to serve browser login"
         );
+        }
         app_state
             .with_login_routes(wiring.router)
             .with_login_sessions(wiring.sessions)
@@ -986,6 +1060,18 @@ fn configure_production_security(
         security.authorization_schema_path.is_some(),
     ];
     if !fields.iter().any(|present| *present) {
+        // HSP-572 corrective: IAM administration cannot ride the
+        // no-bundle path. Without a bundle there is no schema to
+        // declare (or check) the `Iam` actions against, so an
+        // enabled surface here would mount with every administrator
+        // refused forever. Refuse the boot naming the cause instead
+        // of announcing an unusable capability.
+        if security.iam_admin_enabled {
+            return Err(BootstrapError::Security(
+                "security.iam_admin_enabled is true but no production authorization bundle is declared (auth_jwt_secret or auth_jwks_path, auth_issuer, auth_audience, authorization_policy_path and authorization_schema_path are all absent): the Iam actions cannot be declared or checked without a bundle schema. Declare the complete bundle with the Iam actions in its schema, or set security.iam_admin_enabled to false"
+                    .to_string(),
+            ));
+        }
         return Ok(state);
     }
     let (secret, jwks_path, issuer, audience, policy_path, schema_path) = (
@@ -1057,6 +1143,15 @@ fn configure_production_security(
     // decide who may manage them.
     if security.publisher_credential_secret.is_some() {
         crate::actions::check_publishers_declared(&schema).map_err(|error| {
+            BootstrapError::Security(format!("invalid authorization bundle: {error}"))
+        })?;
+    }
+    // An instance that serves IAM administration (HSP-572) has to
+    // be able to decide every `Iam` action the service decides
+    // with; a bundle without them would refuse every administrator
+    // forever, so the deployment refuses to start instead.
+    if config.security.iam_admin_enabled {
+        crate::actions::check_iam_admin_declared(&schema).map_err(|error| {
             BootstrapError::Security(format!("invalid authorization bundle: {error}"))
         })?;
     }
@@ -1210,5 +1305,175 @@ mod staging_margin_tests {
         assert_eq!(the_staging_margin_secs(&config), 86_460);
         config.security.oci_upload_ttl_secs = 600;
         assert_eq!(the_staging_margin_secs(&config), 3600);
+    }
+}
+
+#[cfg(test)]
+mod iam_admin_bundle_tests {
+    use super::*;
+    use crate::composition_root::CompositionRoot;
+    use async_trait::async_trait;
+    use hodei_policies::build_schema::error::BuildSchemaError;
+    use kernel::Hrn;
+
+    #[derive(Clone)]
+    struct StubSchemaStorage;
+
+    #[async_trait]
+    impl SchemaStoragePort for StubSchemaStorage {
+        async fn save_schema(
+            &self,
+            _schema_json: String,
+            _version: Option<String>,
+        ) -> Result<String, BuildSchemaError> {
+            Ok("stub".to_string())
+        }
+
+        async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+            Ok(None)
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            _version: &str,
+        ) -> Result<Option<String>, BuildSchemaError> {
+            Ok(None)
+        }
+
+        async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+            Ok(false)
+        }
+
+        async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+            Ok(vec![])
+        }
+    }
+
+    struct StubPolicyAdapter;
+
+    #[async_trait]
+    impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyAdapter {
+        async fn create(
+            &self,
+            _command: hodei_iam::features::create_policy::dto::CreatePolicyCommand,
+        ) -> Result<
+            hodei_iam::features::create_policy::dto::CreatedPolicy,
+            hodei_iam::features::create_policy::error::CreatePolicyError,
+        > {
+            Err(
+                hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter {
+        async fn get_by_hrn(
+            &self,
+            _hrn: &Hrn,
+        ) -> Result<
+            hodei_iam::features::get_policy::dto::PolicyView,
+            hodei_iam::features::get_policy::error::GetPolicyError,
+        > {
+            Err(
+                hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapter {
+        async fn list(
+            &self,
+            _query: hodei_iam::features::list_policies::dto::ListPoliciesQuery,
+        ) -> Result<
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse,
+            hodei_iam::features::list_policies::error::ListPoliciesError,
+        > {
+            Ok(
+                hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                    policies: vec![],
+                    total_count: 0,
+                    has_next_page: false,
+                    has_previous_page: false,
+                },
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyAdapter {
+        async fn update(
+            &self,
+            _command: hodei_iam::features::update_policy::dto::UpdatePolicyCommand,
+        ) -> Result<
+            hodei_iam::features::update_policy::dto::PolicyView,
+            hodei_iam::features::update_policy::error::UpdatePolicyError,
+        > {
+            Err(
+                hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                    "stub".into(),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::delete_policy::ports::DeletePolicyPort for StubPolicyAdapter {
+        async fn delete(
+            &self,
+            _policy_id: &str,
+        ) -> Result<(), hodei_iam::features::delete_policy::error::DeletePolicyError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort
+        for StubPolicyAdapter
+    {
+        async fn get_effective_policies(
+            &self,
+            _principal_hrn: &Hrn,
+        ) -> Result<
+            kernel::domain::policy::HodeiPolicySet,
+            hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderError,
+        > {
+            Ok(kernel::domain::policy::HodeiPolicySet::new(Vec::new()))
+        }
+    }
+
+    fn bare_state() -> AppState {
+        let root =
+            CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+        AppState::from_composition_root("test".to_string(), root)
+    }
+
+    /// HSP-572 corrective: IAM administration enabled with no
+    /// production bundle at all must refuse the boot (there is no
+    /// schema to declare the `Iam` actions against) instead of
+    /// riding the no-bundle early return.
+    #[test]
+    fn iam_admin_enabled_without_any_bundle_is_refused() {
+        let mut config = AppConfig::default();
+        config.security.iam_admin_enabled = true;
+        match configure_production_security(bare_state(), &config) {
+            Ok(_) => panic!("enabled IAM without a bundle must refuse to boot"),
+            Err(error) => assert!(
+                format!("{error}").contains("iam_admin_enabled"),
+                "{error}"
+            ),
+        }
+        // Without the enablement the no-bundle path stays open.
+        let mut config = AppConfig::default();
+        config.security.iam_admin_enabled = false;
+        match configure_production_security(bare_state(), &config) {
+            Ok(_) => {}
+            Err(error) => panic!("no bundle and no IAM administration stays valid: {error}"),
+        }
     }
 }

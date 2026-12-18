@@ -3355,6 +3355,14 @@ export interface components {
             apt_snapshots: components["schemas"]["DeploymentFeatureCapability"];
             /** @description Whether catalog search is available (`catalog_search` wired). */
             catalog_search: components["schemas"]["DeploymentFeatureCapability"];
+            /**
+             * @description Whether IAM administration is wired
+             *     (`security.iam_admin_enabled` with bootstrap): the
+             *     `/iam-admin/*` endpoints exist and, with browser login, the
+             *     IAM link authority resolves identities. Absent means no IAM
+             *     administration surface is mounted.
+             */
+            iam_admin: components["schemas"]["DeploymentFeatureCapability"];
             /** @description Whether artifact investigations are configured. */
             investigations: components["schemas"]["DeploymentFeatureCapability"];
             /**

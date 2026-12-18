@@ -141,3 +141,6 @@ docs/web-bundles/
 dist-bundle/
 # The packaged chart and its publication receipt, likewise local output.
 dist-chart/
+
+target-hsp572/
+.tmp-hsp572/

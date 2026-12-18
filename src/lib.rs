@@ -34,6 +34,7 @@ pub mod execution_receipt;
 pub mod freeze;
 pub mod gc;
 pub mod handlers;
+pub mod iam_admin;
 pub mod integrity_registry;
 pub mod investigation;
 pub mod investigation_dgraph;

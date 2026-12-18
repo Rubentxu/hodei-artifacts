@@ -320,11 +320,19 @@ pub struct AppState {
     /// surface, and the paths answer 404 like any unmounted route.
     pub(crate) login_routes: Option<axum::Router>,
     /// The login-session service behind those routes (HSP-571):
-    /// the handle IAM revocation will call (`revoke_all_for_subject`)
-    /// once a link/membership authority exists. Optional under the
-    /// same conditions as `login_routes`; today the production
-    /// wiring always sets both together when login is declared.
+    /// every validation re-resolves the link through the resolver
+    /// it was built with (the IAM authority when wired, HSP-572),
+    /// which is the revocation source. Optional under the same
+    /// conditions as `login_routes`; today the production wiring
+    /// always sets both together when login is declared.
     pub(crate) login_sessions: Option<Arc<hodei_authn::SessionService>>,
+    /// The IAM administration authority (HSP-572), wired only when
+    /// `security.iam_admin_enabled` is declared: it backs the
+    /// `/iam-admin/*` endpoints and, when browser login is also
+    /// declared, the link resolver login and session validation
+    /// resolve through. Absent means no IAM administration surface
+    /// is mounted and login resolves no link (deny-all resolver).
+    pub(crate) iam_admin: Option<Arc<crate::iam_admin::IamAdminService>>,
     /// The promotion service and the policy it decides with.
     ///
     /// Optional: without it the promotion routes answer `501` and nothing
@@ -572,6 +580,7 @@ impl AppState {
             publishers: None,
             login_routes: None,
             login_sessions: None,
+            iam_admin: None,
             trust_plane: None,
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
@@ -679,6 +688,7 @@ impl AppState {
             publishers: None,
             login_routes: None,
             login_sessions: None,
+            iam_admin: None,
             trust_plane: None,
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
@@ -1019,6 +1029,19 @@ impl AppState {
     pub fn with_login_sessions(mut self, sessions: Arc<hodei_authn::SessionService>) -> Self {
         self.login_sessions = Some(sessions);
         self
+    }
+
+    /// Attach the IAM administration authority (HSP-572): mounts
+    /// the `/iam-admin/*` endpoints and, when login is wired with
+    /// it, becomes the login/session link authority.
+    pub fn with_iam_admin(mut self, service: Arc<crate::iam_admin::IamAdminService>) -> Self {
+        self.iam_admin = Some(service);
+        self
+    }
+
+    /// The IAM administration service, when this deployment wired it.
+    pub fn iam_admin(&self) -> Option<Arc<crate::iam_admin::IamAdminService>> {
+        self.iam_admin.clone()
     }
 
     /// The login-session service, when browser login is wired.
