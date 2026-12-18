@@ -228,6 +228,25 @@
             "existingSecret": {"type": "string"},
             "key": {"type": "string"}
           }
+        },
+        "authorization": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"type": "string", "enum": ["embedded", "grpc"]},
+            "endpoint": {"type": "string"},
+            "policyStoreRef": {"type": "string"},
+            "deadlineMs": {"type": "integer", "minimum": 1},
+            "transportIdentity": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingSecret": {"type": "string"},
+                "key": {"type": "string"}
+              }
+            },
+            "caConfigMap": {"type": "string"}
+          }
         }
       }
     },

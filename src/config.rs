@@ -3329,6 +3329,11 @@ pub struct SecurityConfig {
     /// be positive when declared; the chart declares 200 by default.
     #[serde(default)]
     pub authorization_deadline_ms: Option<u64>,
+    /// Workload transport identity for the remote authorization service
+    /// (required in `grpc` mode). It authenticates the caller to HVP and
+    /// never the subject. Secret by reference only; never logged.
+    #[serde(default, skip_serializing)]
+    pub authorization_transport_identity: Option<String>,
 }
 
 /// The default value of the security configuration.
@@ -3359,6 +3364,7 @@ impl Default for SecurityConfig {
             authorization_endpoint: None,
             authorization_policy_store_ref: None,
             authorization_deadline_ms: None,
+            authorization_transport_identity: None,
         }
     }
 }
@@ -3458,6 +3464,7 @@ impl SecurityConfig {
             "embedded" => {
                 if self.authorization_endpoint.is_some()
                     || self.authorization_policy_store_ref.is_some()
+                    || self.authorization_transport_identity.is_some()
                 {
                     return Err(ConfigError::Message(
                         "embedded authorization forbids a remote endpoint/policy store reference. Remove HODEI_SECURITY__AUTHORIZATION_ENDPOINT and HODEI_SECURITY__AUTHORIZATION_POLICY_STORE_REF, or set HODEI_SECURITY__AUTHORIZATION_EXECUTION=grpc".to_string(),
@@ -3481,6 +3488,15 @@ impl SecurityConfig {
                 {
                     return Err(ConfigError::Message(
                         "grpc authorization requires a policy store reference. Set HODEI_SECURITY__AUTHORIZATION_POLICY_STORE_REF".to_string(),
+                    ));
+                }
+                if self
+                    .authorization_transport_identity
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(ConfigError::Message(
+                        "grpc authorization requires a workload transport identity. Set HODEI_SECURITY__AUTHORIZATION_TRANSPORT_IDENTITY from the declared Secret reference".to_string(),
                     ));
                 }
             }

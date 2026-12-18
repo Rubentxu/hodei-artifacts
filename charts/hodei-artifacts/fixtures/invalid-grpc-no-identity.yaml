@@ -1,0 +1,17 @@
+# INVALID fixture: grpc authorization without workload transport
+# identity. This render FAILS with:
+# "security.authorization.transportIdentity.existingSecret is required
+# in grpc mode".
+profile: graph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+  tls:
+    caConfigMap: hodei-internal-ca
+security:
+  authorization:
+    mode: grpc
+    endpoint: hvp.security.svc:50051
+    policyStoreRef: artifacts-main
+    caConfigMap: hodei-internal-ca

@@ -183,6 +183,45 @@ that declares the requirement fails here at render time instead. */}}
 {{- if and .Values.security.requireBundleForConsole .Values.console.enabled (lt $effectiveBundleDeclared 4) -}}
 {{- fail "security.requireBundleForConsole is set and console.enabled is true, but the production-auth bundle is not declared: without it no token can be accepted and nobody can log in (every request is 401). Declare the full bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath, security.authorizationSchemaPath, plus secrets.existingSecret and the policy/schema files mounted at those paths), or set console.enabled=false for a headless install, or unset security.requireBundleForConsole to accept a console nobody can log into" -}}
 {{- end -}}
+{{- /* Authorization execution profile (HSP-568): embedded (default) evaluates
+in-process over the local bundle; grpc delegates decisions to HVP and
+requires endpoint, policy store reference, workload transport identity
+(by Secret reference) and CA ConfigMap. The chart-managed local bundle
+is contradictory under grpc and refused; remote fields under embedded
+are refused too, mirroring the product validator and the hodei-authz
+startup gate. Snapshot projection is not supported and fails here.
+The profile never lifts the storage-binding single-writer guards. */}}
+{{- $authz := $sec.authorization | default dict -}}
+{{- $authzMode := ($authz.mode | default "embedded" | toString) -}}
+{{- $authzIdentity := $authz.transportIdentity | default dict -}}
+{{- if not (or (eq $authzMode "embedded") (eq $authzMode "grpc")) -}}
+{{- fail (printf "security.authorization.mode %q is not supported: declare embedded or grpc (snapshot local projection is not supported by this binary)" $authzMode) -}}
+{{- end -}}
+{{- if eq $authzMode "grpc" -}}
+{{- if not (trim (toString ($authz.endpoint | default ""))) -}}
+{{- fail "security.authorization.endpoint is required in grpc mode: declare the HVP service address (never graph.endpoint, which is the Dgraph Alpha)" -}}
+{{- end -}}
+{{- if not (trim (toString ($authz.policyStoreRef | default ""))) -}}
+{{- fail "security.authorization.policyStoreRef is required in grpc mode: declare the policy store this caller is authorized for" -}}
+{{- end -}}
+{{- if not (trim (toString ($authzIdentity.existingSecret | default ""))) -}}
+{{- fail "security.authorization.transportIdentity.existingSecret is required in grpc mode: declare the existing Secret holding the workload transport identity (by reference, never inline)" -}}
+{{- end -}}
+{{- if not (trim (toString ($authzIdentity.key | default ""))) -}}
+{{- fail "security.authorization.transportIdentity.key is required in grpc mode: declare the key of the transport identity Secret" -}}
+{{- end -}}
+{{- if not (trim (toString ($authz.caConfigMap | default ""))) -}}
+{{- fail "security.authorization.caConfigMap is required in grpc mode: declare the existing ConfigMap with key ca.crt for the HVP TLS endpoint" -}}
+{{- end -}}
+{{- if $cedarEnabled -}}
+{{- fail "security.authorization.mode=grpc contradicts security.authorizationBundle.enabled: remote mode does not mount a local Cedar bundle. Set mode=embedded for the chart-managed bundle, or disable the bundle" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $authzMode "embedded" -}}
+{{- if or (trim (toString ($authz.endpoint | default ""))) (trim (toString ($authz.policyStoreRef | default ""))) (trim (toString ($authzIdentity.existingSecret | default ""))) (trim (toString ($authz.caConfigMap | default ""))) -}}
+{{- fail "security.authorization: remote fields (endpoint/policyStoreRef/transportIdentity/caConfigMap) are declared but mode is embedded: set security.authorization.mode=grpc or remove the remote fields" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -487,6 +526,29 @@ spec:
             - name: HODEI_SECURITY__ADMIN_API_ENABLED
               value: "true"
             {{- end }}
+            {{- /* Authorization profile (HSP-568): grpc renders the remote
+            decision contract (endpoint, authorized store, deadline and
+            the workload transport identity by Secret reference). The
+            product startup gate refuses a profile its binary cannot
+            serve and refuses grpc until the HVP transport is wired;
+            there is no fallback to the local bundle. Embedded renders
+            nothing: the image default governs. */}}
+            {{- if eq $authzMode "grpc" }}
+            - name: HODEI_SECURITY__AUTHORIZATION_EXECUTION
+              value: "grpc"
+            - name: HODEI_SECURITY__AUTHORIZATION_ENDPOINT
+              value: {{ $authz.endpoint | quote }}
+            - name: HODEI_SECURITY__AUTHORIZATION_POLICY_STORE_REF
+              value: {{ $authz.policyStoreRef | quote }}
+            - name: HODEI_SECURITY__AUTHORIZATION_DEADLINE_MS
+              value: {{ ($authz.deadlineMs | default 200) | toString | quote }}
+            - name: HODEI_SECURITY__AUTHORIZATION_TRANSPORT_IDENTITY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authzIdentity.existingSecret }}
+                  key: {{ $authzIdentity.key }}
+                  optional: true
+            {{- end }}
             {{- /* Trusted publishers (HSP-534): opt-in by reference,
             absent from the environment when undeclared — the product
             then does not mount the OIDC exchange and the handler
@@ -585,6 +647,11 @@ spec:
               mountPath: /etc/hodei/s3
               readOnly: true
             {{- end }}
+            {{- if eq $authzMode "grpc" }}
+            - name: authz-ca
+              mountPath: /etc/hodei/authz-ca
+              readOnly: true
+            {{- end }}
             {{- /* The chart-managed Cedar bundle (HSP-533.1): each
             rendered key is mounted as a single file (subPath) at its
             effective authorization path, so both paths may live in
@@ -644,6 +711,13 @@ spec:
         - name: s3-ca
           configMap:
             name: {{ . }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+        {{- end }}
+        {{- if eq $authzMode "grpc" }}
+        - name: authz-ca
+          configMap:
+            name: {{ $authz.caConfigMap | quote }}
             items:
               - {key: ca.crt, path: ca.crt}
         {{- end }}
