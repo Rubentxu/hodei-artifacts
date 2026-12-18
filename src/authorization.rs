@@ -13,6 +13,14 @@
 //! decisions per principal, resource, policy generation and attribute
 //! fingerprint so a policy or label change never reuses another principal's
 //! decision.
+//!
+//! Decision contract: only `Permit` allows access. `Deny` and
+//! `Indeterminate` both block, but they are not interchangeable —
+//! `Indeterminate` means a mandatory guarantee could not be verified
+//! (engine error, unbuildable resource scope) and is propagated as such,
+//! never cached and never converted to a permit. Authority for each datum
+//! follows the unified table in `docs/security/hsp-566-vocabulario-y-autoridad.md`;
+//! the client never asserts its own attributes or account.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
