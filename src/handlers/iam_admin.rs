@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::iam_admin::{
-    AdminError, AssignmentTarget, IdempotencyKey, IdentityStatus, StoredMutation,
+    AdminError, AssignmentTarget, AuditOutcome, IdempotencyKey, IdentityStatus, StoredMutation,
 };
 
 /// Shared error surface of the IAM administration endpoints.
@@ -121,6 +121,51 @@ fn group_id(value: &str) -> Result<GroupId, IamAdminApiError> {
         .map_err(|error| IamAdminApiError::BadRequest(format!("invalid group: {error}")))
 }
 
+/// Parse the `status` field of an identity creation. The published
+/// crate's `IdentityStatus` carries no string form, so the HTTP
+/// vocabulary lives here, at the edge that speaks it; the messages
+/// are the ones the former interim parse produced through
+/// `AdminError::InvalidInput`.
+fn identity_status(value: &str) -> Result<IdentityStatus, IamAdminApiError> {
+    match value {
+        "invited" => Ok(IdentityStatus::Invited),
+        "active" => Ok(IdentityStatus::Active),
+        "suspended" => Ok(IdentityStatus::Suspended),
+        other => Err(IamAdminApiError::BadRequest(format!(
+            "invalid input: unknown identity status {other:?}: use invited, active or suspended"
+        ))),
+    }
+}
+
+/// Parse an assignment target from its HTTP kind/value pair, for
+/// the same reason as [`identity_status`]: the kind vocabulary is
+/// transport surface, not domain model.
+fn assignment_target(kind: &str, value: &str) -> Result<AssignmentTarget, IamAdminApiError> {
+    match kind {
+        "principal" => PrincipalId::new(value.to_string())
+            .map(AssignmentTarget::Principal)
+            .map_err(|error| IamAdminApiError::BadRequest(format!("invalid input: {error}"))),
+        "group" => GroupId::new(value.to_string())
+            .map(AssignmentTarget::Group)
+            .map_err(|error| IamAdminApiError::BadRequest(format!("invalid input: {error}"))),
+        other => Err(IamAdminApiError::BadRequest(format!(
+            "invalid input: unknown assignment target kind {other:?}: use principal or group"
+        ))),
+    }
+}
+
+/// The audit outcome vocabulary of the trail response. The crate's
+/// `AuditOutcome` is `#[non_exhaustive]` with no string form, so
+/// the wire words are matched here by equality, fail-closed to
+/// `refused` for any future variant.
+fn audit_outcome_word(outcome: AuditOutcome) -> &'static str {
+    if outcome == AuditOutcome::Applied {
+        "applied"
+    } else {
+        "refused"
+    }
+}
+
 /// Response of one applied administration mutation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutationResponse {
@@ -157,7 +202,7 @@ pub async fn create_identity(
     Json(request): Json<CreateIdentityRequest>,
 ) -> Result<Json<MutationResponse>, IamAdminApiError> {
     let (key, expected) = mutation_headers(&headers)?;
-    let status = IdentityStatus::parse(&request.status)?;
+    let status = identity_status(&request.status)?;
     let mut attributes = Attributes::new();
     for (name, value) in request.attributes {
         attributes.insert(name, AttributeValue::String(value));
@@ -316,7 +361,7 @@ pub async fn assign_policy(
     Json(request): Json<AssignmentRequest>,
 ) -> Result<Json<MutationResponse>, IamAdminApiError> {
     let (key, expected) = mutation_headers(&headers)?;
-    let target = AssignmentTarget::parse(&request.target_kind, &request.target)?;
+    let target = assignment_target(&request.target_kind, &request.target)?;
     let stored = service(&state)?
         .assign_policy(&context, key, expected, target, request.policy_id)
         .await?;
@@ -330,7 +375,7 @@ pub async fn unassign_policy(
     Json(request): Json<AssignmentRequest>,
 ) -> Result<Json<MutationResponse>, IamAdminApiError> {
     let (key, expected) = mutation_headers(&headers)?;
-    let target = AssignmentTarget::parse(&request.target_kind, &request.target)?;
+    let target = assignment_target(&request.target_kind, &request.target)?;
     let stored = service(&state)?
         .unassign_policy(&context, key, expected, target, request.policy_id)
         .await?;
@@ -368,7 +413,7 @@ pub async fn audit_trail(
             .map(|event| AuditEventResponse {
                 sequence: event.sequence,
                 event: event.event,
-                outcome: event.outcome.as_str().to_string(),
+                outcome: audit_outcome_word(event.outcome).to_string(),
                 actor: event.actor.map(|actor| actor.to_string()),
                 account: event.account.map(|account| account.to_string()),
                 result_revision: event.result_revision,

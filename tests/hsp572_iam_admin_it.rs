@@ -24,7 +24,8 @@
 //!   routes do not exist (404); wired, a caller without IAM
 //!   permissions is refused (403) without mutating.
 //!
-//! The IAM authority here is the interim process-local one from
+//! The IAM authority here is the published `hodei-iam` crate's
+//! process-local in-memory store, wired through
 //! `crate::iam_admin`; physical durability is pending the
 //! proprietary-store adapter and is not exercised or claimed.
 
@@ -44,7 +45,8 @@ use hodei_policies::build_schema::ports::SchemaStoragePort;
 use kernel::Hrn;
 use tower::ServiceExt;
 use hodei_artifacts_api::iam_admin::{
-    AdminError, AssignmentTarget, IamAdminService, IamAuthority, IdempotencyKey, IdentityStatus,
+    AdminError, AssignmentTarget, IamAdminService, IamStore, IdempotencyKey, IdentityStatus,
+    InMemoryIamStore,
 };
 use hodei_authn::IdentityLinkResolver;
 use hodei_authz::cedar::CedarAuthorizer;
@@ -149,9 +151,8 @@ fn key(value: &str) -> IdempotencyKey {
 async fn create_assign_permit_retire_deny_on_the_artifacts_gate() {
     let authorizer = cedar();
     let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(authorizer.clone()));
-    let authority = Arc::new(IamAuthority::new());
     let service = Arc::new(IamAdminService::new(
-        authority.clone(),
+        Arc::new(InMemoryIamStore::new()),
         hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
     ));
 
@@ -254,9 +255,15 @@ async fn create_assign_permit_retire_deny_on_the_artifacts_gate() {
         )
         .await
         .expect("assign policy attachment");
+    // The published crate's service-level `assignments_for` derives
+    // the account from a principal identity, so a group target
+    // reads through the store port with the account named
+    // explicitly (the interim service-level read filtered by
+    // target alone). Same recorded attachment, crate semantics.
     assert_eq!(
         service
-            .assignments_for(&AssignmentTarget::Group(group("readers")))
+            .store()
+            .assignments_for(&account(), &AssignmentTarget::Group(group("readers")))
             .len(),
         1
     );
@@ -337,16 +344,16 @@ impl hodei_authz::AuthorizationTransport for CedarTransport {
 async fn remote_port_carries_the_same_administration_in_artifacts() {
     let authorizer = cedar();
     let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(authorizer.clone()));
-    let authority = Arc::new(IamAuthority::new());
+    let store: Arc<dyn IamStore> = Arc::new(InMemoryIamStore::new());
     let local = Arc::new(IamAdminService::new(
-        authority.clone(),
+        store.clone(),
         hodei_artifacts_api::iam_admin::authorization_port(shared),
     ));
     let remote_port = Arc::new(hodei_authz::RemoteAuthorizationPort::new(
         CedarTransport(authorizer.clone()),
         Duration::from_secs(1),
     ));
-    let remote = Arc::new(IamAdminService::new(authority.clone(), remote_port.clone()));
+    let remote = Arc::new(IamAdminService::new(store, remote_port.clone()));
 
     local
         .bootstrap_admin(
@@ -680,7 +687,7 @@ async fn create_identity_request(app: &axum::Router, revision: u64) -> StatusCod
 async fn iam_admin_routes_exist_only_when_wired_and_deny_without_mutation() {
     let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_http()));
     let service = Arc::new(IamAdminService::new(
-        Arc::new(IamAuthority::new()),
+        Arc::new(InMemoryIamStore::new()),
         hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
     ));
     service

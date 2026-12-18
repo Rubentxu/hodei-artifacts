@@ -407,8 +407,7 @@ async fn bootstrap_graph_profile(
     // authority is process-local until the proprietary-store
     // adapter lands (declared at the wiring log below).
     let app_state = if config.security.iam_admin_enabled {
-        let service = std::sync::Arc::new(crate::iam_admin::IamAdminService::new(
-            std::sync::Arc::new(crate::iam_admin::IamAuthority::new()),
+        let service = std::sync::Arc::new(crate::iam_admin::IamAdminService::with_in_memory_store(
             crate::iam_admin::authorization_port(app_state.authorization.clone()),
         ));
         if let (
