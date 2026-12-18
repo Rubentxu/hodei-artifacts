@@ -1,0 +1,14 @@
+# INVALID fixture: embedded mode with remote fields declared. This
+# render FAILS with: "remote fields ... are declared but mode is
+# embedded".
+profile: graph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+  tls:
+    caConfigMap: hodei-internal-ca
+security:
+  authorization:
+    mode: embedded
+    endpoint: hvp.security.svc:50051

@@ -71,7 +71,7 @@ license = "MIT"
 # The published authorization core; no path/git dependency to a sibling
 # checkout. The canonical identity of an action lives here, so every crate
 # that needs it names the same version.
-hodei-authz = "=0.1.3"
+hodei-authz = { version = "=0.1.4", features = ["hvp"] }
 
 # Core async & runtime
 tokio = { version = "^1.47", features = ["full"] }

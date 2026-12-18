@@ -349,6 +349,41 @@ security:
   publisherCredentialSecret:
     existingSecret: ""
     key: publisher-credential-secret
+  # Authorization execution profile (HSP-568). Two profiles are declared:
+  #   embedded  in-process Cedar evaluation over the local bundle above
+  #             (the production-auth bundle rules still apply). This is
+  #             the supported profile of the shipped binary.
+  #   grpc      remote decisions by HVP. Requires endpoint, policy store
+  #             reference, workload transport identity (by Secret
+  #             reference) and CA ConfigMap; the chart-managed local
+  #             bundle is then contradictory and refused. The shipped
+  #             binary compiles the profile capability and the startup
+  #             gate enforces it, but the HVP gRPC transport is not wired
+  #             yet: a grpc pod refuses to boot instead of falling back
+  #             to local evaluation. Declaring grpc before that
+  #             integration lands is a configuration proof, not a
+  #             runnable deployment.
+  # Any other mode (including snapshot local projection, not supported
+  # by this binary) fails the render. The mode never changes the CAS
+  # single-writer restrictions or the Dgraph metadata authority: those
+  # belong to the storage binding, and HPA remains refused under the
+  # filesystem provider regardless of this profile.
+  authorization:
+    mode: embedded
+    # Remote service address (host:port or URL as the HVP SDK declares).
+    # Never reuse graph.endpoint: that is the Dgraph Alpha, not the PDP.
+    endpoint: ""
+    # Policy store the caller is authorized for, checked against the
+    # caller credential at the service; naming it here grants nothing.
+    policyStoreRef: ""
+    deadlineMs: 200
+    # Workload identity credential, by reference to an existing Secret.
+    # It authenticates Artifacts-as-caller to HVP, never the subject.
+    transportIdentity:
+      existingSecret: ""
+      key: transport-identity
+    # Existing ConfigMap with key ca.crt for the HVP TLS endpoint.
+    caConfigMap: ""
 
 # Signing keys of the Terraform mirror archive URLs. The secrets live in an
 # existing Secret (never inline): each entry names the key id and the key of the

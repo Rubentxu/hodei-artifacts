@@ -1,0 +1,23 @@
+# VALID fixture: complete grpc authorization profile (HSP-568).
+# Renders with endpoint, policy store reference, workload transport
+# identity (by Secret reference) and CA ConfigMap. The shipped binary
+# enforces the profile at startup and refuses grpc until the HVP
+# transport is wired; this fixture proves the chart contract, not a
+# runnable remote deployment.
+profile: graph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+  tls:
+    caConfigMap: hodei-internal-ca
+security:
+  authorization:
+    mode: grpc
+    endpoint: hvp.security.svc:50051
+    policyStoreRef: artifacts-main
+    deadlineMs: 200
+    transportIdentity:
+      existingSecret: artifacts-to-hvp
+      key: transport-identity
+    caConfigMap: hodei-internal-ca

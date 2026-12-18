@@ -1,0 +1,14 @@
+# INVALID fixture: snapshot local projection is not supported by this
+# binary. This render FAILS at the values schema:
+# "at '/security/authorization/mode': value must be one of 'embedded',
+# 'grpc'" (and the template guard refuses it likewise).
+profile: graph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+  tls:
+    caConfigMap: hodei-internal-ca
+security:
+  authorization:
+    mode: snapshot
