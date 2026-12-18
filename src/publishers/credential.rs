@@ -52,6 +52,18 @@ pub struct PublisherClaims {
     /// was deleted and recreated with other content does not resurrect the
     /// credential.
     pub fp: String,
+    /// The IAM role assumed for this credential (HSP-574), when the
+    /// exchange went through the publisher→role adapter. Absent on a
+    /// legacy binding-only credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The IAM role session behind this credential (HSP-574). Carried
+    /// inside the signed credential only: the bare session id is never
+    /// accepted as a bearer token by any surface in this service (see
+    /// `publishers::role_adapter` for the opaque-id reserve on
+    /// `hodei-iam`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsession: Option<String>,
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
@@ -142,10 +154,7 @@ pub fn announces_publisher(token: &str) -> bool {
         .is_some_and(|header| header.typ.as_deref() == Some(TOKEN_TYPE))
 }
 
-/// The workload principal an exchange attributes to: derived from the
-/// verified OIDC subject (sanitized, plus a digest so two subjects never
-/// collapse into one principal).
-pub fn workload_principal(account: &str, subject: &str) -> String {
+fn subject_stem(subject: &str) -> String {
     let sanitized: String = subject
         .chars()
         .map(|c| {
@@ -159,7 +168,32 @@ pub fn workload_principal(account: &str, subject: &str) -> String {
         .collect();
     let digest = Sha256::digest(subject.as_bytes());
     let short: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("hrn:hodei:iam::{account}:Workload/{sanitized}-{short}")
+    format!("{sanitized}-{short}")
+}
+
+/// The workload principal an exchange attributes to: derived from the
+/// verified OIDC subject (sanitized, plus a digest so two subjects never
+/// collapse into one principal).
+pub fn workload_principal(account: &str, subject: &str) -> String {
+    format!(
+        "hrn:hodei:iam::{account}:Workload/{}",
+        subject_stem(subject)
+    )
+}
+
+/// The IAM service-account principal of the same workload (HSP-574).
+///
+/// `hodei-iam` only accepts `User`/`ServiceAccount` HRNs as identity
+/// subjects, so the role adapter maps the CI workload onto the
+/// `ServiceAccount` twin of [`workload_principal`]: same account, same
+/// subject stem, different resource type. Identity creation, role
+/// assignment and role assumption all name this principal; the legacy
+/// publisher credential keeps naming [`workload_principal`].
+pub fn iam_service_principal(account: &str, subject: &str) -> String {
+    format!(
+        "hrn:hodei:iam::{account}:ServiceAccount/{}",
+        subject_stem(subject)
+    )
 }
 
 /// The identifier of a new credential.

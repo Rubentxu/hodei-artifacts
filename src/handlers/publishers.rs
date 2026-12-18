@@ -33,6 +33,10 @@ use crate::resolution::{ResolutionError, authorize_repository, the_context, the_
 pub struct ExchangeRequest {
     pub account: String,
     pub repository: String,
+    /// IAM role to assume through the publisher→role adapter
+    /// (HSP-574). Absent: the legacy binding-only exchange, unchanged.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 /// The credential an accepted exchange hands back: it uploads into one
@@ -60,6 +64,10 @@ pub struct ExchangeScope {
     /// The actions the credential carries: only `upload` in this release.
     #[schema(value_type = Vec<String>)]
     pub actions: Vec<&'static str>,
+    /// The IAM role the credential is bound to, on the role-adapter
+    /// path (HSP-574); absent on a legacy exchange.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// `POST /api/v1/publishers/exchange`
@@ -102,7 +110,25 @@ pub async fn exchange(
     let account = request.account.trim();
     let repository = request.repository.trim();
     let resource = format!("{account}/{repository}");
-    match service.exchange(&token, account, repository).await {
+    // HSP-574: naming a role routes the same verified token through the
+    // publisher→role adapter (receiver trust + boundary + assumption
+    // in `publishers::role_adapter`); omitting it keeps the legacy
+    // binding-only exchange byte-for-byte.
+    let outcome = match &request.role {
+        Some(role) => {
+            let Some(iam) = state.iam_admin.as_ref() else {
+                return ResolutionError::NotImplemented(
+                    "role exchange requires the IAM administration service",
+                )
+                .into_response();
+            };
+            service
+                .exchange_with_role(&token, account, repository, role, iam)
+                .await
+        }
+        None => service.exchange(&token, account, repository).await,
+    };
+    match outcome {
         Ok(exchange) => {
             record_audit(
                 &state,
@@ -123,6 +149,7 @@ pub async fn exchange(
                         account: exchange.account,
                         repository: exchange.repository,
                         actions: vec!["upload"],
+                        role: exchange.role.clone(),
                     },
                 }),
             )
@@ -304,6 +331,23 @@ pub async fn put_publisher(
     let service = service(&state)?;
     let (context, correlation) = manage_gate(&state, &headers, &repository).await?;
     spec.validate(&id).map_err(ResolutionError::BadRequest)?;
+    // HSP-574: a pinned resource HRN, when given, must name exactly
+    // this repository in the caller's account — the role adapter
+    // scopes its boundary to it verbatim.
+    if !spec.resource_hrn.is_empty() {
+        let hrn: hodei_authz::hodei_hrn::Hrn = spec
+            .resource_hrn
+            .parse()
+            .map_err(|_| ResolutionError::BadRequest("invalid resource_hrn"))?;
+        if hrn.account() != context.account().as_str()
+            || hrn.resource_type() != "repository"
+            || hrn.resource_path() != repository
+        {
+            return Err(ResolutionError::BadRequest(
+                "the resource_hrn must name this repository in your account",
+            ));
+        }
+    }
     // The cap is enforced here; replacing an existing id never counts.
     let existing = service
         .registry()
@@ -335,6 +379,7 @@ pub async fn put_publisher(
         jwks_url: spec.jwks_url,
         subject: spec.subject,
         claims: spec.claims,
+        resource_hrn: spec.resource_hrn,
         created_by: context.principal().subject().as_str().to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
     };

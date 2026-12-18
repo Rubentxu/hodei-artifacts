@@ -146,6 +146,7 @@ fn record(issuer: &Issuer) -> TrustedPublisher {
             ("ref".to_string(), "refs/heads/main".to_string()),
             ("workflow".to_string(), "release.yml".to_string()),
         ]),
+        resource_hrn: String::new(),
         created_by: "hrn:hodei:iam::acme:User/admin".into(),
         created_at: "2026-01-01T00:00:00Z".into(),
     }
@@ -661,6 +662,7 @@ fn a_record_cannot_be_written_with_wildcards_reserved_claims_or_bad_urls() {
         jwks_url: "https://token.actions.example/jwks".into(),
         subject: "repo:acme/app:ref:refs/heads/main".into(),
         claims: BTreeMap::new(),
+        resource_hrn: String::new(),
     };
     assert!(good().validate("ci-main").is_ok());
     assert!(good().validate("bad id").is_err());

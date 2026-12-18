@@ -783,6 +783,7 @@ async fn the_dgraph_registry_converges_and_isolates() {
         jwks_url: "https://issuer.example/jwks".into(),
         subject: subject.into(),
         claims: Default::default(),
+        resource_hrn: String::new(),
         created_by: "hrn:hodei:iam::x:User/admin".into(),
         created_at: "2026-01-01T00:00:00Z".into(),
     };
