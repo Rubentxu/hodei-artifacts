@@ -128,6 +128,58 @@
             "Iam::Policy"
           ]
         }
+      },
+      "DefineRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "AssignRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "UnassignRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "DeactivateRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
       }
     }
   },

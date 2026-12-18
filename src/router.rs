@@ -1788,6 +1788,22 @@ fn iam_admin_routes(app_state: AppState) -> Router {
             post(crate::handlers::iam_admin::unassign_policy),
         )
         .route(
+            "/iam-admin/roles",
+            post(crate::handlers::iam_admin::define_role),
+        )
+        .route(
+            "/iam-admin/roles/assign",
+            post(crate::handlers::iam_admin::assign_role),
+        )
+        .route(
+            "/iam-admin/roles/unassign",
+            post(crate::handlers::iam_admin::unassign_role),
+        )
+        .route(
+            "/iam-admin/roles/deactivate",
+            post(crate::handlers::iam_admin::deactivate_role),
+        )
+        .route(
             "/iam-admin/audit",
             get(crate::handlers::iam_admin::audit_trail),
         )
