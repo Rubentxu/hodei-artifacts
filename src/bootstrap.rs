@@ -399,26 +399,39 @@ async fn bootstrap_graph_profile(
         );
     }
     let app_state = configure_production_security(app_state, config)?;
-    // Browser human login (HSP-570): when `security.authentication` is
-    // declared, discovery is fetched and verified now (a mismatch or an
+    // Browser human login (HSP-570) with observable sessions
+    // (HSP-571): when `security.authentication` is declared,
+    // discovery is fetched and verified now (a mismatch or an
     // unreachable issuer fails the boot with its exact cause), the
-    // crate's flow/store/handlers are built once, and the login routes
-    // mount through the app state. The transaction store is the crate's
-    // in-memory one: process-local, so this deployment serves login
-    // from a single replica — declared here and in the runbook, never
-    // silently multi-replica.
+    // crate's flow/stores/handlers are built once, and the
+    // login/session routes mount through the app state. The
+    // transaction and session stores are the crate's in-memory
+    // ones: process-local, so this deployment serves login and
+    // sessions from a single replica — declared here and in the
+    // runbook, never silently multi-replica.
     let app_state = if config.security.authentication_provider.is_some() {
-        let login_routes = crate::login::wire_oidc_login(
+        let session_policy = hodei_authn::SessionPolicy::default();
+        let session_store = Arc::new(hodei_authn::InMemorySessionStore::new(
+            Arc::new(hodei_authn::SystemClock),
+            session_policy,
+        ));
+        let wiring = crate::login::wire_oidc_login_with_sessions(
             &config.security,
             Arc::new(crate::login::NoLinkTableResolver),
             Arc::new(crate::login::ConsoleLoginSink),
+            session_policy,
+            session_store,
         )
         .await
         .map_err(BootstrapError::Security)?;
         tracing::error!(
-            "browser OIDC login declared and wired (discovery verified at startup; /auth/login and /auth/callback mounted; login transaction store is process-local/in-memory: serve from a single replica) but IAM still has no (issuer, subject) link authority: every callback fails closed as unlinked until links exist. No link is invented, least of all by email (HSP-571)"
+            idle_ttl_secs = session_policy.idle_ttl_secs,
+            absolute_ttl_secs = session_policy.absolute_ttl_secs,
+            "browser OIDC login declared and wired with login sessions (discovery verified at startup; /auth/login, /auth/callback, /me and POST /auth/logout mounted; login transaction and session stores are process-local/in-memory: serve from a single replica; session freshness is authoritative: every session validation re-resolves the (issuer, subject) link and compares subject/account/groups/attributes, so a withdrawn link or changed evidence invalidates the session on that request with no cache window) but IAM still has no (issuer, subject) link authority: every callback fails closed as unlinked and no session is minted until links exist. No link is invented, least of all by email. Membership revocation beyond the link resolver arrives with the IAM link authority (HSP-572), which plugs into this same resolver port"
         );
-        app_state.with_login_routes(login_routes)
+        app_state
+            .with_login_routes(wiring.router)
+            .with_login_sessions(wiring.sessions)
     } else {
         app_state
     };
@@ -960,7 +973,7 @@ fn configure_production_security(
         ));
     }
     // Browser human login (HSP-570) is wired by
-    // `crate::login::wire_oidc_login` in the async bootstrap tail
+    // `crate::login::wire_oidc_login_with_sessions` in the async bootstrap tail
     // below: the declaration was already validated as a bundle by
     // `validate_authentication_login` during config load, and the
     // crate's provider validation runs at wiring time. Nothing here
