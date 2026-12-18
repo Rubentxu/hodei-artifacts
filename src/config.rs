@@ -3308,6 +3308,27 @@ pub struct SecurityConfig {
     /// on purpose: a user token can never be a publisher credential.
     #[serde(default, skip_serializing)]
     pub publisher_credential_secret: Option<String>,
+    /// Authorization execution mode: `embedded` (default, in-process
+    /// evaluation over the local bundle) or `grpc` (remote service).
+    /// `snapshot` is not supported by this binary and is refused.
+    /// Mapped to the `hodei-authz` `SecurityConfig` startup gate in
+    /// `effective_authorization::profile_gate`.
+    #[serde(default)]
+    pub authorization_execution: Option<String>,
+    /// Remote authorization service endpoint (required in `grpc` mode,
+    /// forbidden in `embedded` mode). Never the graph endpoint.
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    /// Remote authorization policy store reference (required in `grpc`
+    /// mode). It names the store the caller is authorized for; it is
+    /// checked against the caller credential, never trusted because it
+    /// appears in configuration alone.
+    #[serde(default)]
+    pub authorization_policy_store_ref: Option<String>,
+    /// Deadline for one remote decision, in milliseconds. Required to
+    /// be positive when declared; the chart declares 200 by default.
+    #[serde(default)]
+    pub authorization_deadline_ms: Option<u64>,
 }
 
 /// The default value of the security configuration.
@@ -3334,6 +3355,10 @@ impl Default for SecurityConfig {
             authorization_policy_path: None,
             authorization_schema_path: None,
             publisher_credential_secret: None,
+            authorization_execution: None,
+            authorization_endpoint: None,
+            authorization_policy_store_ref: None,
+            authorization_deadline_ms: None,
         }
     }
 }
@@ -3420,8 +3445,62 @@ impl SecurityConfig {
         Ok(())
     }
 
+    /// Validate the authorization execution profile: the same invariants
+    /// the chart renders and the startup gate enforces. `embedded` needs
+    /// no remote fields and forbids them; `grpc` requires endpoint and
+    /// policy store reference; `snapshot` is unsupported, not a mode.
+    pub fn validate_authorization_profile(&self) -> Result<(), ConfigError> {
+        let mode = self
+            .authorization_execution
+            .as_deref()
+            .unwrap_or("embedded");
+        match mode {
+            "embedded" => {
+                if self.authorization_endpoint.is_some()
+                    || self.authorization_policy_store_ref.is_some()
+                {
+                    return Err(ConfigError::Message(
+                        "embedded authorization forbids a remote endpoint/policy store reference. Remove HODEI_SECURITY__AUTHORIZATION_ENDPOINT and HODEI_SECURITY__AUTHORIZATION_POLICY_STORE_REF, or set HODEI_SECURITY__AUTHORIZATION_EXECUTION=grpc".to_string(),
+                    ));
+                }
+            }
+            "grpc" => {
+                if self
+                    .authorization_endpoint
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(ConfigError::Message(
+                        "grpc authorization requires an endpoint. Set HODEI_SECURITY__AUTHORIZATION_ENDPOINT to the HVP service address (never the graph endpoint)".to_string(),
+                    ));
+                }
+                if self
+                    .authorization_policy_store_ref
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(ConfigError::Message(
+                        "grpc authorization requires a policy store reference. Set HODEI_SECURITY__AUTHORIZATION_POLICY_STORE_REF".to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(ConfigError::Message(format!(
+                    "unsupported authorization execution mode {other:?}: declare embedded or grpc (snapshot local projection is not supported by this binary)"
+                )));
+            }
+        }
+        if self.authorization_deadline_ms == Some(0) {
+            return Err(ConfigError::Message(
+                "authorization deadline must be positive when declared. Set HODEI_SECURITY__AUTHORIZATION_DEADLINE_MS to a value above zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate the full security configuration.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_authorization_profile()?;
         self.validate_production_auth()?;
         for origin in &self.cors_allowed_origins {
             if origin.trim().is_empty() {

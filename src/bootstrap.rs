@@ -920,6 +920,22 @@ fn configure_production_security(
     config: &AppConfig,
 ) -> Result<AppState, BootstrapError> {
     let security = &config.security;
+    // Startup profile gate (hodei-authz SecurityConfig): the configured
+    // execution profile must match this binary's compiled capabilities.
+    // A mismatch is a boot failure, never a silent fallback to another
+    // engine. The grpc capability is compiled in; its transport is not
+    // wired yet (the HVP gRPC client lives with the service SDKs), so
+    // the grpc profile stops here with an explicit error instead of
+    // deciding locally.
+    crate::effective_authorization::profile_gate(security.authorization_execution.as_deref())
+        .map_err(|error| {
+            BootstrapError::Security(format!("authorization profile gate: {error}"))
+        })?;
+    if security.authorization_execution.as_deref() == Some("grpc") {
+        return Err(BootstrapError::Security(
+            "grpc authorization profile selected but this binary has no HVP transport wired: refusing to fall back to local evaluation. Deploy the embedded profile until the HVP client is integrated".to_string(),
+        ));
+    }
     let fields = [
         security.auth_jwt_secret.is_some() || security.auth_jwks_path.is_some(),
         security.auth_issuer.is_some(),
@@ -1058,10 +1074,27 @@ fn configure_production_security(
     };
     let authenticator: Arc<dyn hodei_authz::PrincipalAuthenticator> = jwt_authenticator.clone();
     let credential_expiry: Arc<dyn crate::auth::CredentialExpiry> = jwt_authenticator;
+    // The embedded gate runs the mandatory guarantees around the Cedar
+    // evaluation (authoritative local freshness; caller/binding providers
+    // arrive with the IAM wiring). Failures block as Indeterminate, never
+    // as a permit.
+    let guaranteed = Arc::new(
+        crate::effective_authorization::GuaranteedAuthorizerPort::new(
+            Arc::new(SharedAuthorizer::new(Arc::new(cedar))),
+            |_| {
+                crate::effective_authorization::GuaranteeContext::authoritative_now(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_secs() as i64)
+                        .unwrap_or(0),
+                )
+            },
+        ),
+    );
     Ok(state
         .with_authenticator(authenticator)
         .with_credential_expiry(credential_expiry)
-        .with_authorization(Arc::new(SharedAuthorizer::new(Arc::new(cedar)))))
+        .with_authorization(guaranteed))
 }
 
 /// Id under which a schema stored without an explicit version is kept.
