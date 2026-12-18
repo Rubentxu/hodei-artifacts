@@ -116,6 +116,16 @@ impl PublishersService {
             .resource_hrn
             .parse()
             .map_err(|_| ExchangeError::Denied("binding_resource_unpinned"))?;
+        // Defense in depth (HSP-574 review, F2): the pin must name
+        // this binding's account and repository, as the registration
+        // handler requires; a record written by any other path is
+        // refused here, without issuing.
+        if resource.account() != record.account
+            || resource.resource_type() != "repository"
+            || resource.resource_path() != record.repository
+        {
+            return Err(ExchangeError::Denied("binding_resource_unpinned"));
+        }
 
         // 2. Receiver trust, IAM half — checked explicitly, then again
         // inside `assume_role` under the lock.

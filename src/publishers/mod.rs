@@ -156,7 +156,11 @@ impl TrustedPublisher {
     /// of who wrote it or when).
     pub fn fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
-        let canonical = serde_json::json!([
+        // HSP-574 review (F1): without a pin the canonical keeps the
+        // pre-HSP-574 8-element form, byte-identical to the base, so
+        // in-flight legacy credentials survive the deployment; the
+        // pin joins the digest only when one is present.
+        let mut canonical = serde_json::json!([
             self.id,
             self.account,
             self.repository,
@@ -165,8 +169,13 @@ impl TrustedPublisher {
             self.jwks_url,
             self.subject,
             self.claims,
-            self.resource_hrn,
         ]);
+        if !self.resource_hrn.is_empty() {
+            canonical
+                .as_array_mut()
+                .expect("the canonical binding is an array")
+                .push(serde_json::json!(self.resource_hrn));
+        }
         Sha256::digest(canonical.to_string().as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))

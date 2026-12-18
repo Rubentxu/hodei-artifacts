@@ -861,3 +861,95 @@ async fn a_binding_recreated_with_other_content_does_not_resurrect_the_credentia
         Err(GateError::Invalid)
     ));
 }
+
+// ---- Review F1: the legacy fingerprint is untouched ---------------------------
+
+#[test]
+fn unpinned_binding_fingerprint_is_byte_identical_to_the_pre_hsp574_base() {
+    use sha2::{Digest, Sha256};
+    let legacy = TrustedPublisher {
+        id: "ci-main".into(),
+        account: ACCOUNT.into(),
+        repository: REPO.into(),
+        issuer: "http://127.0.0.1:9".into(),
+        audience: AUDIENCE.into(),
+        jwks_url: "http://127.0.0.1:9/jwks".into(),
+        subject: SUBJECT.into(),
+        claims: BTreeMap::from([
+            ("repository".to_string(), "acme/app".to_string()),
+            ("ref".to_string(), "refs/heads/main".to_string()),
+            ("workflow".to_string(), "release.yml".to_string()),
+        ]),
+        resource_hrn: String::new(),
+        created_by: ADMIN.into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    // The pre-HSP-574 canonical: exactly these 8 elements, in this form.
+    let base = json!([
+        legacy.id,
+        legacy.account,
+        legacy.repository,
+        legacy.issuer,
+        legacy.audience,
+        legacy.jwks_url,
+        legacy.subject,
+        legacy.claims,
+    ]);
+    assert_eq!(
+        base.to_string(),
+        "[\"ci-main\",\"acme\",\"releases\",\"http://127.0.0.1:9\",\"hodei-artifacts\",\
+         \"http://127.0.0.1:9/jwks\",\"repo:acme/app:ref:refs/heads/main\",\
+         {\"ref\":\"refs/heads/main\",\"repository\":\"acme/app\",\"workflow\":\"release.yml\"}]"
+    );
+    let base_fp: String = Sha256::digest(base.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(legacy.fingerprint(), base_fp);
+    // A pin joins the digest (and must rotate it).
+    let pinned = TrustedPublisher {
+        resource_hrn: RESOURCE_HRN.into(),
+        ..legacy
+    };
+    assert_ne!(pinned.fingerprint(), base_fp);
+}
+
+// ---- Review F2: the pin must correspond to the verified binding ----------------
+
+#[tokio::test]
+async fn a_pin_naming_another_account_or_repository_never_issues() {
+    for pin in [
+        "hrn:hodei:artifacts:eu:other:repository/releases",
+        "hrn:hodei:artifacts:eu:acme:repository/other",
+    ] {
+        let rig = rig_with_hrn(pin).await;
+        // Even a role whose ceiling allows the mismatched resource
+        // must not issue: the pin does not name this binding.
+        let admin = context_of(ADMIN).await;
+        let pin_ceiling = AuthorityBoundary::new([actions::upload_asset()], [pin]).unwrap();
+        let _rev = seed_role(
+            &rig.iam,
+            &admin,
+            BTreeSet::from([sa_principal()]),
+            BTreeSet::from([rig.issuer.url()]),
+            pin_ceiling,
+        )
+        .await;
+        // The legacy exchange still ignores the pin…
+        let legacy_token = sign(&claims(&rig.issuer.url()));
+        rig.service
+            .exchange(&legacy_token, ACCOUNT, REPO)
+            .await
+            .expect("the legacy exchange ignores the pin");
+        // …but the role adapter refuses a pin that does not name this
+        // binding, and creates no session.
+        let token = sign(&claims(&rig.issuer.url()));
+        denied(
+            rig.service
+                .exchange_with_role(&token, ACCOUNT, REPO, ROLE, &rig.iam)
+                .await,
+            "binding_resource_unpinned",
+        );
+        assert!(rig.iam.role_sessions_of(&sa_principal()).is_empty());
+    }
+}
