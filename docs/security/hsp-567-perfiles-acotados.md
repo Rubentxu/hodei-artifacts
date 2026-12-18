@@ -40,10 +40,17 @@ de flag: exige la transferencia de autoridad y datos de PROP-I-03.
   desconocida, cota de frescura prohibida para el perfil y ejes
   contradictorios se rechazan en la frontera serde.
 
-Artifacts hoy enlaza el perfil local a través de la API publicada
-0.1.2 (`CedarAuthorizer` en `hodei-policies`, puertos en el kernel).
-Adoptar el puerto async común y la configuración versionada es
-trabajo del consumo de 0.1.3, no de esta entrega.
+En las bibliotecas `crates/hodei-policies` y `crates/kernel` no
+existe ese enlace: no hay ningún uso de `CedarAuthorizer` en
+`crates/hodei-policies`, cuyo único uso de `hodei-authz` es
+`ActionId` en `playground_evaluate`
+(`features/playground_evaluate/adapters/policy_evaluator.rs:17`),
+y `crates/kernel` no depende de `hodei-authz`. Ambas usan
+`cedar-policy` directo. El uso de `CedarAuthorizer` de la API
+publicada 0.1.2 está en el crate raíz de la API (`src/bootstrap.rs`),
+no en esas bibliotecas. Adoptar el puerto async común y la
+configuración versionada es trabajo del consumo de 0.1.3, no de
+esta entrega.
 
 ## Registros conservados (adaptador y migración explícita)
 
