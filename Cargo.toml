@@ -71,7 +71,7 @@ license = "MIT"
 # The published authorization core; no path/git dependency to a sibling
 # checkout. The canonical identity of an action lives here, so every crate
 # that needs it names the same version.
-hodei-authz = "=0.1.2"
+hodei-authz = "=0.1.3"
 
 # Core async & runtime
 tokio = { version = "^1.47", features = ["full"] }
@@ -320,7 +320,7 @@ openssl = { version = "0.10", features = ["vendored"], optional = true }
 
 [dev-dependencies]
 tonic = { version = "=0.13.1", default-features = false }
-hodei-hrn = "0.2.1"
+hodei-hrn = "0.2.2"
 # Las pruebas de arranque sobre S3 observan el cubo desde fuera del
 # servicio, con credenciales fijas de LocalStack: el tipo de credenciales
 # del SDK, no un proveedor de produccion.

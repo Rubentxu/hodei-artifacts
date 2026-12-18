@@ -2532,9 +2532,9 @@ dependencies = [
 
 [[package]]
 name = "hodei-authz"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fae015420cdb13edd8be6cc948142730edb6d426159dd45192d2e795a0772cea"
+checksum = "54d1d9fbd3fa0337560981cc8a3b60ae5434cae86478740b4375cfb66993126f"
 dependencies = [
  "async-trait",
  "cedar-policy",
@@ -2683,9 +2683,9 @@ dependencies = [
 
 [[package]]
 name = "hodei-hrn"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5daa11b688d05393bfaca4fdec74ac4d4434b847889c16383de73095ce3d398"
+checksum = "43bdc3443b17737a199055b883c9e00602db68caabb8b0837341071c351c5234"
 dependencies = [
  "serde",
  "thiserror",
