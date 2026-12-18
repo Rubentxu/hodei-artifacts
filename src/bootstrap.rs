@@ -456,6 +456,14 @@ async fn bootstrap_graph_profile(
     } else {
         app_state
     };
+    // Bearer IAM authority (HSP-578): production security ran before
+    // the IAM service existed (the service is gated by the authorizer
+    // that step builds), so the bearer authenticator is composed with
+    // the IAM link resolver here — the same service instance the
+    // session wiring below re-resolves through. Without IAM
+    // administration wired, [`wire_bearer_iam_authority`] leaves the
+    // authenticator untouched and declares the gap.
+    let app_state = wire_bearer_iam_authority(app_state, config)?;
     // Browser human login (HSP-570) with observable sessions
     // (HSP-571): when `security.authentication` is declared,
     // discovery is fetched and verified now (a mismatch or an
@@ -1181,34 +1189,13 @@ fn configure_production_security(
     // decode that accepts a credential can also contribute its verified
     // expiration (see `CredentialExpiry`); it is then erased to the port
     // and to the expiry source over one shared instance.
-    let jwt_authenticator: Arc<JwtAuthenticator> = match (secret, jwks_path) {
-        (Some(secret), None) => Arc::new(
-            JwtAuthenticator::new(secret, issuer, audience)
-                .map_err(|error| BootstrapError::Security(error.to_string()))?,
-        ),
-        (None, Some(jwks_path)) => {
-            let text = fs::read_to_string(&jwks_path).map_err(|error| {
-                BootstrapError::Security(format!("cannot read JWKS {jwks_path}: {error}"))
-            })?;
-            let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(&text)
-                .map_err(|error| BootstrapError::Security(format!("invalid JWKS: {error}")))?;
-            let jwks_policy = crate::auth::JwksPolicy {
-                allow_single_key_fallback_without_kid: security
-                    .auth_jwks_allow_single_key_without_kid,
-            };
-            Arc::new(JwtAuthenticator::from_jwks_with_policy(
-                jwks,
-                issuer,
-                audience,
-                jwks_policy,
-            ))
-        }
-        _ => {
-            return Err(BootstrapError::Security(
-                "exactly one of auth_jwt_secret or auth_jwks_path is required".to_string(),
-            ));
-        }
-    };
+    let jwt_authenticator: Arc<JwtAuthenticator> = Arc::new(build_production_jwt_authenticator(
+        secret,
+        jwks_path,
+        issuer,
+        audience,
+        security.auth_jwks_allow_single_key_without_kid,
+    )?);
     let authenticator: Arc<dyn hodei_authz::PrincipalAuthenticator> = jwt_authenticator.clone();
     let credential_expiry: Arc<dyn crate::auth::CredentialExpiry> = jwt_authenticator;
     // The embedded gate runs the mandatory guarantees around the Cedar
@@ -1236,6 +1223,103 @@ fn configure_production_security(
         .with_authenticator(authenticator)
         .with_credential_expiry(credential_expiry)
         .with_authorization(guaranteed))
+}
+
+/// Build the production JWT authenticator from the declared bundle:
+/// exactly one key source (HS256 secret or JWKS file). Shared by
+/// [`configure_production_security`] (no IAM authority yet) and
+/// [`wire_bearer_iam_authority`] (same bundle, IAM resolver composed).
+fn build_production_jwt_authenticator(
+    secret: Option<String>,
+    jwks_path: Option<String>,
+    issuer: String,
+    audience: String,
+    allow_single_key_fallback_without_kid: bool,
+) -> Result<JwtAuthenticator, BootstrapError> {
+    match (secret, jwks_path) {
+        (Some(secret), None) => JwtAuthenticator::new(secret, issuer, audience)
+            .map_err(|error| BootstrapError::Security(error.to_string())),
+        (None, Some(jwks_path)) => {
+            let text = fs::read_to_string(&jwks_path).map_err(|error| {
+                BootstrapError::Security(format!("cannot read JWKS {jwks_path}: {error}"))
+            })?;
+            let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(&text)
+                .map_err(|error| BootstrapError::Security(format!("invalid JWKS: {error}")))?;
+            let jwks_policy = crate::auth::JwksPolicy {
+                allow_single_key_fallback_without_kid,
+            };
+            Ok(JwtAuthenticator::from_jwks_with_policy(
+                jwks,
+                issuer,
+                audience,
+                jwks_policy,
+            ))
+        }
+        _ => Err(BootstrapError::Security(
+            "exactly one of auth_jwt_secret or auth_jwks_path is required".to_string(),
+        )),
+    }
+}
+
+/// Compose the IAM link authority into the bearer JWT authenticator
+/// (HSP-578, PROP-I-07).
+///
+/// Production security runs before the IAM service exists (the service
+/// is gated by the authorizer that step builds), so when IAM
+/// administration is wired this rebuilds the authenticator from the
+/// same declared bundle with the service's link resolver composed —
+/// the same resolver instance the login/session wiring re-resolves
+/// through, under the same authoritative freshness commitment: every
+/// bearer authentication re-resolves its `(issuer, subject)` link, so
+/// a suspended identity or withdrawn membership refuses on that
+/// request with no cache window, and groups come from IAM only.
+/// Rebuilding re-reads a declared JWKS file once at startup; the
+/// concrete instance is swapped whole, so authenticator and verified
+/// expiry source stay the same verified decode.
+///
+/// Without IAM administration wired the authenticator is left
+/// untouched — HRN claims, no groups, nothing invented — and the gap
+/// is declared at warning level when a bearer bundle is present.
+fn wire_bearer_iam_authority(
+    state: AppState,
+    config: &AppConfig,
+) -> Result<AppState, BootstrapError> {
+    let security = &config.security;
+    let Some(service) = state.iam_admin() else {
+        if security.auth_jwt_secret.is_some() || security.auth_jwks_path.is_some() {
+            tracing::warn!(
+                "bearer JWT authentication has no IAM authority wired (security.iam_admin_enabled is not declared): bearer principals carry no IAM groups and link/suspension state is not consulted, so group-gated permissions cannot be exercised with bearer alone. This is the declared fail-closed posture, not a silent degradation; enable IAM administration to resolve bearer principals through the same authority as sessions"
+            );
+        }
+        return Ok(state);
+    };
+    let (Some(issuer), Some(audience)) =
+        (security.auth_issuer.clone(), security.auth_audience.clone())
+    else {
+        return Err(BootstrapError::Security(
+            "security.iam_admin_enabled is true but the bearer bundle is incomplete (auth_issuer/auth_audience missing): the bearer authenticator cannot be composed with the IAM authority without its declared issuer and audience"
+                .to_string(),
+        ));
+    };
+    let resolver: Arc<dyn hodei_authn::IdentityLinkResolver> = Arc::new(service.link_resolver());
+    let jwt_authenticator: Arc<JwtAuthenticator> = Arc::new(
+        build_production_jwt_authenticator(
+            security.auth_jwt_secret.clone(),
+            security.auth_jwks_path.clone(),
+            issuer,
+            audience,
+            security.auth_jwks_allow_single_key_without_kid,
+        )?
+        .with_link_resolver(resolver),
+    );
+    let authenticator: Arc<dyn hodei_authz::PrincipalAuthenticator> = jwt_authenticator.clone();
+    let credential_expiry: Arc<dyn crate::auth::CredentialExpiry> = jwt_authenticator;
+    info!(
+        "bearer JWT authentication resolved through the IAM authority wired by security.iam_admin_enabled (same link resolver instance as login/session re-validation; freshness is authoritative: every bearer authentication re-resolves the (issuer, subject) link, so a suspended identity or withdrawn membership is refused on that request with no cache window, and groups/attributes come from IAM memberships only, never from token claims)"
+    );
+    Ok(state
+        .with_authenticator(authenticator)
+        .with_credential_expiry(credential_expiry))
 }
 
 /// Id under which a schema stored without an explicit version is kept.
