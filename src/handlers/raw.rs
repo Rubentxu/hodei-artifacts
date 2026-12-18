@@ -273,7 +273,7 @@ async fn the_publish_context(
         crate::publishers::GateError::Unavailable => RawApiError::Unavailable,
     };
     let verified = service
-        .verify_credential(&token)
+        .verify_credential_with_iam(&token, state.iam_admin.as_deref())
         .await
         .map_err(gate_error)?;
     let target = the_target(uri)?;

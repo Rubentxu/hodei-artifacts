@@ -28,6 +28,7 @@
 
 pub mod credential;
 pub mod dgraph;
+pub mod role_adapter;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -138,6 +139,13 @@ pub struct TrustedPublisher {
     /// Further claims the token must carry with exactly these string values.
     #[serde(default)]
     pub claims: BTreeMap<String, String>,
+    /// The canonical HRN of the bound repository (HSP-574), when the
+    /// administrator pinned one at registration. The legacy exchange
+    /// ignores it; the publisher→role adapter scopes the role boundary
+    /// to exactly this resource and refuses bindings without it.
+    /// `#[serde(default)]` keeps pre-HSP-574 stored records readable.
+    #[serde(default)]
+    pub resource_hrn: String,
     /// Who registered it.
     pub created_by: String,
     pub created_at: String,
@@ -157,6 +165,7 @@ impl TrustedPublisher {
             self.jwks_url,
             self.subject,
             self.claims,
+            self.resource_hrn,
         ]);
         Sha256::digest(canonical.to_string().as_bytes())
             .iter()
@@ -175,6 +184,11 @@ pub struct PublisherSpec {
     pub subject: String,
     #[serde(default)]
     pub claims: BTreeMap<String, String>,
+    /// Optional canonical HRN of the repository; when present it must
+    /// name this repository in the caller's account. The role adapter
+    /// (HSP-574) requires it; the legacy exchange does not read it.
+    #[serde(default)]
+    pub resource_hrn: String,
 }
 
 pub fn is_identifier(value: &str, max: usize) -> bool {
@@ -344,6 +358,22 @@ pub struct Exchange {
     pub account: String,
     pub repository: String,
     pub expires_in: u64,
+    /// The IAM role assumed, on the role-adapter path (HSP-574).
+    pub role: Option<String>,
+    /// The IAM role session behind the credential, on the
+    /// role-adapter path only. Never a stand-alone bearer: see
+    /// `role_adapter`.
+    pub role_session: Option<String>,
+}
+
+/// A token that earned its binding: the verified record and subject,
+/// after JWKS/signature/claims checks and the single-use `jti` burn.
+/// Both the legacy exchange and the role adapter consume exactly this.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedExchange {
+    pub record: TrustedPublisher,
+    /// The record's exact OIDC subject (already matched in the token).
+    pub subject: String,
 }
 
 /// The state of one JWKS location: the keys, when they were fetched and when
@@ -427,6 +457,21 @@ impl PublishersService {
         account: &str,
         repository: &str,
     ) -> Result<Exchange, ExchangeError> {
+        let verified = self.verify_token(token, account, repository).await?;
+        self.mint(&verified.record, &verified.subject)
+    }
+
+    /// Everything the exchange decides from the token alone: cheap
+    /// shape checks, the rate budget, the registry read, JWKS signature
+    /// and claims against a record, and the single-use `jti` burn (only
+    /// a token that earned the grant burns it). Shared unchanged by the
+    /// legacy mint and the role adapter (HSP-574).
+    pub(crate) async fn verify_token(
+        &self,
+        token: &str,
+        account: &str,
+        repository: &str,
+    ) -> Result<VerifiedExchange, ExchangeError> {
         if !is_identifier(account, 128) || !is_identifier(repository, 128) {
             return Err(ExchangeError::BadRequest);
         }
@@ -488,8 +533,10 @@ impl PublishersService {
                 .ok_or(ExchangeError::Denied("jti_missing"))?;
             let iat = claims.get("iat").and_then(|v| v.as_u64()).unwrap_or(0);
             self.mark_exchanged(&issuer, jti, iat)?;
-            let subject = candidate.subject.as_str();
-            return self.mint(candidate, subject);
+            return Ok(VerifiedExchange {
+                record: candidate.clone(),
+                subject: candidate.subject.clone(),
+            });
         }
         if unavailable {
             Err(ExchangeError::Unavailable("jwks_unavailable"))
@@ -511,6 +558,8 @@ impl PublishersService {
             acts: vec![UPLOAD_ACTION.to_string()],
             publisher: record.id.clone(),
             fp: record.fingerprint(),
+            role: None,
+            rsession: None,
             iat: now,
             exp: now + ttl as i64,
             jti: new_jti(),
@@ -525,6 +574,8 @@ impl PublishersService {
             account: record.account.clone(),
             repository: record.repository.clone(),
             expires_in: ttl,
+            role: None,
+            role_session: None,
         })
     }
 
@@ -732,6 +783,22 @@ impl PublishersService {
     /// Verify a publisher credential and that its registry record still
     /// exists. `None` for anything that is not a live publisher credential.
     pub async fn verify_credential(&self, token: &str) -> Result<VerifiedPublisher, GateError> {
+        self.verify_credential_with_iam(token, None).await
+    }
+
+    /// As [`Self::verify_credential`], plus the IAM half for
+    /// role-bound credentials (HSP-574): a credential carrying a role
+    /// and session id is live only while that exact session still
+    /// validates under the authoritative freshness commitment in
+    /// `iam` — assignment withdrawal, role/origin deactivation and
+    /// explicit revocation all deny at once. A role-bound credential
+    /// presented without an IAM service fails closed. Legacy
+    /// credentials (no role) never consult IAM.
+    pub async fn verify_credential_with_iam(
+        &self,
+        token: &str,
+        iam: Option<&crate::iam_admin::IamAdminService>,
+    ) -> Result<VerifiedPublisher, GateError> {
         let verified = self.signer.verify(token).map_err(|_| GateError::Invalid)?;
         let claims = &verified.claims;
         let records = self
@@ -744,6 +811,27 @@ impl PublishersService {
             .any(|record| record.id == claims.publisher && record.fingerprint() == claims.fp)
         {
             return Err(GateError::Invalid);
+        }
+        if claims.role.is_some() || claims.rsession.is_some() {
+            let (Some(iam), Some(session_id)) = (iam, claims.rsession.as_deref()) else {
+                return Err(GateError::Invalid);
+            };
+            let session_id =
+                hodei_authz::RoleSessionId::new(session_id).map_err(|_| GateError::Invalid)?;
+            let validated = iam
+                .validate_role_session(
+                    &session_id,
+                    unix_now() as i64,
+                    &hodei_authz::FreshnessPolicy::authoritative(),
+                )
+                .map_err(|_| GateError::Invalid)?;
+            let record = &validated.session;
+            if record.subject().as_str() != claims.sub
+                || record.account.as_str() != claims.account
+                || claims.role.as_deref() != Some(record.effective_role().as_str())
+            {
+                return Err(GateError::Invalid);
+            }
         }
         Ok(verified)
     }
