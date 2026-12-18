@@ -122,8 +122,10 @@ impl AuditSink for TracingAuditSink {
 /// The in-memory sink, for tests and local verification.
 ///
 /// Deduplicates by `event_id`: delivering the same event twice is one
-/// event. This is what makes "a redelivery produces exactly one logical
-/// effect" a **measurement** and not a promise.
+/// event, and the same `event_id` carrying a different fact is refused
+/// as a contradiction, exactly like [`SimulatedAuditTrail`]. This is
+/// what makes "a redelivery produces exactly one logical effect" a
+/// **measurement** and not a promise.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryAuditSink {
     events: Arc<Mutex<Vec<AuditEvent>>>,
@@ -154,12 +156,20 @@ impl InMemoryAuditSink {
 impl AuditSink for InMemoryAuditSink {
     fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
         let mut events = self.events.lock().expect("audit lock");
-        // The same event twice is the same event.
-        if events.iter().any(|seen| seen.event_id == event.event_id) {
-            return Ok(());
+        match events.iter().find(|seen| seen.event_id == event.event_id) {
+            // The same fact twice is one logical effect.
+            Some(seen) if seen.same_fact(event) => Ok(()),
+            // Same id, different fact: a contradiction, refused
+            // observably like the simulated receiver below; the
+            // detail carries no event content.
+            Some(_) => Err(AuditError::StoreUnavailable {
+                detail: "event id already received with a different fact".to_string(),
+            }),
+            None => {
+                events.push(event.clone());
+                Ok(())
+            }
         }
-        events.push(event.clone());
-        Ok(())
     }
 }
 

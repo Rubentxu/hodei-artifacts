@@ -8,8 +8,8 @@
 use chrono::{DateTime, Utc};
 use hodei_audit::{
     AuditContext, AuditDispatcher, AuditError, AuditEvent, AuditOutbox, AuditQueryPermit,
-    AuditResult, AuditSink, EntryState, InMemoryAuditOutbox, OutboxAlarmLevel, ResourceIdentity,
-    ResourceIdentityOrigin, SimulatedAuditTrail,
+    AuditResult, AuditSink, EntryState, InMemoryAuditOutbox, InMemoryAuditSink, OutboxAlarmLevel,
+    ResourceIdentity, ResourceIdentityOrigin, SimulatedAuditTrail,
 };
 
 const CANARY: &str = "CANARY-SECRET-51ab";
@@ -86,6 +86,47 @@ fn duplicate_remote_delivery_has_no_double_effect() {
     );
     assert_eq!(trail.len(), 1, "the original fact stands");
     assert_eq!(trail.get("evt-dup"), Some(event));
+
+    // The in-memory sink follows the same reception semantics: a
+    // same-fact redelivery is tolerated, a same-id different fact is
+    // refused observably instead of being silently swallowed.
+    let memory = InMemoryAuditSink::new();
+    // Built directly: the `event` binding above shadows the helper fn.
+    let local = AuditEvent::new(
+        "evt-local-dup",
+        AuditContext::new("hrn:hodei:iam::acme:User/alice", "acme", "corr-1"),
+        moment(),
+        "publish",
+        "hrn:hodei:artifacts:eu:acme:repository/releases",
+        Some("sha256:00".to_string()),
+        AuditResult::Allowed,
+    )
+    .with_decision_id("dec-local-dup");
+    memory.record(&local).expect("first delivery records");
+    memory.record(&local).expect("same-fact redelivery is tolerated");
+    assert_eq!(memory.events(), vec![local.clone()]);
+    let conflicting_local = AuditEvent::new(
+        "evt-local-dup",
+        AuditContext::new("hrn:hodei:iam::acme:User/mallory", "acme", "corr-9"),
+        moment(),
+        "publish",
+        CANARY,
+        None,
+        AuditResult::Allowed,
+    )
+    .with_decision_id("dec-local-dup");
+    let refused = memory
+        .record(&conflicting_local)
+        .expect_err("the in-memory sink refuses a contradiction too");
+    assert!(
+        !refused.to_string().contains(CANARY) && !format!("{refused:?}").contains(CANARY),
+        "error detail must not echo event content: {refused}"
+    );
+    assert_eq!(
+        memory.events(),
+        vec![local],
+        "the original fact stands in the in-memory sink"
+    );
 }
 
 #[test]
