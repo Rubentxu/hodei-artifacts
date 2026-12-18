@@ -88,10 +88,10 @@ hodei-authn = { version = "=0.2.0", features = ["http", "axum"] }
 # registration wiring consumed by `composition_root` under the plain
 # `hodei-iam` key) already owns that name in the root package: the
 # two packages share the name hodei-iam (legacy 0.1.0 in-repo,
-# published 0.2.0 from the registry), from different sources. When
+# published 0.3.0 from the registry), from different sources. When
 # the legacy crate is retired or renamed, this key can become the
 # plain `hodei-iam`.
-hodei-iam-admin = { package = "hodei-iam", version = "=0.2.0" }
+hodei-iam-admin = { package = "hodei-iam", version = "=0.3.0" }
 
 # Core async & runtime
 tokio = { version = "^1.47", features = ["full"] }
@@ -204,7 +204,7 @@ kernel = { path = "crates/kernel" }
 # Legacy in-repo IAM: the vertical-slice schema/policy registration
 # slices `composition_root` wires. The HSP-572 administration
 # authority is the published registry crate (workspace key
-# `hodei-iam-admin`, package hodei-iam 0.2.0); see the note in
+# `hodei-iam-admin`, package hodei-iam 0.3.0); see the note in
 # [workspace.dependencies] on why its key is renamed.
 hodei-iam = { path = "crates/hodei-iam", default-features = false }
 hodei-policies = { path = "crates/hodei-policies" }

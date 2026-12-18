@@ -41,17 +41,15 @@
 //! cannot assume on the workload's behalf: assumption names the
 //! caller's own subject, which the trust set does not admit.
 //!
-//! **Opaque-id reserve (binding condition).** `hodei-iam` 0.2.0 mints
-//! sequential role-session ids (`rs-{seq}`) and its
-//! `RoleSessionAuthenticator` treats the presented id as a bearer
-//! token. This adapter therefore does **not** wire that authenticator
-//! as a credential edge anywhere in Artifacts: the only bearer a
-//! workload presents is the signed publisher credential, which
-//! carries the session id inside its signed claims. Before any
-//! future wiring that accepts a bare role-session id, `hodei-iam`
-//! must mint opaque random ids and publish a new version (supervisor
-//! publication order: fix in `hodei-authz` repo → publish → repin
-//! here; no permanent `[patch]`).
+//! **Opaque role-session ids (HSP-575).** `hodei-iam` 0.3.0 mints
+//! opaque random role-session ids (`rs-{uuid}`), so the format
+//! condition left by HSP-574 is discharged. Its
+//! `RoleSessionAuthenticator` still treats the presented id as a
+//! bearer token, so this adapter does **not** wire that
+//! authenticator as a credential edge anywhere in Artifacts
+//! without an express decision: the only bearer a workload
+//! presents is the signed publisher credential, which carries
+//! the session id inside its signed claims.
 
 use hodei_authz::{
     AccountId, AuthorityBoundary, Credentials, ExternalIdentity, PrincipalAuthenticator,
