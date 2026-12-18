@@ -51,6 +51,15 @@ pub mod outbox;
 pub mod sink;
 
 pub use dispatcher::{AuditDispatcher, DispatchOutcome, DispatchReport};
-pub use event::{AuditContext, AuditEvent, AuditResult, sanitize_text};
-pub use outbox::{AuditEntry, AuditOutbox, EntryState, InMemoryAuditOutbox, OutboxQueue};
-pub use sink::{AuditError, AuditSink, FailingAuditSink, InMemoryAuditSink, TracingAuditSink};
+pub use event::{
+    AUDIT_CONTRACT_VERSION, AuditContext, AuditEvent, AuditResult, ResourceIdentity,
+    ResourceIdentityOrigin, sanitize_text,
+};
+pub use outbox::{
+    AuditEntry, AuditOutbox, EntryState, IN_MEMORY_OUTBOX_CAPABILITY, InMemoryAuditOutbox,
+    OUTBOX_WARNING_AGE_SECS, OUTBOX_WARNING_ATTEMPTS, OutboxAlarmLevel, OutboxQueue, OutboxStatus,
+};
+pub use sink::{
+    AuditError, AuditQueryPermit, AuditSink, FailingAuditSink, InMemoryAuditSink,
+    SIMULATED_AUDIT_TRAIL_CAPABILITY, SimulatedAuditTrail, TracingAuditSink,
+};

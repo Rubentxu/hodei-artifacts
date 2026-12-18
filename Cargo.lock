@@ -2466,7 +2466,7 @@ dependencies = [
  "hodei-hub",
  "hodei-hub-s3",
  "hodei-iam 0.1.0",
- "hodei-iam 0.3.0",
+ "hodei-iam 0.3.1",
  "hodei-investigator",
  "hodei-investigator-storage",
  "hodei-policies",
@@ -2555,9 +2555,9 @@ dependencies = [
 
 [[package]]
 name = "hodei-authz"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b124dfb9f4a3021c41699b304b21d5357ef8b326d6d258841171913e6a44196f"
+checksum = "734ad140034813e7a58503a97eb94842b90c97cc98f1e7765cb38f678fb9dc88"
 dependencies = [
  "async-trait",
  "cedar-policy",
@@ -2773,9 +2773,9 @@ dependencies = [
 
 [[package]]
 name = "hodei-iam"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad2545ffa451d57b44ee6bc2a59f6371ecb36a5973e9992027106a641d13deac"
+checksum = "d30e9c95129873dcf83f046cb74424e11321d8011806dc81ab668fbc0a1f64b9"
 dependencies = [
  "async-trait",
  "hodei-authn",
