@@ -11,7 +11,13 @@
 //! (on-behalf-of) context cannot administer (403, inherited from
 //! the service guard, not reimplemented); an idempotent replay
 //! returns the stored result with no double effect; a stale
-//! expected revision conflicts (409).
+//! expected revision conflicts (409). Unassigning over HTTP cuts
+//! the live session at its next validation; a ceiling action
+//! without `namespace/Name` spelling is a 400 before the gate;
+//! a duplicate role definition conflicts (409). The shipped
+//! example bundle is also driven through the real validated
+//! `CedarAuthorizer` on a `role/...` resource, so a schema that
+//! cannot decide the role actions cannot reach CI green.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,14 +25,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use cedar_policy::{Entities, Schema};
 use hodei_artifacts_api::authorization::AuthorizerPort;
 use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::iam_admin::IamAdminService;
 use hodei_artifacts_api::{AppConfig, AppState, build_router};
+use hodei_authz::cedar::CedarAuthorizer;
+use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
-    AccountId, AuthenticationError, AuthorizationOutcome, AuthorizationRequest, Credentials,
-    DenyReason, ExternalIdentity, FreshnessPolicy, PrincipalAuthenticator, PrincipalClaims,
-    PrincipalId, RoleId, VerifiedContext, verify_principal,
+    AccountId, ActionId, AuthenticationError, AuthorizationOutcome, AuthorizationRequest,
+    Authorizer, Credentials, DenyReason, ExternalIdentity, FreshnessPolicy, GroupId,
+    PrincipalAuthenticator, PrincipalClaims, PrincipalId, ResourceRef, RoleId, VerifiedContext,
+    verify_principal,
 };
 use hodei_iam::features::create_policy::dto::{CreatePolicyCommand, CreatedPolicy};
 use hodei_iam::features::create_policy::error::CreatePolicyError;
@@ -52,6 +62,7 @@ use tower::ServiceExt;
 
 const ACCOUNT: &str = "acme";
 const ADMIN: &str = "hrn:hodei:iam::acme:User/admin";
+const DEFINER: &str = "hrn:hodei:iam::acme:User/definer";
 const MALLORY: &str = "hrn:hodei:iam::acme:User/mallory";
 const WORKLOAD: &str = "hrn:hodei:iam::acme:ServiceAccount/ci";
 const ORIGIN: &str = "https://ci.example.test";
@@ -75,7 +86,9 @@ fn principal(subject: &str) -> PrincipalId {
 
 /// Synchronous gate stub: the administrator may administer and
 /// reach the admin API; mallory reaches the admin API only; the
-/// workload may only assume roles.
+/// workload may only assume roles. The definer is segregated by
+/// operation: it may define roles but no other IAM action, so a
+/// `DefineRole` permit alone never implies `AssignRole`.
 struct GateStub;
 
 impl AuthorizerPort for GateStub {
@@ -83,7 +96,8 @@ impl AuthorizerPort for GateStub {
         let subject = request.context().principal().subject().as_str();
         let action = request.action().name();
         let allowed = match action {
-            "AccessAdminApi" => subject == ADMIN || subject == MALLORY,
+            "AccessAdminApi" => subject == ADMIN || subject == MALLORY || subject == DEFINER,
+            "DefineRole" => subject == ADMIN || subject == DEFINER,
             "AssumeRole" => subject == WORKLOAD,
             _ => subject == ADMIN,
         };
@@ -108,6 +122,7 @@ impl PrincipalAuthenticator for TokenAuthenticator {
         };
         match token.as_str() {
             "admin-token" => Ok(PrincipalClaims::new(principal(ADMIN), account())),
+            "definer-token" => Ok(PrincipalClaims::new(principal(DEFINER), account())),
             "mallory-token" => Ok(PrincipalClaims::new(principal(MALLORY), account())),
             "delegated-token" => Ok(
                 PrincipalClaims::new(principal(ADMIN), account()).with_actor(principal(MALLORY))
@@ -252,6 +267,23 @@ fn wired_service() -> Arc<IamAdminService> {
     Arc::new(IamAdminService::with_in_memory_store(
         hodei_artifacts_api::iam_admin::authorization_port(shared),
     ))
+}
+
+fn wired_app() -> (Arc<IamAdminService>, axum::Router) {
+    let service = wired_service();
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(http_state(Some(service.clone())), &config);
+    (service, app)
+}
+
+/// Read one file of the shipped example bundle, exactly as a
+/// deployment copies it (`config/examples/`).
+fn delivered_example(name: &str) -> String {
+    let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("config/examples")
+        .join(name);
+    std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()))
 }
 
 async fn post(
@@ -551,4 +583,295 @@ async fn unauthorized_delegated_and_stale_revision_are_refused_without_mutation(
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(service.current_revision(), revision_before);
+}
+
+#[tokio::test]
+async fn shipped_example_bundle_permits_role_actions_on_role_resources() {
+    // The real validated authorizer over the shipped example
+    // bundle: the service decides the role actions on
+    // `iam_resource(account, "role", id)`, which the HRN mapper
+    // types as `Iam::Role`. A bundle whose schema does not
+    // declare that type (or lists it under none of the actions)
+    // answers Indeterminate here, never Permit.
+    let schema = Schema::from_json_str(&delivered_example("schema.json"))
+        .expect("the delivered example schema parses");
+    let policies = delivered_example("policies.cedar");
+    let cedar = CedarAuthorizer::from_policies(
+        &policies,
+        Entities::empty(),
+        Arc::new(HrnCedarMapper),
+        schema,
+    )
+    .expect("the delivered example bundle validates against its schema");
+
+    let admin_claims = PrincipalClaims::new(principal(ADMIN), account())
+        .with_groups([GroupId::new("iam-admins").unwrap()]);
+    let admin = VerifiedContext::from_principal(
+        verify_principal(&StaticClaims(admin_claims), &Credentials::bearer("stub"))
+            .await
+            .unwrap(),
+    );
+    let mallory_claims = PrincipalClaims::new(principal(MALLORY), account());
+    let mallory = VerifiedContext::from_principal(
+        verify_principal(&StaticClaims(mallory_claims), &Credentials::bearer("stub"))
+            .await
+            .unwrap(),
+    );
+
+    let role_resource: hodei_authz::hodei_hrn::Hrn = "hrn:hodei:iam::acme:role/publisher"
+        .parse()
+        .expect("role resource HRN");
+    let resource = ResourceRef::new(role_resource).expect("role resource");
+
+    for action in ["DefineRole", "AssignRole", "UnassignRole", "DeactivateRole"] {
+        let request = AuthorizationRequest::new(
+            admin.clone(),
+            ActionId::new("iam", action).unwrap(),
+            resource.clone(),
+        );
+        assert_eq!(
+            cedar.decide(&request),
+            AuthorizationOutcome::Permit,
+            "an iam-admins member must be permitted to {action} a role"
+        );
+    }
+
+    // A caller outside the group gets a plain deny on the same
+    // resource, proving the schema resolves the request instead
+    // of falling indeterminate.
+    let denied = AuthorizationRequest::new(
+        mallory,
+        ActionId::new("iam", "DefineRole").unwrap(),
+        resource.clone(),
+    );
+    assert_eq!(
+        cedar.decide(&denied),
+        AuthorizationOutcome::Deny(DenyReason::NoMatchingPolicy)
+    );
+
+    // AssumeRole is declared by the schema (so the evaluator
+    // resolves it) but the example bundle grants it to nobody:
+    // the assumption grant belongs to the deployment.
+    let assume =
+        AuthorizationRequest::new(admin, ActionId::new("iam", "AssumeRole").unwrap(), resource);
+    assert_eq!(
+        cedar.decide(&assume),
+        AuthorizationOutcome::Deny(DenyReason::NoMatchingPolicy),
+        "the example bundle must declare AssumeRole without granting it"
+    );
+}
+
+#[tokio::test]
+async fn http_unassign_then_next_validation_denies() {
+    let (service, app) = wired_app();
+
+    let (status, created) = post(
+        &app,
+        "/api/v1/iam-admin/identities",
+        "admin-token",
+        "hsp579-unassign-create-workload",
+        service.current_revision(),
+        json!({"subject": WORKLOAD, "status": "active"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create workload: {created}");
+    let (status, defined) = post(
+        &app,
+        "/api/v1/iam-admin/roles",
+        "admin-token",
+        "hsp579-unassign-define-role",
+        created["revision"].as_u64().expect("revision"),
+        define_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "define role: {defined}");
+    let (status, assigned) = post(
+        &app,
+        "/api/v1/iam-admin/roles/assign",
+        "admin-token",
+        "hsp579-unassign-assign-role",
+        defined["revision"].as_u64().expect("revision"),
+        json!({"role": ROLE, "target": WORKLOAD}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "assign role: {assigned}");
+
+    let workload = workload_context().await;
+    let ceiling = hodei_authz::AuthorityBoundary::new(
+        [hodei_artifacts_api::actions::upload_asset()],
+        [RESOURCE_HRN],
+    )
+    .unwrap();
+    let assumed = service
+        .assume_role(
+            &workload,
+            IdempotencyKey::new("hsp579-unassign-assume").unwrap(),
+            service.current_revision(),
+            RoleId::new(ROLE).unwrap(),
+            ceiling,
+            300,
+            now_secs(),
+            None,
+        )
+        .await
+        .expect("workload assumes its assigned role");
+    service
+        .validate_role_session(
+            assumed.session.id(),
+            now_secs(),
+            &FreshnessPolicy::authoritative(),
+        )
+        .expect("live session validates before unassign");
+
+    let (status, unassigned) = post(
+        &app,
+        "/api/v1/iam-admin/roles/unassign",
+        "admin-token",
+        "hsp579-unassign-role",
+        service.current_revision(),
+        json!({"role": ROLE, "target": WORKLOAD}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unassign role: {unassigned}");
+
+    let denied = service.validate_role_session(
+        assumed.session.id(),
+        now_secs(),
+        &FreshnessPolicy::authoritative(),
+    );
+    assert!(
+        matches!(denied, Err(RoleSessionError::Revoked(_))),
+        "unassignment must deny the next validation, got {denied:?}"
+    );
+}
+
+#[tokio::test]
+async fn definer_may_define_but_not_assign_without_mutation() {
+    let (service, app) = wired_app();
+
+    let (status, created) = post(
+        &app,
+        "/api/v1/iam-admin/identities",
+        "admin-token",
+        "hsp579-segregation-create-workload",
+        service.current_revision(),
+        json!({"subject": WORKLOAD, "status": "active"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create workload: {created}");
+
+    // The definer holds DefineRole only. Defining succeeds...
+    let (status, defined) = post(
+        &app,
+        "/api/v1/iam-admin/roles",
+        "definer-token",
+        "hsp579-segregation-define-role",
+        created["revision"].as_u64().expect("revision"),
+        define_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "definer defines: {defined}");
+    let revision_after_define = service.current_revision();
+
+    // ...but AssignRole is a separate gate action: 403, and the
+    // revision does not move.
+    let (status, _) = post(
+        &app,
+        "/api/v1/iam-admin/roles/assign",
+        "definer-token",
+        "hsp579-segregation-assign-role",
+        revision_after_define,
+        json!({"role": ROLE, "target": WORKLOAD}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(service.current_revision(), revision_after_define);
+
+    // The assignment never landed: the workload is still an
+    // untrusted principal for this role.
+    let workload = workload_context().await;
+    let ceiling = hodei_authz::AuthorityBoundary::new(
+        [hodei_artifacts_api::actions::upload_asset()],
+        [RESOURCE_HRN],
+    )
+    .unwrap();
+    let assumed = service
+        .assume_role(
+            &workload,
+            IdempotencyKey::new("hsp579-segregation-assume").unwrap(),
+            service.current_revision(),
+            RoleId::new(ROLE).unwrap(),
+            ceiling,
+            300,
+            now_secs(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(assumed, Err(AdminError::RoleUntrustedPrincipal(_))),
+        "a refused assignment must leave the workload untrusted, got {assumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn ceiling_action_without_namespace_is_400_without_mutation() {
+    let (service, app) = wired_app();
+    let revision_before = service.current_revision();
+
+    let mut body = define_body();
+    body["ceiling_actions"] = json!(["UploadAsset"]);
+    let (status, _) = post(
+        &app,
+        "/api/v1/iam-admin/roles",
+        "admin-token",
+        "hsp579-ceiling-no-namespace",
+        revision_before,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(service.current_revision(), revision_before);
+
+    // Nothing was defined: the same role still defines cleanly.
+    let (status, defined) = post(
+        &app,
+        "/api/v1/iam-admin/roles",
+        "admin-token",
+        "hsp579-ceiling-valid-define",
+        revision_before,
+        define_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "valid define after 400: {defined}");
+}
+
+#[tokio::test]
+async fn duplicate_role_define_is_409() {
+    let (service, app) = wired_app();
+
+    let (status, defined) = post(
+        &app,
+        "/api/v1/iam-admin/roles",
+        "admin-token",
+        "hsp579-duplicate-first-define",
+        service.current_revision(),
+        define_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first define: {defined}");
+    let revision_after_first = service.current_revision();
+
+    // A fresh key (a replay would return the stored result):
+    // the role already exists, so the definition conflicts.
+    let (status, _) = post(
+        &app,
+        "/api/v1/iam-admin/roles",
+        "admin-token",
+        "hsp579-duplicate-second-define",
+        revision_after_first,
+        define_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(service.current_revision(), revision_after_first);
 }
