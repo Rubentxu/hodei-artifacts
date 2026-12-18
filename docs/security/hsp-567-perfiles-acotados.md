@@ -1,11 +1,10 @@
 # HSP-567: bibliotecas con dependencias acotadas en Artifacts
 
 Este documento registra cómo el perfil acotado de bibliotecas
-(PROP-I-02) se aplica en Artifacts hoy y qué consumo queda pendiente
-de publicación. Artifacts sigue consumiendo las versiones publicadas
-`hodei-authz =0.1.2` y `hodei-hrn 0.2.1`; no se añaden dependencias
-`path` entre repos hermanos ni se mueve el pin antes de que la
-versión nueva exista de verdad en el registro.
+(PROP-I-02) se aplica en Artifacts hoy y el consumo de las versiones
+publicadas. Artifacts consume `hodei-authz =0.1.3` y
+`hodei-hrn 0.2.2` desde el registro de crates.io; no se añaden
+dependencias `path` entre repos hermanos.
 
 ## Perfil de ejecución declarado hoy
 
@@ -46,11 +45,12 @@ existe ese enlace: no hay ningún uso de `CedarAuthorizer` en
 `ActionId` en `playground_evaluate`
 (`features/playground_evaluate/adapters/policy_evaluator.rs:17`),
 y `crates/kernel` no depende de `hodei-authz`. Ambas usan
-`cedar-policy` directo. El uso de `CedarAuthorizer` de la API
-publicada 0.1.2 está en el crate raíz de la API (`src/bootstrap.rs`),
-no en esas bibliotecas. Adoptar el puerto async común y la
-configuración versionada es trabajo del consumo de 0.1.3, no de
-esta entrega.
+`cedar-policy` directo. El uso de `CedarAuthorizer` está en el
+crate raíz de la API (`src/bootstrap.rs`), no en esas bibliotecas.
+El pin a 0.1.3 ya está consumido en Artifacts y compila contra esa
+versión; adoptar el puerto async común y la configuración
+versionada en el runtime de Artifacts es el paso siguiente y no lo
+realiza el repin.
 
 ## Registros conservados (adaptador y migración explícita)
 
@@ -60,8 +60,9 @@ canónico único de `hodei-hrn` (`Hrn::from_string`), de modo que el
 borde HTTP acepta exactamente las formas que la autorización acepta,
 y cualquier otra forma se rechaza en el borde en vez de reinterpretarse.
 El adaptador histórico que preserva la cadena original de otros
-sistemas llega con `hodei-hrn` 0.2.2; consumirlo exige esa versión
-publicada y no se adelanta aquí con un path.
+sistemas llega con `hodei-hrn` 0.2.2, ya publicado y fijado en
+Artifacts (`"0.2.2"`) desde el registro, sin dependencias `path` a
+repos hermanos.
 
 ## Runtime, values y futuro CRD: mismas invariantes
 
@@ -71,29 +72,32 @@ perfil, precedencia). Hoy Artifacts lo expresa con sus propios
 mecanismos equivalentes: el esquema del chart solo admite el perfil
 `graph` y exige el bundle de autenticación/autorización cuando el
 perfil lo requiere, y `config.rs` valida la configuración al
-arrancar. Cuando se consuma 0.1.3, el runtime, los values y un
-futuro CRD deben resolver al mismo `SecurityConfig` validado
+arrancar. Con el pin a 0.1.3 ya consumido, el runtime, los values y
+un futuro CRD deben resolver al mismo `SecurityConfig` validado
 (`validate()` más `validate_for_startup()`), sin invariantes
-paralelas por superficie. Esa adopción queda **NOT_RUN** hasta la
-publicación, con la causa y los pasos exactos abajo.
+paralelas por superficie. Esa adopción en el runtime de Artifacts
+queda como paso siguiente: el repin por sí solo no la realiza, y la
+publicación ya no es el bloqueo.
 
-## Consumo pendiente de publicación (NOT_RUN)
+## Consumo de las versiones publicadas
 
-Pasos exactos para desbloquear el consumo (sin push ni publicación
-en esta sesión):
+Pasos realizados para consumir las versiones publicadas:
 
-1. Publicar `hodei-hrn` 0.2.2 desde `hodei-security-contracts`:
-   `cargo publish -p hodei-hrn` (dry-run ya verificado).
-2. Publicar `hodei-authz` 0.1.3 desde `hodei-authz`:
-   `cargo publish -p hodei-authz` (dry-run ya verificado; las
-   constantes de `Makefile.publish` ya apuntan a las versiones
-   reales). Orden: `hodei-derive` 0.1.0 ya está publicado.
-3. En `hodei-artifacts`: fijar `hodei-authz = "=0.1.3"` en el
-   `Cargo.toml` raíz y `hodei-hrn = "0.2.2"` donde esté fijado
-   (raíz y `crates/kernel`), ejecutar
-   `cargo update -p hodei-authz -p hodei-hrn`, y adoptar
-   `SecurityConfig`, el puerto async común y la generación de
-   recurso con sus tests.
+1. `hodei-hrn` 0.2.2 está publicado en crates.io desde
+   `hodei-security-contracts`.
+2. `hodei-authz` 0.1.3 está publicado en crates.io desde
+   `hodei-authz`. Orden: `hodei-derive` 0.1.0 ya está publicado.
+3. En `hodei-artifacts`: fijado `hodei-authz = "=0.1.3"` en el
+   `Cargo.toml` raíz (`[workspace.dependencies]`) y
+   `hodei-hrn = "0.2.2"` donde estaba fijado (raíz en
+   `[dev-dependencies]` y `crates/kernel`), conservando el estilo
+   de rango existente de cada pin. Ejecutado
+   `cargo update -p hodei-authz -p hodei-hrn`: `Cargo.lock`
+   resuelve ambas versiones desde
+   `registry+https://github.com/rust-lang/crates.io-index`, sin
+   `path` locales. La adopción de `SecurityConfig`, el puerto
+   async común y la generación de recurso en el runtime de
+   Artifacts queda como paso siguiente (véase arriba).
 4. El cliente remoto real contra HVP (gRPC) queda **NOT_RUN**:
    el repo `hodei-verified-permissions` no está clonado en este
    workspace y no se clona sin autorización expresa. El puerto
