@@ -86,3 +86,28 @@ permit(
     action == Iam::Action::"UnassignPolicy",
     resource
 );
+// Role provisioning (HSP-579): defining, assigning, unassigning
+// and deactivating roles in acme. AssumeRole is declared by the
+// schema so the evaluator resolves it, but this example grants
+// it to nobody: who may assume a role is the deployment's own
+// grant, never part of the administration bundle.
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"DefineRole",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"AssignRole",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"UnassignRole",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"DeactivateRole",
+    resource
+);

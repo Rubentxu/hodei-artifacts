@@ -21,12 +21,16 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use hodei_authz::{AttributeValue, Attributes, GroupId, PrincipalId, VerifiedContext};
+use hodei_authz::{
+    ActionId, AttributeValue, Attributes, AuthorityBoundary, GroupId, PrincipalId, RoleId,
+    VerifiedContext,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::iam_admin::{
-    AdminError, AssignmentTarget, AuditOutcome, IdempotencyKey, IdentityStatus, StoredMutation,
+    AdminError, AssignmentTarget, AuditOutcome, IdempotencyKey, IdentityStatus, RoleTrust,
+    StoredMutation,
 };
 
 /// Shared error surface of the IAM administration endpoints.
@@ -56,17 +60,20 @@ impl IntoResponse for IamAdminApiError {
 impl From<AdminError> for IamAdminApiError {
     fn from(error: AdminError) -> Self {
         match error {
-            AdminError::NotAuthorized { .. } | AdminError::WrongAccount => {
-                IamAdminApiError::Forbidden
-            }
+            AdminError::NotAuthorized { .. }
+            | AdminError::WrongAccount
+            | AdminError::DelegatedContextCannotAdminister(_) => IamAdminApiError::Forbidden,
             AdminError::RevisionConflict { .. }
             | AdminError::KeyReuseWithDifferentPayload
             | AdminError::IdentityAlreadyExists(_)
             | AdminError::GroupAlreadyExists(_)
+            | AdminError::RoleAlreadyExists(_)
             | AdminError::AlreadyBootstrapped => IamAdminApiError::Conflict(error.to_string()),
             AdminError::IdentityNotFound(_)
             | AdminError::GroupNotFound(_)
             | AdminError::MembershipNotFound { .. }
+            | AdminError::RoleNotFound(_)
+            | AdminError::RoleAssignmentNotFound { .. }
             | AdminError::AssignmentNotFound { .. } => {
                 IamAdminApiError::NotFound(error.to_string())
             }
@@ -378,6 +385,152 @@ pub async fn unassign_policy(
     let target = assignment_target(&request.target_kind, &request.target)?;
     let stored = service(&state)?
         .unassign_policy(&context, key, expected, target, request.policy_id)
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Define a temporary role grant (HSP-579, PROP-I-09): who may
+/// assume it (trust principals/groups, from which verified
+/// origins), the authority ceiling a session can never exceed,
+/// and the maximum session duration. Ceiling actions use the
+/// `namespace/Name` spelling (`artifacts/UploadAsset`); resource
+/// prefixes are HRN prefixes. Defining, assigning and assuming
+/// stay three distinct gate actions in the service.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DefineRoleRequest {
+    pub role: String,
+    #[serde(default)]
+    pub trust_principals: Vec<String>,
+    #[serde(default)]
+    pub trust_groups: Vec<String>,
+    #[serde(default)]
+    pub trust_origins: Vec<String>,
+    #[serde(default)]
+    pub ceiling_actions: Vec<String>,
+    #[serde(default)]
+    pub ceiling_resource_prefixes: Vec<String>,
+    pub max_duration_secs: i64,
+}
+
+fn role_id(value: &str) -> Result<RoleId, IamAdminApiError> {
+    RoleId::new(value.to_string())
+        .map_err(|error| IamAdminApiError::BadRequest(format!("invalid role: {error}")))
+}
+
+fn ceiling(
+    actions: &[String],
+    resource_prefixes: &[String],
+) -> Result<AuthorityBoundary, IamAdminApiError> {
+    let mut parsed = Vec::with_capacity(actions.len());
+    for action in actions {
+        let (namespace, name) = action.split_once('/').ok_or_else(|| {
+            IamAdminApiError::BadRequest(format!(
+                "invalid input: ceiling action {action:?} must have the form namespace/Name"
+            ))
+        })?;
+        parsed.push(ActionId::new(namespace, name).map_err(|error| {
+            IamAdminApiError::BadRequest(format!(
+                "invalid input: ceiling action {action:?}: {error}"
+            ))
+        })?);
+    }
+    AuthorityBoundary::new(parsed, resource_prefixes.iter().cloned())
+        .map_err(|error| IamAdminApiError::BadRequest(format!("invalid input: ceiling: {error}")))
+}
+
+pub async fn define_role(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<DefineRoleRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let mut trust = RoleTrust::default();
+    for principal in &request.trust_principals {
+        trust.principals.insert(subject(principal)?);
+    }
+    for group in &request.trust_groups {
+        trust.groups.insert(group_id(group)?);
+    }
+    trust.origins = request.trust_origins.into_iter().collect();
+    let stored = service(&state)?
+        .define_role(
+            &context,
+            key,
+            expected,
+            role_id(&request.role)?,
+            trust,
+            ceiling(&request.ceiling_actions, &request.ceiling_resource_prefixes)?,
+            request.max_duration_secs,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Assign a role to one principal, or withdraw the assignment.
+/// Assignment adds the principal to the role's trust set under its
+/// own gate action; it issues no session to anyone.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RoleAssignmentRequest {
+    pub role: String,
+    pub target: String,
+}
+
+pub async fn assign_role(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<RoleAssignmentRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .assign_role(
+            &context,
+            key,
+            expected,
+            role_id(&request.role)?,
+            subject(&request.target)?,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+pub async fn unassign_role(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<RoleAssignmentRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .unassign_role(
+            &context,
+            key,
+            expected,
+            role_id(&request.role)?,
+            subject(&request.target)?,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Deactivate a role: no new assumptions, and issued sessions deny
+/// at their next due validation under the declared freshness
+/// commitment (immediately under the authoritative profile).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeactivateRoleRequest {
+    pub role: String,
+}
+
+pub async fn deactivate_role(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<DeactivateRoleRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .deactivate_role(&context, key, expected, role_id(&request.role)?)
         .await?;
     Ok(mutation_response(stored))
 }

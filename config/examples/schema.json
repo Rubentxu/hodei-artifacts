@@ -6,6 +6,9 @@
   "Iam": {
     "entityTypes": {
       "User": {
+        "memberOfTypes": [
+          "Iam::Group"
+        ],
         "shape": {
           "type": "Record",
           "attributes": {}
@@ -18,6 +21,12 @@
         }
       },
       "Policy": {
+        "shape": {
+          "type": "Record",
+          "attributes": {}
+        }
+      },
+      "Role": {
         "shape": {
           "type": "Record",
           "attributes": {}
@@ -126,6 +135,73 @@
             "Iam::User",
             "Iam::Group",
             "Iam::Policy"
+          ]
+        }
+      },
+      "DefineRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy",
+            "Iam::Role"
+          ]
+        }
+      },
+      "AssignRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy",
+            "Iam::Role"
+          ]
+        }
+      },
+      "UnassignRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy",
+            "Iam::Role"
+          ]
+        }
+      },
+      "DeactivateRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy",
+            "Iam::Role"
+          ]
+        }
+      },
+      "AssumeRole": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::Role"
           ]
         }
       }

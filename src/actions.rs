@@ -213,12 +213,13 @@ pub fn access_admin_api() -> ActionId {
     ActionId::new("admin", "AccessAdminApi").expect("a valid action")
 }
 
-/// IAM administration actions (HSP-572): each mutation of
-/// identities, links, groups, memberships and assignments decides
-/// with its own `Iam` action on the concrete target resource, so a
-/// bundle can grant link administration without granting
-/// membership administration. The names are the contract shared
-/// with the `hodei-iam` crate.
+/// IAM administration actions (HSP-572, roles HSP-579): each
+/// mutation of identities, links, groups, memberships,
+/// assignments and role grants decides with its own `Iam` action
+/// on the concrete target resource, so a bundle can grant link
+/// administration without granting membership or role
+/// administration. The names are the contract shared with the
+/// `hodei-iam` crate.
 pub fn iam_admin_actions() -> Vec<ActionId> {
     [
         "CreateIdentity",
@@ -229,6 +230,10 @@ pub fn iam_admin_actions() -> Vec<ActionId> {
         "ManageMembership",
         "AssignPolicy",
         "UnassignPolicy",
+        "DefineRole",
+        "AssignRole",
+        "UnassignRole",
+        "DeactivateRole",
     ]
     .into_iter()
     .map(|name| ActionId::new("iam", name).expect("a valid action"))
