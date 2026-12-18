@@ -72,6 +72,13 @@ license = "MIT"
 # checkout. The canonical identity of an action lives here, so every crate
 # that needs it names the same version.
 hodei-authz = { version = "=0.1.4", features = ["hvp"] }
+# Human authentication (browser OIDC Code+PKCE), published from crates.io
+# with no path/git dependency to a sibling checkout. The `http` and
+# `axum` features are on because this binary mounts the crate's own
+# /auth/login + /auth/callback handlers and uses its reqwest discovery,
+# token-endpoint and JWKS adapters; the crate core stays framework-free
+# for consumers that wire only the flow.
+hodei-authn = { version = "=0.1.0", features = ["http", "axum"] }
 
 # Core async & runtime
 tokio = { version = "^1.47", features = ["full"] }
@@ -233,6 +240,9 @@ hodei-simulation-storage = { path = "crates/hodei-simulation-storage" }
 hodei-counterfactual = { path = "crates/hodei-counterfactual" }
 # Published core; no path/git dependency to a sibling checkout.
 hodei-authz = { workspace = true }
+# Browser human login (HSP-570): the published flow, mounted by
+# `crate::login` when `security.authentication` is declared.
+hodei-authn = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
@@ -769,3 +779,10 @@ path = "tests/hsp387_mcp_pagination.rs"
 [[test]]
 name = "hsp387_mcp_pagination_it"
 path = "tests/hsp387_mcp_pagination_it.rs"
+
+# HSP-570: browser OIDC login wiring over loopback HTTP against a
+# fixture IdP. Loopback-only, no environment gate: it binds ephemeral
+# ports and always runs.
+[[test]]
+name = "hsp570_oidc_login_it"
+path = "tests/hsp570_oidc_login_it.rs"

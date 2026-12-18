@@ -3336,12 +3336,14 @@ pub struct SecurityConfig {
     pub authorization_transport_identity: Option<String>,
     /// Browser human-login provider (HSP-570): `oidc` is the only
     /// supported value, meaning authorization-code + PKCE against the
-    /// declared issuer. The complete declaration is validated here and
-    /// refused at startup until the published `hodei-authn` crate is
-    /// wired in (same staged pattern as the grpc authorization
-    /// profile): declaring it is a configuration proof, never a silent
-    /// bearer-only fallback. Distinct from the resource-server bundle
-    /// above (`auth_*`): a login id-token's audience is the client id.
+    /// declared issuer. The declaration shape (all-or-none, exactly one
+    /// key source, rotation agreement) is validated here; the provider
+    /// invariants and URL discipline are `hodei-authn`'s, enforced by
+    /// `ProviderConfig::validate` when `crate::login` wires the
+    /// declaration at startup. Declaring it mounts the login routes;
+    /// it is never a silent bearer-only fallback. Distinct from the
+    /// resource-server bundle above (`auth_*`): a login id-token's
+    /// audience is the client id.
     #[serde(default)]
     pub authentication_provider: Option<String>,
     /// Exact OIDC issuer for the browser login flow.
@@ -3528,40 +3530,6 @@ impl SecurityConfig {
         self.validate_authentication_login()
     }
 
-    /// HTTPS (or loopback HTTP for a local IdP) with a host and no
-    /// fragment/userinfo: the same URL discipline the `hodei-authn`
-    /// provider contract enforces, mirrored so a values file cannot
-    /// declare a login endpoint the library would refuse at startup.
-    fn valid_login_url(value: &str) -> bool {
-        if value.is_empty()
-            || value.len() > 1024
-            || value.chars().any(|c| c.is_control() || c.is_whitespace())
-            || value.contains('#')
-        {
-            return false;
-        }
-        let Some((scheme, authority)) = value.split_once("://") else {
-            return false;
-        };
-        if authority.is_empty() || authority.contains('@') {
-            return false;
-        }
-        let authority = authority.split(['/', '?']).next().unwrap_or_default();
-        let host = if let Some(rest) = authority.strip_prefix('[') {
-            match rest.split(']').next() {
-                Some(inner) if rest.contains(']') => inner,
-                _ => "",
-            }
-        } else {
-            authority.split(':').next().unwrap_or_default()
-        };
-        match scheme {
-            "https" => !host.is_empty(),
-            "http" => matches!(host, "127.0.0.1" | "localhost" | "::1"),
-            _ => false,
-        }
-    }
-
     /// Validate a declared browser human-login bundle (HSP-570). Any
     /// `authentication_*` field present opens the declaration, and a
     /// partial one is a startup error naming the missing variables —
@@ -3569,7 +3537,10 @@ impl SecurityConfig {
     /// and rotation must agree: remote JWKS reloads by cache refresh;
     /// a local JWKS file or HS256 secret rotates only by restart.
     /// Secrets arrive by reference (chart/host materialization); this
-    /// validator never echoes their values.
+    /// validator never echoes their values. URL discipline (https,
+    /// loopback-only http, no fragment/userinfo, no `?` in the issuer)
+    /// is not mirrored here: `hodei-authn`'s `ProviderConfig::validate`
+    /// is the authority, applied by `crate::login` at wiring time.
     pub fn validate_authentication_login(&self) -> Result<(), ConfigError> {
         let any = self.authentication_provider.is_some()
             || self.authentication_issuer.is_some()
@@ -3615,22 +3586,6 @@ impl SecurityConfig {
                 missing.join(", ")
             ));
         }
-        for (value, var) in [
-            (
-                &self.authentication_issuer,
-                "HODEI_SECURITY__AUTHENTICATION_ISSUER",
-            ),
-            (
-                &self.authentication_redirect_uri,
-                "HODEI_SECURITY__AUTHENTICATION_REDIRECT_URI",
-            ),
-        ] {
-            if value.as_deref().is_some_and(|v| !Self::valid_login_url(v)) {
-                return message(format!(
-                    "{var} must be an https URL (http only for a loopback IdP) without fragment or userinfo"
-                ));
-            }
-        }
         if self
             .authentication_client_secret
             .as_deref()
@@ -3646,16 +3601,6 @@ impl SecurityConfig {
                 if !present(&self.authentication_jwks_url) {
                     return message(
                         "remote-jwks login requires HODEI_SECURITY__AUTHENTICATION_JWKS_URL. Set it, or switch HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE"
-                            .to_string(),
-                    );
-                }
-                if self
-                    .authentication_jwks_url
-                    .as_deref()
-                    .is_some_and(|v| !Self::valid_login_url(v))
-                {
-                    return message(
-                        "HODEI_SECURITY__AUTHENTICATION_JWKS_URL must be an https URL (http only for a loopback IdP) without fragment or userinfo"
                             .to_string(),
                     );
                 }
@@ -3703,10 +3648,10 @@ impl SecurityConfig {
                             .to_string(),
                     );
                 };
-                if secret.len() < crate::auth::MIN_HS256_SECRET_BYTES {
+                if secret.len() < hodei_authn::MIN_HS256_SECRET_BYTES {
                     return message(format!(
                         "HODEI_SECURITY__AUTHENTICATION_HS256_SECRET must be at least {} bytes for HS256 (got {} bytes)",
-                        crate::auth::MIN_HS256_SECRET_BYTES,
+                        hodei_authn::MIN_HS256_SECRET_BYTES,
                         secret.len()
                     ));
                 }
@@ -4701,8 +4646,8 @@ mod tests {
         }
 
         // Undeclared stays undeclared; a complete remote declaration is
-        // a valid configuration proof (startup refusal lives in the
-        // bootstrap gate until hodei-authn is repinned).
+        // valid here (provider invariants and URL discipline are the
+        // crate's, applied at wiring time in `crate::login`).
         assert!(
             SecurityConfig::default()
                 .validate_authentication_login()
@@ -4734,11 +4679,14 @@ mod tests {
             .to_string();
         assert!(text.contains("AUTHENTICATION_PROVIDER"), "{text}");
 
-        // Plain-http remote issuers are refused (loopback is the only
-        // http exception, in the library and here).
+        // Plain-http remote issuers are refused by the crate at wiring
+        // time (loopback is the only http exception there); this
+        // validator no longer mirrors URL rules, so the declaration
+        // shape alone is accepted here and `crate::login` tests prove
+        // the crate rejects it.
         let mut plain = remote_oidc();
         plain.authentication_issuer = Some("http://idp.example.test".into());
-        assert!(plain.validate_authentication_login().is_err());
+        assert!(plain.validate_authentication_login().is_ok());
 
         // Rotation must agree with the key source: remote reloads,
         // the startup-material sources restart.

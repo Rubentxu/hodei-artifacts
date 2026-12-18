@@ -91,6 +91,56 @@ El ejemplo de `config/examples/` declara las cuatro de siempre.
 
 ## Límites
 
-- No hay descubrimiento OIDC remoto ni recarga de JWKS; el JWKS es local y se lee al arrancar.
+- El bundle bearer no hace descubrimiento OIDC ni recarga de JWKS; su JWKS es local y se lee al arrancar. (El login de navegador sí hace descubrimiento al arrancar: véase la sección siguiente.)
 - El binario sin bundle sigue fail-closed para no romper desarrollo/tests.
 - El almacén de repositorios sigue en memoria (HSP-21).
+
+## Login humano OIDC en navegador (HSP-570)
+
+El bloque `security.authentication` declara el login de navegador con
+autorización-código + PKCE contra un IdP externo, a través del crate
+publicado `hodei-authn 0.1.0`. Es ortogonal al bundle de arriba: el
+*audience* del `id_token` de login es el `client_id`, no la audiencia
+del resource-server.
+
+La declaración es todo-o-nada: `provider=oidc` junto con `issuer`,
+`client_id`, `redirect_uri`, fuente de claves y rotación, o el arranque
+falla nombrando las variables que faltan. Exactamente una fuente de
+claves: `remote-jwks` (con `jwks_url`; rotación `reload`, por refresco
+de la caché acotada del crate), `local-jwks-file` (con `jwks_path`;
+rotación `restart`) o `hs256` (secreto de firma por referencia a un
+Secret; rotación `restart`). Los secretos llegan solo por referencia;
+ningún valor se escribe en ficheros ni aparece en errores o registros.
+
+Al arrancar, si el bloque está declarado, el binario:
+
+- obtiene el documento de descubrimiento del emisor y exige que su
+  `issuer` coincida byte a byte con el declarado; si no coincide, o el
+  emisor no es alcanzable, el arranque falla con la causa exacta;
+- para `remote-jwks`, exige que la URL JWKS declarada coincida con el
+  `jwks_uri` del descubrimiento;
+- monta `GET /auth/login` y `GET /auth/callback` (las rutas del crate).
+  Sin declarar el bloque, esas rutas no existen (404).
+
+La disciplina de URLs (https, http solo en loopback, sin fragmento ni
+userinfo, sin `?` en el emisor) es la del crate
+(`ProviderConfig::validate` al cablear), no un espejo local.
+
+### Límites operativos que hay que conocer
+
+- **Una sola réplica.** El almacén de transacciones de login es el del
+  crate, en memoria y por proceso. Un login iniciado en una réplica y
+  cuyo callback caiga en otra encuentra la transacción consumida y
+  falla cerrado (401). No declares varias réplicas con login activo
+  hasta que exista un almacén compartido.
+- **Sin autoridad de enlaces todavía.** IAM (`hodei-iam`) aún no tiene
+  tabla ni puerto de enlace `(issuer, subject)`, así que hoy ningún
+  callback puede resolverse: todo login verificado se rechaza como no
+  enlazado y el arranque lo declara en un registro de nivel error. No
+  se inventa ningún enlace, y menos por el claim de email. Cuando IAM
+  tenga esa autoridad, el cableado cambia en un solo punto
+  (HSP-571): el resolver que bootstrap inyecta.
+- **Sin sesión todavía.** Tras un callback verificado (hoy inalcanzable
+  por lo anterior) se registra el principal verificado y se redirige
+  a `/`; no se emite cookie ni sesión (HSP-571). Los tokens del
+  intercambio nunca se registran ni se devuelven al navegador.

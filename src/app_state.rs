@@ -314,6 +314,11 @@ pub struct AppState {
     /// fail-closed: without it the exchange and the management routes
     /// answer `501` and the publish surface accepts user credentials only.
     pub(crate) publishers: Option<Arc<crate::publishers::PublishersService>>,
+    /// The browser login routes (`/auth/login`, `/auth/callback`, HSP-570),
+    /// built by `crate::login` when `security.authentication` is declared.
+    /// Optional: a deployment without the declaration mounts no login
+    /// surface, and the paths answer 404 like any unmounted route.
+    pub(crate) login_routes: Option<axum::Router>,
     /// The promotion service and the policy it decides with.
     ///
     /// Optional: without it the promotion routes answer `501` and nothing
@@ -559,6 +564,7 @@ impl AppState {
             s3_observability: None,
             mirror: None,
             publishers: None,
+            login_routes: None,
             trust_plane: None,
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
@@ -664,6 +670,7 @@ impl AppState {
             s3_observability: None,
             mirror: None,
             publishers: None,
+            login_routes: None,
             trust_plane: None,
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
@@ -990,6 +997,12 @@ impl AppState {
     /// Close the mirror so its operations fail closed.
     pub fn without_mirror(mut self) -> Self {
         self.mirror = None;
+        self
+    }
+
+    /// Mount the browser login routes built by `crate::login` (HSP-570).
+    pub fn with_login_routes(mut self, routes: axum::Router) -> Self {
+        self.login_routes = Some(routes);
         self
     }
 
