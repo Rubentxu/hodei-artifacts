@@ -74,6 +74,12 @@ const RESERVED_PREFIXES: &[&str] = &[
     "/mcp",
     "/token",
     "/.well-known",
+    // The browser login/session surface (HSP-571): login,
+    // callback, logout and /me belong to the authn wiring when
+    // declared, and answer 404 — never the console document —
+    // when it is not.
+    "/auth",
+    "/me",
 ];
 
 /// The extensions of the files the build names, beyond the document.
@@ -746,6 +752,10 @@ mod tests {
         assert!(is_reserved_path("/metrics"));
         assert!(is_reserved_path("/v2/"));
         assert!(is_reserved_path("/.well-known/packslip.json"));
+        assert!(is_reserved_path("/auth/login"));
+        assert!(is_reserved_path("/auth/callback"));
+        assert!(is_reserved_path("/auth/logout"));
+        assert!(is_reserved_path("/me"));
     }
 
     #[test]
@@ -754,6 +764,8 @@ mod tests {
         assert!(!is_reserved_path("/"));
         assert!(!is_reserved_path("/console"));
         assert!(!is_reserved_path("/repositories"));
+        assert!(!is_reserved_path("/membership"));
+        assert!(!is_reserved_path("/authentication"));
     }
 
     #[test]

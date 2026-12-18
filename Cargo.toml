@@ -78,7 +78,7 @@ hodei-authz = { version = "=0.1.4", features = ["hvp"] }
 # /auth/login + /auth/callback handlers and uses its reqwest discovery,
 # token-endpoint and JWKS adapters; the crate core stays framework-free
 # for consumers that wire only the flow.
-hodei-authn = { version = "=0.1.0", features = ["http", "axum"] }
+hodei-authn = { version = "=0.2.0", features = ["http", "axum"] }
 
 # Core async & runtime
 tokio = { version = "^1.47", features = ["full"] }

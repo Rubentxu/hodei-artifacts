@@ -20,17 +20,30 @@
 //!   implementation exists);
 //! - the crate's `/auth/login` and `/auth/callback` handlers are
 //!   returned as a router for [`crate::router::build_router`] to merge.
+//! - with sessions ([`wire_oidc_login_with_sessions`]), the callback
+//!   also establishes the crate's login session (opaque httpOnly
+//!   cookie + double-submit CSRF cookie) and `/me` +
+//!   `POST /auth/logout` mount beside login/callback. The session
+//!   service re-checks the same link resolver on every validation
+//!   under the policy's freshness commitment (authoritative by
+//!   default: a withdrawn link or changed evidence invalidates on
+//!   that request). The session store is the crate's bounded
+//!   in-memory one unless the composition root supplies another
+//!   `SessionStore`: process-local, single-replica, exactly like
+//!   the transaction store.
 //!
 //! What is deliberately not wired yet, and says so at startup instead
 //! of degrading silently:
 //! - No IAM `(issuer, subject)` link authority exists in `hodei-iam`
 //!   today (there is no link table or lookup port). The production
 //!   resolver therefore resolves no link: every callback fails closed
-//!   as unlinked, no identity is invented and none is ever derived
-//!   from an email claim. Bootstrap declares this gap at error level.
-//! - No session is issued after the callback (HSP-571): the sink
-//!   records the verified principal and redirects to `/`. Tokens stay
-//!   in the crate's hands and are dropped, never logged or returned.
+//!   as unlinked (so no session is ever minted in production yet),
+//!   no identity is invented and none is ever derived from an email
+//!   claim. Bootstrap declares this gap at error level. The same
+//!   resolver is the session layer's revocation source: when IAM
+//!   owns links (HSP-572) it plugs in there without this module
+//!   changing, and membership withdrawal then invalidates sessions
+//!   under the declared freshness commitment.
 
 use std::sync::Arc;
 
@@ -40,8 +53,9 @@ use hodei_authn::{
     CallbackSink, ClaimMapping, IdentityLinkResolver, InMemoryLoginTransactionStore,
     JwksCachePolicy, KeySource, LinkedIdentity, OidcLoginFlow, ProviderConfig, ProviderId,
     ProviderRegistry, ReqwestJwksFetcher, ReqwestTokenEndpoint, ResolutionMode, RotationPolicy,
-    SecretBytes, SecretText, SystemClock, TokenPurpose, fetch_discovery, http_client,
-    oidc_login_router,
+    SecretBytes, SecretText, SessionCookiePolicy, SessionPolicy, SessionService, SessionStore,
+    SessionWebConfig, SystemClock, TokenPurpose, fetch_discovery, http_client, oidc_login_router,
+    oidc_login_router_with_sessions,
 };
 use hodei_authz::{ExternalIdentity, VerifiedPrincipal};
 use jsonwebtoken::jwk::JwkSet;
@@ -169,17 +183,23 @@ fn load_local_jwks(security: &SecurityConfig) -> Result<Option<JwkSet>, String> 
     Ok(Some(jwks))
 }
 
-/// Build the login router for a declared `security.authentication`:
-/// discovery at startup, one provider in the registry, the crate's
-/// Code+PKCE flow over its reqwest token/JWKS adapters, its bounded
-/// in-memory transaction store, and the crate's browser handlers.
-/// Any failure is a startup error with the exact cause; nothing falls
-/// back to another provider or to bearer-only behaviour.
-pub async fn wire_oidc_login(
+/// The flow built from a declared `security.authentication`:
+/// discovery verified at startup, one provider in the registry, the
+/// crate's Code+PKCE flow over its reqwest token/JWKS adapters, and
+/// the clock every piece shares. Any failure is a startup error
+/// with the exact cause; nothing falls back to another provider or
+/// to bearer-only behaviour.
+async fn build_login_flow(
     security: &SecurityConfig,
     resolver: Arc<dyn IdentityLinkResolver>,
-    sink: Arc<dyn CallbackSink>,
-) -> Result<Router, String> {
+) -> Result<
+    (
+        Arc<OidcLoginFlow>,
+        hodei_authn::DiscoveredEndpoints,
+        Arc<dyn hodei_authn::Clock>,
+    ),
+    String,
+> {
     let issuer = declared(&security.authentication_issuer, "issuer")?;
     let client = http_client(hodei_authn::DEFAULT_HTTP_TIMEOUT_SECS).map_err(|error| {
         format!(
@@ -208,8 +228,110 @@ pub async fn wire_oidc_login(
         Arc::new(ReqwestTokenEndpoint::new(client)),
         clock.clone(),
     ));
+    Ok((flow, discovered, clock))
+}
+
+/// Build the login router for a declared `security.authentication`,
+/// with the crate's bounded in-memory transaction store and browser
+/// handlers. No session is issued: the sink alone continues the
+/// flow (the pre-session wiring, kept for composition roots that
+/// establish their own continuation).
+pub async fn wire_oidc_login(
+    security: &SecurityConfig,
+    resolver: Arc<dyn IdentityLinkResolver>,
+    sink: Arc<dyn CallbackSink>,
+) -> Result<Router, String> {
+    let (flow, _discovered, clock) = build_login_flow(security, resolver).await?;
     let store = Arc::new(InMemoryLoginTransactionStore::new(clock));
     Ok(oidc_login_router(flow, store, sink))
+}
+
+/// Whether session cookies carry `Secure` for this deployment: yes
+/// exactly when the registered redirect URI is https. Loopback http
+/// (local development, fixture IdP) is the only insecure case, and
+/// it is visible in the declaration rather than guessed from hosts.
+pub(crate) fn cookie_secure_for_redirect(redirect_uri: &str) -> bool {
+    redirect_uri
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+/// The RP-initiated logout return address: the origin of the
+/// registered redirect URI with path `/`. The redirect URI has
+/// already passed the crate's URL discipline via `provider_config`;
+/// this derivation only reuses its scheme and authority.
+pub(crate) fn post_logout_redirect_uri_for(redirect_uri: &str) -> Result<String, String> {
+    let (scheme, rest) = redirect_uri.split_once("://").ok_or_else(|| {
+        format!(
+            "browser OIDC login (security.authentication): redirect URI {redirect_uri:?} has no scheme for the post-logout derivation"
+        )
+    })?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if scheme.is_empty() || authority.is_empty() {
+        return Err(format!(
+            "browser OIDC login (security.authentication): redirect URI {redirect_uri:?} has no authority for the post-logout derivation"
+        ));
+    }
+    Ok(format!("{scheme}://{authority}/"))
+}
+
+fn session_web_config(
+    security: &SecurityConfig,
+    discovered: &hodei_authn::DiscoveredEndpoints,
+) -> Result<SessionWebConfig, String> {
+    let redirect_uri = declared(&security.authentication_redirect_uri, "redirect URI")?;
+    let client_id = declared(&security.authentication_client_id, "client id")?;
+    let config = SessionWebConfig {
+        cookies: SessionCookiePolicy {
+            secure: cookie_secure_for_redirect(redirect_uri),
+            ..SessionCookiePolicy::default()
+        },
+        end_session_endpoint: discovered.end_session_endpoint.clone(),
+        post_logout_redirect_uri: post_logout_redirect_uri_for(redirect_uri)?,
+        client_id: Some(client_id.to_string()),
+    };
+    config.validate().map_err(|error| {
+        format!("browser OIDC login (security.authentication): session web configuration: {error}")
+    })?;
+    Ok(config)
+}
+
+/// What session wiring mounts: the login/callback/me/logout router
+/// plus the session service handle (for administrative revocation
+/// once IAM owns memberships, and for tests).
+pub struct SessionWiring {
+    pub router: Router,
+    pub sessions: Arc<SessionService>,
+}
+
+/// Build the login router with observable login sessions (HSP-571):
+/// everything [`wire_oidc_login`] builds, plus a `SessionService`
+/// over `store` and `policy` — the same resolver instance re-checks
+/// every session validation (the revocation source), and the flow
+/// itself is the refresher. The cookie `Secure` attribute follows
+/// the redirect URI scheme; the federated-logout endpoint comes
+/// from discovery when the provider advertises one.
+pub async fn wire_oidc_login_with_sessions(
+    security: &SecurityConfig,
+    resolver: Arc<dyn IdentityLinkResolver>,
+    sink: Arc<dyn CallbackSink>,
+    policy: SessionPolicy,
+    store: Arc<dyn SessionStore>,
+) -> Result<SessionWiring, String> {
+    let (flow, discovered, clock) = build_login_flow(security, resolver.clone()).await?;
+    let web = session_web_config(security, &discovered)?;
+    let sessions = Arc::new(
+        SessionService::new(store, resolver, clock.clone(), policy)
+            .map_err(|error| {
+                format!(
+                    "browser OIDC login (security.authentication): login session service: {error}"
+                )
+            })?
+            .with_refresher(flow.clone()),
+    );
+    let transactions = Arc::new(InMemoryLoginTransactionStore::new(clock));
+    let router = oidc_login_router_with_sessions(flow, transactions, sink, sessions.clone(), web);
+    Ok(SessionWiring { router, sessions })
 }
 
 /// Production link resolver until IAM owns a link authority.
@@ -218,9 +340,14 @@ pub async fn wire_oidc_login(
 /// `(issuer, subject)` link table or lookup port yet, so there is
 /// nothing truthful to resolve against: this resolver resolves no
 /// link, invents none and never derives one from an email claim.
-/// Every callback therefore fails closed as unlinked. Bootstrap
-/// declares this gap at error level at startup; replacing this
-/// resolver with the IAM-backed one is the HSP-571 wiring point.
+/// Every callback therefore fails closed as unlinked (and no login
+/// session is minted). Bootstrap declares this gap at error level
+/// at startup. Replacing this resolver with the IAM-backed one
+/// (HSP-572) is simultaneously the login link authority and the
+/// session layer's revocation source: session validations
+/// re-resolve through the very same port on every request under
+/// the authoritative freshness commitment, so a withdrawn link
+/// or membership there invalidates live sessions at once.
 #[derive(Debug, Default)]
 pub struct NoLinkTableResolver;
 
@@ -236,10 +363,12 @@ impl IdentityLinkResolver for NoLinkTableResolver {
 
 /// Production continuation after a verified login.
 ///
-/// Session issuance does not exist yet (HSP-571): the verified
-/// principal is recorded (subject, account and the verified external
-/// `(issuer, subject)` only — no token or proof material) and the
-/// browser is redirected to `/`. Nothing is promised beyond that.
+/// The verified principal is recorded (subject, account and the
+/// verified external `(issuer, subject)` only — no token or proof
+/// material) and the browser is redirected to `/`. When sessions
+/// are wired, the crate's handlers establish the login session
+/// right after this hook succeeds; this sink neither sees tokens
+/// nor sets cookies.
 #[derive(Debug, Default)]
 pub struct ConsoleLoginSink;
 
@@ -255,7 +384,7 @@ impl CallbackSink for ConsoleLoginSink {
             account = %principal.account().as_str(),
             issuer = %external.issuer(),
             external_subject = %external.subject().as_str(),
-            "browser OIDC login verified; no session is issued yet (HSP-571)"
+            "browser OIDC login verified"
         );
         Ok("/".to_string())
     }
@@ -272,6 +401,7 @@ mod tests {
             authorization_endpoint: "https://idp.example.test/authorize".to_string(),
             token_endpoint: "https://idp.example.test/token".to_string(),
             jwks_uri: "https://idp.example.test/jwks".to_string(),
+            end_session_endpoint: Some("https://idp.example.test/endsession".to_string()),
         }
     }
 
@@ -335,5 +465,56 @@ mod tests {
             provider_config(&hs256, &discovered(), None).expect_err("short HS256 secret must fail");
         assert!(error.contains("32 bytes"), "{error}");
         assert!(!error.contains("too-short"), "secret leaked: {error}");
+    }
+
+    #[test]
+    fn session_cookie_secure_follows_the_redirect_uri_scheme() {
+        assert!(cookie_secure_for_redirect(
+            "https://app.example.test/auth/callback"
+        ));
+        assert!(cookie_secure_for_redirect(
+            "HTTPS://app.example.test/auth/callback"
+        ));
+        assert!(!cookie_secure_for_redirect(
+            "http://127.0.0.1:8080/auth/callback"
+        ));
+        assert!(!cookie_secure_for_redirect(
+            "app.example.test/auth/callback"
+        ));
+    }
+
+    #[test]
+    fn post_logout_uri_is_the_redirect_origin() {
+        assert_eq!(
+            post_logout_redirect_uri_for("https://app.example.test/auth/callback").expect("origin"),
+            "https://app.example.test/"
+        );
+        assert_eq!(
+            post_logout_redirect_uri_for("http://127.0.0.1:8080/auth/callback?x=1")
+                .expect("origin"),
+            "http://127.0.0.1:8080/"
+        );
+        assert!(post_logout_redirect_uri_for("not-a-uri").is_err());
+        assert!(post_logout_redirect_uri_for("https:///auth/callback").is_err());
+    }
+
+    #[test]
+    fn session_web_config_carries_discovery_and_declared_values() {
+        let security = remote_oidc();
+        let config = session_web_config(&security, &discovered()).expect("web config");
+        assert!(config.cookies.secure, "https redirect => Secure cookies");
+        assert_eq!(
+            config.end_session_endpoint.as_deref(),
+            Some("https://idp.example.test/endsession")
+        );
+        assert_eq!(config.post_logout_redirect_uri, "https://app.example.test/");
+        assert_eq!(config.client_id.as_deref(), Some("hodei-web"));
+
+        // Without an advertised end-session endpoint the config
+        // stays honestly local: no endpoint is invented.
+        let mut silent = discovered();
+        silent.end_session_endpoint = None;
+        let config = session_web_config(&security, &silent).expect("web config");
+        assert_eq!(config.end_session_endpoint, None);
     }
 }

@@ -319,6 +319,12 @@ pub struct AppState {
     /// Optional: a deployment without the declaration mounts no login
     /// surface, and the paths answer 404 like any unmounted route.
     pub(crate) login_routes: Option<axum::Router>,
+    /// The login-session service behind those routes (HSP-571):
+    /// the handle IAM revocation will call (`revoke_all_for_subject`)
+    /// once a link/membership authority exists. Optional under the
+    /// same conditions as `login_routes`; today the production
+    /// wiring always sets both together when login is declared.
+    pub(crate) login_sessions: Option<Arc<hodei_authn::SessionService>>,
     /// The promotion service and the policy it decides with.
     ///
     /// Optional: without it the promotion routes answer `501` and nothing
@@ -565,6 +571,7 @@ impl AppState {
             mirror: None,
             publishers: None,
             login_routes: None,
+            login_sessions: None,
             trust_plane: None,
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
@@ -671,6 +678,7 @@ impl AppState {
             mirror: None,
             publishers: None,
             login_routes: None,
+            login_sessions: None,
             trust_plane: None,
             policy_lifecycle: None,
             studio_policy_id: "default".to_string(),
@@ -1004,6 +1012,18 @@ impl AppState {
     pub fn with_login_routes(mut self, routes: axum::Router) -> Self {
         self.login_routes = Some(routes);
         self
+    }
+
+    /// Attach the login-session service built alongside those routes
+    /// (HSP-571), so administrative revocation has one handle to call.
+    pub fn with_login_sessions(mut self, sessions: Arc<hodei_authn::SessionService>) -> Self {
+        self.login_sessions = Some(sessions);
+        self
+    }
+
+    /// The login-session service, when browser login is wired.
+    pub fn login_sessions(&self) -> Option<Arc<hodei_authn::SessionService>> {
+        self.login_sessions.clone()
     }
 
     /// Wire the trusted publishers service (HSP-152).
