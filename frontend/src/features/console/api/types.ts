@@ -87,6 +87,7 @@ export interface DeploymentCapabilities {
   // their absence in a complete answer means the surface is not offered.
   token_management?: DeploymentFeatureCapability;
   profile_management?: DeploymentFeatureCapability;
+  iam_admin?: DeploymentFeatureCapability;
 }
 
 /** What can be created and operated in this deployment. */

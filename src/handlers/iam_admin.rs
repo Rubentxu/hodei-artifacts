@@ -1,0 +1,418 @@
+//! HTTP administration of IAM identities/memberships (HSP-572).
+//!
+//! These routes mount only when the IAM authority is wired
+//! (`security.iam_admin_enabled` + bootstrap) and sit behind the
+//! router's administrative gate like every `/iam/*` route; the
+//! service then checks the `iam` action on the concrete target
+//! through the same gate. There is deliberately no bootstrap
+//! endpoint: the first administrator arrives by audited
+//! configuration-time bootstrap, never over HTTP.
+//!
+//! Every mutation requires the `Idempotency-Key` and
+//! `X-Expected-Revision` headers: the contract (expected revision,
+//! caller/account/content-bound key, audit with the change) is not
+//! optional per call.
+
+use std::collections::BTreeMap;
+
+use axum::{
+    Extension, Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use hodei_authz::{AttributeValue, Attributes, GroupId, PrincipalId, VerifiedContext};
+use serde::{Deserialize, Serialize};
+
+use crate::app_state::AppState;
+use crate::iam_admin::{
+    AdminError, AssignmentTarget, IdempotencyKey, IdentityStatus, StoredMutation,
+};
+
+/// Shared error surface of the IAM administration endpoints.
+#[derive(Debug)]
+pub enum IamAdminApiError {
+    BadRequest(String),
+    Forbidden,
+    NotFound(String),
+    Conflict(String),
+}
+
+impl IntoResponse for IamAdminApiError {
+    fn into_response(self) -> Response {
+        let (status, message) = match &self {
+            IamAdminApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message.clone()),
+            IamAdminApiError::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "administrative permission denied".to_string(),
+            ),
+            IamAdminApiError::NotFound(message) => (StatusCode::NOT_FOUND, message.clone()),
+            IamAdminApiError::Conflict(message) => (StatusCode::CONFLICT, message.clone()),
+        };
+        (status, message).into_response()
+    }
+}
+
+impl From<AdminError> for IamAdminApiError {
+    fn from(error: AdminError) -> Self {
+        match error {
+            AdminError::NotAuthorized { .. } | AdminError::WrongAccount => {
+                IamAdminApiError::Forbidden
+            }
+            AdminError::RevisionConflict { .. }
+            | AdminError::KeyReuseWithDifferentPayload
+            | AdminError::IdentityAlreadyExists(_)
+            | AdminError::GroupAlreadyExists(_)
+            | AdminError::AlreadyBootstrapped => IamAdminApiError::Conflict(error.to_string()),
+            AdminError::IdentityNotFound(_)
+            | AdminError::GroupNotFound(_)
+            | AdminError::MembershipNotFound { .. }
+            | AdminError::AssignmentNotFound { .. } => {
+                IamAdminApiError::NotFound(error.to_string())
+            }
+            AdminError::InvalidState(_) => IamAdminApiError::Conflict(error.to_string()),
+            other => IamAdminApiError::BadRequest(other.to_string()),
+        }
+    }
+}
+
+/// Parse the two headers every mutation contract requires.
+pub(crate) fn mutation_headers(
+    headers: &HeaderMap,
+) -> Result<(IdempotencyKey, u64), IamAdminApiError> {
+    let key = headers
+        .get("Idempotency-Key")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            IamAdminApiError::BadRequest("Idempotency-Key header is required".to_string())
+        })?;
+    let key = IdempotencyKey::new(key.to_string())?;
+    let expected = headers
+        .get("X-Expected-Revision")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            IamAdminApiError::BadRequest("X-Expected-Revision header is required".to_string())
+        })?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| {
+            IamAdminApiError::BadRequest(
+                "X-Expected-Revision must be a non-negative integer".to_string(),
+            )
+        })?;
+    Ok((key, expected))
+}
+
+fn service(
+    state: &AppState,
+) -> Result<std::sync::Arc<crate::iam_admin::IamAdminService>, IamAdminApiError> {
+    state.iam_admin().ok_or(IamAdminApiError::NotFound(
+        "IAM administration is not configured in this deployment".to_string(),
+    ))
+}
+
+fn subject(value: &str) -> Result<PrincipalId, IamAdminApiError> {
+    PrincipalId::new(value.to_string())
+        .map_err(|error| IamAdminApiError::BadRequest(format!("invalid subject: {error}")))
+}
+
+fn group_id(value: &str) -> Result<GroupId, IamAdminApiError> {
+    GroupId::new(value.to_string())
+        .map_err(|error| IamAdminApiError::BadRequest(format!("invalid group: {error}")))
+}
+
+/// Response of one applied administration mutation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutationResponse {
+    pub result: String,
+    pub revision: u64,
+}
+
+fn mutation_response(stored: StoredMutation) -> Json<MutationResponse> {
+    Json(MutationResponse {
+        result: stored.result,
+        revision: stored.result_revision,
+    })
+}
+
+/// Create (or invite) an identity. `status` is `invited` or
+/// `active`; an invited identity resolves to nothing until linked.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateIdentityRequest {
+    pub subject: String,
+    #[serde(default = "default_active")]
+    pub status: String,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+fn default_active() -> String {
+    "active".to_string()
+}
+
+pub async fn create_identity(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<CreateIdentityRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let status = IdentityStatus::parse(&request.status)?;
+    let mut attributes = Attributes::new();
+    for (name, value) in request.attributes {
+        attributes.insert(name, AttributeValue::String(value));
+    }
+    let stored = service(&state)?
+        .create_identity(
+            &context,
+            key,
+            expected,
+            subject(&request.subject)?,
+            status,
+            attributes,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Link a verified `(issuer, subject)` pair to an identity.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LinkIdentityRequest {
+    pub issuer: String,
+    pub external_subject: String,
+    pub subject: String,
+}
+
+pub async fn link_identity(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<LinkIdentityRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .link_identity(
+            &context,
+            key,
+            expected,
+            request.issuer,
+            subject(&request.external_subject)?,
+            subject(&request.subject)?,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Suspend or reinstate one identity.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetIdentityStatusRequest {
+    pub subject: String,
+}
+
+pub async fn suspend_identity(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<SetIdentityStatusRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .suspend_identity(&context, key, expected, subject(&request.subject)?)
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+pub async fn reinstate_identity(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<SetIdentityStatusRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .reinstate_identity(&context, key, expected, subject(&request.subject)?)
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Create a group in the administrator's account.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateGroupRequest {
+    pub group: String,
+}
+
+pub async fn create_group(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<CreateGroupRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .create_group(&context, key, expected, group_id(&request.group)?)
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Add or remove one membership.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MembershipRequest {
+    pub group: String,
+    pub subject: String,
+}
+
+pub async fn add_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<MembershipRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .add_membership(
+            &context,
+            key,
+            expected,
+            group_id(&request.group)?,
+            subject(&request.subject)?,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+pub async fn remove_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<MembershipRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let stored = service(&state)?
+        .remove_membership(
+            &context,
+            key,
+            expected,
+            group_id(&request.group)?,
+            subject(&request.subject)?,
+        )
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// Attach or detach a policy document id to/from a principal or
+/// group. The document stays with policies; only the attachment is
+/// written here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AssignmentRequest {
+    pub target_kind: String,
+    pub target: String,
+    pub policy_id: String,
+}
+
+pub async fn assign_policy(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<AssignmentRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let target = AssignmentTarget::parse(&request.target_kind, &request.target)?;
+    let stored = service(&state)?
+        .assign_policy(&context, key, expected, target, request.policy_id)
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+pub async fn unassign_policy(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    Json(request): Json<AssignmentRequest>,
+) -> Result<Json<MutationResponse>, IamAdminApiError> {
+    let (key, expected) = mutation_headers(&headers)?;
+    let target = AssignmentTarget::parse(&request.target_kind, &request.target)?;
+    let stored = service(&state)?
+        .unassign_policy(&context, key, expected, target, request.policy_id)
+        .await?;
+    Ok(mutation_response(stored))
+}
+
+/// The IAM audit trail and current revision, for the administrator
+/// who operates the surface. Read-only; the admin gate's route
+/// permission opens it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditTrailResponse {
+    pub revision: u64,
+    pub events: Vec<AuditEventResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditEventResponse {
+    pub sequence: u64,
+    pub event: String,
+    pub outcome: String,
+    pub actor: Option<String>,
+    pub account: Option<String>,
+    pub result_revision: u64,
+}
+
+pub async fn audit_trail(
+    State(state): State<AppState>,
+) -> Result<Json<AuditTrailResponse>, IamAdminApiError> {
+    let service = service(&state)?;
+    Ok(Json(AuditTrailResponse {
+        revision: service.current_revision(),
+        events: service
+            .audit_trail()
+            .into_iter()
+            .map(|event| AuditEventResponse {
+                sequence: event.sequence,
+                event: event.event,
+                outcome: event.outcome.as_str().to_string(),
+                actor: event.actor.map(|actor| actor.to_string()),
+                account: event.account.map(|account| account.to_string()),
+                result_revision: event.result_revision,
+            })
+            .collect(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    #[test]
+    fn mutation_headers_are_required_and_typed() {
+        assert!(matches!(
+            mutation_headers(&headers(&[])),
+            Err(IamAdminApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            mutation_headers(&headers(&[("Idempotency-Key", "k")])),
+            Err(IamAdminApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            mutation_headers(&headers(&[
+                ("Idempotency-Key", "k"),
+                ("X-Expected-Revision", "soon"),
+            ])),
+            Err(IamAdminApiError::BadRequest(_))
+        ));
+        let (key, revision) = mutation_headers(&headers(&[
+            ("Idempotency-Key", "k-1"),
+            ("X-Expected-Revision", "7"),
+        ]))
+        .expect("both headers present");
+        assert_eq!(key.as_str(), "k-1");
+        assert_eq!(revision, 7);
+    }
+}

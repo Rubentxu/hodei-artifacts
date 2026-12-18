@@ -213,6 +213,40 @@ pub fn access_admin_api() -> ActionId {
     ActionId::new("admin", "AccessAdminApi").expect("a valid action")
 }
 
+/// IAM administration actions (HSP-572): each mutation of
+/// identities, links, groups, memberships and assignments decides
+/// with its own `Iam` action on the concrete target resource, so a
+/// bundle can grant link administration without granting
+/// membership administration. The names are the contract shared
+/// with the `hodei-iam` crate.
+pub fn iam_admin_actions() -> Vec<ActionId> {
+    [
+        "CreateIdentity",
+        "LinkIdentity",
+        "SuspendIdentity",
+        "ReinstateIdentity",
+        "CreateGroup",
+        "ManageMembership",
+        "AssignPolicy",
+        "UnassignPolicy",
+    ]
+    .into_iter()
+    .map(|name| ActionId::new("iam", name).expect("a valid action"))
+    .collect()
+}
+
+/// Require every IAM administration action to be declared by the
+/// bundle's schema: enabling `security.iam_admin_enabled` against
+/// a bundle that cannot decide those actions would answer 403 to
+/// every administrator forever, so the deployment refuses to start
+/// with the exact missing action named instead.
+pub fn check_iam_admin_declared(schema: &Schema) -> Result<(), String> {
+    for action in iam_admin_actions() {
+        check_declared(schema, &action)?;
+    }
+    Ok(())
+}
+
 /// Publishing content in a repository.
 ///
 /// Publishing and downloading are two different actions because a

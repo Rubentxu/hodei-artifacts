@@ -44,3 +44,45 @@ permit(
     action == Artifacts::Action::"RevokePromotion",
     resource
 );
+// IAM administration (HSP-572): the iam-admins group administers
+// identities, links, groups, memberships and assignments in acme.
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"CreateIdentity",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"LinkIdentity",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"SuspendIdentity",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"ReinstateIdentity",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"CreateGroup",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"ManageMembership",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"AssignPolicy",
+    resource
+);
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"UnassignPolicy",
+    resource
+);

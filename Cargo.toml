@@ -786,3 +786,10 @@ path = "tests/hsp387_mcp_pagination_it.rs"
 [[test]]
 name = "hsp570_oidc_login_it"
 path = "tests/hsp570_oidc_login_it.rs"
+
+# HSP-572: IAM administration traversal over the artifacts gate
+# (embedded Cedar + simulated remote port). Loopback-free, no
+# environment gate: always runs.
+[[test]]
+name = "hsp572_iam_admin_it"
+path = "tests/hsp572_iam_admin_it.rs"

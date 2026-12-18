@@ -32,18 +32,16 @@
 //!   `SessionStore`: process-local, single-replica, exactly like
 //!   the transaction store.
 //!
-//! What is deliberately not wired yet, and says so at startup instead
-//! of degrading silently:
-//! - No IAM `(issuer, subject)` link authority exists in `hodei-iam`
-//!   today (there is no link table or lookup port). The production
-//!   resolver therefore resolves no link: every callback fails closed
-//!   as unlinked (so no session is ever minted in production yet),
-//!   no identity is invented and none is ever derived from an email
-//!   claim. Bootstrap declares this gap at error level. The same
-//!   resolver is the session layer's revocation source: when IAM
-//!   owns links (HSP-572) it plugs in there without this module
-//!   changing, and membership withdrawal then invalidates sessions
-//!   under the declared freshness commitment.
+//! The link authority is IAM when the deployment declares it
+//! (`security.iam_admin_enabled`, HSP-572): bootstrap hands this
+//! wiring the resolver over `crate::iam_admin`, the same instance
+//! the session layer re-resolves on every validation, so a
+//! suspended identity or withdrawn membership invalidates live
+//! sessions under the declared freshness commitment. Without that
+//! declaration the production resolver resolves no link: every
+//! callback fails closed as unlinked, no identity is invented and
+//! none is ever derived from an email claim, and bootstrap declares
+//! the gap at error level instead of degrading silently.
 
 use std::sync::Arc;
 
@@ -334,20 +332,16 @@ pub async fn wire_oidc_login_with_sessions(
     Ok(SessionWiring { router, sessions })
 }
 
-/// Production link resolver until IAM owns a link authority.
+/// Production link resolver when IAM administration is not wired.
 ///
-/// `hodei-iam` keeps people and memberships but has no
-/// `(issuer, subject)` link table or lookup port yet, so there is
-/// nothing truthful to resolve against: this resolver resolves no
-/// link, invents none and never derives one from an email claim.
-/// Every callback therefore fails closed as unlinked (and no login
-/// session is minted). Bootstrap declares this gap at error level
-/// at startup. Replacing this resolver with the IAM-backed one
-/// (HSP-572) is simultaneously the login link authority and the
-/// session layer's revocation source: session validations
-/// re-resolve through the very same port on every request under
-/// the authoritative freshness commitment, so a withdrawn link
-/// or membership there invalidates live sessions at once.
+/// With `security.iam_admin_enabled` the resolver handed to this
+/// wiring is the IAM-backed one from `crate::iam_admin` — login
+/// link authority and session revocation source in one port. This
+/// deny-all resolver remains for deployments that have not declared
+/// IAM administration: it resolves no link, invents none and never
+/// derives one from an email claim, so every callback fails closed
+/// as unlinked (and no login session is minted). Bootstrap declares
+/// this gap at error level at startup.
 #[derive(Debug, Default)]
 pub struct NoLinkTableResolver;
 

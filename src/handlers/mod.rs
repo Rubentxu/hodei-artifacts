@@ -27,6 +27,7 @@ pub mod health;
 pub mod helm;
 pub mod hf;
 pub mod iam;
+pub mod iam_admin;
 pub mod investigation;
 pub mod knowledge;
 pub(crate) mod maven;

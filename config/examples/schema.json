@@ -10,9 +10,126 @@
           "type": "Record",
           "attributes": {}
         }
+      },
+      "Group": {
+        "shape": {
+          "type": "Record",
+          "attributes": {}
+        }
+      },
+      "Policy": {
+        "shape": {
+          "type": "Record",
+          "attributes": {}
+        }
       }
     },
-    "actions": {}
+    "actions": {
+      "CreateIdentity": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "LinkIdentity": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "SuspendIdentity": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "ReinstateIdentity": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "CreateGroup": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "ManageMembership": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "AssignPolicy": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      },
+      "UnassignPolicy": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::User",
+            "Iam::Group",
+            "Iam::Policy"
+          ]
+        }
+      }
+    }
   },
   "Artifacts": {
     "entityTypes": {
