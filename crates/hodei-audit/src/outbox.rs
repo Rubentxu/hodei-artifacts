@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::event::AuditEvent;
-use crate::sink::AuditError;
+use crate::sink::{AuditError, AuditQueryPermit};
 
 /// The state an event is in within the outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +204,29 @@ pub trait AuditOutbox: Send + Sync {
     /// asks for the queue costs the store a count, never a listing.
     async fn queue(&self, now: DateTime<Utc>) -> Result<OutboxQueue, AuditError>;
 
+    /// The outbox said as an observable status: queue numbers, the
+    /// declared bound when the adapter has one, whether it is full,
+    /// and the alarm level an operator pages on. The default derives
+    /// everything from [`Self::queue`] with no bound; bounded adapters
+    /// override it. Reading status never lists entries.
+    async fn status(&self, now: DateTime<Utc>) -> Result<OutboxStatus, AuditError> {
+        Ok(OutboxStatus::from_queue(self.queue(now).await?, None))
+    }
+
+    /// Permitted history read: the gate token is checked before the
+    /// store is touched, so an unpermitted query learns nothing — not
+    /// even whether the tenant has history (HSP-577, AC#6).
+    async fn history_gated(
+        &self,
+        permit: &AuditQueryPermit,
+        tenant: &str,
+        after: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AuditError> {
+        let _ = permit;
+        self.history(tenant, after, limit).await
+    }
+
     /// The entry of an event, for whoever asks what became of it.
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError>;
 
@@ -290,6 +313,86 @@ pub struct OutboxQueue {
     pub max_attempts: u32,
 }
 
+/// Alarm level of the outbox, derived from observable numbers only.
+/// Declared thresholds (adapter defaults, stated here so an operator
+/// can reason about them): `Critical` when a bounded queue is full —
+/// new mandatory-audit events are being refused *now*; `Warning` when
+/// the worst waiting event has burned at least
+/// [`OUTBOX_WARNING_ATTEMPTS`] attempts or the oldest has waited at
+/// least [`OUTBOX_WARNING_AGE_SECS`] seconds; otherwise `Ok`. The
+/// receiver being down is what creates warnings; the alarm is how
+/// that becomes visible without anybody listing the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxAlarmLevel {
+    Ok,
+    Warning,
+    Critical,
+}
+
+/// Attempts of the worst waiting event that raise a warning.
+pub const OUTBOX_WARNING_ATTEMPTS: u32 = 3;
+/// Age in seconds of the oldest waiting event that raises a warning.
+pub const OUTBOX_WARNING_AGE_SECS: i64 = 600;
+
+/// The outbox as an observable status (CTR-18): numbers, bound,
+/// fullness and alarm — never the entries themselves, and never a
+/// promise of delivery. `adapter_capability` states what this adapter
+/// is; a process-local adapter says so instead of dressing itself as
+/// durable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxStatus {
+    /// Queue numbers: waiting count, oldest age, worst attempts.
+    pub queue: OutboxQueue,
+    /// Declared waiting bound, when the adapter enforces one.
+    /// `None` means unbounded — declared, not hidden.
+    pub capacity: Option<usize>,
+    /// Whether a bounded queue is at its limit right now.
+    pub full: bool,
+    /// Alarm level derived from the numbers above.
+    pub alarm: OutboxAlarmLevel,
+    /// What this adapter actually is (e.g. process-local, simulated).
+    pub adapter_capability: &'static str,
+}
+
+impl OutboxStatus {
+    /// Derive status from queue numbers and an optional bound.
+    #[must_use]
+    pub fn from_queue(queue: OutboxQueue, capacity: Option<usize>) -> Self {
+        Self::with_capability(queue, capacity, "declared outbox adapter")
+    }
+
+    #[must_use]
+    pub fn with_capability(
+        queue: OutboxQueue,
+        capacity: Option<usize>,
+        adapter_capability: &'static str,
+    ) -> Self {
+        let full = capacity.is_some_and(|limit| queue.waiting >= limit as u64);
+        let alarm = if full {
+            OutboxAlarmLevel::Critical
+        } else if queue.max_attempts >= OUTBOX_WARNING_ATTEMPTS
+            || queue
+                .oldest_waiting_secs
+                .is_some_and(|age| age >= OUTBOX_WARNING_AGE_SECS)
+        {
+            OutboxAlarmLevel::Warning
+        } else {
+            OutboxAlarmLevel::Ok
+        };
+        Self {
+            queue,
+            capacity,
+            full,
+            alarm,
+            adapter_capability,
+        }
+    }
+}
+
+/// Capability declared by the in-memory outbox below.
+pub const IN_MEMORY_OUTBOX_CAPABILITY: &str =
+    "process-local in-memory outbox; bound counts pending+claimed; not durable";
+
 /// The in-memory outbox: the reference material of the port.
 ///
 /// What the durable store keeps in SurrealDB, this keeps in the
@@ -298,12 +401,44 @@ pub struct OutboxQueue {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryAuditOutbox {
     inner: Arc<Mutex<HashMap<String, AuditEntry>>>,
+    /// Declared bound on non-delivered entries (pending + claimed),
+    /// when the adapter enforces one. `None` is the unbounded default
+    /// for compatibility; bounded deployments use
+    /// [`Self::with_capacity`] so a collector outage backs up against
+    /// a stated limit with a visible alarm instead of growing until
+    /// the process dies (CTR-18).
+    capacity: Option<usize>,
 }
 
 impl InMemoryAuditOutbox {
-    /// An outbox with nothing in it.
+    /// An outbox with nothing in it (unbounded; see the type docs).
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// An outbox that refuses new events past `max_waiting`
+    /// non-delivered entries, surfacing [`AuditError::QueueFull`].
+    /// A bound of zero admits nothing. Re-stating an already-known
+    /// event (same fact) is always allowed: it changes no count.
+    #[must_use]
+    pub fn with_capacity(max_waiting: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            capacity: Some(max_waiting),
+        }
+    }
+
+    /// The declared waiting bound, when one is enforced.
+    #[must_use]
+    pub fn capacity(&self) -> Option<usize> {
+        self.capacity
+    }
+
+    fn waiting_count(inner: &HashMap<String, AuditEntry>) -> u64 {
+        inner
+            .values()
+            .filter(|entry| entry.state != EntryState::Delivered)
+            .count() as u64
     }
 
     /// The states of all entries, ordered by identifier.
@@ -336,6 +471,16 @@ impl AuditOutbox for InMemoryAuditOutbox {
                 ),
             }),
             None => {
+                // Bounded admission: a full queue refuses *observably*
+                // instead of dropping silently or growing unboundedly.
+                // The count is pending+claimed (an expired lease frees
+                // capacity only once the entry is delivered or
+                // reclaimed-and-delivered — declared adapter behaviour).
+                if let Some(limit) = self.capacity
+                    && Self::waiting_count(&inner) >= limit as u64
+                {
+                    return Err(AuditError::QueueFull { limit });
+                }
                 inner.insert(event.event_id.clone(), AuditEntry::pending(event.clone()));
                 Ok(())
             }
@@ -489,6 +634,14 @@ impl AuditOutbox for InMemoryAuditOutbox {
                 .max()
                 .unwrap_or(0),
         })
+    }
+
+    async fn status(&self, now: DateTime<Utc>) -> Result<OutboxStatus, AuditError> {
+        Ok(OutboxStatus::with_capability(
+            self.queue(now).await?,
+            self.capacity,
+            IN_MEMORY_OUTBOX_CAPABILITY,
+        ))
     }
 
     async fn entry(&self, event_id: &str) -> Result<Option<AuditEntry>, AuditError> {
