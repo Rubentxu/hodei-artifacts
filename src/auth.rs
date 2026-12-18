@@ -6,14 +6,31 @@
 //! expiration and — when present — not-before (`nbf`) checks. The subject must be a canonical HRN whose account matches
 //! the token's account claim; `verify_principal` repeats that cross-check before
 //! producing a verified principal.
+//!
+//! IAM authority for bearer (HSP-578, PROP-I-07): when the composition
+//! root wires an [`IdentityLinkResolver`](hodei_authn::IdentityLinkResolver)
+//! via [`JwtAuthenticator::with_link_resolver`], every accepted bearer
+//! credential is re-resolved against that authority — the same port and
+//! freshness commitment as session validation (authoritative, on every
+//! authentication, no cache window): the `(issuer, subject)` link must
+//! resolve to an active identity, and subject, account, groups and
+//! attributes come from IAM, never from token claims. A suspended or
+//! unlinked principal is refused exactly as the session path refuses
+//! it. Group or email claims in the token are deliberately never read:
+//! a group claim without IAM membership grants nothing, and an email
+//! never links (the resolver port receives only the verified pair).
+//! Without a wired resolver the authenticator keeps its previous
+//! declared behaviour: the principal comes from the HRN subject and
+//! account claims with no groups — fail-closed, nothing invented.
 
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hodei_authn::IdentityLinkResolver;
 use hodei_authz::{
-    AccountId, AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
-    PrincipalId,
+    AccountId, AuthenticationError, Credentials, ExternalIdentity, PrincipalAuthenticator,
+    PrincipalClaims, PrincipalId,
 };
 use jsonwebtoken::jwk::{JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
@@ -131,6 +148,11 @@ pub struct JwtAuthenticator {
     key: JwtKey,
     issuer: String,
     audience: String,
+    /// IAM link authority (HSP-578), when the composition root wires
+    /// one. `None` keeps the declared pre-IAM bearer behaviour (HRN
+    /// claims, no groups); `Some` re-resolves every authentication
+    /// through the port, exactly like session validation.
+    link_resolver: Option<Arc<dyn IdentityLinkResolver>>,
 }
 
 impl JwtAuthenticator {
@@ -165,6 +187,7 @@ impl JwtAuthenticator {
             key: JwtKey::Secret(Arc::new(secret)),
             issuer,
             audience,
+            link_resolver: None,
         })
     }
 
@@ -187,7 +210,22 @@ impl JwtAuthenticator {
             },
             issuer,
             audience,
+            link_resolver: None,
         }
+    }
+
+    /// Wire the IAM link authority (HSP-578): after signature, issuer
+    /// and audience verification, every bearer authentication resolves
+    /// its `(issuer, subject)` link through this port — the same
+    /// resolver instance and per-validation re-resolution the session
+    /// path uses, with no cache window. Unlinked or suspended
+    /// principals are refused; groups and attributes come from IAM.
+    /// Composition roots that wire IAM administration pass the IAM
+    /// service's link resolver here; authenticators built without it
+    /// keep the declared no-groups behaviour.
+    pub fn with_link_resolver(mut self, resolver: Arc<dyn IdentityLinkResolver>) -> Self {
+        self.link_resolver = Some(resolver);
+        self
     }
 
     fn decode(&self, token: &str) -> Result<Claims, AuthenticationError> {
@@ -334,10 +372,51 @@ impl PrincipalAuthenticator for JwtAuthenticator {
             return Err(AuthenticationError::InvalidCredentials);
         }
 
-        Ok(PrincipalClaims::new(
-            PrincipalId::new(claims.sub).map_err(|_| AuthenticationError::InvalidCredentials)?,
-            AccountId::new(claims.account).map_err(|_| AuthenticationError::InvalidCredentials)?,
-        ))
+        let subject =
+            PrincipalId::new(claims.sub).map_err(|_| AuthenticationError::InvalidCredentials)?;
+        let account =
+            AccountId::new(claims.account).map_err(|_| AuthenticationError::InvalidCredentials)?;
+
+        // IAM authority wired (HSP-578): resolve the verified
+        // `(issuer, subject)` pair on every authentication — the same
+        // authoritative re-resolution session validation performs, no
+        // cache window. Only the verified pair crosses this port: no
+        // email, no token group claims. Unlinked, suspended (the
+        // resolver resolves active identities only), account-mismatched
+        // or unavailable authority all refuse fail-closed, exactly as
+        // the session path refuses them.
+        if let Some(resolver) = &self.link_resolver {
+            let external = ExternalIdentity::new(self.issuer.clone(), subject)
+                .map_err(|_| AuthenticationError::InvalidCredentials)?;
+            let linked = resolver
+                .resolve(&external)
+                .await
+                .map_err(|_| AuthenticationError::InvalidCredentials)?
+                .ok_or(AuthenticationError::InvalidCredentials)?;
+            if linked.account != account {
+                return Err(AuthenticationError::InvalidCredentials);
+            }
+            // Same cross-check the login flow applies to a resolved
+            // HRN subject: its tenant must be the resolved account.
+            // (`verify_principal` repeats it, but refusing here keeps
+            // the bearer contract self-contained.)
+            if linked.subject.as_str().starts_with("hrn:") {
+                let linked_hrn: hodei_authz::hodei_hrn::Hrn = linked
+                    .subject
+                    .as_str()
+                    .parse()
+                    .map_err(|_| AuthenticationError::InvalidCredentials)?;
+                if linked_hrn.account() != linked.account.as_str() {
+                    return Err(AuthenticationError::InvalidCredentials);
+                }
+            }
+            return Ok(PrincipalClaims::new(linked.subject, linked.account)
+                .with_groups(linked.groups)
+                .with_attributes(linked.attributes)
+                .with_external_identity(external));
+        }
+
+        Ok(PrincipalClaims::new(subject, account))
     }
 }
 
@@ -748,5 +827,176 @@ mod tests {
             .authenticate(&Credentials::bearer(&sign_hs256(&past)))
             .await
             .is_ok());
+    }
+
+    // --- HSP-578: IAM authority for bearer -----------------------------
+
+    /// Controllable resolver double over the production port: records
+    /// every lookup so freshness (one re-resolution per authentication,
+    /// no cache) is observable, and can be flipped between linked,
+    /// unlinked and failing mid-test like an IAM membership flip.
+    #[derive(Default)]
+    struct FakeResolver {
+        linked: std::sync::Mutex<Option<hodei_authn::LinkedIdentity>>,
+        fail: std::sync::Mutex<bool>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeResolver {
+        fn linked_for_alice(groups: &[&str]) -> hodei_authn::LinkedIdentity {
+            hodei_authn::LinkedIdentity {
+                subject: PrincipalId::new("hrn:hodei:iam::acme:User/alice").unwrap(),
+                account: AccountId::new("acme").unwrap(),
+                groups: groups
+                    .iter()
+                    .map(|g| hodei_authz::GroupId::new(*g).unwrap())
+                    .collect(),
+                attributes: hodei_authz::Attributes::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl IdentityLinkResolver for FakeResolver {
+        async fn resolve(
+            &self,
+            external: &ExternalIdentity,
+        ) -> Result<Option<hodei_authn::LinkedIdentity>, hodei_authn::AuthnError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The port receives only the verified pair: assert the
+            // issuer is the authenticator's and the subject the
+            // token's, never anything derived from claims payloads
+            // such as an email address.
+            assert_eq!(external.issuer(), ISSUER);
+            assert_eq!(external.subject().as_str(), "hrn:hodei:iam::acme:User/alice");
+            if *self.fail.lock().unwrap() {
+                return Err(hodei_authn::AuthnError::MissingCapability(
+                    "fixture resolver outage",
+                ));
+            }
+            Ok(self.linked.lock().unwrap().clone())
+        }
+    }
+
+    fn auth_with_resolver(resolver: Arc<FakeResolver>) -> JwtAuthenticator {
+        test_auth().with_link_resolver(resolver)
+    }
+
+    #[tokio::test]
+    async fn bearer_with_resolver_takes_groups_from_iam_not_from_token_claims() {
+        let resolver = Arc::new(FakeResolver {
+            linked: std::sync::Mutex::new(Some(FakeResolver::linked_for_alice(&["readers"]))),
+            ..FakeResolver::default()
+        });
+        let auth = auth_with_resolver(resolver.clone());
+
+        // Token additionally carries group/email claims that the
+        // verifier deliberately never reads: membership is IAM's word.
+        #[derive(Serialize)]
+        struct ClaimsWithExtras {
+            #[serde(flatten)]
+            base: TestClaims,
+            groups: Vec<String>,
+            email: String,
+        }
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &ClaimsWithExtras {
+                base: sample_claims(),
+                groups: vec!["iam-admins".to_string()],
+                email: "alice@elsewhere.example".to_string(),
+            },
+            &EncodingKey::from_secret(VALID_SECRET_32.as_bytes()),
+        )
+        .expect("hs256 token");
+
+        let claims = auth
+            .authenticate(&Credentials::bearer(&token))
+            .await
+            .expect("linked bearer authenticates");
+        assert_eq!(
+            claims.groups(),
+            &FakeResolver::linked_for_alice(&["readers"]).groups,
+            "groups come from IAM resolution, never from token claims"
+        );
+        assert_eq!(
+            claims.external_identity().map(|e| e.issuer()),
+            Some(ISSUER)
+        );
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bearer_flip_unlinked_then_linked_changes_the_decision_without_new_credential() {
+        let resolver = Arc::new(FakeResolver::default());
+        let auth = auth_with_resolver(resolver.clone());
+        let token = sign_hs256(&sample_claims());
+
+        // No (issuer, subject) link: refused, exactly like an
+        // unlinked login callback.
+        assert!(matches!(
+            auth.authenticate(&Credentials::bearer(&token)).await,
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+
+        // The flip lands (link + membership) and the SAME credential
+        // now authenticates carrying the IAM groups — re-resolution on
+        // every authentication, no cache window to wait out.
+        *resolver.linked.lock().unwrap() =
+            Some(FakeResolver::linked_for_alice(&["readers"]));
+        let claims = auth
+            .authenticate(&Credentials::bearer(&token))
+            .await
+            .expect("newly linked bearer authenticates with the same token");
+        assert_eq!(claims.groups().len(), 1);
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Withdrawal flips it back on the very next authentication.
+        *resolver.linked.lock().unwrap() = None;
+        assert!(matches!(
+            auth.authenticate(&Credentials::bearer(&token)).await,
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn bearer_resolver_outage_and_account_mismatch_refuse_fail_closed() {
+        let resolver = Arc::new(FakeResolver {
+            linked: std::sync::Mutex::new(Some(FakeResolver::linked_for_alice(&[]))),
+            fail: std::sync::Mutex::new(true),
+            ..FakeResolver::default()
+        });
+        let auth = auth_with_resolver(resolver.clone());
+        let token = sign_hs256(&sample_claims());
+        assert!(matches!(
+            auth.authenticate(&Credentials::bearer(&token)).await,
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+
+        // Authority answers for another account than the token's:
+        // refuse rather than let the principal talk across tenants.
+        *resolver.fail.lock().unwrap() = false;
+        let mut wrong_account = FakeResolver::linked_for_alice(&[]);
+        wrong_account.account = AccountId::new("other").unwrap();
+        *resolver.linked.lock().unwrap() = Some(wrong_account);
+        assert!(matches!(
+            auth.authenticate(&Credentials::bearer(&token)).await,
+            Err(AuthenticationError::InvalidCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn bearer_without_resolver_keeps_declared_empty_groups_behaviour() {
+        // Pre-HSP-578 contract preserved: no IAM authority wired means
+        // HRN claims with no groups — fail-closed, nothing invented,
+        // and token group claims still grant nothing.
+        let auth = test_auth();
+        let claims = auth
+            .authenticate(&Credentials::bearer(&sign_hs256(&sample_claims())))
+            .await
+            .expect("unwired authenticator keeps its declared behaviour");
+        assert!(claims.groups().is_empty());
+        assert!(claims.external_identity().is_none());
     }
 }

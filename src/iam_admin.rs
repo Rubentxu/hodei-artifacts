@@ -37,7 +37,13 @@
 //! it is, the crate service's link resolver is handed to the
 //! login/session wiring, so session validations re-resolve
 //! memberships on every request under the authoritative freshness
-//! commitment.
+//! commitment. The same resolver instance is also composed into the
+//! production bearer JWT authenticator (HSP-578,
+//! `crate::bootstrap::wire_bearer_iam_authority`), so bearer
+//! authentications re-resolve link, suspension and memberships on
+//! every request under that same commitment; without IAM
+//! administration the bearer authenticator keeps its declared
+//! no-groups posture.
 
 use std::sync::Arc;
 

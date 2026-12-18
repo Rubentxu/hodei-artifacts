@@ -524,6 +524,10 @@ pipeline {
                                     // wired Cedar authorizer, over the real router with in-memory
                                     // doubles; no container and no shared state, so it runs fast.
                                     "--test hsp498_observability_cedar",
+                                    // HSP-578: the production bearer JWT authenticator
+                                    // resolves the IAM authority (same resolver as
+                                    // login/session) over the real gate stack, in-process.
+                                    "--test hsp578_bearer_iam_it",
                                     // Two pre-existing in-memory targets the ci_suites guard
                                     // found unregistered.
                                     "--test hsp469_coverage",
