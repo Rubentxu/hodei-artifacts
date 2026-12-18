@@ -2533,9 +2533,9 @@ dependencies = [
 
 [[package]]
 name = "hodei-authn"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b7ad55ba659f7e49aaa8d0c3faf1f88ada82fe216b7be65707444f024719ecc"
+checksum = "0d85082fc05b4d0b28cbc8b7b55b03204b7676a822aafeed49c59bf57ac9b4ac"
 dependencies = [
  "async-trait",
  "axum",
