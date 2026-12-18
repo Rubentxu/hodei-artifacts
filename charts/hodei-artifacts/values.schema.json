@@ -247,6 +247,36 @@
             },
             "caConfigMap": {"type": "string"}
           }
+        },
+        "authentication": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {"type": "string"},
+            "issuer": {"type": "string"},
+            "clientId": {"type": "string"},
+            "redirectUri": {"type": "string"},
+            "keySource": {"type": "string"},
+            "jwksUrl": {"type": "string"},
+            "jwksPath": {"type": "string"},
+            "rotation": {"type": "string"},
+            "clientSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingSecret": {"type": "string"},
+                "key": {"type": "string"}
+              }
+            },
+            "signingSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingSecret": {"type": "string"},
+                "key": {"type": "string"}
+              }
+            }
+          }
         }
       }
     },

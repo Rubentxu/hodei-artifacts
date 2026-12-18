@@ -3334,6 +3334,48 @@ pub struct SecurityConfig {
     /// never the subject. Secret by reference only; never logged.
     #[serde(default, skip_serializing)]
     pub authorization_transport_identity: Option<String>,
+    /// Browser human-login provider (HSP-570): `oidc` is the only
+    /// supported value, meaning authorization-code + PKCE against the
+    /// declared issuer. The complete declaration is validated here and
+    /// refused at startup until the published `hodei-authn` crate is
+    /// wired in (same staged pattern as the grpc authorization
+    /// profile): declaring it is a configuration proof, never a silent
+    /// bearer-only fallback. Distinct from the resource-server bundle
+    /// above (`auth_*`): a login id-token's audience is the client id.
+    #[serde(default)]
+    pub authentication_provider: Option<String>,
+    /// Exact OIDC issuer for the browser login flow.
+    #[serde(default)]
+    pub authentication_issuer: Option<String>,
+    /// OAuth client id of the login flow.
+    #[serde(default)]
+    pub authentication_client_id: Option<String>,
+    /// Exact callback URI registered with the provider.
+    #[serde(default)]
+    pub authentication_redirect_uri: Option<String>,
+    /// Login verification key source: `remote-jwks`, `local-jwks-file`
+    /// or `hs256`. Exactly one source may be declared.
+    #[serde(default)]
+    pub authentication_key_source: Option<String>,
+    /// JWKS URI for `remote-jwks` (rotation reloads by cache refresh).
+    #[serde(default)]
+    pub authentication_jwks_url: Option<String>,
+    /// JWKS file path for `local-jwks-file` (rotation by restart).
+    #[serde(default)]
+    pub authentication_jwks_path: Option<String>,
+    /// Declared rotation semantics: `reload` (remote JWKS only) or
+    /// `restart` (local file / HS256). Must agree with the key source.
+    #[serde(default)]
+    pub authentication_rotation: Option<String>,
+    /// Confidential-client secret, materialized from a Secret
+    /// reference by the chart/host. Absent means a public PKCE client.
+    /// Never logged or serialized.
+    #[serde(default, skip_serializing)]
+    pub authentication_client_secret: Option<String>,
+    /// HS256 signing secret for the `hs256` key source only, from a
+    /// Secret reference. Never logged or serialized.
+    #[serde(default, skip_serializing)]
+    pub authentication_hs256_secret: Option<String>,
 }
 
 /// The default value of the security configuration.
@@ -3365,6 +3407,16 @@ impl Default for SecurityConfig {
             authorization_policy_store_ref: None,
             authorization_deadline_ms: None,
             authorization_transport_identity: None,
+            authentication_provider: None,
+            authentication_issuer: None,
+            authentication_client_id: None,
+            authentication_redirect_uri: None,
+            authentication_key_source: None,
+            authentication_jwks_url: None,
+            authentication_jwks_path: None,
+            authentication_rotation: None,
+            authentication_client_secret: None,
+            authentication_hs256_secret: None,
         }
     }
 }
@@ -3392,6 +3444,31 @@ impl std::fmt::Debug for SecurityConfig {
                 "publisher_credential_secret",
                 &self
                     .publisher_credential_secret
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field("authentication_provider", &self.authentication_provider)
+            .field("authentication_issuer", &self.authentication_issuer)
+            .field("authentication_client_id", &self.authentication_client_id)
+            .field(
+                "authentication_redirect_uri",
+                &self.authentication_redirect_uri,
+            )
+            .field("authentication_key_source", &self.authentication_key_source)
+            .field("authentication_jwks_url", &self.authentication_jwks_url)
+            .field("authentication_jwks_path", &self.authentication_jwks_path)
+            .field("authentication_rotation", &self.authentication_rotation)
+            .field(
+                "authentication_client_secret",
+                &self
+                    .authentication_client_secret
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "authentication_hs256_secret",
+                &self
+                    .authentication_hs256_secret
                     .as_ref()
                     .map(|_| "<redacted>"),
             )
@@ -3447,6 +3524,211 @@ impl SecurityConfig {
                 secret.len(),
                 crate::auth::MIN_HS256_SECRET_BYTES,
             )));
+        }
+        self.validate_authentication_login()
+    }
+
+    /// HTTPS (or loopback HTTP for a local IdP) with a host and no
+    /// fragment/userinfo: the same URL discipline the `hodei-authn`
+    /// provider contract enforces, mirrored so a values file cannot
+    /// declare a login endpoint the library would refuse at startup.
+    fn valid_login_url(value: &str) -> bool {
+        if value.is_empty()
+            || value.len() > 1024
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            || value.contains('#')
+        {
+            return false;
+        }
+        let Some((scheme, authority)) = value.split_once("://") else {
+            return false;
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let authority = authority.split(['/', '?']).next().unwrap_or_default();
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            match rest.split(']').next() {
+                Some(inner) if rest.contains(']') => inner,
+                _ => "",
+            }
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        match scheme {
+            "https" => !host.is_empty(),
+            "http" => matches!(host, "127.0.0.1" | "localhost" | "::1"),
+            _ => false,
+        }
+    }
+
+    /// Validate a declared browser human-login bundle (HSP-570). Any
+    /// `authentication_*` field present opens the declaration, and a
+    /// partial one is a startup error naming the missing variables —
+    /// never a silent degradation to bearer-only auth. The key source
+    /// and rotation must agree: remote JWKS reloads by cache refresh;
+    /// a local JWKS file or HS256 secret rotates only by restart.
+    /// Secrets arrive by reference (chart/host materialization); this
+    /// validator never echoes their values.
+    pub fn validate_authentication_login(&self) -> Result<(), ConfigError> {
+        let any = self.authentication_provider.is_some()
+            || self.authentication_issuer.is_some()
+            || self.authentication_client_id.is_some()
+            || self.authentication_redirect_uri.is_some()
+            || self.authentication_key_source.is_some()
+            || self.authentication_jwks_url.is_some()
+            || self.authentication_jwks_path.is_some()
+            || self.authentication_rotation.is_some()
+            || self.authentication_client_secret.is_some()
+            || self.authentication_hs256_secret.is_some();
+        if !any {
+            return Ok(());
+        }
+        let message = |text: String| Err(ConfigError::Message(text));
+        let present =
+            |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if self.authentication_provider.as_deref() != Some("oidc") {
+            return message(
+                "Browser login requires HODEI_SECURITY__AUTHENTICATION_PROVIDER=oidc (the only supported value). Set it, or remove every authentication_* key to run without browser login"
+                    .to_string(),
+            );
+        }
+        let mut missing: Vec<&str> = Vec::new();
+        if !present(&self.authentication_issuer) {
+            missing.push("HODEI_SECURITY__AUTHENTICATION_ISSUER");
+        }
+        if !present(&self.authentication_client_id) {
+            missing.push("HODEI_SECURITY__AUTHENTICATION_CLIENT_ID");
+        }
+        if !present(&self.authentication_redirect_uri) {
+            missing.push("HODEI_SECURITY__AUTHENTICATION_REDIRECT_URI");
+        }
+        if !present(&self.authentication_key_source) {
+            missing.push("HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE");
+        }
+        if !present(&self.authentication_rotation) {
+            missing.push("HODEI_SECURITY__AUTHENTICATION_ROTATION");
+        }
+        if !missing.is_empty() {
+            return message(format!(
+                "Browser login (oidc) requires issuer, client id, redirect URI, key source and rotation together. Missing: {}. Set them (or the keys in [security] of config/default.toml), or remove every authentication_* key",
+                missing.join(", ")
+            ));
+        }
+        for (value, var) in [
+            (
+                &self.authentication_issuer,
+                "HODEI_SECURITY__AUTHENTICATION_ISSUER",
+            ),
+            (
+                &self.authentication_redirect_uri,
+                "HODEI_SECURITY__AUTHENTICATION_REDIRECT_URI",
+            ),
+        ] {
+            if value.as_deref().is_some_and(|v| !Self::valid_login_url(v)) {
+                return message(format!(
+                    "{var} must be an https URL (http only for a loopback IdP) without fragment or userinfo"
+                ));
+            }
+        }
+        if self
+            .authentication_client_secret
+            .as_deref()
+            .is_some_and(|secret| secret.trim().is_empty())
+        {
+            return message(
+                "HODEI_SECURITY__AUTHENTICATION_CLIENT_SECRET cannot be empty when declared. Supply it from the declared Secret reference, or unset it for a public PKCE client"
+                    .to_string(),
+            );
+        }
+        match self.authentication_key_source.as_deref() {
+            Some("remote-jwks") => {
+                if !present(&self.authentication_jwks_url) {
+                    return message(
+                        "remote-jwks login requires HODEI_SECURITY__AUTHENTICATION_JWKS_URL. Set it, or switch HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE"
+                            .to_string(),
+                    );
+                }
+                if self
+                    .authentication_jwks_url
+                    .as_deref()
+                    .is_some_and(|v| !Self::valid_login_url(v))
+                {
+                    return message(
+                        "HODEI_SECURITY__AUTHENTICATION_JWKS_URL must be an https URL (http only for a loopback IdP) without fragment or userinfo"
+                            .to_string(),
+                    );
+                }
+                if self.authentication_jwks_path.is_some()
+                    || self.authentication_hs256_secret.is_some()
+                {
+                    return message(
+                        "remote-jwks login forbids HODEI_SECURITY__AUTHENTICATION_JWKS_PATH and HODEI_SECURITY__AUTHENTICATION_HS256_SECRET: exactly one key source may be declared. Unset the others"
+                            .to_string(),
+                    );
+                }
+                if self.authentication_rotation.as_deref() != Some("reload") {
+                    return message(
+                        "remote-jwks rotation is a cache reload: set HODEI_SECURITY__AUTHENTICATION_ROTATION=reload (no restart)"
+                            .to_string(),
+                    );
+                }
+            }
+            Some("local-jwks-file") => {
+                if !present(&self.authentication_jwks_path) {
+                    return message(
+                        "local-jwks-file login requires HODEI_SECURITY__AUTHENTICATION_JWKS_PATH. Set it, or switch HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE"
+                            .to_string(),
+                    );
+                }
+                if self.authentication_jwks_url.is_some()
+                    || self.authentication_hs256_secret.is_some()
+                {
+                    return message(
+                        "local-jwks-file login forbids HODEI_SECURITY__AUTHENTICATION_JWKS_URL and HODEI_SECURITY__AUTHENTICATION_HS256_SECRET: exactly one key source may be declared. Unset the others"
+                            .to_string(),
+                    );
+                }
+                if self.authentication_rotation.as_deref() != Some("restart") {
+                    return message(
+                        "a startup-supplied JWKS file rotates only by restart: set HODEI_SECURITY__AUTHENTICATION_ROTATION=restart"
+                            .to_string(),
+                    );
+                }
+            }
+            Some("hs256") => {
+                let Some(secret) = self.authentication_hs256_secret.as_deref() else {
+                    return message(
+                        "hs256 login requires HODEI_SECURITY__AUTHENTICATION_HS256_SECRET supplied from a Secret reference. Set it, or switch HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE"
+                            .to_string(),
+                    );
+                };
+                if secret.len() < crate::auth::MIN_HS256_SECRET_BYTES {
+                    return message(format!(
+                        "HODEI_SECURITY__AUTHENTICATION_HS256_SECRET must be at least {} bytes for HS256 (got {} bytes)",
+                        crate::auth::MIN_HS256_SECRET_BYTES,
+                        secret.len()
+                    ));
+                }
+                if self.authentication_jwks_url.is_some() || self.authentication_jwks_path.is_some()
+                {
+                    return message(
+                        "hs256 login forbids HODEI_SECURITY__AUTHENTICATION_JWKS_URL and HODEI_SECURITY__AUTHENTICATION_JWKS_PATH: exactly one key source may be declared. Unset the others"
+                            .to_string(),
+                    );
+                }
+                if self.authentication_rotation.as_deref() != Some("restart") {
+                    return message(
+                        "an HS256 secret rotates only by restart: set HODEI_SECURITY__AUTHENTICATION_ROTATION=restart"
+                            .to_string(),
+                    );
+                }
+            }
+            other => {
+                return message(format!(
+                    "unsupported authentication key source {other:?}: declare remote-jwks, local-jwks-file or hs256 in HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE"
+                ));
+            }
         }
         Ok(())
     }
@@ -4401,6 +4683,112 @@ mod tests {
             !SecurityConfig::default().auth_jwks_allow_single_key_without_kid,
             "JWKS missing-kid fallback must default to fail-closed"
         );
+    }
+
+    #[test]
+    fn authentication_login_declaration_is_all_or_nothing_with_one_key_source() {
+        fn remote_oidc() -> SecurityConfig {
+            SecurityConfig {
+                authentication_provider: Some("oidc".into()),
+                authentication_issuer: Some("https://idp.example.test".into()),
+                authentication_client_id: Some("hodei-web".into()),
+                authentication_redirect_uri: Some("https://app.example.test/auth/callback".into()),
+                authentication_key_source: Some("remote-jwks".into()),
+                authentication_jwks_url: Some("https://idp.example.test/jwks".into()),
+                authentication_rotation: Some("reload".into()),
+                ..SecurityConfig::default()
+            }
+        }
+
+        // Undeclared stays undeclared; a complete remote declaration is
+        // a valid configuration proof (startup refusal lives in the
+        // bootstrap gate until hodei-authn is repinned).
+        assert!(
+            SecurityConfig::default()
+                .validate_authentication_login()
+                .is_ok()
+        );
+        assert!(remote_oidc().validate_authentication_login().is_ok());
+        assert!(remote_oidc().validate_production_auth().is_ok());
+
+        // Partial declaration names the missing variables.
+        let partial = SecurityConfig {
+            authentication_provider: Some("oidc".into()),
+            authentication_issuer: Some("https://idp.example.test".into()),
+            ..SecurityConfig::default()
+        };
+        let text = partial
+            .validate_authentication_login()
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("AUTHENTICATION_CLIENT_ID"), "{text}");
+        assert!(text.contains("AUTHENTICATION_ROTATION"), "{text}");
+
+        // A provider other than oidc is not a declaration this binary
+        // understands.
+        let mut other = remote_oidc();
+        other.authentication_provider = Some("password".into());
+        let text = other
+            .validate_authentication_login()
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("AUTHENTICATION_PROVIDER"), "{text}");
+
+        // Plain-http remote issuers are refused (loopback is the only
+        // http exception, in the library and here).
+        let mut plain = remote_oidc();
+        plain.authentication_issuer = Some("http://idp.example.test".into());
+        assert!(plain.validate_authentication_login().is_err());
+
+        // Rotation must agree with the key source: remote reloads,
+        // the startup-material sources restart.
+        let mut wrong_rotation = remote_oidc();
+        wrong_rotation.authentication_rotation = Some("restart".into());
+        let text = wrong_rotation
+            .validate_authentication_login()
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("reload"), "{text}");
+
+        // Two key sources at once are refused.
+        let mut two_sources = remote_oidc();
+        two_sources.authentication_jwks_path = Some("config/jwks.json".into());
+        assert!(two_sources.validate_authentication_login().is_err());
+
+        // Local-file source needs its path and restart semantics.
+        let local = SecurityConfig {
+            authentication_key_source: Some("local-jwks-file".into()),
+            authentication_jwks_path: Some("config/jwks.json".into()),
+            authentication_jwks_url: None,
+            authentication_rotation: Some("restart".into()),
+            ..remote_oidc()
+        };
+        assert!(local.validate_authentication_login().is_ok());
+
+        // HS256 source needs a >=32-byte secret and never echoes it.
+        let weak_secret = "hs256-login-secret-too-short";
+        let mut hs256 = remote_oidc();
+        hs256.authentication_key_source = Some("hs256".into());
+        hs256.authentication_jwks_url = None;
+        hs256.authentication_rotation = Some("restart".into());
+        hs256.authentication_hs256_secret = Some(weak_secret.into());
+        let text = hs256
+            .validate_authentication_login()
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("at least 32 bytes"), "{text}");
+        assert!(!text.contains(weak_secret), "secret leaked: {text}");
+        hs256.authentication_hs256_secret = Some("0123456789abcdef0123456789abcdef".into());
+        assert!(hs256.validate_authentication_login().is_ok());
+
+        // Debug redacts both secret fields.
+        let mut with_secrets = remote_oidc();
+        with_secrets.authentication_client_secret = Some("client-canary".into());
+        with_secrets.authentication_hs256_secret = Some("0123456789abcdef0123456789abcdef".into());
+        let rendered = format!("{with_secrets:?}");
+        assert!(!rendered.contains("client-canary"), "{rendered}");
+        assert!(!rendered.contains("0123456789abcdef"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 
     #[test]

@@ -1,0 +1,20 @@
+# INVALID fixture: remote JWKS with restart rotation (HSP-570). This
+# render FAILS with: "security.authentication.rotation ... contradicts
+# remote-jwks" (remote keys reload by cache refresh; restart is only
+# for startup-material sources).
+profile: graph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+  tls:
+    caConfigMap: hodei-internal-ca
+security:
+  authentication:
+    provider: oidc
+    issuer: https://idp.example.test
+    clientId: hodei-web
+    redirectUri: https://app.example.test/auth/callback
+    keySource: remote-jwks
+    jwksUrl: https://idp.example.test/jwks
+    rotation: restart

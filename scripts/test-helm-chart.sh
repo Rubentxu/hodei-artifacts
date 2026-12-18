@@ -649,7 +649,7 @@ for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   if err=$(helm template t "$chart" -f "$f" --set graph.tls.caConfigMap=hodei-dgraph-ca 2>&1 >/dev/null); then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool" <<<"$err" && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool\|security.authentication\|security.authorization" <<<"$err" && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 
@@ -660,6 +660,15 @@ if command -v kubeconform >/dev/null 2>&1; then
 else
   echo "NOT_RUN - kubeconform is not installed"
 fi
+
+# --- Browser human login (HSP-570): oidc declaration renders by
+# reference only; undeclared renders no authentication env at all. ---
+authn=$(helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml")
+check "authentication: a complete remote-jwks declaration renders provider, issuer, client, redirect and reload rotation" "$([ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_PROVIDER)" = oidc ] && [ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_ISSUER)" = https://idp.example.test ] && [ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_CLIENT_ID)" = hodei-web ] && [ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_REDIRECT_URI)" = https://app.example.test/auth/callback ] && [ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE)" = remote-jwks ] && [ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_JWKS_URL)" = https://idp.example.test/jwks ] && [ "$(envval "$authn" HODEI_SECURITY__AUTHENTICATION_ROTATION)" = reload ] && echo ok || echo no)"
+check "authentication: the client secret arrives by Secret reference, never inline" "$([ "$(q "$authn" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__AUTHENTICATION_CLIENT_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-oidc-client ] && [ -z "$(q "$authn" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__AUTHENTICATION_CLIENT_SECRET\") | .value // \"\"")" ] && echo ok || echo no)"
+check "authentication: undeclared renders no authentication env" "$([ -z "$(envval "$base" HODEI_SECURITY__AUTHENTICATION_PROVIDER)" ] && [ -z "$(envval "$base" HODEI_SECURITY__AUTHENTICATION_JWKS_URL)" ] && echo ok || echo no)"
+authnhs=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.authentication.provider=oidc --set security.authentication.issuer=https://idp.example.test --set security.authentication.clientId=hodei-web --set security.authentication.redirectUri=https://app.example.test/auth/callback --set security.authentication.keySource=hs256 --set security.authentication.rotation=restart --set security.authentication.signingSecret.existingSecret=hodei-oidc-signing)
+check "authentication: hs256 renders the signing secret by reference and no JWKS url" "$([ "$(q "$authnhs" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__AUTHENTICATION_HS256_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-oidc-signing ] && [ -z "$(envval "$authnhs" HODEI_SECURITY__AUTHENTICATION_JWKS_URL)" ] && [ -z "$(envval "$authnhs" HODEI_SECURITY__AUTHENTICATION_CLIENT_SECRET)" ] && echo ok || echo no)"
 
 # --- signing keys of the Terraform mirror (HSP-313) ---
 sig=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set signing.existingSecret=hodei-signing)

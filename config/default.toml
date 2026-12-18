@@ -42,6 +42,19 @@ raw_api_enabled = false
 # auth_audience = "hodei-artifacts"
 # authorization_policy_path = "config/examples/policies.cedar"
 # authorization_schema_path = "config/examples/schema.json"
+# Browser human login (HSP-570): declare all of it together or none of
+# it; a partial declaration fails closed at startup. The key source and
+# rotation must agree: remote-jwks reloads by cache refresh, while a
+# local JWKS file or an HS256 secret rotates only by restart. Secrets
+# are supplied from Secret references (environment/secret store), never
+# written inline here; client_secret is optional (public PKCE client).
+# authentication_provider = "oidc"
+# authentication_issuer = "https://idp.example.test"
+# authentication_client_id = "hodei-web"
+# authentication_redirect_uri = "https://app.example.test/auth/callback"
+# authentication_key_source = "remote-jwks"
+# authentication_jwks_url = "https://idp.example.test/jwks"
+# authentication_rotation = "reload"
 # Empty means no cross-origin access. List explicit origins; '*' is rejected.
 cors_allowed_origins = []
 

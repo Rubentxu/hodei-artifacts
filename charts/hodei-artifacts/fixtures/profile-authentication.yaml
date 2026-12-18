@@ -1,0 +1,25 @@
+# VALID fixture: complete browser human-login declaration (HSP-570).
+# Renders the oidc login contract (issuer, client, redirect, remote
+# JWKS with reload rotation, client secret by reference). The shipped
+# binary validates the same declaration at startup and refuses to boot
+# while the hodei-authn repin is pending; this fixture proves the
+# chart contract, not a runnable login deployment.
+profile: graph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+  tls:
+    caConfigMap: hodei-internal-ca
+security:
+  authentication:
+    provider: oidc
+    issuer: https://idp.example.test
+    clientId: hodei-web
+    redirectUri: https://app.example.test/auth/callback
+    keySource: remote-jwks
+    jwksUrl: https://idp.example.test/jwks
+    rotation: reload
+    clientSecret:
+      existingSecret: hodei-oidc-client
+      key: oidc-client-secret

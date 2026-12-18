@@ -936,6 +936,19 @@ fn configure_production_security(
             "grpc authorization profile selected but this binary has no HVP transport wired: refusing to fall back to local evaluation. Deploy the embedded profile until the HVP client is integrated".to_string(),
         ));
     }
+    // Browser human login (HSP-570): the declaration is validated by
+    // the config gate above and the reusable flow lives in the
+    // published `hodei-authn` crate, which this binary does not pin
+    // yet. Refuse to boot instead of silently serving bearer-only
+    // auth under a declared login provider — the same staged pattern
+    // as the grpc profile above. A partial declaration already failed
+    // in `validate_authentication_login` during config load.
+    if security.authentication_provider.is_some() {
+        return Err(BootstrapError::Security(
+            "browser OIDC login declared (security.authentication) but this binary has no hodei-authn login flow wired: refusing to fall back to bearer-only auth. Remove the authentication declaration, or deploy after the hodei-authn repin (HSP-570)"
+                .to_string(),
+        ));
+    }
     let fields = [
         security.auth_jwt_secret.is_some() || security.auth_jwks_path.is_some(),
         security.auth_issuer.is_some(),
