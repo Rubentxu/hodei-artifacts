@@ -120,9 +120,16 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
         .route("/metrics", get(crate::handlers::metrics::prometheus))
         .with_state(app_state.clone());
 
+    // The browser login surface (HSP-570): present only when the
+    // deployment declared `security.authentication` and bootstrap wired
+    // it; otherwise the paths are simply not mounted (404).
+    let login = app_state.login_routes.clone().unwrap_or_default();
+
     let mut router = Router::new()
         // Health check endpoints
         .merge(health)
+        // Browser OIDC login (`/auth/login`, `/auth/callback`).
+        .merge(login)
         // The service discovery the Terraform CLI does at the host root:
         // the document that names the module registry of the account. The
         // CLI always fetches it over https, so a plain-http hub declares

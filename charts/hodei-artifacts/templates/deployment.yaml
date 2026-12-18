@@ -222,6 +222,80 @@ The profile never lifts the storage-binding single-writer guards. */}}
 {{- fail "security.authorization: remote fields (endpoint/policyStoreRef/transportIdentity/caConfigMap) are declared but mode is embedded: set security.authorization.mode=grpc or remove the remote fields" -}}
 {{- end -}}
 {{- end -}}
+{{- /* Browser human login (HSP-570): provider=oidc declared all-or-none
+with issuer, clientId, redirectUri, keySource and rotation. Exactly
+one key source: remote-jwks (jwksUrl, rotation=reload), local-jwks-file
+(jwksPath, rotation=restart) or hs256 (signingSecret reference,
+rotation=restart); a second source or a disagreeing rotation fails
+here, before rollout, and again at binary startup. Secrets are
+references only. While the hodei-authn repin is pending the binary
+refuses to boot with this declared; the chart contract is the proof. */}}
+{{- $authn := $sec.authentication | default dict -}}
+{{- $authnClientSecret := $authn.clientSecret | default dict -}}
+{{- $authnSigningSecret := $authn.signingSecret | default dict -}}
+{{- $authnProvider := trim (toString ($authn.provider | default "")) -}}
+{{- $authnKeySource := trim (toString ($authn.keySource | default "")) -}}
+{{- $authnRotation := trim (toString ($authn.rotation | default "")) -}}
+{{- $authnAny := or $authnProvider (trim (toString ($authn.issuer | default ""))) (trim (toString ($authn.clientId | default ""))) (trim (toString ($authn.redirectUri | default ""))) (trim (toString ($authn.keySource | default ""))) (trim (toString ($authn.jwksUrl | default ""))) (trim (toString ($authn.jwksPath | default ""))) (trim (toString ($authn.rotation | default ""))) (trim (toString ($authnClientSecret.existingSecret | default ""))) (trim (toString ($authnSigningSecret.existingSecret | default ""))) -}}
+{{- if $authnAny -}}
+{{- if ne $authnProvider "oidc" -}}
+{{- fail (printf "security.authentication.provider %q is not supported: declare oidc for browser human login, or remove the security.authentication block" $authnProvider) -}}
+{{- end -}}
+{{- if not (trim (toString ($authn.issuer | default ""))) -}}
+{{- fail "security.authentication.issuer is required in oidc login: declare issuer, clientId, redirectUri, keySource and rotation together, or remove the security.authentication block" -}}
+{{- end -}}
+{{- if not (trim (toString ($authn.clientId | default ""))) -}}
+{{- fail "security.authentication.clientId is required in oidc login: declare issuer, clientId, redirectUri, keySource and rotation together, or remove the security.authentication block" -}}
+{{- end -}}
+{{- if not (trim (toString ($authn.redirectUri | default ""))) -}}
+{{- fail "security.authentication.redirectUri is required in oidc login: declare issuer, clientId, redirectUri, keySource and rotation together, or remove the security.authentication block" -}}
+{{- end -}}
+{{- if not (trim (toString ($authn.keySource | default ""))) -}}
+{{- fail "security.authentication.keySource is required in oidc login: declare issuer, clientId, redirectUri, keySource and rotation together, or remove the security.authentication block" -}}
+{{- end -}}
+{{- if not (trim (toString ($authn.rotation | default ""))) -}}
+{{- fail "security.authentication.rotation is required in oidc login: declare issuer, clientId, redirectUri, keySource and rotation together, or remove the security.authentication block" -}}
+{{- end -}}
+{{- if eq $authnKeySource "remote-jwks" -}}
+{{- if not (trim (toString ($authn.jwksUrl | default ""))) -}}
+{{- fail "security.authentication.jwksUrl is required for remote-jwks login: declare the provider JWKS URI, or change security.authentication.keySource" -}}
+{{- end -}}
+{{- if or (trim (toString ($authn.jwksPath | default ""))) (trim (toString ($authnSigningSecret.existingSecret | default ""))) -}}
+{{- fail "security.authentication: remote-jwks forbids jwksPath and signingSecret (exactly one key source): remove the other source fields" -}}
+{{- end -}}
+{{- if ne $authnRotation "reload" -}}
+{{- fail (printf "security.authentication.rotation %q contradicts remote-jwks: remote JWKS rotation is a cache reload, declare rotation=reload (no restart)" $authnRotation) -}}
+{{- end -}}
+{{- else if eq $authnKeySource "local-jwks-file" -}}
+{{- if not (trim (toString ($authn.jwksPath | default ""))) -}}
+{{- fail "security.authentication.jwksPath is required for local-jwks-file login: declare the mounted JWKS file path, or change security.authentication.keySource" -}}
+{{- end -}}
+{{- if or (trim (toString ($authn.jwksUrl | default ""))) (trim (toString ($authnSigningSecret.existingSecret | default ""))) -}}
+{{- fail "security.authentication: local-jwks-file forbids jwksUrl and signingSecret (exactly one key source): remove the other source fields" -}}
+{{- end -}}
+{{- if ne $authnRotation "restart" -}}
+{{- fail (printf "security.authentication.rotation %q contradicts local-jwks-file: a startup-supplied JWKS file rotates only by restart, declare rotation=restart" $authnRotation) -}}
+{{- end -}}
+{{- else if eq $authnKeySource "hs256" -}}
+{{- if not (trim (toString ($authnSigningSecret.existingSecret | default ""))) -}}
+{{- fail "security.authentication.signingSecret.existingSecret is required for hs256 login: declare the existing Secret holding the HS256 signing secret by reference (never inline)" -}}
+{{- end -}}
+{{- if not (trim (toString ($authnSigningSecret.key | default ""))) -}}
+{{- fail "security.authentication.signingSecret.key is required for hs256 login: declare the key of the signing Secret" -}}
+{{- end -}}
+{{- if or (trim (toString ($authn.jwksUrl | default ""))) (trim (toString ($authn.jwksPath | default ""))) -}}
+{{- fail "security.authentication: hs256 forbids jwksUrl and jwksPath (exactly one key source): remove the other source fields" -}}
+{{- end -}}
+{{- if ne $authnRotation "restart" -}}
+{{- fail (printf "security.authentication.rotation %q contradicts hs256: an HS256 secret rotates only by restart, declare rotation=restart" $authnRotation) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "security.authentication.keySource %q is not supported: declare remote-jwks, local-jwks-file or hs256" $authnKeySource) -}}
+{{- end -}}
+{{- if and (trim (toString ($authnClientSecret.existingSecret | default ""))) (not (trim (toString ($authnClientSecret.key | default "")))) -}}
+{{- fail "security.authentication.clientSecret.key is required when clientSecret.existingSecret is declared: name the key holding the OIDC client secret (by reference, never inline), or clear existingSecret for a public PKCE client" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -548,6 +622,48 @@ spec:
                   name: {{ $authzIdentity.existingSecret }}
                   key: {{ $authzIdentity.key }}
                   optional: true
+            {{- end }}
+            {{- /* Browser human login (HSP-570): renders only the complete
+            oidc declaration validated above; secrets arrive by Secret
+            reference (client secret optional for public PKCE clients,
+            HS256 signing secret only for the hs256 source). The binary
+            repeats the validation at startup and refuses to boot while
+            the hodei-authn repin is pending. */}}
+            {{- if eq $authnProvider "oidc" }}
+            - name: HODEI_SECURITY__AUTHENTICATION_PROVIDER
+              value: "oidc"
+            - name: HODEI_SECURITY__AUTHENTICATION_ISSUER
+              value: {{ $authn.issuer | quote }}
+            - name: HODEI_SECURITY__AUTHENTICATION_CLIENT_ID
+              value: {{ $authn.clientId | quote }}
+            - name: HODEI_SECURITY__AUTHENTICATION_REDIRECT_URI
+              value: {{ $authn.redirectUri | quote }}
+            - name: HODEI_SECURITY__AUTHENTICATION_KEY_SOURCE
+              value: {{ $authn.keySource | quote }}
+            - name: HODEI_SECURITY__AUTHENTICATION_ROTATION
+              value: {{ $authn.rotation | quote }}
+            {{- if eq $authnKeySource "remote-jwks" }}
+            - name: HODEI_SECURITY__AUTHENTICATION_JWKS_URL
+              value: {{ $authn.jwksUrl | quote }}
+            {{- else if eq $authnKeySource "local-jwks-file" }}
+            - name: HODEI_SECURITY__AUTHENTICATION_JWKS_PATH
+              value: {{ $authn.jwksPath | quote }}
+            {{- else if eq $authnKeySource "hs256" }}
+            - name: HODEI_SECURITY__AUTHENTICATION_HS256_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authnSigningSecret.existingSecret }}
+                  key: {{ $authnSigningSecret.key }}
+                  optional: true
+            {{- end }}
+            {{- if trim (toString ($authnClientSecret.existingSecret | default "")) }}
+            - name: HODEI_SECURITY__AUTHENTICATION_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authnClientSecret.existingSecret }}
+                  key: {{ $authnClientSecret.key }}
+                  optional: true
+            {{- end }}
             {{- end }}
             {{- /* Trusted publishers (HSP-534): opt-in by reference,
             absent from the environment when undeclared — the product

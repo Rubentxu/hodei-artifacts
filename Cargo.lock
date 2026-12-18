@@ -2454,6 +2454,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hodei-audit",
+ "hodei-authn",
  "hodei-authz",
  "hodei-catalog",
  "hodei-catalog-storage",
@@ -2528,6 +2529,27 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hodei-authn"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b7ad55ba659f7e49aaa8d0c3faf1f88ada82fe216b7be65707444f024719ecc"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "hodei-authz",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

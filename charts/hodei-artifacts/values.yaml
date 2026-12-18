@@ -384,6 +384,50 @@ security:
       key: transport-identity
     # Existing ConfigMap with key ca.crt for the HVP TLS endpoint.
     caConfigMap: ""
+  # Browser human login (HSP-570): authorization-code + PKCE against an
+  # external IdP through the reusable hodei-authn flow. Declared
+  # all-or-none: provider=oidc with issuer, clientId, redirectUri,
+  # keySource and rotation together, or the render fails; the binary
+  # repeats the same validation at startup, fetches and verifies
+  # discovery (a mismatch fails the boot with its exact cause), and
+  # mounts GET /auth/login and GET /auth/callback. It never falls back
+  # to bearer-only auth under a declared login provider. The login
+  # transaction store is process-local/in-memory: serve this
+  # deployment from a single replica (a callback landing on another
+  # replica finds no transaction and fails closed). IAM still has no
+  # (issuer, subject) link authority, so every callback currently
+  # fails closed as unlinked; no link is invented, least of all by
+  # email. No session is issued after the callback yet (HSP-571): the
+  # browser is redirected to '/'. Key sources are distinct by
+  # construction:
+  # remote-jwks (jwksUrl; rotation=reload by JWKS cache refresh),
+  # local-jwks-file (jwksPath; rotation=restart), hs256 (signingSecret
+  # reference; rotation=restart). Declaring two sources, or a rotation
+  # that disagrees with the source, fails the render. The confidential
+  # client secret is optional (public PKCE client) and always arrives
+  # by Secret reference, never inline; the same holds for the HS256
+  # signing secret. Discovery, token and JWKS calls use the crate's
+  # reqwest client (the process environment applies); if the issuer
+  # is unreachable at startup, discovery fails and the boot refuses
+  # to start. This declaration is the human login
+  # flow and does not replace the production-auth bundle
+  # (authIssuer/authAudience plus the JWT secret or JWKS file for
+  # bearer resource-server tokens) declared above.
+  authentication:
+    provider: ""
+    issuer: ""
+    clientId: ""
+    redirectUri: ""
+    keySource: ""
+    jwksUrl: ""
+    jwksPath: ""
+    rotation: ""
+    clientSecret:
+      existingSecret: ""
+      key: oidc-client-secret
+    signingSecret:
+      existingSecret: ""
+      key: oidc-hs256-secret
 
 # Signing keys of the Terraform mirror archive URLs. The secrets live in an
 # existing Secret (never inline): each entry names the key id and the key of the

@@ -399,6 +399,29 @@ async fn bootstrap_graph_profile(
         );
     }
     let app_state = configure_production_security(app_state, config)?;
+    // Browser human login (HSP-570): when `security.authentication` is
+    // declared, discovery is fetched and verified now (a mismatch or an
+    // unreachable issuer fails the boot with its exact cause), the
+    // crate's flow/store/handlers are built once, and the login routes
+    // mount through the app state. The transaction store is the crate's
+    // in-memory one: process-local, so this deployment serves login
+    // from a single replica — declared here and in the runbook, never
+    // silently multi-replica.
+    let app_state = if config.security.authentication_provider.is_some() {
+        let login_routes = crate::login::wire_oidc_login(
+            &config.security,
+            Arc::new(crate::login::NoLinkTableResolver),
+            Arc::new(crate::login::ConsoleLoginSink),
+        )
+        .await
+        .map_err(BootstrapError::Security)?;
+        tracing::error!(
+            "browser OIDC login declared and wired (discovery verified at startup; /auth/login and /auth/callback mounted; login transaction store is process-local/in-memory: serve from a single replica) but IAM still has no (issuer, subject) link authority: every callback fails closed as unlinked until links exist. No link is invented, least of all by email (HSP-571)"
+        );
+        app_state.with_login_routes(login_routes)
+    } else {
+        app_state
+    };
     // The investigation limits travel without the surface: the endpoint
     // answers with its default closed behavior and no local engine is
     // opened to give it an answer.
@@ -936,6 +959,12 @@ fn configure_production_security(
             "grpc authorization profile selected but this binary has no HVP transport wired: refusing to fall back to local evaluation. Deploy the embedded profile until the HVP client is integrated".to_string(),
         ));
     }
+    // Browser human login (HSP-570) is wired by
+    // `crate::login::wire_oidc_login` in the async bootstrap tail
+    // below: the declaration was already validated as a bundle by
+    // `validate_authentication_login` during config load, and the
+    // crate's provider validation runs at wiring time. Nothing here
+    // falls back to bearer-only auth under a declared login provider.
     let fields = [
         security.auth_jwt_secret.is_some() || security.auth_jwks_path.is_some(),
         security.auth_issuer.is_some(),

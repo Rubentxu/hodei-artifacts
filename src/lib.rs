@@ -37,6 +37,7 @@ pub mod handlers;
 pub mod integrity_registry;
 pub mod investigation;
 pub mod investigation_dgraph;
+pub mod login;
 pub mod manifest_route;
 pub mod migration;
 pub mod mirror;
