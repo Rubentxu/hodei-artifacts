@@ -18,7 +18,11 @@
 //!   simulated remote transport behind `RemoteAuthorizationPort`
 //!   (real HVP transport NOT_RUN);
 //! - the bootstrap config declaration is all-or-none and requires
-//!   the surface enabled.
+//!   the surface enabled; enabled without the trio is rejected;
+//! - over the real production router (`build_router` +
+//!   `oneshot`): without wired authority the `/iam-admin/*`
+//!   routes do not exist (404); wired, a caller without IAM
+//!   permissions is refused (403) without mutating.
 //!
 //! The IAM authority here is the interim process-local one from
 //! `crate::iam_admin`; physical durability is pending the
@@ -28,9 +32,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use cedar_policy::Entities;
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
+use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::config::SecurityConfig;
+use hodei_artifacts_api::{AppConfig, AppState, build_router};
+use hodei_policies::build_schema::error::BuildSchemaError;
+use hodei_policies::build_schema::ports::SchemaStoragePort;
+use kernel::Hrn;
+use tower::ServiceExt;
 use hodei_artifacts_api::iam_admin::{
     AdminError, AssignmentTarget, IamAdminService, IamAuthority, IdempotencyKey, IdentityStatus,
 };
@@ -431,4 +443,281 @@ fn bootstrap_declaration_is_all_or_none_and_requires_the_surface() {
     assert!(error.to_string().contains("iam_admin_enabled"), "{error}");
     config.iam_admin_enabled = true;
     config.validate_iam_admin().expect("complete declaration");
+}
+
+#[test]
+fn enabled_without_bootstrap_trio_is_rejected() {
+    // HSP-572 corrective: an enabled surface without its first
+    // administrator is rejected at startup instead of mounting an
+    // announced but unusable authority.
+    let mut config = SecurityConfig::default();
+    config.iam_admin_enabled = true;
+    let error = config
+        .validate_iam_admin()
+        .expect_err("enabled without bootstrap must fail");
+    assert!(
+        error.to_string().contains("iam_bootstrap_admin_subject"),
+        "{error}"
+    );
+    config.iam_bootstrap_admin_subject = Some("hrn:hodei:iam::acme:User/root".to_string());
+    config.iam_bootstrap_admin_issuer = Some(ISSUER.to_string());
+    config.iam_bootstrap_admin_external_subject = Some("sub-root".to_string());
+    config
+        .validate_iam_admin()
+        .expect("complete declaration with the surface enabled");
+}
+
+// ---------------------------------------------------------------------
+// HTTP mount test over the real production router (HSP-572
+// corrective). The state is composed by hand
+// (`AppState::from_composition_root` + in-memory stubs, the same
+// shape as the `app_state` unit tests) so the proof needs no
+// Dgraph: what is exercised is routing, the admin gate and the
+// service gate, not the graph profile.
+// ---------------------------------------------------------------------
+
+#[derive(Clone)]
+struct StubSchemaStorage;
+
+#[async_trait]
+impl SchemaStoragePort for StubSchemaStorage {
+    async fn save_schema(
+        &self,
+        _schema_json: String,
+        _version: Option<String>,
+    ) -> Result<String, BuildSchemaError> {
+        Ok("stub".to_string())
+    }
+
+    async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+        Ok(None)
+    }
+
+    async fn get_schema_by_version(
+        &self,
+        _version: &str,
+    ) -> Result<Option<String>, BuildSchemaError> {
+        Ok(None)
+    }
+
+    async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+        Ok(false)
+    }
+
+    async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+        Ok(vec![])
+    }
+}
+
+struct StubPolicyAdapter;
+
+#[async_trait]
+impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyAdapter {
+    async fn create(
+        &self,
+        _command: hodei_iam::features::create_policy::dto::CreatePolicyCommand,
+    ) -> Result<
+        hodei_iam::features::create_policy::dto::CreatedPolicy,
+        hodei_iam::features::create_policy::error::CreatePolicyError,
+    > {
+        Err(
+            hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter {
+    async fn get_by_hrn(
+        &self,
+        _hrn: &Hrn,
+    ) -> Result<
+        hodei_iam::features::get_policy::dto::PolicyView,
+        hodei_iam::features::get_policy::error::GetPolicyError,
+    > {
+        Err(
+            hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapter {
+    async fn list(
+        &self,
+        _query: hodei_iam::features::list_policies::dto::ListPoliciesQuery,
+    ) -> Result<
+        hodei_iam::features::list_policies::dto::ListPoliciesResponse,
+        hodei_iam::features::list_policies::error::ListPoliciesError,
+    > {
+        Ok(
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                policies: vec![],
+                total_count: 0,
+                has_next_page: false,
+                has_previous_page: false,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyAdapter {
+    async fn update(
+        &self,
+        _command: hodei_iam::features::update_policy::dto::UpdatePolicyCommand,
+    ) -> Result<
+        hodei_iam::features::update_policy::dto::PolicyView,
+        hodei_iam::features::update_policy::error::UpdatePolicyError,
+    > {
+        Err(
+            hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::delete_policy::ports::DeletePolicyPort for StubPolicyAdapter {
+    async fn delete(
+        &self,
+        _policy_id: &str,
+    ) -> Result<(), hodei_iam::features::delete_policy::error::DeletePolicyError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for StubPolicyAdapter {
+    async fn get_effective_policies(
+        &self,
+        _principal_hrn: &Hrn,
+    ) -> Result<
+        kernel::domain::policy::HodeiPolicySet,
+        hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderError,
+    > {
+        Ok(kernel::domain::policy::HodeiPolicySet::new(Vec::new()))
+    }
+}
+
+/// Token authenticator for the HTTP proof: `bob` is a verified
+/// caller with no IAM groups and no `Iam` permission. Group
+/// resolution is deliberately absent: the denial must come from
+/// the gate/service, not from a missing identity.
+struct BobAuthenticator;
+
+#[async_trait]
+impl PrincipalAuthenticator for BobAuthenticator {
+    async fn authenticate(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        let Credentials::Bearer(token) = credentials else {
+            return Err(AuthenticationError::InvalidCredentials);
+        };
+        if token.as_str() == "bob" {
+            Ok(PrincipalClaims::new(principal("bob"), account()))
+        } else {
+            Err(AuthenticationError::InvalidCredentials)
+        }
+    }
+}
+
+fn cedar_http() -> Arc<CedarAuthorizer> {
+    Arc::new(
+        CedarAuthorizer::from_policies_unchecked(
+            &format!(
+                "{POLICIES}\npermit(principal == Iam::User::\"hrn:hodei:iam::acme:User/bob\", action == Admin::Action::\"AccessAdminApi\", resource);\n"
+            ),
+            Entities::empty(),
+            Arc::new(HrnCedarMapper),
+        )
+        .unwrap(),
+    )
+}
+
+fn http_state(
+    service: Option<Arc<IamAdminService>>,
+    authorizer: Arc<dyn AuthorizerPort>,
+) -> AppState {
+    let root = CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state = AppState::from_composition_root("test".to_string(), root)
+        .with_authenticator(Arc::new(BobAuthenticator))
+        .with_authorization(authorizer);
+    match service {
+        Some(service) => state.with_iam_admin(service),
+        None => state,
+    }
+}
+
+async fn create_identity_request(app: &axum::Router, revision: u64) -> StatusCode {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/iam-admin/identities")
+                .header(header::AUTHORIZATION, "Bearer bob")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "http-bob-create")
+                .header("X-Expected-Revision", revision.to_string())
+                .body(Body::from(
+                    r#"{"subject":"hrn:hodei:iam::acme:User/carol","status":"active"}"#,
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    response.status()
+}
+
+#[tokio::test]
+async fn iam_admin_routes_exist_only_when_wired_and_deny_without_mutation() {
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_http()));
+    let service = Arc::new(IamAdminService::new(
+        Arc::new(IamAuthority::new()),
+        hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+    ));
+    service
+        .bootstrap_admin(
+            account(),
+            principal("root"),
+            ISSUER,
+            external("root"),
+            group("iam-admins"),
+        )
+        .expect("bootstrap");
+    let revision_before = service.current_revision();
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+
+    // Without wired authority the route does not exist: the admin
+    // gate admits bob (AccessAdminApi is granted) and the router
+    // answers 404 for the unmounted surface.
+    let unwired = build_router(http_state(None, shared.clone()), &config);
+    assert_eq!(
+        create_identity_request(&unwired, revision_before).await,
+        StatusCode::NOT_FOUND,
+        "unwired IAM administration must not mount /iam-admin/*"
+    );
+
+    // Wired: bob reaches the handler but holds no Iam permission,
+    // so the service gate refuses with 403 and nothing mutates.
+    let wired = build_router(http_state(Some(service.clone()), shared), &config);
+    assert_eq!(
+        create_identity_request(&wired, revision_before).await,
+        StatusCode::FORBIDDEN,
+        "a caller without IAM permissions must be refused"
+    );
+    assert_eq!(
+        service.current_revision(),
+        revision_before,
+        "the refused mutation must not advance the revision"
+    );
 }

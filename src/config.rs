@@ -3576,6 +3576,15 @@ impl SecurityConfig {
     /// enabled: a partial bootstrap or a bootstrap for a closed
     /// surface is a startup error naming the exact cause, never a
     /// silently open administration.
+    ///
+    /// Decision (HSP-572 corrective): `iam_admin_enabled` without
+    /// the bootstrap trio is also rejected at startup. Enabling the
+    /// surface without declaring the first administrator would wire
+    /// an authority nobody can use (no identity holds an `Iam`
+    /// permit) while capabilities announce `iam_admin` available —
+    /// an announced dead surface. Rejecting the declaration is
+    /// safer than mounting it: declare the audited bootstrap trio
+    /// or disable IAM administration.
     pub fn validate_iam_admin(&self) -> Result<(), ConfigError> {
         fn present(value: &Option<String>) -> bool {
             value.as_deref().is_some_and(|v| !v.trim().is_empty())
@@ -3604,6 +3613,12 @@ impl SecurityConfig {
             return Err(ConfigError::Message(
                 "IAM bootstrap declared but security.iam_admin_enabled is false: enable IAM administration or remove the iam_bootstrap_admin_* keys".to_string(),
             ));
+        }
+        if self.iam_admin_enabled && !missing.is_empty() {
+            return Err(ConfigError::Message(format!(
+                "security.iam_admin_enabled is true but the IAM bootstrap administrator is not declared (missing: {}). An enabled IAM surface without its first administrator is dead on arrival: declare the audited bootstrap trio (iam_bootstrap_admin_subject, iam_bootstrap_admin_issuer, iam_bootstrap_admin_external_subject), or set security.iam_admin_enabled to false",
+                missing.join(", ")
+            )));
         }
         Ok(())
     }
