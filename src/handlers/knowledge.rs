@@ -158,6 +158,12 @@ pub struct KnowledgeStores {
     /// (HSP-589 AC2). The same frontier the projector commits
     /// through, so the position it reports is the committed one.
     pub projection_frontier: Arc<DgraphProjectionFrontier>,
+    /// The renewable deployment presence (HSP-590): the collector
+    /// heartbeat store, shared with the runtime-observations API.
+    /// Support records are extended by it before the freshness
+    /// dimension judges them, so the graph view presents the same
+    /// validity the API view does.
+    pub presence: Arc<crate::deployment_collector::DeploymentPresence>,
 }
 
 /// The scope of the configured deployment inventory (HSP-475): the
@@ -875,6 +881,13 @@ pub(crate) async fn run_query(
         }
         match resolve_support(&edge.evidence_id, &by_identity, &by_digest) {
             SupportResolution::Record(record) => {
+                // Renewable presence (HSP-590): the freshness
+                // dimension judges the record as the kept heartbeat
+                // presents it — the same extension, and by
+                // `validity_expired` the same expiry instant, as
+                // the runtime-observations API. The admitted
+                // record itself is never modified.
+                let record = stores.presence.extend_record(&record);
                 supports
                     .records
                     .push((record.id().to_string(), record.clone()));
@@ -908,7 +921,10 @@ pub(crate) async fn run_query(
     // never observed-absent — and says whether a collector was even
     // configured to look. An expired observation does not withdraw
     // its edge in this version, so a present-but-expired edge still
-    // travels and the freshness dimension declares it.
+    // travels and the freshness dimension declares it — judged, as
+    // in the runtime-observations API, on the record extended by
+    // the collector's renewable presence (HSP-590), expiring at the
+    // same instant in both views by the shared rule.
     let deployed_somewhere = edges
         .iter()
         .any(|edge| edge.relation == "deployed_as" && edge.from == subject.to_string());

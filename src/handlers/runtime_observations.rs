@@ -67,6 +67,18 @@
 //! not withdraw the edge it supports, so the edge outlives its
 //! freshness and says so. Expiry is not withdrawal.
 //!
+//! The admitted observation is the immutable fact; the collector's
+//! renewable presence (HSP-590) is extended over it here — last
+//! confirmation and expiry move to the kept heartbeat — and expiry
+//! is judged by the one shared rule
+//! (`hodei_evidence::application::knowledge::validity_expired`, the
+//! same predicate the graph freshness dimension applies to the
+//! record), so a stable deployment stays current past its first
+//! TTL and both views expire at the same instant when
+//! confirmations stop. Presence is process-local: after a restart
+//! the view falls back to the fact's own expiry until the
+//! collector re-confirms, and says so in the limitations.
+//!
 //! # Coverage, declared with the inventory's own limits
 //!
 //! The configured deployment inventory (cluster, namespaces, TTL)
@@ -90,6 +102,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use hodei_evidence::domain::evidence::{EvidenceRecord, EvidenceType, EvidenceVerification};
 use hodei_evidence::domain::graph::{GraphRelation, RelationType};
+use hodei_evidence::application::knowledge::validity_expired;
 use hodei_evidence::domain::standards::deployment_observation::{
     DeploymentObservation, DeploymentObservationState,
 };
@@ -98,6 +111,7 @@ use hodei_evidence::ports::graph::GraphQuery;
 use kernel::Hrn;
 
 use crate::app_state::AppState;
+use crate::deployment_collector::DeploymentPresence;
 use crate::handlers::knowledge::{
     DeploymentInventoryScope, ObservabilityReadAuthorization, ProducerView,
     authorize_observability_read,
@@ -329,6 +343,7 @@ fn runtime_limitations() -> Vec<String> {
     vec![
         "only asserted supports are listed as observed: a withdrawn observation removes its support and is not listed; the withdrawn history is out of this answer".to_string(),
         "an expired observation (expires_at in the past) is declared expired and does not withdraw its DeployedAs edge in this version: expiry is not withdrawal".to_string(),
+        "presence is renewed by the collector heartbeat before expiry and judged with the graph freshness view by the same rule, so both views expire at the same instant; presence is process-local: after a restart this view falls back to the admitted fact expiry until the collector re-confirms".to_string(),
         "absence of a listed observation is unknown, not observed-absent: no observation is listed for this artifact within the configured inventory scope, and that is not proof the artifact is not running, inside or outside that scope".to_string(),
         "the effective digest is accredited only from a running pod's imageID; the desired image never accredits it".to_string(),
         "the producer and verification are those the admitted evidence record names; nothing is accredited beyond them".to_string(),
@@ -370,6 +385,11 @@ fn inventory_absence_reason(scope: &DeploymentInventoryScope) -> String {
 /// it, and the configured scope is still declared beside the
 /// empty. Expired entries keep state `observed` with `expired`
 /// set; withdrawn entries never list.
+///
+/// `presence`, when given, is extended over each admitted fact
+/// (HSP-590) before judging it, and expiry is the shared rule the
+/// graph freshness dimension uses (`validity_expired`): the view
+/// and the graph expire at the same instant.
 fn project_runtime_observations(
     account: &str,
     subject: &Hrn,
@@ -377,6 +397,7 @@ fn project_runtime_observations(
     missing: Vec<String>,
     scope: Option<&DeploymentInventoryScope>,
     now: DateTime<Utc>,
+    presence: Option<&DeploymentPresence>,
 ) -> RuntimeObservationsView {
     let foreign = subject.account_id() != account;
     let mut observations: Vec<RuntimeObservationView> = Vec::new();
@@ -389,7 +410,14 @@ fn project_runtime_observations(
             if !seen.insert((entry.record.id().to_string(), entry.deployment.to_string())) {
                 continue;
             }
-            let observation = &entry.observation;
+            let extended;
+            let observation = match presence {
+                Some(presence) => {
+                    extended = presence.extend_observation(&entry.observation);
+                    &extended
+                }
+                None => &entry.observation,
+            };
             let record = &entry.record;
             observations.push(RuntimeObservationView {
                 deployment_hrn: entry.deployment.to_string(),
@@ -408,7 +436,7 @@ fn project_runtime_observations(
                 first_seen_at: observation.first_seen_at.to_rfc3339(),
                 last_seen_at: observation.last_seen_at.to_rfc3339(),
                 expires_at: observation.expires_at.to_rfc3339(),
-                expired: observation.expires_at <= now,
+                expired: validity_expired(observation.expires_at, now),
                 state: observation.state.as_str().to_string(),
                 owner: RuntimeObservationOwnerView {
                     app_name: observation.owner.app_name.clone(),
@@ -565,6 +593,7 @@ pub async fn get_runtime_observations(
             Vec::new(),
             scope,
             now,
+            Some(&stores.presence),
         )));
     }
 
@@ -587,6 +616,7 @@ pub async fn get_runtime_observations(
             Vec::new(),
             scope,
             now,
+            Some(&stores.presence),
         )));
     }
 
@@ -672,7 +702,7 @@ pub async fn get_runtime_observations(
     }
 
     Ok(Json(project_runtime_observations(
-        &account, &subject, resolved, missing, scope, now,
+        &account, &subject, resolved, missing, scope, now, Some(&stores.presence),
     )))
 }
 
@@ -802,6 +832,7 @@ mod tests {
             Vec::new(),
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.coverage, "complete");
         assert!(view.coverage_missing.is_empty());
@@ -836,6 +867,7 @@ mod tests {
             Vec::new(),
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.observation_count, 1);
         let entry = &view.observations[0];
@@ -860,6 +892,7 @@ mod tests {
             Vec::new(),
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.observation_count, 0);
         assert!(view.observations.is_empty());
@@ -886,6 +919,7 @@ mod tests {
             Vec::new(),
             None,
             moment(100),
+            None,
         );
         assert_eq!(empty.coverage, "partial");
         assert!(!empty.inventory_configured);
@@ -910,6 +944,7 @@ mod tests {
             Vec::new(),
             None,
             moment(100),
+            None,
         );
         assert_eq!(observed.observation_count, 1);
         assert_eq!(observed.coverage, "partial");
@@ -934,6 +969,7 @@ mod tests {
             Vec::new(),
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.account, ACCOUNT);
         assert_eq!(view.observation_count, 0);
@@ -955,6 +991,7 @@ mod tests {
             Vec::new(),
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.coverage, own_empty.coverage);
         assert_eq!(view.coverage_missing, own_empty.coverage_missing);
@@ -977,6 +1014,7 @@ mod tests {
             Vec::new(),
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.observation_count, 0);
         assert!(view.observations.is_empty());
@@ -1016,6 +1054,7 @@ mod tests {
             vec!["asserted DeployedAs support could not be resolved".to_string()],
             Some(&scope()),
             moment(100),
+            None,
         );
         assert_eq!(view.coverage, "partial");
         assert_eq!(
@@ -1038,5 +1077,104 @@ mod tests {
             "the empty answer declares the unknown absence: {:?}",
             view.coverage_missing
         );
+    }
+
+    fn presence_heartbeating(confirmed_secs: i64, expires_secs: i64) -> DeploymentPresence {
+        let presence = DeploymentPresence::new();
+        let fact = observation(DeploymentObservationState::Observed, 300);
+        presence.heartbeat(
+            "evd-1",
+            &fact.source_external_id(),
+            moment(confirmed_secs),
+            moment(expires_secs),
+        );
+        presence
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_a_stable_observation_valid_at_360() {
+        // AC1 at the API level (HSP-590): the admitted fact expires
+        // at t=300, the heartbeat confirmed at t=240 extends the
+        // view to t=540, and at t=360 the entry is current with
+        // first_seen conserved from the fact.
+        let subject = subject();
+        let presence = presence_heartbeating(240, 540);
+        let view = project_runtime_observations(
+            ACCOUNT,
+            &subject,
+            vec![resolved(
+                &subject,
+                DeploymentObservationState::Observed,
+                300,
+            )],
+            Vec::new(),
+            Some(&scope()),
+            moment(360),
+            Some(&presence),
+        );
+        assert_eq!(view.observation_count, 1);
+        let entry = &view.observations[0];
+        assert!(!entry.expired, "the heartbeat keeps the stable deployment current");
+        assert_eq!(entry.first_seen_at, moment(0).to_rfc3339());
+        assert_eq!(entry.last_seen_at, moment(240).to_rfc3339());
+        assert_eq!(entry.expires_at, moment(540).to_rfc3339());
+        assert_eq!(entry.state, "observed");
+    }
+
+    #[test]
+    fn expiry_at_the_exact_instant_is_expired_by_the_shared_rule() {
+        // AC2 boundary (HSP-590): at `expires_at` itself the API
+        // view already declares expired — the same instant the
+        // graph freshness dimension counts the support expired
+        // (`validity_expired`), with or without presence.
+        let subject = subject();
+        let presence = presence_heartbeating(0, 100);
+        for view_presence in [None, Some(&presence)] {
+            let view = project_runtime_observations(
+                ACCOUNT,
+                &subject,
+                vec![resolved(
+                    &subject,
+                    DeploymentObservationState::Observed,
+                    100,
+                )],
+                Vec::new(),
+                Some(&scope()),
+                moment(100),
+                view_presence,
+            );
+            assert_eq!(view.observation_count, 1);
+            assert!(
+                view.observations[0].expired,
+                "expires_at == now is expired in the API view"
+            );
+        }
+    }
+
+    #[test]
+    fn without_presence_the_fact_expiry_governs_after_a_restart() {
+        // AC2 restart at the API level (HSP-590): an empty registry
+        // (a restarted process) presents the admitted fact as-is,
+        // expired past its own TTL — the same fallback the graph
+        // freshness view applies to the record.
+        let subject = subject();
+        let presence = DeploymentPresence::new();
+        let view = project_runtime_observations(
+            ACCOUNT,
+            &subject,
+            vec![resolved(
+                &subject,
+                DeploymentObservationState::Observed,
+                300,
+            )],
+            Vec::new(),
+            Some(&scope()),
+            moment(360),
+            Some(&presence),
+        );
+        assert_eq!(view.observation_count, 1);
+        let entry = &view.observations[0];
+        assert!(entry.expired);
+        assert_eq!(entry.expires_at, moment(300).to_rfc3339());
     }
 }
