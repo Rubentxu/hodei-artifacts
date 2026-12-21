@@ -32,7 +32,7 @@ import type {
   RepositorySummary,
   ServeChannel,
 } from '../api/types';
-import { isRepositoryMode } from '../clientConnect/recipes';
+import { hasClientRecipe, isRepositoryMode } from '../clientConnect/recipes';
 import { useRepositories } from '../hooks/useConsole';
 import { CapabilityExplorer } from './CapabilityExplorer';
 import { ClientConnectDialog } from './ClientConnectDialog';
@@ -287,17 +287,23 @@ const RepositoryCard = ({ repository, onConnect }: RepositoryCardProps) => (
         </dl>
 
         <div className="mt-auto pt-1">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            leftIcon={<Terminal className="h-3.5 w-3.5" />}
-            onClick={onConnect}
-            aria-label={`Connect client to ${repository.name}`}
-            data-testid="repository-connect-client"
-          >
-            Connect client
-          </Button>
+          {hasClientRecipe(repository.format, repository.mode) ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              leftIcon={<Terminal className="h-3.5 w-3.5" />}
+              onClick={onConnect}
+              aria-label={`Connect client to ${repository.name}`}
+              data-testid="repository-connect-client"
+            >
+              Connect client
+            </Button>
+          ) : (
+            <span className="text-xs text-[var(--hodei-text-muted)]">
+              No client connection example for this format
+            </span>
+          )}
         </div>
 
         <RepositoryManageSection repository={repository} />

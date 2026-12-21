@@ -241,10 +241,36 @@ const RECIPE_FORMATS: ReadonlySet<string> = new Set([
   'helm',
 ]);
 
+/** Whether a dialect name refuses the cell instead of speaking a protocol. */
+const isUnsupportedDialect = (dialect?: string): boolean =>
+  dialect !== undefined &&
+  dialect !== '' &&
+  (dialect.includes('unsupported') || dialect === 'unsupported');
+
+/**
+ * The dialects this console knows how to generate a Helm recipe for,
+ * under the names the capabilities matrix actually serves: the
+ * classic chart index and the OCI distribution surface. An empty or
+ * absent dialect comes from a legacy payload without per-cell
+ * operations (`legacyCellOf`); the `helm` format itself is the
+ * classic one, so that case keeps generating the classic recipe. Any
+ * other non-empty dialect is unknown here: the commands it would
+ * need are not invented, and no badge may name a protocol the
+ * commands do not speak.
+ */
+const KNOWN_HELM_DIALECTS: ReadonlySet<string> = new Set([
+  'helm-classic-index',
+  'oci-distribution',
+]);
+
+const isKnownHelmDialect = (dialect?: string): boolean =>
+  dialect === undefined || dialect === '' || KNOWN_HELM_DIALECTS.has(dialect);
+
 /**
  * Whether a cell has a client recipe, decided before any click so the
  * UI can explain an absence instead of failing after the user acts. A
- * dialect that refuses the cell (`unsupported`) has no recipe either.
+ * dialect that refuses the cell (`unsupported`) has no recipe either,
+ * and neither does a Helm dialect this console does not know.
  */
 export const hasClientRecipe = (
   format: string,
@@ -253,9 +279,8 @@ export const hasClientRecipe = (
 ): boolean =>
   RECIPE_FORMATS.has(format) &&
   isRepositoryMode(mode) &&
-  (dialect === undefined ||
-    dialect === '' ||
-    (!dialect.includes('unsupported') && dialect !== 'unsupported'));
+  !isUnsupportedDialect(dialect) &&
+  (format !== 'helm' || isKnownHelmDialect(dialect));
 
 /**
  * The accreditation a recipe may claim: `VERIFIED` only when this
@@ -287,6 +312,14 @@ export const buildClientRecipe = (
   const { format, mode } = repository;
   if (!isRepositoryMode(mode)) {
     throw new Error(`Unsupported repository mode: ${mode}`);
+  }
+  // The gate cannot live only in the explorer: a dialect that refuses
+  // the cell, or a Helm dialect this console does not know, generates
+  // no recipe here either. The dialog already renders that absence.
+  if (isUnsupportedDialect(cell?.dialect)) {
+    throw new Error(
+      `No native client recipe is available for ${format} with dialect ${cell?.dialect}`
+    );
   }
   const readOnly = mode !== 'hosted';
 
@@ -603,7 +636,15 @@ export const buildClientRecipe = (
       // protocols on different URLs, and a recipe for one must never
       // speak the other. The `helm` format itself is the classic one;
       // charts ride OCI either as the `oci` format or, when the cell
-      // declares the OCI dialect, through this same case.
+      // declares the OCI dialect, through this same case. A non-empty
+      // dialect outside the known helm set generates nothing: falling
+      // through to the classic commands would copy a protocol the
+      // cell does not speak.
+      if (!isKnownHelmDialect(cell?.dialect)) {
+        throw new Error(
+          `No native client recipe is available for ${format} with dialect ${cell?.dialect}`
+        );
+      }
       if (cell?.dialect === 'oci-distribution') {
         const endpointUrl = `${baseUrl}/v2/${repo}`;
         return {
@@ -634,7 +675,9 @@ export const buildClientRecipe = (
         clientLabel: 'helm',
         clientVersion: '3.14+',
         verificationStatus: verificationStatusOf(cell),
-        dialect: cell?.dialect ?? 'helm-classic-index',
+        // Legacy cells carry no dialect; the commands below are the
+        // classic protocol, so the badge names exactly that.
+        dialect: 'helm-classic-index',
         endpointUrl,
         credentialGuidance: `Helm charts are served from the classic chart index at /helm/{repo}/. Authenticate over HTTPS with your account as the username and your token as the password; never place the token in a URL.`,
         readOnly,

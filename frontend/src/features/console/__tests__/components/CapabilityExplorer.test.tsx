@@ -9,11 +9,15 @@
  * fixture, so a format the API adds is a change of the fixture — never
  * of the component.
  *
- * The oracle of the fixture is the release itself: the cells the
- * release serves are the ones `RepositoryFormat::serves_modes` serves
- * (`crates/hodei-catalog/src/model.rs`), and the counts the test
- * asserts are computed out of the fixture, never written by hand, so a
- * number cannot drift away from the list that is maintained by hand.
+ * The fixture is a hand-maintained mirror of the release: the cells
+ * it serves are the ones `RepositoryFormat::serves_modes` serves
+ * (`crates/hodei-catalog/src/model.rs`), so the counts derived from
+ * its arrays cannot catch a cell that exists only on the server. The
+ * surface oracle for that case remains the Rust contract suite
+ * `hsp457_1_route_catalog_contract`; no new source is invented here.
+ * The one number written by hand is the pin of prior recipe
+ * modalities in the walk test, and it is a requirement to conserve
+ * (the acceptance criterion), not a measurement of this fixture.
  */
 
 import { http, HttpResponse } from 'msw';
@@ -894,6 +898,35 @@ describe('CapabilityExplorer', () => {
     ).toBeInTheDocument();
   });
 
+  it('says the absence in the cell when the served Helm dialect is not known here', async () => {
+    const payload = capabilitiesPayload();
+    for (const format of [...payload.declared_formats, ...payload.formats]) {
+      if (format.name !== 'helm') {
+        continue;
+      }
+      for (const operation of format.operations) {
+        operation.dialect = 'helm-future-x';
+      }
+    }
+    server.use(
+      http.get('/api/v1/capabilities', () => HttpResponse.json(payload))
+    );
+    renderExplorer();
+
+    const helmHosted = await screen.findByTestId('capability-cell-helm-hosted');
+    expect(within(helmHosted).getByText('Served')).toBeInTheDocument();
+    expect(
+      within(helmHosted).queryByRole('button', {
+        name: 'Show a client connection example for helm hosted',
+      })
+    ).not.toBeInTheDocument();
+    expect(
+      within(helmHosted).getByText(
+        'No client connection example for this format'
+      )
+    ).toBeInTheDocument();
+  });
+
   it('walks every served cell: recipe of its protocol or absence said beforehand, and VERIFIED only for its own observed cell', async () => {
     const user = userEvent.setup();
     renderExplorer();
@@ -921,8 +954,10 @@ describe('CapabilityExplorer', () => {
     const withRecipe = servedCells.filter(cell =>
       RECIPE_FORMATS.has(cell.format)
     );
+    // The single explicit pin: the acceptance criterion requires
+    // conserving the 33 prior recipe modalities. It is a requirement
+    // written here on purpose, not a count derived from the fixture.
     expect(withRecipe).toHaveLength(33);
-    expect(servedCells).toHaveLength(46);
 
     const failures: string[] = [];
     for (const cell of servedCells) {

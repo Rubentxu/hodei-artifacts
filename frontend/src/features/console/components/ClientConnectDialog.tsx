@@ -59,17 +59,23 @@ export const ClientConnectDialog = ({
     capabilities.data?.public_base_url
   );
 
-  const derivedCell =
-    cell ??
-    (repository
-      ? (buildCapabilityMatrix(capabilities.data).find(
-          candidate =>
-            candidate.format === repository.format &&
-            candidate.mode === repository.mode
-        ) ?? null)
-      : null);
+  // Without an explicit cell from the caller, the cell is derived from
+  // the capabilities answer only when exactly one cell matches this
+  // repository's format and modality. Zero matches (unknown to this
+  // deployment) or several (an ambiguous answer) yield no cell: a
+  // recipe generated then would invent a dialect and could accredit
+  // the wrong cell, so the dialog explains the absence instead.
+  const matches = repository
+    ? buildCapabilityMatrix(capabilities.data).filter(
+        candidate =>
+          candidate.format === repository.format &&
+          candidate.mode === repository.mode
+      )
+    : [];
+  const derivedCell = cell ?? (matches.length === 1 ? matches[0] : null);
+  const cellKnown = cell != null || derivedCell !== null;
   const recipe =
-    repository && resolvedBase
+    repository && resolvedBase && cellKnown
       ? (() => {
           try {
             return buildClientRecipe(repository, resolvedBase.baseUrl, {

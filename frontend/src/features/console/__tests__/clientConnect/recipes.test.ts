@@ -447,8 +447,11 @@ describe('cell dialect and observed conformance', () => {
   });
 
   it('reports recipe availability before any click, for every prior modality', () => {
-    // The 33 prior modalities keep their recipe; a format without one
-    // and an unknown modality report absence instead of throwing later.
+    // Every prior modality keeps its recipe; a format without one
+    // and an unknown modality report absence instead of throwing
+    // later. The count is derived from the inventories above; the
+    // single explicit pin of how many that must be lives in the
+    // capability-walk test, tied to the acceptance criterion.
     let available = 0;
     for (const format of ALL_FORMATS) {
       for (const mode of ALL_MODES) {
@@ -457,7 +460,7 @@ describe('cell dialect and observed conformance', () => {
         }
       }
     }
-    expect(available).toBe(33);
+    expect(available).toBe(ALL_FORMATS.length * ALL_MODES.length);
     expect(hasClientRecipe('helm', 'group', 'helm-classic-index')).toBe(true);
     expect(hasClientRecipe('terraform', 'hosted')).toBe(false);
     expect(hasClientRecipe('conan', 'hosted')).toBe(false);
@@ -466,5 +469,47 @@ describe('cell dialect and observed conformance', () => {
     expect(hasClientRecipe('apm', 'hosted')).toBe(false);
     expect(hasClientRecipe('npm', 'federated')).toBe(false);
     expect(hasClientRecipe('helm', 'hosted', 'unsupported')).toBe(false);
+  });
+
+  it('generates no classic recipe for an unknown or unsupported Helm dialect', () => {
+    const origin = 'https://artifacts.example.com';
+    expect(hasClientRecipe('helm', 'hosted', 'helm-future-x')).toBe(false);
+    expect(() =>
+      buildClientRecipe(
+        { name: 'charts', format: 'helm', mode: 'hosted' },
+        origin,
+        {
+          dialect: 'helm-future-x',
+          conformance: null,
+        }
+      )
+    ).toThrow('No native client recipe is available');
+    // A refusing dialect generates nothing for any format, not only
+    // where the explorer remembered to gate.
+    expect(hasClientRecipe('npm', 'hosted', 'npm-unsupported')).toBe(false);
+    expect(() =>
+      buildClientRecipe(
+        { name: 'libs', format: 'npm', mode: 'hosted' },
+        origin,
+        {
+          dialect: 'unsupported',
+          conformance: null,
+        }
+      )
+    ).toThrow('No native client recipe is available');
+  });
+
+  it('keeps the legacy empty dialect on the classic Helm surface it names', () => {
+    // Legacy cells carry no dialect; the helm format itself is the
+    // classic one, so the recipe is classic and its badge says so.
+    const recipe = buildClientRecipe(
+      { name: 'charts', format: 'helm', mode: 'proxy' },
+      'https://artifacts.example.com',
+      { dialect: '', conformance: null }
+    );
+    expect(recipe.endpointUrl).toBe(
+      'https://artifacts.example.com/helm/charts'
+    );
+    expect(recipe.dialect).toBe('helm-classic-index');
   });
 });
