@@ -3168,7 +3168,8 @@ class ParallelCostTests(unittest.TestCase):
             encoding="utf-8",
         )
         resources = tch.collect_initial_resources(
-            limits="bounded", host_override={"cpu_cores": 8, "mem_total_kib": 16000000}
+            limits="bounded",
+            host_override={"cpu_cores": 8, "mem_total_kib": 16000000, "cpu_governor": "performance"},
         )
         return tch.build_run_from_test_affected(path, recorded_at=ts, initial_resources=resources)
 
@@ -3246,8 +3247,12 @@ class ParallelCostTests(unittest.TestCase):
             self.assertEqual(execution["samples"], 1)
             self.assertEqual(execution["excluded_concurrent"], 2)
             self.assertEqual(execution["excluded_unknown_limits"], 0)
-            self.assertTrue(execution["interpretable"])
+            # One included sample is reported but below the interpretable
+            # minimum (HSP-591 amendment B).
+            self.assertFalse(execution["interpretable"])
+            self.assertIsNotNone(execution["p50_ms"])
             self.assertIn("CONCURRENT_TRIAL_EXCLUDED", execution["reasons"])
+            self.assertIn("TOO_FEW_SAMPLES", execution["reasons"])
 
             only_bad = tch.summarize_phases([contaminated])
             self.assertEqual(only_bad["execution"]["samples"], 0)
@@ -3276,6 +3281,140 @@ class ParallelCostTests(unittest.TestCase):
             self.assertEqual(len(files), 2)
             ids = {json.loads(p.read_text(encoding="utf-8"))["run_id"] for p in files}
             self.assertEqual(len(ids), 2)
+
+    def test_too_few_samples_are_reported_but_not_interpretable(self):
+        def one_run(idx):
+            return {
+                "schema": tch.SCHEMA,
+                "run_id": f"run-{idx}",
+                "recorded_at": f"2026-12-21T10:0{idx}:00Z",
+                "mode": "pipeline",
+                "commit": {"sha": f"abc000{idx}", "short": f"abc000{idx}", "branch": "main", "base_commit": ""},
+                "selected_suite": "pipeline:full",
+                "phases": [tch._make_phase("execution", "gate", 100 * (idx + 1), "PASSED")],
+                "total_duration_ms": 100 * (idx + 1),
+                "counts_unit": "stages",
+                "test_counts": {"PASSED": 1, "FAILED": 0, "NOT_RUN": 0},
+                "initial_resources": {"cpu_cores": 8, "mem_total_kib": 16000000, "limits": "bounded"},
+                "failures": [],
+            }
+
+        for n in (1, 2):
+            bucket = tch.summarize_phases([one_run(i) for i in range(n)])["execution"]
+            self.assertEqual(bucket["samples"], n)
+            self.assertFalse(bucket["interpretable"])
+            self.assertIn("TOO_FEW_SAMPLES", bucket["reasons"])
+            self.assertIsNotNone(bucket["p50_ms"])
+            self.assertIsNotNone(bucket["p95_ms"])
+
+        bucket = tch.summarize_phases([one_run(i) for i in range(3)])["execution"]
+        self.assertTrue(bucket["interpretable"])
+        self.assertNotIn("TOO_FEW_SAMPLES", bucket["reasons"])
+
+    def test_html_never_mixes_wall_and_accumulated_magnitudes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = self._serial_and_parallel(tmp)
+            legacy = json.loads(json.dumps(serial))
+            legacy["run_id"] = "legacy-1"
+            legacy["recorded_at"] = "2026-12-21T09:00:00Z"
+            legacy["wall_duration_ms"] = "UNKNOWN"
+            html_text = tch.render_html([legacy, serial, parallel], Path(tmp) / "index.html").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Latest Wall / Accumulated Work", html_text)
+            self.assertNotIn("Latest Total Time", html_text)
+            self.assertNotIn("wallOrAccum", html_text)
+            self.assertIn("Blue line: wall time only", html_text)
+            self.assertIn("accumulated-only point, not a wall point", html_text)
+            self.assertIn("wall UNKNOWN", html_text)
+
+    def test_write_run_identical_rerecord_reuses_existing_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            root = Path(tmp) / "target" / "reports"
+            self.assertEqual(tch._write_run(dict(serial), root, root, render=False), 0)
+            self.assertEqual(tch._write_run(dict(serial), root, root, render=False), 0)
+            self.assertEqual(len(list((root / "runs").glob("*.json"))), 1)
+            other = json.loads(json.dumps(serial))
+            other["wall_duration_ms"] = 999
+            self.assertEqual(tch._write_run(other, root, root, render=False), 0)
+            self.assertEqual(tch._write_run(dict(other), root, root, render=False), 0)
+            self.assertEqual(len(list((root / "runs").glob("*.json"))), 2)
+            self.assertEqual(list((root / "runs").glob(".tmp-*.json")), [])
+
+    def test_write_run_parallel_collision_keeps_every_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            root = Path(tmp) / "target" / "reports"
+            from concurrent.futures import ThreadPoolExecutor
+
+            def record(wall):
+                run = json.loads(json.dumps(serial))
+                run["wall_duration_ms"] = wall
+                return tch._write_run(run, root, root, render=False)
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(record, range(1000, 1008)))
+            self.assertEqual(results, [0] * 8)
+            files = sorted((root / "runs").glob("*.json"))
+            self.assertEqual(len(files), 8)
+            ids = set()
+            for path in files:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                ids.add(data["run_id"])
+                self.assertEqual(tch.validate_run(data), [])
+            self.assertEqual(len(ids), 8)
+            self.assertEqual(list((root / "runs").glob(".tmp-*.json")), [])
+
+    def test_configuration_unknown_spellings_never_compare_equal(self):
+        self.assertEqual(tch._normalize_configuration("unknown"), "UNKNOWN")
+        self.assertEqual(tch._normalize_configuration(" Unknown "), "UNKNOWN")
+
+        def keyed(idx, configuration):
+            run = _run(1000, at=f"2026-12-21T10:0{idx}:00Z")
+            run["initial_resources"] = dict(run["initial_resources"], cpu_governor="performance")
+            run["comparability_key"] = {
+                "selected_suite": run["selected_suite"],
+                "mode": "run",
+                "counts_unit": "tests",
+                "limits_class": "bounded",
+                "cpu_cores": 8,
+                "mem_total_kib": 16000000,
+                "cpu_governor": "performance",
+                "effective_jobs": 2,
+                "cache_temperature": "warm",
+                "configuration": configuration,
+            }
+            return run
+
+        comparison = tch.compute_trends([keyed(0, "unknown"), keyed(1, "UNKNOWN")])[1]["baseline_comparison"]
+        self.assertEqual(comparison["reason"], "CONFIGURATION_MISMATCH")
+        self.assertIsNone(comparison["savings_pct"])
+
+    def test_cpu_governor_is_a_comparability_factor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            self.assertEqual(serial["comparability_key"]["cpu_governor"], "performance")
+            other_gov = json.loads(json.dumps(serial))
+            other_gov["run_id"] = "gov-2"
+            other_gov["recorded_at"] = "2026-12-21T10:20:00Z"
+            other_gov["comparability_key"] = dict(
+                other_gov["comparability_key"], cpu_governor="powersave"
+            )
+            comparison = tch.compute_trends([serial, other_gov])[1]["baseline_comparison"]
+            self.assertEqual(comparison["reason"], "CPU_GOVERNOR_MISMATCH")
+            self.assertIsNone(comparison["savings_pct"])
+
+    def test_test_affected_emits_known_comparability_factors(self):
+        repo = Path(__file__).resolve().parent.parent
+        planner = (repo / "scripts" / "test-affected.py").read_text(encoding="utf-8")
+        shell = (repo / "scripts" / "test-affected.sh").read_text(encoding="utf-8")
+        self.assertIn('"effective_jobs": effective_jobs', planner)
+        self.assertIn('"cache_temperature": getattr(args, "cache_temperature", "unknown")', planner)
+        self.assertIn('"configuration": getattr(args, "configuration", "UNKNOWN")', planner)
+        self.assertIn('--effective-jobs "${MAX_JOBS}"', shell)
+        self.assertIn("HODEI_CACHE_TEMPERATURE", shell)
+        self.assertIn("HODEI_CONFIGURATION", shell)
 
     def test_pipeline_kts_declares_cost_comparability_factors(self):
         repo = Path(__file__).resolve().parent.parent

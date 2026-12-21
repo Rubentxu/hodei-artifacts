@@ -3908,6 +3908,14 @@ def cmd_report(args):
     )
     result = verdict["result"]
 
+    raw_jobs = getattr(args, "effective_jobs", "UNKNOWN")
+    try:
+        effective_jobs: object = int(str(raw_jobs))
+        if effective_jobs <= 0:
+            effective_jobs = "UNKNOWN"
+    except (TypeError, ValueError):
+        effective_jobs = "UNKNOWN"
+
     report = {
         "schema": SCHEMA,
         "mode": args.mode,
@@ -3917,6 +3925,13 @@ def cmd_report(args):
         "delivery_verdict": verdict,
         "duration_ms": total_duration,
         "limits": args.limits,
+        # Comparability factors the caller actually knows (HSP-591):
+        # effective parallelism resolved by the shell lane, plus the
+        # operator-declared cache temperature / configuration. UNKNOWN
+        # is honest when the environment does not declare them.
+        "effective_jobs": effective_jobs,
+        "cache_temperature": getattr(args, "cache_temperature", "unknown"),
+        "configuration": getattr(args, "configuration", "UNKNOWN"),
         "repository": plan["repository"],
         "causes": plan["causes"],
         "affected_crates": plan["affected_crates"],
@@ -4018,6 +4033,9 @@ def main():
     report.add_argument("--out", required=True)
     report.add_argument("--mode", default="run")
     report.add_argument("--limits", default="none")
+    report.add_argument("--effective-jobs", default="UNKNOWN")
+    report.add_argument("--cache-temperature", default="unknown", choices=("cold", "warm", "unknown", "UNKNOWN"))
+    report.add_argument("--configuration", default="UNKNOWN")
     report.set_defaults(handler=cmd_report)
 
     receipts_check = subparsers.add_parser(

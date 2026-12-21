@@ -10,11 +10,14 @@ HSP-591 duration contract (additive, backward compatible): new records
 carry `wall_duration_ms` (clock time), `accumulated_work_ms` (sum of
 counted phases, the same value as the retained `total_duration_ms`
 alias), `overlap_ms`, and a `comparability_key` (selection, effective
-resources including `effective_jobs`, `configuration`, and
-`cache_temperature`). Legacy records without the key stay comparable
-with each other; a declared UNKNOWN factor never compares equal, and
-concurrent trials / UNKNOWN limits are excluded from -- never mixed
-into -- the p50/p95 summaries. Summaries are read-only.
+resources including `cpu_governor` and `effective_jobs`,
+`configuration`, and `cache_temperature`). Legacy records without the
+key stay comparable with each other; a declared UNKNOWN factor never
+compares equal, and concurrent trials / UNKNOWN limits are excluded
+from -- never mixed into -- the p50/p95 summaries. Below
+`MIN_INTERPRETABLE_SAMPLES` (3) included samples, percentiles are
+reported next to their count but flagged `TOO_FEW_SAMPLES`. Summaries
+are read-only and run files are published atomically.
 """
 
 from __future__ import annotations
@@ -70,6 +73,10 @@ evaluate_delivery_verdict = _load_shared_verdict_helper()
 SCHEMA = "hodei.test-cost-history/v1"
 UNKNOWN = "UNKNOWN"
 VALID_PHASES = ("setup", "compile", "link", "execution")
+# Below this many included samples p50/p95 are reported next to their
+# count but flagged TOO_FEW_SAMPLES: with 1-2 values a p95 degenerates
+# to the max and neither percentile supports a comparison (HSP-591).
+MIN_INTERPRETABLE_SAMPLES = 3
 PHASE_ALIASES = {
     "setup": "setup",
     "compile": "compile",
@@ -429,14 +436,22 @@ def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         cpu_user = bucket["cpu_user"]
         cpu_sys = bucket["cpu_sys"]
         max_rss = bucket["max_rss"]
-        interpretable = len(durations) >= 1
+        # Fewer than MIN_INTERPRETABLE_SAMPLES values cannot support a
+        # p95 (with 1-2 samples it degenerates to the max / near-max) nor
+        # a meaningful p50: the figures are still reported next to their
+        # sample count, but flagged not interpretable instead of being
+        # presented as comparable statistics.
+        interpretable = len(durations) >= MIN_INTERPRETABLE_SAMPLES
+        has_samples = len(durations) >= 1
         reasons: list[str] = []
         if bucket["excluded_concurrent"]:
             reasons.append("CONCURRENT_TRIAL_EXCLUDED")
         if bucket["excluded_unknown_limits"]:
             reasons.append("UNKNOWN_LIMITS_EXCLUDED")
-        if not interpretable:
+        if not has_samples:
             reasons.append("NO_INTERPRETABLE_SAMPLES")
+        elif not interpretable:
+            reasons.append("TOO_FEW_SAMPLES")
         summary[name] = {
             "samples": len(durations),
             "not_run": bucket["not_run"],
@@ -445,8 +460,8 @@ def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "interpretable": interpretable,
             "reasons": reasons,
             "total_ms": sum(durations),
-            "p50_ms": compute_percentile(durations, 50.0) if interpretable else None,
-            "p95_ms": compute_percentile(durations, 95.0) if interpretable else None,
+            "p50_ms": compute_percentile(durations, 50.0) if has_samples else None,
+            "p95_ms": compute_percentile(durations, 95.0) if has_samples else None,
             "cpu_user_p50_ms": compute_percentile(cpu_user, 50.0) if cpu_user else UNKNOWN,
             "cpu_user_p95_ms": compute_percentile(cpu_user, 95.0) if cpu_user else UNKNOWN,
             "cpu_sys_p50_ms": compute_percentile(cpu_sys, 50.0) if cpu_sys else UNKNOWN,
@@ -502,7 +517,11 @@ def _normalize_effective_jobs(value: Any) -> Any:
 
 def _normalize_configuration(value: Any) -> str:
     text = redact_text(str(value or "")).strip()
-    return text if text and text != UNKNOWN else UNKNOWN
+    # Canonicalize every spelling of "unknown" (any case) to UNKNOWN so
+    # it can never compare equal to another unknown configuration.
+    if not text or text.lower() == "unknown":
+        return UNKNOWN
+    return text
 
 
 def comparability_key_for(
@@ -530,6 +549,7 @@ def comparability_key_for(
         "limits_class": raw_limits.split()[0] if raw_limits else UNKNOWN,
         "cpu_cores": res.get("cpu_cores", UNKNOWN),
         "mem_total_kib": res.get("mem_total_kib", UNKNOWN),
+        "cpu_governor": res.get("cpu_governor", UNKNOWN) or UNKNOWN,
         "effective_jobs": _normalize_effective_jobs(effective_jobs),
         "cache_temperature": _normalize_cache_temperature(cache_temperature),
         "configuration": _normalize_configuration(configuration),
@@ -540,12 +560,23 @@ _LEGACY_MISSING = object()
 
 
 def _comparability_value(run: dict[str, Any], field: str) -> Any:
-    """A comparability factor, or _LEGACY_MISSING on pre-key records."""
+    """A comparability factor, or _LEGACY_MISSING on pre-key records.
+
+    Unified reading: the `comparability_key` wins when present; legacy
+    records fall back to the top-level field and then to
+    `initial_resources` (limits class, cores, memory, governor).
+    """
     key = run.get("comparability_key")
     if isinstance(key, dict) and field in key:
         return key[field]
     if field in run:
         return run[field]
+    resources = run.get("initial_resources") or {}
+    if field == "limits_class" and "limits" in resources:
+        raw = str(resources.get("limits") or UNKNOWN).strip()
+        return raw.split()[0] if raw else UNKNOWN
+    if field in resources:
+        return resources[field]
     return _LEGACY_MISSING
 
 
@@ -1494,8 +1525,12 @@ def _limits_class(run: dict[str, Any]) -> str:
     """The kind of limits a run had: `bounded`, `none`, ... or UNKNOWN.
 
     Only the first word counts: `none (--no-bounded)` and `none (bounded not
-    installed)` are the same condition, no resource cap.
+    installed)` are the same condition, no resource cap. The
+    comparability key, when present, is the authoritative reading.
     """
+    key_value = _comparability_value(run, "limits_class")
+    if key_value is not _LEGACY_MISSING:
+        return str(key_value or UNKNOWN)
     raw = str((run.get("initial_resources") or {}).get("limits") or UNKNOWN).strip()
     return raw.split()[0] if raw else UNKNOWN
 
@@ -1507,26 +1542,32 @@ def comparability_mismatch(current: dict[str, Any], previous: dict[str, Any]) ->
     same mode and unit, under the same limits and on the same resources. An
     UNKNOWN limit or resource is never equal to anything, not even UNKNOWN.
     """
-    if current.get("selected_suite") != previous.get("selected_suite"):
+    # Every factor is read through the comparability key when present
+    # (legacy records fall back to top-level / initial_resources).
+    if _comparability_value(current, "selected_suite") != _comparability_value(previous, "selected_suite"):
         return "SUITE_MISMATCH"
-    if current.get("mode") != previous.get("mode"):
+    if _comparability_value(current, "mode") != _comparability_value(previous, "mode"):
         return "MODE_MISMATCH"
-    if current.get("counts_unit") != previous.get("counts_unit"):
+    if _comparability_value(current, "counts_unit") != _comparability_value(previous, "counts_unit"):
         return "COUNTS_UNIT_MISMATCH"
     if _limits_class(current) == UNKNOWN or _limits_class(current) != _limits_class(previous):
         return "LIMITS_MISMATCH"
-    cur_res = current.get("initial_resources") or {}
-    prev_res = previous.get("initial_resources") or {}
     for key in ("cpu_cores", "mem_total_kib"):
-        cur_val, prev_val = cur_res.get(key, UNKNOWN), prev_res.get(key, UNKNOWN)
+        cur_val = _comparability_value(current, key)
+        prev_val = _comparability_value(previous, key)
+        if cur_val is _LEGACY_MISSING:
+            cur_val = UNKNOWN
+        if prev_val is _LEGACY_MISSING:
+            prev_val = UNKNOWN
         if cur_val == UNKNOWN or prev_val == UNKNOWN or cur_val != prev_val:
             return "RESOURCES_MISMATCH"
     if _is_concurrent_trial(current) or _is_concurrent_trial(previous):
         return "CONCURRENT_TRIAL"
-    # HSP-591 factors: parallelism, configuration, cache temperature.
-    # Both-legacy records (no key anywhere) stay comparable for
-    # compatibility; a declared UNKNOWN never equals anything.
+    # HSP-591 factors: governor (effective resource), parallelism,
+    # configuration, cache temperature. Both-legacy records (no key
+    # anywhere) stay comparable; a declared UNKNOWN never equals.
     factor_reasons = (
+        ("cpu_governor", "CPU_GOVERNOR_MISMATCH", lambda v: str(v or UNKNOWN)),
         ("effective_jobs", "PARALLELISM_MISMATCH", lambda v: _normalize_effective_jobs(v)),
         ("configuration", "CONFIGURATION_MISMATCH", lambda v: _normalize_configuration(v)),
         ("cache_temperature", "CACHE_TEMPERATURE_MISMATCH", lambda v: _normalize_cache_temperature(v)),
@@ -1649,9 +1690,9 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
         cpu_p95 = f"{metrics['cpu_user_p95_ms']} ms" if metrics["cpu_user_p95_ms"] != UNKNOWN else UNKNOWN
         rss_p95 = f"{metrics['max_rss_p95_kib']} KiB" if metrics["max_rss_p95_kib"] != UNKNOWN else UNKNOWN
         excluded = metrics.get("excluded_concurrent", 0) + metrics.get("excluded_unknown_limits", 0)
-        if not metrics.get("interpretable", metrics["samples"] >= 1):
-            p50 = "N/A"
-            p95 = "N/A"
+        # p50/p95 stay visible next to their sample count even when
+        # TOO_FEW_SAMPLES flags them not interpretable; only a bucket
+        # with zero included samples reads N/A.
         phase_rows_html.append(
             "<tr>"
             f"<td><code>{html.escape(phase_name)}</code></td>"
@@ -1670,7 +1711,15 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
     latest = enriched[-1] if enriched else None
     latest_commit = html.escape(str(latest["commit"]["short"])) if latest else "N/A"
     latest_suite = html.escape(str(latest["selected_suite"])) if latest else "N/A"
-    latest_duration = f"{latest['total_duration_ms']} ms" if latest else "N/A"
+    if latest:
+        latest_wall = latest.get("wall_duration_ms")
+        wall_text = f"{latest_wall} ms" if isinstance(latest_wall, int) else "UNKNOWN"
+        latest_duration = (
+            f"wall {wall_text} / accumulated "
+            f"{latest.get('accumulated_work_ms', latest.get('total_duration_ms'))} ms"
+        )
+    else:
+        latest_duration = "N/A"
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1763,11 +1812,12 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
     <div class="card"><div class="label">Recorded Runs</div><div class="value">{total_runs}</div></div>
     <div class="card"><div class="label">Latest Commit</div><div class="value"><code>{latest_commit}</code></div></div>
     <div class="card"><div class="label">Latest Suite</div><div class="value">{latest_suite}</div></div>
-    <div class="card"><div class="label">Latest Total Time</div><div class="value">{latest_duration}</div></div>
+    <div class="card"><div class="label">Latest Wall / Accumulated Work</div><div class="value">{latest_duration}</div></div>
   </div>
 
   <div class="panel">
     <h2>Duration Trend</h2>
+    <p><small>Blue line: wall time only. Hollow orange square: accumulated work only (wall UNKNOWN, not a wall point).</small></p>
     <svg id="trend-svg" width="100%" height="140" viewBox="0 0 800 140" preserveAspectRatio="none"></svg>
   </div>
 
@@ -1847,30 +1897,41 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
         suiteFilter.appendChild(opt);
       }});
 
-      function wallOrAccum(r) {{
-        return (typeof r.wall_duration_ms === "number") ? r.wall_duration_ms : (r.accumulated_work_ms ?? r.total_duration_ms ?? 0);
+      function accumMs(r) {{
+        return r.accumulated_work_ms ?? r.total_duration_ms ?? 0;
+      }}
+
+      function wallMs(r) {{
+        return (typeof r.wall_duration_ms === "number") ? r.wall_duration_ms : null;
       }}
 
       function renderTrend(filtered) {{
         svg.innerHTML = "";
         if (!filtered.length) return;
-        const maxMs = Math.max(1, ...filtered.map(wallOrAccum));
+        // Wall and accumulated work are different magnitudes and are
+        // never mixed into one series: the blue line joins wall points
+        // only; runs without a wall value get an explicit hollow
+        // accumulated-only marker, labelled as not a wall point.
+        const maxMs = Math.max(1, ...filtered.map(r => Math.max(wallMs(r) ?? 0, accumMs(r))));
         const w = 800;
         const h = 140;
         const pad = 16;
         const step = filtered.length > 1 ? (w - pad * 2) / (filtered.length - 1) : 0;
-        const pts = filtered.map((r, i) => {{
-          const x = filtered.length > 1 ? pad + i * step : w / 2;
-          const y = h - pad - (wallOrAccum(r) / maxMs) * (h - pad * 2);
-          return `${{x.toFixed(1)}},${{y.toFixed(1)}}`;
-        }}).join(" ");
-        if (filtered.length > 1) {{
-          svg.innerHTML += `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${{pts}}" />`;
+        const xAt = (i) => filtered.length > 1 ? pad + i * step : w / 2;
+        const yFor = (v) => h - pad - (v / maxMs) * (h - pad * 2);
+        const wallPts = filtered.map((r, i) =>
+          wallMs(r) === null ? null : `${{xAt(i).toFixed(1)}},${{yFor(wallMs(r)).toFixed(1)}}`
+        ).filter(Boolean);
+        if (wallPts.length > 1) {{
+          svg.innerHTML += `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${{wallPts.join(" ")}}" />`;
         }}
         filtered.forEach((r, i) => {{
-          const x = filtered.length > 1 ? pad + i * step : w / 2;
-          const y = h - pad - (wallOrAccum(r) / maxMs) * (h - pad * 2);
-          svg.innerHTML += `<circle cx="${{x.toFixed(1)}}" cy="${{y.toFixed(1)}}" r="4" fill="#38bdf8"><title>${{esc(r.commit.short)}}: wall ${{wallOrAccum(r)}} ms, accumulated ${{r.accumulated_work_ms ?? r.total_duration_ms}} ms</title></circle>`;
+          const wall = wallMs(r);
+          if (wall !== null) {{
+            svg.innerHTML += `<circle cx="${{xAt(i).toFixed(1)}}" cy="${{yFor(wall).toFixed(1)}}" r="4" fill="#38bdf8"><title>${{esc(r.commit.short)}}: wall ${{wall}} ms, accumulated ${{accumMs(r)}} ms</title></circle>`;
+          }} else {{
+            svg.innerHTML += `<rect x="${{(xAt(i) - 4).toFixed(1)}}" y="${{(yFor(accumMs(r)) - 4).toFixed(1)}}" width="8" height="8" fill="none" stroke="#f59e0b" stroke-width="2"><title>${{esc(r.commit.short)}}: accumulated ${{accumMs(r)}} ms (wall UNKNOWN; accumulated-only point, not a wall point)</title></rect>`;
+          }}
         }});
       }}
 
@@ -1994,19 +2055,34 @@ def _write_run(run: dict[str, Any], out_dir: Path, root: Path, render: bool) -> 
         print(f"validation errors: {errors}", file=sys.stderr)
         return 1
 
-    out_file = runs_dir / f"{run['run_id']}.json"
-    # Two runs recorded in the same second on the same commit (parallel
-    # branches) must not overwrite each other's history: keep both files
-    # under distinct identifiers.
-    if out_file.exists():
-        existing = out_file.read_text(encoding="utf-8")
-        if existing != json.dumps(run, indent=2, ensure_ascii=False) + "\n":
-            suffix = 2
-            while (runs_dir / f"{run['run_id']}-{suffix}.json").exists():
-                suffix += 1
-            run = {**run, "run_id": f"{run['run_id']}-{suffix}"}
-            out_file = runs_dir / f"{run['run_id']}.json"
-    out_file.write_text(json.dumps(run, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # Atomic exclusive publish (HSP-591): two parallel branches recorded
+    # in the same second on the same commit must neither overwrite each
+    # other nor race to the same suffix, and re-recording identical
+    # content reuses the existing identifier instead of duplicating it.
+    # Each candidate is written to a unique temp file and published with
+    # os.link, which fails atomically when the destination exists.
+    base_id = run["run_id"]
+    suffix = 1
+    while True:
+        candidate_id = base_id if suffix == 1 else f"{base_id}-{suffix}"
+        candidate = run if suffix == 1 else {**run, "run_id": candidate_id}
+        text = json.dumps(candidate, indent=2, ensure_ascii=False) + "\n"
+        out_file = runs_dir / f"{candidate_id}.json"
+        tmp_file = runs_dir / f".tmp-{candidate_id}-{os.urandom(8).hex()}.json"
+        tmp_file.write_text(text, encoding="utf-8")
+        try:
+            os.link(tmp_file, out_file)
+        except FileExistsError:
+            tmp_file.unlink(missing_ok=True)
+            if out_file.read_text(encoding="utf-8") == text:
+                break  # identical re-record: reuse this identifier
+            suffix += 1
+            continue
+        except OSError:
+            tmp_file.unlink(missing_ok=True)
+            raise
+        tmp_file.unlink(missing_ok=True)
+        break
     print(f"recorded: {out_file}")
 
     if render:

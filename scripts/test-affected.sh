@@ -344,7 +344,10 @@ if [ "${PLAN_ONLY}" = "1" ]; then
         --plan "${RUN_DIR}/plan.json" \
         --out "${REPORT_PATH}" \
         --mode plan \
-        --limits "${LIMITS}"
+        --limits "${LIMITS}" \
+        --effective-jobs "${MAX_JOBS}" \
+        --cache-temperature "${HODEI_CACHE_TEMPERATURE:-unknown}" \
+        --configuration "${HODEI_CONFIGURATION:-UNKNOWN}"
     exit 0
 fi
 
@@ -1806,7 +1809,10 @@ python3 "${PLANNER}" report \
     --wall-duration-ms "${WALL_DURATION_MS}" \
     --out "${REPORT_PATH}" \
     --mode run \
-    --limits "${LIMITS}" || report_rc=$?
+    --limits "${LIMITS}" \
+    --effective-jobs "${MAX_JOBS}" \
+    --cache-temperature "${HODEI_CACHE_TEMPERATURE:-unknown}" \
+    --configuration "${HODEI_CONFIGURATION:-UNKNOWN}" || report_rc=$?
 echo "── informe ──"
 echo "  ${REPORT_PATH}"
 
