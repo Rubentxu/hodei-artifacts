@@ -573,11 +573,14 @@ pub async fn audit_trail(
     // revision. Equal revisions rule out an applied mutation in
     // between; equal snapshots also rule out a refused append,
     // which records an event without advancing the revision. If
-    // writers never settle, answer with the last observed
-    // snapshot and the highest revision it actually shows, never
-    // a revision the caller has not observed.
+    // writers never settle (attempts exhausted), answer with the
+    // last observed snapshot and the last revision this request
+    // actually read from `current_revision()` — the `before` value
+    // of the final attempt — never a default of 0 or a stamp
+    // inferred from the events, so the client can only confirm a
+    // revision it could observe.
     let mut observed: Vec<AuditEvent> = Vec::new();
-    let mut revision = 0_u64;
+    let mut revision: Option<u64> = None;
     for _ in 0..AUDIT_CUT_ATTEMPTS {
         let before = service.current_revision();
         let first = service.query_audit(&context).await?;
@@ -591,19 +594,12 @@ pub async fn audit_trail(
         };
         let stable = before == after && fingerprint(&first) == fingerprint(&second);
         observed = second;
-        revision = if stable {
-            after
-        } else {
-            observed
-                .iter()
-                .map(|event| event.result_revision)
-                .max()
-                .unwrap_or(0)
-        };
+        revision = Some(if stable { after } else { before });
         if stable {
             break;
         }
     }
+    let revision = revision.expect("at least one attempt reads the revision");
     Ok(Json(AuditTrailResponse {
         revision,
         events: observed

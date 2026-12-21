@@ -1124,3 +1124,176 @@ async fn audit_read_is_coherent_under_a_concurrent_change() {
         "events and revision must correspond to the same cut"
     );
 }
+
+#[tokio::test]
+async fn audit_read_exhaustion_returns_the_last_revision_read() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Gate that applies one real globex mutation on *every*
+    // QueryAudit decision: the global revision moves inside every
+    // attempt, so no cut ever stabilizes and the read must fall
+    // back. The caller's own snapshot never changes (globex
+    // events are filtered out), which isolates the revision half
+    // of the fallback.
+    struct OtherAccountChurnPort {
+        inner: Arc<dyn AuthorizationPort>,
+        service: std::sync::OnceLock<Arc<IamAdminService>>,
+        other: VerifiedContext,
+        counter: AtomicU64,
+    }
+    #[async_trait]
+    impl AuthorizationPort for OtherAccountChurnPort {
+        async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            if request.action() == &ActionId::new("iam", "QueryAudit").unwrap()
+                && let Some(service) = self.service.get()
+            {
+                let n = self.counter.fetch_add(1, Ordering::SeqCst);
+                service
+                    .create_group(
+                        &self.other,
+                        IdempotencyKey::new(format!("churn-key-{n}")).unwrap(),
+                        service.current_revision(),
+                        GroupId::new(format!("churn-{n}")).unwrap(),
+                    )
+                    .await
+                    .expect("other-account mutation applies");
+            }
+            self.inner.decide(request).await
+        }
+    }
+
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let port = Arc::new(OtherAccountChurnPort {
+        inner: hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+        service: std::sync::OnceLock::new(),
+        other: globex_admin_context().await,
+        counter: AtomicU64::new(0),
+    });
+    let service_gate: Arc<dyn AuthorizationPort> = port.clone();
+    let service = Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        service_gate,
+    ));
+    assert!(
+        port.service.set(service.clone()).is_ok(),
+        "service installed once"
+    );
+    bootstrap_acme(&service);
+    let revision_at_start = service.current_revision();
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared), &config);
+
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "exhausted read still answers: {body}"
+    );
+    let events = body["events"].as_array().expect("events array");
+    assert!(
+        events.iter().all(|e| e["account"] == "acme"),
+        "exhausted read must not leak other-account events: {events:?}"
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "only the caller's own bootstrap event is in the snapshot: {events:?}"
+    );
+    // 8 attempts (handler constant), 2 gate decisions per attempt,
+    // one globex mutation per decision: the final attempt read
+    // revision_at_start + 2 * 7 before its snapshots, and that
+    // read value — never 0, never an inferred stamp — is the
+    // fallback revision.
+    assert_eq!(
+        body["revision"],
+        revision_at_start + 14,
+        "fallback revision must be the last current_revision() value read"
+    );
+    assert_eq!(
+        service.current_revision(),
+        revision_at_start + 16,
+        "every decision really applied its other-account mutation"
+    );
+}
+
+#[tokio::test]
+async fn audit_read_retries_when_a_refused_event_lands_between_snapshots() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Gate that records one own-account refused event during the
+    // *second* snapshot's decision: revisions stay equal, so only
+    // the snapshot comparison can detect the change and retry.
+    struct RefusedOnSecondQueryPort {
+        inner: Arc<dyn AuthorizationPort>,
+        service: std::sync::OnceLock<Arc<IamAdminService>>,
+        refused_context: VerifiedContext,
+        seen: AtomicU64,
+    }
+    #[async_trait]
+    impl AuthorizationPort for RefusedOnSecondQueryPort {
+        async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            if request.action() == &ActionId::new("iam", "QueryAudit").unwrap()
+                && self.seen.fetch_add(1, Ordering::SeqCst) == 1
+                && let Some(service) = self.service.get()
+            {
+                // Bob holds no CreateGroup permission: the attempt
+                // is refused and its refused event is appended
+                // without advancing the revision.
+                let refused = service
+                    .create_group(
+                        &self.refused_context,
+                        key("bob-refused-once"),
+                        service.current_revision(),
+                        group("bob-group"),
+                    )
+                    .await;
+                assert!(refused.is_err(), "bob's mutation must be refused");
+            }
+            self.inner.decide(request).await
+        }
+    }
+
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let bob = VerifiedContext::from_principal(
+        verify_principal(&AuditAuthenticator, &Credentials::bearer("bob"))
+            .await
+            .expect("bob must authenticate"),
+    );
+    let port = Arc::new(RefusedOnSecondQueryPort {
+        inner: hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+        service: std::sync::OnceLock::new(),
+        refused_context: bob,
+        seen: AtomicU64::new(0),
+    });
+    let service_gate: Arc<dyn AuthorizationPort> = port.clone();
+    let service = Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        service_gate,
+    ));
+    assert!(
+        port.service.set(service.clone()).is_ok(),
+        "service installed once"
+    );
+    bootstrap_acme(&service);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared), &config);
+
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(status, StatusCode::OK, "retried read must succeed: {body}");
+    let events = body["events"].as_array().expect("events array");
+    assert!(
+        events
+            .iter()
+            .any(|e| { e["outcome"] == "refused" && e["actor"] == "hrn:hodei:iam::acme:User/bob" }),
+        "the refused event between snapshots must be observed after retry: {events:?}"
+    );
+    assert_eq!(
+        body["revision"],
+        service.current_revision(),
+        "stable retry reports the current revision"
+    );
+}
