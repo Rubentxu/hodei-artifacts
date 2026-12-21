@@ -55,8 +55,8 @@ use crate::authorization::AuthorizerPort;
 /// The IAM administration contract of the published crate, under
 /// the local path the Artifacts wiring already names.
 pub use hodei_iam_admin::{
-    AdminError, AssignmentTarget, AuditOutcome, IamAdminService, IamStore, IdempotencyKey,
-    IdentityStatus, InMemoryIamStore, RoleTrust, StoredMutation,
+    AdminError, AssignmentTarget, AuditEvent, AuditOutcome, IamAdminService, IamStore,
+    IdempotencyKey, IdentityStatus, InMemoryIamStore, RoleTrust, StoredMutation,
 };
 
 /// Adapt Artifacts' synchronous authorizer port to the common async
