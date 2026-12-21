@@ -35,10 +35,10 @@ fn nonce() -> String {
 fn the_schema() -> String {
     let mut schema: Value = serde_json::from_str(support::SCHEMA).expect("the schema parses");
     schema["Admin"] = json!({
-        "entityTypes": { "AdminApi": { "shape": { "type": "Record", "attributes": {} } } },
+        "entityTypes": { "Adminapi": { "shape": { "type": "Record", "attributes": {} } } },
         "actions": {
             "AccessAdminApi": {
-                "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::AdminApi"] }
+                "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::Adminapi"] }
             }
         }
     });
@@ -64,7 +64,7 @@ fn the_policy(grants: &[(&str, &str, Vec<&str>)]) -> String {
     for (account, user, routes) in grants {
         for route in routes {
             policy.push_str(&format!(
-                "permit(principal == Iam::User::\"hrn:hodei:iam::{account}:User/{user}\", action == Admin::Action::\"AccessAdminApi\", resource == Admin::AdminApi::\"hrn:hodei:admin:global:{account}:AdminApi/{route}\");\n"
+                "permit(principal == Iam::User::\"hrn:hodei:iam::{account}:User/{user}\", action == Admin::Action::\"AccessAdminApi\", resource == Admin::Adminapi::\"hrn:hodei:admin:global:{account}:adminapi/{route}\");\n"
             ));
         }
     }

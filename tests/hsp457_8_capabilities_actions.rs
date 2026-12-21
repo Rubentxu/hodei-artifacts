@@ -796,7 +796,7 @@ async fn the_admin_conditions_cite_the_gate_the_wire_runs() {
             .replace(['{', '}'], "");
         assert_eq!(
             action["conditions"]["cedar_resource"].as_str().expect("the resource"),
-            format!("AdminApi/{method}-{route}"),
+            format!("adminapi/{method}-{route}"),
             "{operation_id} cites the resource the gate derives from the method and the route"
         );
     }
@@ -1277,8 +1277,8 @@ async fn the_cedar_citations_are_the_actions_the_handlers_ask() {
         Probe {
             operation_id: "get_metrics",
             cedar_action: "AccessAdminApi",
-            resource_type: "Admin::AdminApi",
-            resource_hrn: "hrn:hodei:admin:global:acme:AdminApi/get-metrics",
+            resource_type: "Admin::Adminapi",
+            resource_hrn: "hrn:hodei:admin:global:acme:adminapi/get-metrics",
             method: "GET",
             path: "/api/v1/metrics".to_string(),
             body: None,
