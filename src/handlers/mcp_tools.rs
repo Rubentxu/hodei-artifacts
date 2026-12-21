@@ -1135,6 +1135,28 @@ mod tests {
         }
     }
 
+    /// The conditional IAM administration surface (HSP-582) is
+    /// announced in the served contract but binds no MCP tool: the
+    /// first catalog serves reads, investigation and simulation, and
+    /// announcing an operation never exposes it here by default. A
+    /// binding to an iam-admin operation would put a mutation behind
+    /// this endpoint, which this cut refuses to do.
+    #[test]
+    fn no_iam_admin_operation_is_bound_as_an_mcp_tool() {
+        let operations = the_contract_operations();
+        for binding in TOOLS {
+            let operation = operations
+                .get(binding.operation_id)
+                .unwrap_or_else(|| panic!("{} names no operation", binding.operation_id));
+            assert!(
+                !operation.path.starts_with("/api/v1/iam-admin/"),
+                "the tool {} would expose the iam-admin operation {}",
+                binding.operation_id,
+                operation.path
+            );
+        }
+    }
+
     /// The mount gate refuses only the operations the capabilities table
     /// gates with `investigation_api_enabled`, and only when the flag is
     /// off: a read of the catalog is never refused by it.

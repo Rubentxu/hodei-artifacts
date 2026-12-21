@@ -1746,7 +1746,7 @@ mod cors_tests {
 /// the login surface — an unwired deployment answers 404 here and
 /// announces no IAM administration capability. Bootstrap is never
 /// among these routes.
-fn iam_admin_routes(app_state: AppState) -> Router {
+fn iam_admin_routes(app_state: AppState) -> Router<AppState> {
     if app_state.iam_admin().is_none() {
         return Router::new();
     }
@@ -1807,12 +1807,10 @@ fn iam_admin_routes(app_state: AppState) -> Router {
             "/iam-admin/audit",
             get(crate::handlers::iam_admin::audit_trail),
         )
-        .with_state(app_state)
 }
 
 /// API v1 routes
 fn admin_v1_routes(app_state: AppState) -> Router {
-    iam_admin_routes(app_state.clone()).merge(
     Router::new()
         .route("/metrics", get(crate::handlers::metrics::snapshot))
         // Schema management
@@ -1939,7 +1937,12 @@ fn admin_v1_routes(app_state: AppState) -> Router {
         // .route("/users", post(crate::handlers::users::create_user))
         // .route("/users/:id", get(crate::handlers::users::get_user))
         // .route("/groups", post(crate::handlers::groups::create_group))
-        .with_state(app_state))
+        // The IAM administration surface (HSP-572): mounted only when
+        // the authority is wired (`security.iam_admin_enabled` with
+        // bootstrap); an unwired deployment merges an empty router
+        // here, so the paths answer 404 under the same nest and gate.
+        .merge(iam_admin_routes(app_state.clone()))
+        .with_state(app_state)
 }
 
 /// The routes of the OCI distribution surface.

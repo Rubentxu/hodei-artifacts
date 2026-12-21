@@ -446,3 +446,52 @@ pub async fn delete_publisher(
     );
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The legacy exchange body, with no `role`, keeps deserializing
+    /// exactly as before the role adapter existed (HSP-574/HSP-582):
+    /// the field is optional and absent means the binding-only path.
+    #[test]
+    fn an_exchange_request_without_role_keeps_the_legacy_shape() {
+        let request: ExchangeRequest =
+            serde_json::from_str(r#"{"account":"acme","repository":"raw"} "#)
+                .expect("the legacy body without role deserializes");
+        assert_eq!(request.role, None);
+    }
+
+    #[test]
+    fn an_exchange_request_with_role_carries_it() {
+        let request: ExchangeRequest =
+            serde_json::from_str(r#"{"account":"acme","repository":"raw","role":"deployer"}"#)
+                .expect("the body with role deserializes");
+        assert_eq!(request.role.as_deref(), Some("deployer"));
+    }
+
+    /// A legacy scope serializes without any `role` key, so a client
+    /// written against the pre-role contract sees the same document;
+    /// a role-adapter scope names its role.
+    #[test]
+    fn an_exchange_scope_omits_role_until_the_adapter_binds_one() {
+        let legacy = ExchangeScope {
+            account: "acme".to_string(),
+            repository: "raw".to_string(),
+            actions: vec!["upload"],
+            role: None,
+        };
+        let value = serde_json::to_value(&legacy).expect("the legacy scope serializes");
+        assert!(
+            value.get("role").is_none(),
+            "no role key on a legacy exchange: {value}"
+        );
+
+        let bound = ExchangeScope {
+            role: Some("deployer".to_string()),
+            ..legacy
+        };
+        let value = serde_json::to_value(&bound).expect("the bound scope serializes");
+        assert_eq!(value["role"], "deployer");
+    }
+}

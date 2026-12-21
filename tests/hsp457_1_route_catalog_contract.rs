@@ -65,6 +65,10 @@ const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("investigation_route", ADMIN_PREFIX, 3),
     ("knowledge_route", ADMIN_PREFIX, 3),
     ("simulation_route", ADMIN_PREFIX, 2),
+    // The conditional IAM administration surface: extracted whole like
+    // every other conditional surface, so the comparison does not
+    // depend on whether this deployment wires the authority.
+    ("iam_admin_routes", ADMIN_PREFIX, 14),
 ];
 
 /// The mounts each builder performs, as the extractor reads the argument of
@@ -77,6 +81,7 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
         "build_router",
         &[
             "health",
+            "login",
             "raw",
             "packslip",
             "mcp",
@@ -86,7 +91,10 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
         ],
     ),
     ("documentation_routes", &["SwaggerUi::new("]),
-    ("admin_v1_routes", &["policy_studio_routes("]),
+    (
+        "admin_v1_routes",
+        &["policy_studio_routes(", "iam_admin_routes("],
+    ),
     (
         "repository_v1_routes",
         &[
@@ -1031,4 +1039,104 @@ fn the_ephemeral_repository_registry_is_retired() {
         announced.contains_key("/api/v1/catalog/repositories"),
         "the catalog repositories surface survives the retirement"
     );
+}
+
+/// The conditional IAM administration surface is announced as the
+/// contract a wired deployment serves (HSP-582).
+///
+/// The router mounts these 14 operations only when the IAM authority
+/// is wired (`security.iam_admin_enabled` with bootstrap); unwired,
+/// they answer 404. The announcement must therefore carry all of
+/// them — a route the extractor now reads can no longer hide behind
+/// the conditional — with the mutation contract the handlers enforce:
+/// the 13 POST mutations require the `Idempotency-Key` and
+/// `X-Expected-Revision` headers and answer `MutationResponse`, and
+/// the audit read requires neither and answers `AuditTrailResponse`.
+/// No unannounced entry may cover any of them: their absence from the
+/// document was the defect, not a justified exclusion.
+#[test]
+fn the_iam_admin_surface_is_announced_as_a_conditional_contract() {
+    const MUTATIONS: [(&str, &str); 13] = [
+        ("/api/v1/iam-admin/identities", "CreateIdentityRequest"),
+        ("/api/v1/iam-admin/identities/link", "LinkIdentityRequest"),
+        (
+            "/api/v1/iam-admin/identities/suspend",
+            "SetIdentityStatusRequest",
+        ),
+        (
+            "/api/v1/iam-admin/identities/reinstate",
+            "SetIdentityStatusRequest",
+        ),
+        ("/api/v1/iam-admin/groups", "CreateGroupRequest"),
+        ("/api/v1/iam-admin/memberships", "MembershipRequest"),
+        ("/api/v1/iam-admin/memberships/remove", "MembershipRequest"),
+        ("/api/v1/iam-admin/assignments", "AssignmentRequest"),
+        ("/api/v1/iam-admin/assignments/remove", "AssignmentRequest"),
+        ("/api/v1/iam-admin/roles", "DefineRoleRequest"),
+        ("/api/v1/iam-admin/roles/assign", "RoleAssignmentRequest"),
+        ("/api/v1/iam-admin/roles/unassign", "RoleAssignmentRequest"),
+        (
+            "/api/v1/iam-admin/roles/deactivate",
+            "DeactivateRoleRequest",
+        ),
+    ];
+    let document: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
+        .expect("docs/openapi/served.json is a JSON document");
+    for (path, request_schema) in MUTATIONS {
+        let operation = &document["paths"][path]["post"];
+        assert!(
+            operation.is_object(),
+            "the served contract must announce POST {path}"
+        );
+        assert!(
+            !declared_unannounced(path, "post"),
+            "POST {path} must not be declared unannounced: it is a JSON operation of the administrative plane"
+        );
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{request_schema}"),
+            "POST {path} must announce its {request_schema} body"
+        );
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MutationResponse",
+            "POST {path} must answer the MutationResponse schema"
+        );
+        let parameters = operation["parameters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("POST {path} declares its mutation headers"));
+        for name in ["Idempotency-Key", "X-Expected-Revision"] {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == name && parameter["in"] == "header")
+                .unwrap_or_else(|| panic!("POST {path} declares the {name} header"));
+            assert_eq!(
+                parameter["required"], true,
+                "POST {path}: {name} is required by the mutation contract the handler enforces"
+            );
+        }
+    }
+    let audit = &document["paths"]["/api/v1/iam-admin/audit"]["get"];
+    assert!(
+        audit.is_object(),
+        "the served contract must announce GET /api/v1/iam-admin/audit"
+    );
+    assert!(
+        !declared_unannounced("/api/v1/iam-admin/audit", "get"),
+        "GET /api/v1/iam-admin/audit must not be declared unannounced"
+    );
+    assert_eq!(
+        audit["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AuditTrailResponse",
+        "GET /api/v1/iam-admin/audit must answer the AuditTrailResponse schema"
+    );
+    let audit_parameters = audit["parameters"].as_array().cloned().unwrap_or_default();
+    for name in ["Idempotency-Key", "X-Expected-Revision"] {
+        assert!(
+            !audit_parameters
+                .iter()
+                .any(|parameter| { parameter["name"] == name && parameter["required"] == true }),
+            "the audit read must not require the {name} mutation header"
+        );
+    }
 }

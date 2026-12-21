@@ -932,7 +932,7 @@ const fn gate(
     }
 }
 
-/// The gates of the 84 operations the served contract announces. The Cedar
+/// The gates of the 98 operations the served contract announces. The Cedar
 /// actions come from `crate::actions`, so the wire carries the same uid the
 /// authorizer evaluates and cannot rename an action behind its back.
 static GATES: &[OperationGate] = &[
@@ -973,6 +973,170 @@ static GATES: &[OperationGate] = &[
     // switch, the credential and the AccessAdminApi decision on the
     // route's resource before the handler runs.
     gate("list_audit_sources", Surface::Admin, None, None, Some("admin_api_enabled"), &[], None, None, None),
+    // The conditional IAM administration surface: behind the same
+    // administrative gate, and mounted only when the IAM authority is
+    // wired -- the deployment feature `iam_admin`. Unwired, the
+    // routes do not exist (404 under the nest). The service then
+    // checks the specific `iam` action on the concrete target (the
+    // audit read: `iam/QueryAudit` on the caller's account audit
+    // resource), on top of the gate's AccessAdminApi decision cited
+    // here. The 13 mutations additionally require the
+    // Idempotency-Key and X-Expected-Revision headers the contract
+    // declares; the audit read requires neither.
+    gate(
+        "create_identity",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "link_identity",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "suspend_identity",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "reinstate_identity",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "create_group",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "add_membership",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "remove_membership",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "assign_policy",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "unassign_policy",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "define_role",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "assign_role",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "unassign_role",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "deactivate_role",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks the specific iam action on the target. Mutation: requires Idempotency-Key and X-Expected-Revision headers."),
+        None,
+        None,
+    ),
+    gate(
+        "audit_trail",
+        Surface::Admin,
+        None,
+        None,
+        Some("admin_api_enabled"),
+        &["iam_admin"],
+        Some("Conditional surface: mounted only with the IAM authority wired (deployment feature iam_admin); behind the administrative gate the service also checks iam/QueryAudit on the caller's account audit resource. Read-only: requires no mutation headers."),
+        None,
+        None,
+    ),
     gate(
         "save_policy_studio_revision",
         Surface::Admin,
