@@ -12,6 +12,7 @@
  */
 
 import type {
+  CellConformance,
   RepositoryFormat,
   RepositoryMode,
   RepositorySummary,
@@ -45,6 +46,19 @@ export interface ClientRecipe {
   credentialGuidance: string;
   readOnly: boolean;
   steps: ClientRecipeStep[];
+  /** The wire dialect of the cell this recipe was generated for, when known. */
+  dialect?: string;
+}
+
+/**
+ * The facts of the capability cell a recipe is generated for: the
+ * protocol dialect the cell speaks and the conformance observed on
+ * this deployment for that very cell. A recipe built without them is
+ * a guide only and accredits nothing.
+ */
+export interface CellRecipeContext {
+  dialect?: string;
+  conformance?: CellConformance | null;
 }
 
 const MAX_AUTHORITY_LENGTH = 255;
@@ -212,13 +226,81 @@ export const recipeOriginNote = (
 export const isRepositoryMode = (mode: string): mode is RepositoryMode =>
   mode === 'hosted' || mode === 'proxy' || mode === 'group';
 
+/** The formats that carry a native client recipe in this console. */
+const RECIPE_FORMATS: ReadonlySet<string> = new Set([
+  'raw',
+  'oci',
+  'maven2',
+  'npm',
+  'pypi',
+  'cargo',
+  'nuget',
+  'go',
+  'apt',
+  'rpm',
+  'helm',
+]);
+
+/** Whether a dialect name refuses the cell instead of speaking a protocol. */
+const isUnsupportedDialect = (dialect?: string): boolean =>
+  dialect !== undefined &&
+  dialect !== '' &&
+  (dialect.includes('unsupported') || dialect === 'unsupported');
+
+/**
+ * The dialects this console knows how to generate a Helm recipe for,
+ * under the names the capabilities matrix actually serves: the
+ * classic chart index and the OCI distribution surface. An empty or
+ * absent dialect comes from a legacy payload without per-cell
+ * operations (`legacyCellOf`); the `helm` format itself is the
+ * classic one, so that case keeps generating the classic recipe. Any
+ * other non-empty dialect is unknown here: the commands it would
+ * need are not invented, and no badge may name a protocol the
+ * commands do not speak.
+ */
+const KNOWN_HELM_DIALECTS: ReadonlySet<string> = new Set([
+  'helm-classic-index',
+  'oci-distribution',
+]);
+
+const isKnownHelmDialect = (dialect?: string): boolean =>
+  dialect === undefined || dialect === '' || KNOWN_HELM_DIALECTS.has(dialect);
+
+/**
+ * Whether a cell has a client recipe, decided before any click so the
+ * UI can explain an absence instead of failing after the user acts. A
+ * dialect that refuses the cell (`unsupported`) has no recipe either,
+ * and neither does a Helm dialect this console does not know.
+ */
+export const hasClientRecipe = (
+  format: string,
+  mode: string,
+  dialect?: string
+): boolean =>
+  RECIPE_FORMATS.has(format) &&
+  isRepositoryMode(mode) &&
+  !isUnsupportedDialect(dialect) &&
+  (format !== 'helm' || isKnownHelmDialect(dialect));
+
+/**
+ * The accreditation a recipe may claim: `VERIFIED` only when this
+ * deployment's observed conformance verifies this very cell. The
+ * guide itself never accredits the installation it was copied to.
+ */
+const verificationStatusOf = (cell?: CellRecipeContext): VerificationStatus =>
+  cell?.conformance?.verified === true ? 'VERIFIED' : 'NOT_RUN';
+
 /**
  * Builds the contextual native client recipe for a repository's format and
- * modality using a validated base URL.
+ * modality using a validated base URL. When the caller knows the
+ * capability cell (its dialect and observed conformance), the recipe
+ * speaks that cell's protocol and accredits only what this deployment
+ * observed for that cell.
  */
 export const buildClientRecipe = (
   repository: Pick<RepositorySummary, 'name' | 'format' | 'mode'>,
-  rawBaseUrl: string
+  rawBaseUrl: string,
+  cell?: CellRecipeContext
 ): ClientRecipe => {
   const origin = validateOrigin(rawBaseUrl);
   if (!origin) {
@@ -230,6 +312,14 @@ export const buildClientRecipe = (
   const { format, mode } = repository;
   if (!isRepositoryMode(mode)) {
     throw new Error(`Unsupported repository mode: ${mode}`);
+  }
+  // The gate cannot live only in the explorer: a dialect that refuses
+  // the cell, or a Helm dialect this console does not know, generates
+  // no recipe here either. The dialog already renders that absence.
+  if (isUnsupportedDialect(cell?.dialect)) {
+    throw new Error(
+      `No native client recipe is available for ${format} with dialect ${cell?.dialect}`
+    );
   }
   const readOnly = mode !== 'hosted';
 
@@ -259,7 +349,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'Apache Maven',
         clientVersion: '3.9+',
-        verificationStatus: 'VERIFIED',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance:
           'Store your token in ~/.m2/settings.xml (permissions 600) with Authorization: Bearer ${env.HODEI_TOKEN}. Never place tokens in URLs or CLI arguments.',
@@ -289,7 +380,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'npm',
         clientVersion: '10+',
-        verificationStatus: 'VERIFIED',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance: `Configure .npmrc with //${authority}/npm/${repo}/:_authToken=\${HODEI_TOKEN}. Keep TLS active in production.`,
         readOnly,
@@ -325,7 +417,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'pip / twine',
         clientVersion: '24+ / 5+',
-        verificationStatus: 'VERIFIED',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance:
           'Export TWINE_USERNAME=__token__ and TWINE_PASSWORD="${HODEI_TOKEN}" (or configure ~/.pypirc with mode 600) over HTTPS.',
@@ -357,7 +450,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'docker / podman / oras',
         clientVersion: '26+ / 5+ / 1.2+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance: `Authenticate with docker login ${authority} using your system credential helper over HTTPS.`,
         readOnly,
@@ -389,7 +483,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'curl',
         clientVersion: '8+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance:
           'Send Authorization: Bearer ${HODEI_TOKEN} in the request header over HTTPS.',
@@ -418,7 +513,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'cargo',
         clientVersion: '1.80+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance:
           'Store your token in $CARGO_HOME/credentials.toml (mode 600) or CARGO_REGISTRIES_HODEI_TOKEN.',
@@ -447,7 +543,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: '.NET SDK',
         clientVersion: '8.0+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance:
           'Pass --api-key "${HODEI_TOKEN}" via environment variable or keep credentials out of versioned nuget.config.',
@@ -476,7 +573,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'go',
         clientVersion: '1.22+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance: `Configure ~/.netrc (mode 600) for ${authority} over HTTPS.`,
         readOnly,
@@ -496,7 +594,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'apt',
         clientVersion: '2.7+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance: `Install the public key from ${endpointUrl}/key.asc with signed-by and store credentials in /etc/apt/auth.conf.d/ (mode 600).`,
         readOnly,
@@ -516,7 +615,8 @@ export const buildClientRecipe = (
         mode,
         clientLabel: 'dnf / rpm',
         clientVersion: '4.14+ / 4.18+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        dialect: cell?.dialect,
         endpointUrl,
         credentialGuidance: `Keep gpgcheck=1 and repo_gpgcheck=1 with gpgkey=${endpointUrl}/key.asc.`,
         readOnly,
@@ -530,22 +630,72 @@ export const buildClientRecipe = (
     }
 
     case 'helm': {
-      const endpointUrl = `${baseUrl}/v2/${repo}`;
+      // The dialect decides the surface: the classic chart index
+      // (`helm repo add` against /helm/{repo}/) and the OCI surface
+      // (`helm pull oci://...` against /v2/{repo}/...) are different
+      // protocols on different URLs, and a recipe for one must never
+      // speak the other. The `helm` format itself is the classic one;
+      // charts ride OCI either as the `oci` format or, when the cell
+      // declares the OCI dialect, through this same case. A non-empty
+      // dialect outside the known helm set generates nothing: falling
+      // through to the classic commands would copy a protocol the
+      // cell does not speak.
+      if (!isKnownHelmDialect(cell?.dialect)) {
+        throw new Error(
+          `No native client recipe is available for ${format} with dialect ${cell?.dialect}`
+        );
+      }
+      if (cell?.dialect === 'oci-distribution') {
+        const endpointUrl = `${baseUrl}/v2/${repo}`;
+        return {
+          format,
+          mode,
+          clientLabel: 'helm',
+          clientVersion: '3.14+',
+          verificationStatus: verificationStatusOf(cell),
+          dialect: cell.dialect,
+          endpointUrl,
+          credentialGuidance: `Helm charts are served on the OCI surface (/v2/{repo}/...). Authenticate with helm registry login ${authority} over HTTPS.`,
+          readOnly,
+          steps: [
+            {
+              title: 'Authenticate and pull OCI chart',
+              command: [
+                `helm registry login ${authority}`,
+                `helm pull oci://${authority}/${repo}/<chart> --version <version>`,
+              ].join('\n'),
+            },
+          ],
+        };
+      }
+      const endpointUrl = `${baseUrl}/helm/${repo}`;
       return {
         format,
         mode,
         clientLabel: 'helm',
         clientVersion: '3.14+',
-        verificationStatus: 'NOT_RUN',
+        verificationStatus: verificationStatusOf(cell),
+        // Legacy cells carry no dialect; the commands below are the
+        // classic protocol, so the badge names exactly that.
+        dialect: 'helm-classic-index',
         endpointUrl,
-        credentialGuidance: `Helm charts are served on the OCI surface (/v2/{repo}/...). Authenticate with helm registry login ${authority} over HTTPS.`,
+        credentialGuidance: `Helm charts are served from the classic chart index at /helm/{repo}/. Authenticate over HTTPS with your account as the username and your token as the password; never place the token in a URL.`,
         readOnly,
         steps: [
+          ...(readOnly
+            ? []
+            : [
+                {
+                  title: 'Publish chart (hosted)',
+                  command: `curl -fsSL -u "$HODEI_USER:\${HODEI_TOKEN}" -X PUT --data-binary @<chart>-<version>.tgz "${endpointUrl}/charts/<chart>-<version>.tgz"`,
+                },
+              ]),
           {
-            title: 'Authenticate and pull OCI chart',
+            title: 'Add the chart repository and pull a chart',
             command: [
-              `helm registry login ${authority}`,
-              `helm pull oci://${authority}/${repo}/<chart> --version <version>`,
+              `helm repo add hodei ${endpointUrl}/`,
+              'helm repo update hodei',
+              'helm pull hodei/<chart> --version <version>',
             ].join('\n'),
           },
         ],

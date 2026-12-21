@@ -216,7 +216,6 @@ describe('RepositoriesView', () => {
     server.use(
       http.get('/api/v1/catalog/repositories', () => HttpResponse.json(payload))
     );
-    const user = userEvent.setup();
     renderRepositoriesView();
 
     await screen.findByText('future-wire');
@@ -238,24 +237,25 @@ describe('RepositoriesView', () => {
     expect(within(cards[3]).getByText('Hosted')).toBeInTheDocument();
     expect(within(cards[3]).getByText('Trusted')).toHaveClass('bg-green-100');
 
-    await user.click(
-      screen.getByRole('button', { name: 'Connect client to future-wire' })
-    );
-    const dialog = await screen.findByRole('dialog');
+    // Modalities outside the recipe vocabulary get no enabled action
+    // that fails afterwards: the absence is said on the card itself.
+    for (const card of cards.slice(0, 3)) {
+      expect(
+        within(card).queryByRole('button', { name: /^Connect client to / })
+      ).not.toBeInTheDocument();
+      expect(
+        within(card).getByText('No client connection example for this format')
+      ).toBeInTheDocument();
+    }
     expect(
-      within(dialog).getByText(
-        'No hay instrucciones de cliente nativo para este formato o modalidad del repositorio.'
-      )
+      within(cards[3]).getByRole('button', {
+        name: 'Connect client to trusted-wire',
+      })
     ).toBeInTheDocument();
-    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
-    expect(within(dialog).queryByText('NOT_RUN')).not.toBeInTheDocument();
-    expect(dialog.querySelector('pre')).toBeNull();
-    expect(
-      within(dialog).queryByRole('button', { name: /^Copy / })
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('shows a verified Maven recipe using the configured public base URL', async () => {
+  it('shows a Maven recipe using the configured public base URL, accredited only by its own observed evidence', async () => {
     const user = userEvent.setup();
     renderRepositoriesView();
 
@@ -264,7 +264,13 @@ describe('RepositoriesView', () => {
     );
 
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('VERIFIED')).toBeInTheDocument();
+    // The capabilities fixture carries no conformance report for this
+    // cell: the recipe is a guide and claims no verification here.
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('NOT_RUN')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/not been verified on this deployment/)
+    ).toBeInTheDocument();
     expect(within(dialog).getByText(/Apache Maven 3\.9\+/)).toBeInTheDocument();
     expect(
       within(dialog).getByText(
@@ -288,10 +294,223 @@ describe('RepositoriesView', () => {
     );
 
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('VERIFIED')).toBeInTheDocument();
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('NOT_RUN')).toBeInTheDocument();
     expect(within(dialog).getByText(/npm 10\+/)).toBeInTheDocument();
     expect(within(dialog).getByText(/npm install/)).toBeInTheDocument();
     expect(within(dialog).queryByText(/npm publish/)).not.toBeInTheDocument();
+  });
+
+  it('accredits VERIFIED on a real repository only when its own cell was observed verified', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          declared_formats: [
+            {
+              name: 'maven2',
+              modes: ['hosted'],
+              operations: [
+                {
+                  mode: 'hosted',
+                  dialect: 'maven2-http',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                  requires: [],
+                  conformance: {
+                    deployment_commit: 'abc1234',
+                    verified: true,
+                    status: 'verified',
+                    cases: [
+                      {
+                        suite: 'hsp109_maven_cli',
+                        case: 'mvn_deploys_and_resolves_a_release_and_a_snapshot',
+                        client: 'mvn',
+                        modality: 'hosted',
+                        status: 'verified',
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+          public_base_url: 'https://artifacts.example.com',
+        })
+      )
+    );
+    const user = userEvent.setup();
+    renderRepositoriesView();
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Connect client to doc-maven' })
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('VERIFIED')).toBeInTheDocument();
+    expect(within(dialog).getByText(/maven2-http/)).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/not been verified on this deployment/)
+    ).not.toBeInTheDocument();
+  });
+
+  it('explains the absence instead of guessing when two cells match the repository', async () => {
+    const mavenOperation = {
+      mode: 'hosted',
+      dialect: 'maven2-http',
+      declarable: true,
+      served: true,
+      accreditation: 'native_client',
+      accredited_with_native_client: true,
+      requires: [],
+    };
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          // The same (format, mode) twice: deriving either cell could
+          // accredit this repository with the other's evidence.
+          declared_formats: [
+            {
+              name: 'maven2',
+              modes: ['hosted'],
+              operations: [
+                {
+                  ...mavenOperation,
+                  conformance: {
+                    deployment_commit: 'abc1234',
+                    verified: true,
+                    status: 'verified',
+                    cases: [
+                      {
+                        suite: 'hsp109_maven_cli',
+                        case: 'mvn_deploys_and_resolves_a_release_and_a_snapshot',
+                        client: 'mvn',
+                        modality: 'hosted',
+                        status: 'verified',
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              name: 'maven2',
+              modes: ['hosted'],
+              operations: [mavenOperation],
+            },
+          ],
+          public_base_url: 'https://artifacts.example.com',
+        })
+      )
+    );
+    const user = userEvent.setup();
+    renderRepositoriesView();
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Connect client to doc-maven' })
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText(
+        'No native client instructions are available for this repository format.'
+      )
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/mvn deploy/)).not.toBeInTheDocument();
+    expect(dialog.querySelector('pre')).toBeNull();
+  });
+
+  it('says the absence on the card of a repository whose format has no recipe', async () => {
+    server.use(
+      http.get('/api/v1/catalog/repositories', () =>
+        HttpResponse.json({
+          repositories: [
+            {
+              name: 'infra-modules',
+              format: 'terraform',
+              mode: 'hosted',
+              channel: 'open',
+            },
+          ],
+        })
+      )
+    );
+    renderRepositoriesView();
+
+    const card = await screen.findByText('infra-modules');
+    const item = card.closest('li');
+    expect(item).not.toBeNull();
+    expect(
+      within(item as HTMLElement).queryByRole('button', {
+        name: 'Connect client to infra-modules',
+      })
+    ).not.toBeInTheDocument();
+    expect(
+      within(item as HTMLElement).getByText(
+        'No client connection example for this format'
+      )
+    ).toBeInTheDocument();
+  });
+
+  it('fabricates no classic Helm recipe when the derived cell dialect is unknown', async () => {
+    server.use(
+      http.get('/api/v1/catalog/repositories', () =>
+        HttpResponse.json({
+          repositories: [
+            {
+              name: 'charts',
+              format: 'helm',
+              mode: 'hosted',
+              channel: 'open',
+            },
+          ],
+        })
+      ),
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          declared_formats: [
+            {
+              name: 'helm',
+              modes: ['hosted'],
+              operations: [
+                {
+                  mode: 'hosted',
+                  dialect: 'helm-future-x',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                  requires: [],
+                },
+              ],
+            },
+          ],
+          public_base_url: 'https://artifacts.example.com',
+        })
+      )
+    );
+    const user = userEvent.setup();
+    renderRepositoriesView();
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Connect client to charts' })
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText(
+        'No native client instructions are available for this repository format.'
+      )
+    ).toBeInTheDocument();
+    const text = dialog.textContent ?? '';
+    expect(text).not.toContain('helm repo add');
+    expect(text).not.toContain('/helm/charts');
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
   });
 
   it('marks OCI as not run and falls back to the validated browser origin', async () => {

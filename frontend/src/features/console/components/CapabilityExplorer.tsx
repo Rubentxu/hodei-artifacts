@@ -55,6 +55,7 @@ import {
   matrixFormats,
   matrixModes,
 } from '../lib/capabilityMatrix';
+import { hasClientRecipe } from '../clientConnect/recipes';
 import type { CapabilityCell, CellState } from '../lib/capabilityMatrix';
 import { ClientConnectDialog } from './ClientConnectDialog';
 import { CoverageMap } from './CoverageMap';
@@ -178,15 +179,21 @@ const CellRow = ({ cell, onCreate, onConnect }: CellRowProps) => {
             >
               New repository
             </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onConnect(cell)}
-              aria-label={`Show a client connection example for ${cell.format} ${cell.mode}`}
-            >
-              Client example
-            </Button>
+            {hasClientRecipe(cell.format, cell.mode, cell.dialect) ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => onConnect(cell)}
+                aria-label={`Show a client connection example for ${cell.format} ${cell.mode}`}
+              >
+                Client example
+              </Button>
+            ) : (
+              <span className="text-xs text-[var(--hodei-text-muted)]">
+                No client connection example for this format
+              </span>
+            )}
           </div>
         ) : (
           <span className="text-xs text-[var(--hodei-text-faint)]">—</span>
@@ -486,6 +493,7 @@ export const CapabilityExplorer = () => {
       />
       <ClientConnectDialog
         repository={connectionRepository}
+        cell={connectionCell}
         onClose={() => setConnectionCell(null)}
       />
     </section>
