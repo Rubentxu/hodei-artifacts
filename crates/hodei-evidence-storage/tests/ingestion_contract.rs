@@ -965,8 +965,10 @@ async fn valid_to_of_the_envelope_lands_in_the_accepted_record() {
 async fn an_envelope_that_expires_before_it_starts_is_refused() {
     let fixture = Fixture::new();
     let mut request = fixture.request("1.0.0");
-    request.envelope.valid_from = Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
-    request.envelope.valid_to = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
+    request.envelope.valid_from =
+        Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
+    request.envelope.valid_to =
+        Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
     request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
     let outcome = fixture.service.ingest(request).await.unwrap();
     assert!(
