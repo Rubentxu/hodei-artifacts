@@ -255,7 +255,7 @@ describe('RepositoriesView', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('shows a verified Maven recipe using the configured public base URL', async () => {
+  it('shows a Maven recipe using the configured public base URL, accredited only by its own observed evidence', async () => {
     const user = userEvent.setup();
     renderRepositoriesView();
 
@@ -264,7 +264,13 @@ describe('RepositoriesView', () => {
     );
 
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('VERIFIED')).toBeInTheDocument();
+    // The capabilities fixture carries no conformance report for this
+    // cell: the recipe is a guide and claims no verification here.
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('NOT_RUN')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/not been verified on this deployment/)
+    ).toBeInTheDocument();
     expect(within(dialog).getByText(/Apache Maven 3\.9\+/)).toBeInTheDocument();
     expect(
       within(dialog).getByText(
@@ -288,10 +294,66 @@ describe('RepositoriesView', () => {
     );
 
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('VERIFIED')).toBeInTheDocument();
+    expect(within(dialog).queryByText('VERIFIED')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('NOT_RUN')).toBeInTheDocument();
     expect(within(dialog).getByText(/npm 10\+/)).toBeInTheDocument();
     expect(within(dialog).getByText(/npm install/)).toBeInTheDocument();
     expect(within(dialog).queryByText(/npm publish/)).not.toBeInTheDocument();
+  });
+
+  it('accredits VERIFIED on a real repository only when its own cell was observed verified', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          declared_formats: [
+            {
+              name: 'maven2',
+              modes: ['hosted'],
+              operations: [
+                {
+                  mode: 'hosted',
+                  dialect: 'maven2-http',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                  requires: [],
+                  conformance: {
+                    deployment_commit: 'abc1234',
+                    verified: true,
+                    status: 'verified',
+                    cases: [
+                      {
+                        suite: 'hsp109_maven_cli',
+                        case: 'mvn_deploys_and_resolves_a_release_and_a_snapshot',
+                        client: 'mvn',
+                        modality: 'hosted',
+                        status: 'verified',
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+          public_base_url: 'https://artifacts.example.com',
+        })
+      )
+    );
+    const user = userEvent.setup();
+    renderRepositoriesView();
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Connect client to doc-maven' })
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('VERIFIED')).toBeInTheDocument();
+    expect(within(dialog).getByText(/maven2-http/)).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/not been verified on this deployment/)
+    ).not.toBeInTheDocument();
   });
 
   it('marks OCI as not run and falls back to the validated browser origin', async () => {

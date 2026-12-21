@@ -28,15 +28,28 @@ import {
   resolveValidatedBaseUrl,
 } from '../clientConnect/recipes';
 import { useCapabilities } from '../hooks/useConsole';
+import {
+  buildCapabilityMatrix,
+  type CapabilityCell,
+} from '../lib/capabilityMatrix';
 
 export interface ClientConnectDialogProps {
   repository: RepositorySummary | null;
   onClose: () => void;
+  /**
+   * The capability cell the example is generated for, when the caller
+   * opened it from one. Its dialect selects the protocol of the recipe
+   * and its observed conformance is the only evidence that may
+   * accredit the example here. Without it, the cell is derived from
+   * the capabilities answer by format and modality.
+   */
+  cell?: CapabilityCell | null;
 }
 
 export const ClientConnectDialog = ({
   repository,
   onClose,
+  cell,
 }: ClientConnectDialogProps) => {
   const capabilities = useCapabilities();
   const [copiedStep, setCopiedStep] = useState<number | null>(null);
@@ -46,11 +59,23 @@ export const ClientConnectDialog = ({
     capabilities.data?.public_base_url
   );
 
+  const derivedCell =
+    cell ??
+    (repository
+      ? (buildCapabilityMatrix(capabilities.data).find(
+          candidate =>
+            candidate.format === repository.format &&
+            candidate.mode === repository.mode
+        ) ?? null)
+      : null);
   const recipe =
     repository && resolvedBase
       ? (() => {
           try {
-            return buildClientRecipe(repository, resolvedBase.baseUrl);
+            return buildClientRecipe(repository, resolvedBase.baseUrl, {
+              dialect: derivedCell?.dialect ?? undefined,
+              conformance: derivedCell?.conformance ?? null,
+            });
           } catch {
             return null;
           }
@@ -132,7 +157,22 @@ export const ClientConnectDialog = ({
                 Origin ({resolvedBase.source}):{' '}
                 <code>{resolvedBase.baseUrl}</code>
               </span>
+              {recipe.dialect && (
+                <span className="rounded bg-[var(--hodei-surface-muted)] px-2 py-1 text-[var(--hodei-text-muted)]">
+                  Protocol: <code>{recipe.dialect}</code>
+                </span>
+              )}
             </div>
+
+            {recipe.verificationStatus !== 'VERIFIED' && (
+              <p
+                className="text-xs text-[var(--hodei-text-muted)]"
+                role="status"
+              >
+                This example has not been verified on this deployment: it is a
+                usage guide, not evidence that it ran here.
+              </p>
+            )}
 
             {originNote && (
               <p

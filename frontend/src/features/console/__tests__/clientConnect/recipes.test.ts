@@ -4,9 +4,14 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { RepositoryFormat, RepositoryMode } from '../../api/types';
+import type {
+  CellConformance,
+  RepositoryFormat,
+  RepositoryMode,
+} from '../../api/types';
 import {
   buildClientRecipe,
+  hasClientRecipe,
   recipeOriginNote,
   resolveValidatedBaseUrl,
   validateOrigin,
@@ -239,7 +244,9 @@ describe('buildClientRecipe', () => {
       { name: 'libs-release', format: 'maven2', mode: 'hosted' },
       'https://artifacts.example.com'
     );
-    expect(mavenHosted.verificationStatus).toBe('VERIFIED');
+    // A guide is not evidence: without an observed conformance verdict
+    // for this cell on this deployment, nothing is accredited here.
+    expect(mavenHosted.verificationStatus).toBe('NOT_RUN');
     expect(mavenHosted.clientVersion).toBe('3.9+');
     expect(mavenHosted.readOnly).toBe(false);
     expect(mavenHosted.endpointUrl).toBe(
@@ -265,7 +272,7 @@ describe('buildClientRecipe', () => {
       { name: 'npmjs-proxy', format: 'npm', mode: 'proxy' },
       'https://artifacts.example.com'
     );
-    expect(npmProxy.verificationStatus).toBe('VERIFIED');
+    expect(npmProxy.verificationStatus).toBe('NOT_RUN');
     expect(npmProxy.clientVersion).toBe('10+');
     expect(npmProxy.readOnly).toBe(true);
     expect(npmProxy.steps.map(s => s.command).join('\n')).toContain(
@@ -279,7 +286,7 @@ describe('buildClientRecipe', () => {
       { name: 'py-internal', format: 'pypi', mode: 'hosted' },
       'https://artifacts.example.com'
     );
-    expect(pypiHosted.verificationStatus).toBe('VERIFIED');
+    expect(pypiHosted.verificationStatus).toBe('NOT_RUN');
     expect(pypiHosted.clientVersion).toBe('24+ / 5+');
     expect(pypiHosted.endpointUrl).toBe(
       'https://artifacts.example.com/pypi/py-internal/simple/'
@@ -340,5 +347,124 @@ describe('buildClientRecipe', () => {
         expect(fullText).not.toMatch(/Bearer\s+[A-Za-z0-9._-]{12,}/);
       }
     }
+  });
+});
+
+describe('cell dialect and observed conformance', () => {
+  const verifiedConformance: CellConformance = {
+    deployment_commit: 'abc1234',
+    verified: true,
+    status: 'verified',
+    cases: [
+      {
+        suite: 'hsp109_maven_cli',
+        case: 'mvn_deploys_and_resolves_a_release_and_a_snapshot',
+        client: 'mvn',
+        modality: 'hosted',
+        status: 'verified',
+      },
+    ],
+  };
+
+  it('accredits VERIFIED only with observed evidence for that very cell', () => {
+    const repository = { name: 'libs', format: 'maven2', mode: 'hosted' };
+    const origin = 'https://artifacts.example.com';
+
+    expect(
+      buildClientRecipe(repository, origin, {
+        dialect: 'maven2-http',
+        conformance: verifiedConformance,
+      }).verificationStatus
+    ).toBe('VERIFIED');
+    expect(
+      buildClientRecipe(repository, origin, {
+        dialect: 'maven2-http',
+        conformance: {
+          ...verifiedConformance,
+          verified: false,
+          status: 'unverified',
+        },
+      }).verificationStatus
+    ).toBe('NOT_RUN');
+    expect(
+      buildClientRecipe(repository, origin, {
+        dialect: 'maven2-http',
+        conformance: null,
+      }).verificationStatus
+    ).toBe('NOT_RUN');
+    // Evidence observed for one cell never accredits another cell that
+    // carries no verdict of its own.
+    expect(buildClientRecipe(repository, origin).verificationStatus).toBe(
+      'NOT_RUN'
+    );
+  });
+
+  it('installs a classic Helm chart from the /helm/ index in every modality', () => {
+    for (const mode of ALL_MODES) {
+      const recipe = buildClientRecipe(
+        { name: 'charts', format: 'helm', mode },
+        'https://artifacts.example.com:30349',
+        { dialect: 'helm-classic-index', conformance: null }
+      );
+      expect(recipe.endpointUrl).toBe(
+        'https://artifacts.example.com:30349/helm/charts'
+      );
+      const commands = recipe.steps.map(step => step.command).join('\n');
+      expect(commands).toContain(
+        'helm repo add hodei https://artifacts.example.com:30349/helm/charts/'
+      );
+      expect(commands).toContain('helm repo update');
+      expect(commands).toContain('helm pull hodei/<chart>');
+      expect(commands).not.toContain('/v2/');
+      expect(commands).not.toContain('oci://');
+      expect(recipe.dialect).toBe('helm-classic-index');
+      // The explicit port of the client origin survives in the recipe.
+      expect(recipe.credentialGuidance).not.toContain('127.0.0.1');
+    }
+  });
+
+  it('installs an OCI Helm chart from /v2/ and keeps the oci format on /v2/', () => {
+    const helmOci = buildClientRecipe(
+      { name: 'charts', format: 'helm', mode: 'hosted' },
+      'https://artifacts.example.com:30349',
+      { dialect: 'oci-distribution', conformance: null }
+    );
+    expect(helmOci.endpointUrl).toBe(
+      'https://artifacts.example.com:30349/v2/charts'
+    );
+    expect(helmOci.steps.map(step => step.command).join('\n')).toContain(
+      'helm pull oci://artifacts.example.com:30349/charts/<chart>'
+    );
+
+    const oci = buildClientRecipe(
+      { name: 'containers', format: 'oci', mode: 'hosted' },
+      'https://artifacts.example.com:30349',
+      { dialect: 'oci-distribution', conformance: null }
+    );
+    expect(oci.endpointUrl).toBe(
+      'https://artifacts.example.com:30349/v2/containers'
+    );
+  });
+
+  it('reports recipe availability before any click, for every prior modality', () => {
+    // The 33 prior modalities keep their recipe; a format without one
+    // and an unknown modality report absence instead of throwing later.
+    let available = 0;
+    for (const format of ALL_FORMATS) {
+      for (const mode of ALL_MODES) {
+        if (hasClientRecipe(format, mode)) {
+          available += 1;
+        }
+      }
+    }
+    expect(available).toBe(33);
+    expect(hasClientRecipe('helm', 'group', 'helm-classic-index')).toBe(true);
+    expect(hasClientRecipe('terraform', 'hosted')).toBe(false);
+    expect(hasClientRecipe('conan', 'hosted')).toBe(false);
+    expect(hasClientRecipe('galaxy', 'proxy')).toBe(false);
+    expect(hasClientRecipe('hf', 'hosted')).toBe(false);
+    expect(hasClientRecipe('apm', 'hosted')).toBe(false);
+    expect(hasClientRecipe('npm', 'federated')).toBe(false);
+    expect(hasClientRecipe('helm', 'hosted', 'unsupported')).toBe(false);
   });
 });

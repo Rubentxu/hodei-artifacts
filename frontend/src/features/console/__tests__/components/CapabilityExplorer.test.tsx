@@ -869,21 +869,131 @@ describe('CapabilityExplorer', () => {
     expect(text).not.toMatch(/Bearer [A-Za-z0-9._-]{16,}/);
   });
 
-  it('degrades the client example honestly when the format has no recipe', async () => {
-    const user = userEvent.setup();
+  it('explains the absent client example in the cell, before any click', async () => {
     renderExplorer();
 
-    await user.click(
-      await screen.findByRole('button', {
+    const terraformHosted = await screen.findByTestId(
+      'capability-cell-terraform-hosted'
+    );
+    // No enabled action leads to a missing-recipe failure: the absence
+    // is said in the cell itself, and creation stays offered.
+    expect(
+      within(terraformHosted).queryByRole('button', {
         name: 'Show a client connection example for terraform hosted',
       })
-    );
-    const dialog = await screen.findByRole('dialog');
+    ).not.toBeInTheDocument();
     expect(
-      within(dialog).getByText(
-        'No native client instructions are available for this repository format.'
+      within(terraformHosted).getByText(
+        'No client connection example for this format'
       )
     ).toBeInTheDocument();
+    expect(
+      within(terraformHosted).getByRole('button', {
+        name: 'Create a hosted terraform repository',
+      })
+    ).toBeInTheDocument();
+  });
+
+  it('walks every served cell: recipe of its protocol or absence said beforehand, and VERIFIED only for its own observed cell', async () => {
+    const user = userEvent.setup();
+    renderExplorer();
+    await screen.findByRole('table');
+
+    // The prior recipe modalities are conserved and counted here: the
+    // walk derives the served cells from the fixture the API answer is
+    // built from, so a cell the API adds is walked without an edit.
+    const RECIPE_FORMATS = new Set([
+      'raw',
+      'oci',
+      'maven2',
+      'npm',
+      'pypi',
+      'cargo',
+      'nuget',
+      'go',
+      'apt',
+      'rpm',
+      'helm',
+    ]);
+    const servedCells = FIXTURE_CELLS.filter(
+      cell => stateOf(cell, {}) === 'served'
+    );
+    const withRecipe = servedCells.filter(cell =>
+      RECIPE_FORMATS.has(cell.format)
+    );
+    expect(withRecipe).toHaveLength(33);
+    expect(servedCells).toHaveLength(46);
+
+    const failures: string[] = [];
+    for (const cell of servedCells) {
+      const row = rowOf(cell.format, cell.mode);
+      const connect = within(row).queryByRole('button', {
+        name: `Show a client connection example for ${cell.format} ${cell.mode}`,
+      });
+      if (!RECIPE_FORMATS.has(cell.format)) {
+        if (connect !== null) {
+          failures.push(`${cell.key}: enabled example without a recipe`);
+        }
+        if (
+          within(row).queryByText(
+            'No client connection example for this format'
+          ) === null
+        ) {
+          failures.push(`${cell.key}: absence not explained in the cell`);
+        }
+        continue;
+      }
+      if (connect === null) {
+        failures.push(`${cell.key}: prior recipe modality lost its example`);
+        continue;
+      }
+      await user.click(connect);
+      const dialog = await screen.findByRole('dialog');
+      const text = dialog.textContent ?? '';
+      const dialect = CELL_DIALECTS[cell.key];
+      if (cell.format === 'helm') {
+        if (!text.includes('/helm/my-repository')) {
+          failures.push(
+            `${cell.key}: classic helm does not use the /helm/ index`
+          );
+        }
+        if (text.includes('/v2/')) {
+          failures.push(
+            `${cell.key}: classic helm copy carries the OCI surface`
+          );
+        }
+      }
+      if (cell.format === 'oci' && !text.includes('/v2/my-repository')) {
+        failures.push(`${cell.key}: oci does not keep /v2/`);
+      }
+      if (text.includes('No native client instructions are available')) {
+        failures.push(`${cell.key}: enabled action found no recipe`);
+      }
+      const verifiedBadge = within(dialog).queryByText('VERIFIED');
+      const observedVerified = CONFORMANCE[cell.key]?.verified === true;
+      if (observedVerified && verifiedBadge === null) {
+        failures.push(
+          `${cell.key}: observed cell is not accredited in its dialog`
+        );
+      }
+      if (!observedVerified && verifiedBadge !== null) {
+        failures.push(
+          `${cell.key}: VERIFIED shown without compatible observed evidence`
+        );
+      }
+      if (dialect !== undefined && !text.includes(dialect)) {
+        failures.push(
+          `${cell.key}: dialog does not name its dialect ${dialect}`
+        );
+      }
+      await user.click(
+        within(dialog).getAllByRole('button', { name: 'Close' })[0]
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      );
+    }
+    expect(failures).toEqual([]);
   });
 
   it('adds a row and a filter option for a format the API newly declares', async () => {
