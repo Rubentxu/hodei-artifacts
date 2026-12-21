@@ -1799,7 +1799,13 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
             reports.mkdir(parents=True)
 
             self.assertEqual(
-                self._cli(["pipeline-start", "--out-dir", str(reports), "--now-ms", "1000000"], root).returncode,
+                self._cli(
+                    [
+                        "pipeline-start", "--out-dir", str(reports), "--now-ms", "1000000",
+                        "--limits", "bounded", "--effective-jobs", "2", "--cache-temperature", "warm",
+                    ],
+                    root,
+                ).returncode,
                 0,
             )
 
@@ -1919,6 +1925,12 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
                     str(reports / ".pipeline-phases.jsonl"),
                     "--suite",
                     "pipeline:full",
+                    "--limits",
+                    "bounded",
+                    "--effective-jobs",
+                    "2",
+                    "--cache-temperature",
+                    "warm",
                     "--out-dir",
                     str(reports),
                     "--now-ms",
@@ -3130,6 +3142,288 @@ class Aud1602OmissionPolicyTests(unittest.TestCase):
         self.assertIn("SKIPPED: set {GATE}=1", it_source)
         self.assertIn("record a visible", it_source)
         self.assertIn("NOT_RUN", it_source)
+
+
+class ParallelCostTests(unittest.TestCase):
+    """HSP-591: wall time vs accumulated work on overlapping branches."""
+
+    def _parallel_run(self, tmp, name, sha, ts, wall, jobs, cache, gates):
+        path = Path(tmp) / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": "hodei.test-affected/v1",
+                    "mode": "run",
+                    "duration_ms": wall,
+                    "wall_duration_ms": wall,
+                    "limits": "bounded",
+                    "effective_jobs": jobs,
+                    "cache_temperature": cache,
+                    "configuration": "release",
+                    "repository": {"commit": sha, "branch": "main", "base": {"commit": "0000000"}},
+                    "affected_crates": [{"name": "crate-a"}],
+                    "gates": gates,
+                }
+            ),
+            encoding="utf-8",
+        )
+        resources = tch.collect_initial_resources(
+            limits="bounded",
+            host_override={"cpu_cores": 8, "mem_total_kib": 16000000, "cpu_governor": "performance"},
+        )
+        return tch.build_run_from_test_affected(path, recorded_at=ts, initial_resources=resources)
+
+    def _serial_and_parallel(self, tmp):
+        serial = self._parallel_run(
+            tmp, "serial", "aaaa1111", "2026-12-21T10:00:00Z", 1000, 1, "warm",
+            [
+                {"gate": "clippy:crate-a", "kind": "clippy", "status": "PASS", "duration_ms": 600, "exit_code": 0},
+                {"gate": "test:crate-a", "kind": "test", "status": "PASS", "duration_ms": 400, "exit_code": 0},
+            ],
+        )
+        parallel = self._parallel_run(
+            tmp, "parallel", "bbbb2222", "2026-12-21T10:05:00Z", 650, 4, "cold",
+            [
+                {"gate": "clippy:crate-a", "kind": "clippy", "status": "PASS", "duration_ms": 600, "exit_code": 0},
+                {"gate": "test:crate-a", "kind": "test", "status": "PASS", "duration_ms": 600, "exit_code": 0},
+                {"gate": "test:crate-b", "kind": "test", "status": "PASS", "duration_ms": 400, "exit_code": 0},
+            ],
+        )
+        return serial, parallel
+
+    def test_overlapping_branches_show_wall_and_accumulated_separately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = self._serial_and_parallel(tmp)
+            self.assertEqual(serial["wall_duration_ms"], 1000)
+            self.assertEqual(serial["accumulated_work_ms"], 1000)
+            self.assertEqual(serial["overlap_ms"], 0)
+            self.assertEqual(parallel["wall_duration_ms"], 650)
+            self.assertEqual(parallel["accumulated_work_ms"], 1600)
+            self.assertEqual(parallel["overlap_ms"], 950)
+            # Compatible alias: total stays the accumulated sum.
+            self.assertEqual(parallel["total_duration_ms"], 1600)
+            self.assertNotEqual(serial["run_id"], parallel["run_id"])
+            self.assertEqual(tch.validate_run(serial), [])
+            self.assertEqual(tch.validate_run(parallel), [])
+            self.assertEqual(parallel["comparability_key"]["effective_jobs"], 4)
+            self.assertEqual(parallel["comparability_key"]["cache_temperature"], "cold")
+
+    def test_varied_factor_indicates_cause_without_attributing_savings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = self._serial_and_parallel(tmp)
+            comparison = tch.compute_trends([serial, parallel])[1]["baseline_comparison"]
+            self.assertEqual(comparison["status"], "NO_COMPARABLE_BASELINE")
+            self.assertEqual(comparison["reason"], "PARALLELISM_MISMATCH")
+            self.assertIsNone(comparison["savings_pct"])
+            self.assertIsNone(comparison["wall_savings_pct"])
+
+            same_jobs_cold = self._parallel_run(
+                tmp, "same-jobs", "cccc3333", "2026-12-21T10:10:00Z", 650, 1, "cold",
+                [{"gate": "test:crate-a", "kind": "test", "status": "PASS", "duration_ms": 1600, "exit_code": 0}],
+            )
+            cache_cmp = tch.compute_trends([serial, same_jobs_cold])[1]["baseline_comparison"]
+            self.assertEqual(cache_cmp["reason"], "CACHE_TEMPERATURE_MISMATCH")
+            self.assertIsNone(cache_cmp["savings_pct"])
+
+            equivalent = self._parallel_run(
+                tmp, "equivalent", "dddd4444", "2026-12-21T10:15:00Z", 700, 1, "warm",
+                [{"gate": "test:crate-a", "kind": "test", "status": "PASS", "duration_ms": 800, "exit_code": 0}],
+            )
+            ok = tch.compute_trends([serial, equivalent])[1]["baseline_comparison"]
+            self.assertEqual(ok["status"], "COMPARABLE")
+            self.assertEqual(ok["accumulated_delta_ms"], -200)
+            self.assertEqual(ok["delta_ms"], -200)
+            self.assertEqual(ok["wall_delta_ms"], -300)
+            self.assertEqual(ok["wall_savings_pct"], 30.0)
+
+    def test_concurrent_and_unknown_limits_are_excluded_and_declared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = self._serial_and_parallel(tmp)
+            contaminated = json.loads(json.dumps(parallel))
+            contaminated["concurrent_trial"] = True
+            contaminated["initial_resources"] = dict(contaminated["initial_resources"], limits="UNKNOWN")
+            metrics = tch.summarize_phases([serial, contaminated])
+            execution = metrics["execution"]
+            self.assertEqual(execution["samples"], 1)
+            self.assertEqual(execution["excluded_concurrent"], 2)
+            self.assertEqual(execution["excluded_unknown_limits"], 0)
+            # One included sample is reported but below the interpretable
+            # minimum (HSP-591 amendment B).
+            self.assertFalse(execution["interpretable"])
+            self.assertIsNotNone(execution["p50_ms"])
+            self.assertIn("CONCURRENT_TRIAL_EXCLUDED", execution["reasons"])
+            self.assertIn("TOO_FEW_SAMPLES", execution["reasons"])
+
+            only_bad = tch.summarize_phases([contaminated])
+            self.assertEqual(only_bad["execution"]["samples"], 0)
+            self.assertFalse(only_bad["execution"]["interpretable"])
+            self.assertIsNone(only_bad["execution"]["p50_ms"])
+            self.assertIsNone(only_bad["execution"]["p95_ms"])
+
+    def test_summaries_are_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = self._serial_and_parallel(tmp)
+            runs = [serial, parallel]
+            snapshot = json.loads(json.dumps(runs))
+            tch.compute_trends(runs)
+            tch.summarize_phases(runs)
+            self.assertEqual(runs, snapshot)
+
+    def test_second_write_with_same_run_id_keeps_both_history_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            root = Path(tmp) / "target" / "reports"
+            other = json.loads(json.dumps(serial))
+            other["wall_duration_ms"] = 999
+            self.assertEqual(tch._write_run(dict(serial), root, root, render=False), 0)
+            self.assertEqual(tch._write_run(other, root, root, render=False), 0)
+            files = sorted((root / "runs").glob("*.json"))
+            self.assertEqual(len(files), 2)
+            ids = {json.loads(p.read_text(encoding="utf-8"))["run_id"] for p in files}
+            self.assertEqual(len(ids), 2)
+
+    def test_too_few_samples_are_reported_but_not_interpretable(self):
+        def one_run(idx):
+            return {
+                "schema": tch.SCHEMA,
+                "run_id": f"run-{idx}",
+                "recorded_at": f"2026-12-21T10:0{idx}:00Z",
+                "mode": "pipeline",
+                "commit": {"sha": f"abc000{idx}", "short": f"abc000{idx}", "branch": "main", "base_commit": ""},
+                "selected_suite": "pipeline:full",
+                "phases": [tch._make_phase("execution", "gate", 100 * (idx + 1), "PASSED")],
+                "total_duration_ms": 100 * (idx + 1),
+                "counts_unit": "stages",
+                "test_counts": {"PASSED": 1, "FAILED": 0, "NOT_RUN": 0},
+                "initial_resources": {"cpu_cores": 8, "mem_total_kib": 16000000, "limits": "bounded"},
+                "failures": [],
+            }
+
+        for n in (1, 2):
+            bucket = tch.summarize_phases([one_run(i) for i in range(n)])["execution"]
+            self.assertEqual(bucket["samples"], n)
+            self.assertFalse(bucket["interpretable"])
+            self.assertIn("TOO_FEW_SAMPLES", bucket["reasons"])
+            self.assertIsNotNone(bucket["p50_ms"])
+            self.assertIsNotNone(bucket["p95_ms"])
+
+        bucket = tch.summarize_phases([one_run(i) for i in range(3)])["execution"]
+        self.assertTrue(bucket["interpretable"])
+        self.assertNotIn("TOO_FEW_SAMPLES", bucket["reasons"])
+
+    def test_html_never_mixes_wall_and_accumulated_magnitudes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = self._serial_and_parallel(tmp)
+            legacy = json.loads(json.dumps(serial))
+            legacy["run_id"] = "legacy-1"
+            legacy["recorded_at"] = "2026-12-21T09:00:00Z"
+            legacy["wall_duration_ms"] = "UNKNOWN"
+            html_text = tch.render_html([legacy, serial, parallel], Path(tmp) / "index.html").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Latest Wall / Accumulated Work", html_text)
+            self.assertNotIn("Latest Total Time", html_text)
+            self.assertNotIn("wallOrAccum", html_text)
+            self.assertIn("Blue line: wall time only", html_text)
+            self.assertIn("accumulated-only point, not a wall point", html_text)
+            self.assertIn("wall UNKNOWN", html_text)
+
+    def test_write_run_identical_rerecord_reuses_existing_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            root = Path(tmp) / "target" / "reports"
+            self.assertEqual(tch._write_run(dict(serial), root, root, render=False), 0)
+            self.assertEqual(tch._write_run(dict(serial), root, root, render=False), 0)
+            self.assertEqual(len(list((root / "runs").glob("*.json"))), 1)
+            other = json.loads(json.dumps(serial))
+            other["wall_duration_ms"] = 999
+            self.assertEqual(tch._write_run(other, root, root, render=False), 0)
+            self.assertEqual(tch._write_run(dict(other), root, root, render=False), 0)
+            self.assertEqual(len(list((root / "runs").glob("*.json"))), 2)
+            self.assertEqual(list((root / "runs").glob(".tmp-*.json")), [])
+
+    def test_write_run_parallel_collision_keeps_every_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            root = Path(tmp) / "target" / "reports"
+            from concurrent.futures import ThreadPoolExecutor
+
+            def record(wall):
+                run = json.loads(json.dumps(serial))
+                run["wall_duration_ms"] = wall
+                return tch._write_run(run, root, root, render=False)
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(record, range(1000, 1008)))
+            self.assertEqual(results, [0] * 8)
+            files = sorted((root / "runs").glob("*.json"))
+            self.assertEqual(len(files), 8)
+            ids = set()
+            for path in files:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                ids.add(data["run_id"])
+                self.assertEqual(tch.validate_run(data), [])
+            self.assertEqual(len(ids), 8)
+            self.assertEqual(list((root / "runs").glob(".tmp-*.json")), [])
+
+    def test_configuration_unknown_spellings_never_compare_equal(self):
+        self.assertEqual(tch._normalize_configuration("unknown"), "UNKNOWN")
+        self.assertEqual(tch._normalize_configuration(" Unknown "), "UNKNOWN")
+
+        def keyed(idx, configuration):
+            run = _run(1000, at=f"2026-12-21T10:0{idx}:00Z")
+            run["initial_resources"] = dict(run["initial_resources"], cpu_governor="performance")
+            run["comparability_key"] = {
+                "selected_suite": run["selected_suite"],
+                "mode": "run",
+                "counts_unit": "tests",
+                "limits_class": "bounded",
+                "cpu_cores": 8,
+                "mem_total_kib": 16000000,
+                "cpu_governor": "performance",
+                "effective_jobs": 2,
+                "cache_temperature": "warm",
+                "configuration": configuration,
+            }
+            return run
+
+        comparison = tch.compute_trends([keyed(0, "unknown"), keyed(1, "UNKNOWN")])[1]["baseline_comparison"]
+        self.assertEqual(comparison["reason"], "CONFIGURATION_MISMATCH")
+        self.assertIsNone(comparison["savings_pct"])
+
+    def test_cpu_governor_is_a_comparability_factor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, _ = self._serial_and_parallel(tmp)
+            self.assertEqual(serial["comparability_key"]["cpu_governor"], "performance")
+            other_gov = json.loads(json.dumps(serial))
+            other_gov["run_id"] = "gov-2"
+            other_gov["recorded_at"] = "2026-12-21T10:20:00Z"
+            other_gov["comparability_key"] = dict(
+                other_gov["comparability_key"], cpu_governor="powersave"
+            )
+            comparison = tch.compute_trends([serial, other_gov])[1]["baseline_comparison"]
+            self.assertEqual(comparison["reason"], "CPU_GOVERNOR_MISMATCH")
+            self.assertIsNone(comparison["savings_pct"])
+
+    def test_test_affected_emits_known_comparability_factors(self):
+        repo = Path(__file__).resolve().parent.parent
+        planner = (repo / "scripts" / "test-affected.py").read_text(encoding="utf-8")
+        shell = (repo / "scripts" / "test-affected.sh").read_text(encoding="utf-8")
+        self.assertIn('"effective_jobs": effective_jobs', planner)
+        self.assertIn('"cache_temperature": getattr(args, "cache_temperature", "unknown")', planner)
+        self.assertIn('"configuration": getattr(args, "configuration", "UNKNOWN")', planner)
+        self.assertIn('--effective-jobs "${MAX_JOBS}"', shell)
+        self.assertIn("HODEI_CACHE_TEMPERATURE", shell)
+        self.assertIn("HODEI_CONFIGURATION", shell)
+
+    def test_pipeline_kts_declares_cost_comparability_factors(self):
+        repo = Path(__file__).resolve().parent.parent
+        pipeline = (repo / "pipeline.kts").read_text(encoding="utf-8")
+        self.assertIn("costComparabilityFlags", pipeline)
+        self.assertIn("--effective-jobs", pipeline)
+        self.assertIn("--cache-temperature", pipeline)
+        self.assertIn("--configuration", pipeline)
+        self.assertIn("HODEI_EFFECTIVE_JOBS", pipeline)
 
 
 if __name__ == "__main__":
