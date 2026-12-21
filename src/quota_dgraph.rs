@@ -82,7 +82,17 @@
 //! time. Tickets declared before the predicate existed carry no
 //! kind and complete as settlers -- the previous behaviour, kept
 //! for reservations already standing at upgrade; the predicate is
-//! additive, so no migration rewrites them.
+//! additive, so no migration rewrites them. Two review refinements
+//! harden the edges: the absence of a standing settler intent is
+//! re-checked **inside** the receipt-at-zero transaction's gate, so
+//! a settler declaring in the interleave aborts that receipt and
+//! the completion retries and defers; and a re-declaration of the
+//! same ticket and digest with a different kind rewrites the
+//! persisted kind while the reservation stands (a different length
+//! is an explicit error), so a resumable upload that switches from
+//! settling to adopting on retry never completes under its stale
+//! first declaration. A persisted kind this build does not know is
+//! corruption: declaring and completing fail closed on it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -857,13 +867,19 @@ impl DgraphQuotaStore {
     /// scope, before the writer commits anything to the CAS. A crash
     /// after that commit leaves this intent standing on an expiring
     /// ticket, which the reconciler answers without a new upload.
-    /// Re-declaring the same digest is a constata; declaring a second
-    /// digest on one ticket contradicts the contract.
-    ///
-    /// `transition` (HSP-586) is persisted beside the digest: whether
-    /// this attempt introduces the bytes or adopts content the CAS
-    /// already held is the fact completion needs after a crash to
-    /// avoid charging already-imputed bytes a second time.
+    /// Re-declaring the same digest, length and transition is a
+    /// constata; declaring a second digest on one ticket contradicts
+    /// the contract. A re-declaration of the same digest and length
+    /// with a **different transition** rewrites the persisted kind
+    /// while the reservation stands (HSP-586 review): a resumable
+    /// upload may first declare as introducer and, on resume, find
+    /// its own earlier commit already in the CAS and adopt instead --
+    /// the persisted kind must follow, or completion after a crash
+    /// would charge under the stale first declaration. The same
+    /// digest with a **different length** is an explicit error,
+    /// never a silent acceptance. A persisted transition value this
+    /// build does not know is corruption and error here too: nothing
+    /// is imputed or rewritten by guessing at it.
     #[allow(clippy::too_many_arguments)]
     pub async fn declare_content(
         &self,
@@ -898,9 +914,31 @@ impl DgraphQuotaStore {
                 });
             }
             if ticket.content.as_deref() == Some(content_id) {
-                return Ok(());
-            }
-            if ticket.content.is_some() {
+                // Fail closed on a persisted kind this build does
+                // not know (HSP-586 review): never constata or
+                // rewrite over corruption by guessing at it.
+                let standing = ContentTransition::from_persisted(
+                    ticket.content_transition.as_deref(),
+                )
+                .map_err(|unknown| {
+                    QuotaGraphError::Corrupt(format!(
+                        "the ticket '{ticket_id}' persists an unknown content transition '{unknown}'"
+                    ))
+                })?;
+                if ticket.content_bytes != Some(length) {
+                    return Err(QuotaGraphError::Corrupt(format!(
+                        "the ticket '{ticket_id}' already declared '{content_id}' with a different length"
+                    )));
+                }
+                if standing == transition {
+                    return Ok(());
+                }
+                // Same digest and length, different kind: fall
+                // through to the guarded Declare write below, which
+                // rewrites the persisted transition (and renews the
+                // lease) in one revision while the ticket stands
+                // reserved -- no release, no second reservation.
+            } else if ticket.content.is_some() {
                 return Err(QuotaGraphError::Corrupt(format!(
                     "the ticket '{ticket_id}' already declared a different content"
                 )));
@@ -1096,12 +1134,26 @@ impl DgraphQuotaStore {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(nodes.iter().any(|node| {
-            text_of(node, "hodei.quota.ticket.key").as_deref() != Some(own_ticket_key)
-                && ContentTransition::from_persisted(
-                    text_of(node, "hodei.quota.ticket.content_transition").as_deref(),
-                ) == ContentTransition::Settle
-        }))
+        for node in &nodes {
+            if text_of(node, "hodei.quota.ticket.key").as_deref() == Some(own_ticket_key) {
+                continue;
+            }
+            // Fail closed (HSP-586 review): another ticket's unknown
+            // persisted kind is corruption to surface, never a guess
+            // at whether it owns the charge.
+            let standing = ContentTransition::from_persisted(
+                text_of(node, "hodei.quota.ticket.content_transition").as_deref(),
+            )
+            .map_err(|unknown| {
+                QuotaGraphError::Corrupt(format!(
+                    "a standing intent persists an unknown content transition '{unknown}'"
+                ))
+            })?;
+            if standing == ContentTransition::Settle {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1222,6 +1274,7 @@ impl DgraphQuotaStore {
                     stored_after,
                     expired_at: None,
                     content_id: None,
+                    guard_no_other_settle_intent: false,
                 },
             )
             .await?;
@@ -1522,10 +1575,17 @@ impl DgraphQuotaStore {
             // that absence. The receipt at zero is created only when
             // no settler's intent still stands; while one stands,
             // completion defers without a receipt, exactly as a live
-            // adoption does, so the owed charge is not stranded.
+            // adoption does, so the owed charge is not stranded. An
+            // unknown persisted kind fails closed here (HSP-586
+            // review): completion errors instead of imputing.
             let adopting = ContentTransition::from_persisted(
                 ticket.content_transition.as_deref(),
-            ) == ContentTransition::Adopt;
+            )
+            .map_err(|unknown| {
+                QuotaGraphError::Corrupt(format!(
+                    "the ticket '{ticket_id}' persists an unknown content transition '{unknown}'"
+                ))
+            })? == ContentTransition::Adopt;
             let deferring_to_settle_intent = adopting
                 && !read.digest_receipt_present
                 && self
@@ -1560,6 +1620,15 @@ impl DgraphQuotaStore {
                         stored_after,
                         expired_at: Some(now),
                         content_id: Some(content_id),
+                        // The receipt-at-zero this completion may
+                        // create is guarded **inside** the
+                        // transaction (HSP-586 review): the
+                        // pre-check above is only a candidate set,
+                        // and a settler declaring in the interleave
+                        // must abort this commit so the retry
+                        // defers without a receipt instead of
+                        // stranding the settler's charge at zero.
+                        guard_no_other_settle_intent: adopting && creating_digest,
                     },
                 )
                 .await?
@@ -1670,12 +1739,50 @@ impl DgraphQuotaStore {
                 digest_receipt = dql_string(digest_receipt),
             ));
         }
+        // The settle-intent guard (HSP-586 review), evaluated inside
+        // this transaction's own snapshot like every receipt gate:
+        // other reserved tickets in the tenant carrying a settler's
+        // intent for the same content -- `settle`, or no persisted
+        // transition (the pre-HSP-586 reading) -- excluding this
+        // ticket itself. The gate below requires their absence, so a
+        // settler declaring between the caller's pre-check and this
+        // commit aborts the receipt-at-zero instead of stranding
+        // the settler's charge.
+        let settle_guard = matches!(
+            &advance,
+            ScopeAdvance::Consume {
+                guard_no_other_settle_intent: true,
+                content_id: Some(_),
+                ..
+            }
+        );
+        if let ScopeAdvance::Consume {
+            tenant,
+            content_id: Some(content),
+            guard_no_other_settle_intent: true,
+            ..
+        } = &advance
+        {
+            query.push_str(&format!(
+                "  sint as var(func: eq(hodei.quota.ticket.content, {content})) \
+                 @filter(eq(hodei.quota.ticket.state, \"reserved\") \
+                 AND eq(hodei.quota.ticket.tenant, {tenant}) \
+                 AND NOT eq(hodei.quota.ticket.key, {ticket}) \
+                 AND NOT eq(hodei.quota.ticket.content_transition, \"adopt\"))\n",
+                content = dql_string(content),
+                tenant = dql_string(tenant),
+                ticket = dql_string(ticket_graph_key),
+            ));
+        }
         query.push_str("  check_led(func: uid(led)) { uid }\n  check_tick(func: uid(tick)) { uid }\n  check_tok(func: uid(tok)) { uid }\n");
         if receipt_graph_key.is_some() {
             query.push_str("  check_rec(func: uid(rec)) { uid }\n");
         }
         if digest_receipt_graph_key.is_some() {
             query.push_str("  check_drec(func: uid(drec)) { uid }\n");
+        }
+        if settle_guard {
+            query.push_str("  check_sint(func: uid(sint)) { uid }\n");
         }
         query.push('}');
 
@@ -1705,8 +1812,19 @@ impl DgraphQuotaStore {
         } else {
             ""
         };
-        let gate =
-            format!("{ledger_gate} AND eq(len(tok), 0) AND {ticket_gate}{receipt_gate}{digest_gate}");
+        // The settle-intent guard (HSP-586 review): same pattern as
+        // the receipt gates -- evaluated against this transaction's
+        // snapshot, so a settler intent declared after the caller's
+        // read but before this commit makes the condition false and
+        // the whole advance (receipt included) does not land.
+        let settle_gate = if settle_guard {
+            " AND eq(len(sint), 0)"
+        } else {
+            ""
+        };
+        let gate = format!(
+            "{ledger_gate} AND eq(len(tok), 0) AND {ticket_gate}{receipt_gate}{digest_gate}{settle_gate}"
+        );
 
         let nquads = match &advance {
             ScopeAdvance::Reserve {
@@ -1938,11 +2056,21 @@ impl DgraphQuotaStore {
                 } else {
                     0
                 };
+                let settle_intent = if settle_guard {
+                    count("check_sint").ok_or_else(|| {
+                        QuotaGraphError::Corrupt(
+                            "missing transaction settle-intent witness".into(),
+                        )
+                    })?
+                } else {
+                    0
+                };
                 Ok(ledger == expected_ledger
                     && ticket == expected_ticket
                     && token == 0
                     && receipt == 0
-                    && digest_receipt == 0)
+                    && digest_receipt == 0
+                    && settle_intent == 0)
             }
             Err(GraphClientError::UpsertConflict { .. }) => Ok(false),
             Err(error) => Err(QuotaGraphError::unavailable(error)),
@@ -1974,6 +2102,16 @@ enum ScopeAdvance<'a> {
     /// the ticket still carrying `content_id` as its declared intent,
     /// so a renewal between read and commit is never settled from
     /// under its live writer.
+    ///
+    /// With `guard_no_other_settle_intent` set (HSP-586 review: an
+    /// adopter's completion creating the digest receipt at zero),
+    /// the gate additionally requires that **no** other reserved
+    /// ticket in the tenant carries a settler's intent for the same
+    /// content **at the commit snapshot** -- the check a caller made
+    /// before the transaction is only a candidate set, and a settler
+    /// declaring in the interleave must abort this receipt so the
+    /// completion retries and defers without one, leaving the
+    /// charge to the settler who owns it.
     Consume {
         tenant: &'a str,
         account: &'a str,
@@ -1981,6 +2119,7 @@ enum ScopeAdvance<'a> {
         stored_after: u64,
         expired_at: Option<DateTime<Utc>>,
         content_id: Option<&'a str>,
+        guard_no_other_settle_intent: bool,
     },
     /// A durable intent declaration (HSP-507): the ticket's content
     /// predicates are written and its lease renewed; the ledger

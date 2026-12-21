@@ -229,13 +229,18 @@ impl ContentTransition {
         }
     }
 
-    /// The transition a persisted value names; an absent or unknown
-    /// value reads as `Settle` (the pre-HSP-586 behaviour, kept for
-    /// reservations declared before the predicate existed).
-    pub fn from_persisted(value: Option<&str>) -> Self {
+    /// The transition a persisted value names. **Absent** reads as
+    /// `Settle` (the pre-HSP-586 behaviour, kept for reservations
+    /// declared before the predicate existed -- the accepted
+    /// mixed-deployment window). A **present but unknown** value is
+    /// corruption, never a guess: it returns the offending value so
+    /// the caller fails closed with an explicit quota authority
+    /// error instead of imputing bytes by default (HSP-586 review).
+    pub fn from_persisted(value: Option<&str>) -> Result<Self, String> {
         match value {
-            Some("adopt") => ContentTransition::Adopt,
-            _ => ContentTransition::Settle,
+            None | Some("settle") => Ok(ContentTransition::Settle),
+            Some("adopt") => Ok(ContentTransition::Adopt),
+            Some(unknown) => Err(unknown.to_owned()),
         }
     }
 }
@@ -1482,6 +1487,37 @@ mod tests {
         let mut second = gate.begin("alice", Some(40)).await.expect("admitted");
         second.settle_content("digest-b", 40).await.expect("settles");
         assert_eq!(gate.usage("alice").stored_bytes, 140);
+    }
+
+    /// HSP-586 review -- a persisted transition value is read fail-closed:
+    /// absent keeps the pre-HSP-586 `Settle` reading (the accepted
+    /// mixed-deployment window), the two known values read as
+    /// themselves, and any other present value is an explicit error
+    /// naming the corruption -- never a default imputation.
+    #[test]
+    fn a_persisted_transition_reads_absent_as_settle_and_unknown_as_error() {
+        assert_eq!(
+            ContentTransition::from_persisted(None),
+            Ok(ContentTransition::Settle),
+            "absent is the pre-HSP-586 ticket: settle, as before"
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("settle")),
+            Ok(ContentTransition::Settle)
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("adopt")),
+            Ok(ContentTransition::Adopt)
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("charge-twice")),
+            Err("charge-twice".to_owned()),
+            "an unknown persisted value fails closed, naming itself"
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("")),
+            Err(String::new())
+        );
     }
 
     /// HSP-507 (AC2) -- the legacy transition: content charged by the

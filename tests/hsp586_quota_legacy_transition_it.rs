@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use hodei_artifacts_api::quota::{ContentTransition, QuotaLimits};
-use hodei_artifacts_api::quota_dgraph::{DgraphQuotaStore, QuotaObserved};
+use hodei_artifacts_api::quota_dgraph::{DgraphQuotaStore, QuotaGraphError, QuotaObserved};
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_graph_client::schema::dql_string;
 use hodei_graph_client::{GraphClient, GraphClientConfig, Tenant};
@@ -1082,4 +1082,284 @@ async fn t8_new_object_two_concurrent_adopters_charge_once_to_introducer() {
     assert_eq!(carol.stored, 0, "concurrent adopters are never charged");
     assert_eq!(receipts, 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T12 (HSP-586 review, Q3) -- a resumable session declares first as
+/// settler; its own earlier CAS commit is there on retry, so the
+/// same ticket re-declares as adopter. The re-declaration must
+/// rewrite the persisted kind (a different length is an explicit
+/// error, never silent), and completing the expired intent after
+/// caducity must settle at zero: the legacy charge stands exactly
+/// once and no receipt is stolen at charge.
+#[tokio::test]
+async fn t12_redeclare_with_a_different_transition_updates_the_persisted_kind() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let tenant = run_tenant("t12");
+    let limits = the_limits();
+    let now = Utc::now();
+    let t0 = now - ChronoDuration::seconds(300);
+    let expired_lease = t0 + ChronoDuration::seconds(120);
+
+    let (dir, cas) = cas_store("t12");
+    let digest = legacy_charge(&client, &store, &tenant, "acct-a", &limits, &cas, 31).await;
+
+    // First attempt of the resumable session: declares as settler.
+    reserve_expiring(
+        &store,
+        &tenant,
+        "acct-a",
+        "session-writer",
+        400,
+        &limits,
+        expired_lease,
+    )
+    .await;
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "session-writer",
+            &digest.value,
+            400,
+            ContentTransition::Settle,
+            expired_lease,
+            t0,
+        )
+        .await
+        .expect("the first declaration stands as settle");
+
+    // A re-declaration with a different length contradicts the
+    // standing intent: explicit error, never silent acceptance.
+    let wrong_length = store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "session-writer",
+            &digest.value,
+            999,
+            ContentTransition::Adopt,
+            expired_lease,
+            t0,
+        )
+        .await;
+    assert!(
+        matches!(wrong_length, Err(QuotaGraphError::Corrupt(_))),
+        "a different length on redeclare is an explicit error: {wrong_length:?}"
+    );
+
+    // The retry finds its own commit already in the CAS and
+    // re-declares as adopter on the same ticket: the persisted kind
+    // follows, in the same reservation.
+    store
+        .declare_content(
+            &tenant,
+            "acct-a",
+            "session-writer",
+            &digest.value,
+            400,
+            ContentTransition::Adopt,
+            expired_lease,
+            t0,
+        )
+        .await
+        .expect("the re-declaration rewrites the kind to adopt");
+    // Death after the retry's declaration; the lease caducates.
+
+    assert!(
+        store
+            .complete_content_intent(
+                &tenant,
+                "acct-a",
+                "session-writer",
+                &digest.value,
+                400,
+                "session-writer",
+                now,
+            )
+            .await
+            .expect("the intent completes"),
+        "the CAS-confirmed intent resolves"
+    );
+    let after = store
+        .observe(&tenant, "acct-a")
+        .await
+        .expect("the ledger reads");
+    let pending = store
+        .pending_content_intents(&tenant, now)
+        .await
+        .expect("the pending intents list");
+    let digest_key = format!(
+        "{}/receipts/{}",
+        ledger_key_of(&tenant, "cas"),
+        digest.value
+    );
+    let receipts = receipt_copies(&client, &digest_key).await;
+    eprintln!(
+        "T12 observed stored={} in_flight={} pending={} receipts={}",
+        after.stored,
+        after.in_flight,
+        pending.len(),
+        receipts
+    );
+    assert_eq!(
+        after.stored, 400,
+        "the legacy charge stands exactly once under the rewritten kind"
+    );
+    assert_eq!(after.in_flight, 0, "no reserve stays pending");
+    assert!(pending.is_empty(), "no intent stays pending: {pending:?}");
+    assert_eq!(receipts, 1, "the receipt is created once, at zero");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T13 (HSP-586 review, Q1) -- a settler declaring in the interleave
+/// of an adopter completion that is about to create the receipt at
+/// zero. Repeated concurrency (20 rounds, barrier release; there is
+/// deliberately no intra-store hook, so this asserts the outcome of
+/// the race in every round rather than one scripted interleave):
+/// the physical bytes are charged exactly once, to the introducer's
+/// account, in every round.
+#[tokio::test]
+async fn t13_settle_declaring_racing_an_adopter_completion_charges_once_to_introducer() {
+    let Some((client, store)) = open_store().await else {
+        return;
+    };
+    let _guard = SERIAL.lock().await;
+    let limits = the_limits();
+    let now = Utc::now();
+    let t0 = now - ChronoDuration::seconds(300);
+    let expired_lease = t0 + ChronoDuration::seconds(120);
+
+    for round in 0..20 {
+        let tenant = run_tenant(&format!("t13r{round}"));
+        let (dir, cas) = cas_store(&format!("t13r{round}"));
+        let bytes = vec![32u8; 400];
+        let digest = ContentDigest::of_bytes(&bytes);
+        cas.put(&bytes).await.expect("the CAS commit landed");
+
+        // The adopter: intent declared as adopt, lease caducated.
+        reserve_expiring(
+            &store,
+            &tenant,
+            "acct-b",
+            "adopter",
+            400,
+            &limits,
+            expired_lease,
+        )
+        .await;
+        store
+            .declare_content(
+                &tenant,
+                "acct-b",
+                "adopter",
+                &digest.value,
+                400,
+                ContentTransition::Adopt,
+                expired_lease,
+                t0,
+            )
+            .await
+            .expect("the adopter intent declares");
+        // The introducer's reservation stands; its declaration races.
+        reserve_expiring(
+            &store,
+            &tenant,
+            "acct-a",
+            "introducer",
+            400,
+            &limits,
+            expired_lease,
+        )
+        .await;
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let settle_store = store.clone();
+        let settle_barrier = barrier.clone();
+        let settle_digest = digest.value.clone();
+        let settle_tenant = tenant.clone();
+        let settler = tokio::spawn(async move {
+            settle_barrier.wait().await;
+            settle_store
+                .declare_content(
+                    &settle_tenant,
+                    "acct-a",
+                    "introducer",
+                    &settle_digest,
+                    400,
+                    ContentTransition::Settle,
+                    expired_lease,
+                    t0,
+                )
+                .await
+                .expect("the introducer intent declares")
+        });
+
+        barrier.wait().await;
+        // Let the settler's declaration get under way, then complete
+        // the adopter concurrently with it.
+        tokio::task::yield_now().await;
+        assert!(
+            store
+                .complete_content_intent(
+                    &tenant,
+                    "acct-b",
+                    "adopter",
+                    &digest.value,
+                    400,
+                    "adopter",
+                    now,
+                )
+                .await
+                .expect("the adopter intent completes"),
+            "round {round}: the adopter intent resolves"
+        );
+        settler.await.expect("the settler task joins");
+        assert!(
+            store
+                .complete_content_intent(
+                    &tenant,
+                    "acct-a",
+                    "introducer",
+                    &digest.value,
+                    400,
+                    "introducer",
+                    now,
+                )
+                .await
+                .expect("the introducer intent completes"),
+            "round {round}: the introducer intent resolves"
+        );
+
+        let alice = store
+            .observe(&tenant, "acct-a")
+            .await
+            .expect("the ledger reads");
+        let bob = store
+            .observe(&tenant, "acct-b")
+            .await
+            .expect("the ledger reads");
+        let digest_key = format!(
+            "{}/receipts/{}",
+            ledger_key_of(&tenant, "cas"),
+            digest.value
+        );
+        let receipts = receipt_copies(&client, &digest_key).await;
+        eprintln!(
+            "T13 round {round} observed acct-a={} acct-b={} receipts={}",
+            alice.stored, bob.stored, receipts
+        );
+        assert_eq!(
+            alice.stored, 400,
+            "round {round}: a new object is charged once, to its introducer"
+        );
+        assert_eq!(
+            bob.stored, 0,
+            "round {round}: the racing adopter never charges"
+        );
+        assert_eq!(receipts, 1, "round {round}: exactly one receipt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
