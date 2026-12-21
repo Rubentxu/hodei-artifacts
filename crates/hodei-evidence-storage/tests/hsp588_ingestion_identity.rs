@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use hodei_evidence::{
     ContentDigest, ContentRef, ContentStore, EventEnvelope, EventId, EventLedger, EventPage,
-    EventType,
-    EvidenceId, EvidenceIngestion, EvidencePayload, EvidenceRecord, EvidenceStore, EvidenceType,
-    EvidenceVerification, ExpectedVersion, IdempotencyKey, IngestionEnvelope, IngestionOutcome,
-    IngestionRequest, LedgerCursor, LedgerError, Normalization, Producer, SourceRef, StoreError,
+    EventType, EvidenceId, EvidenceIngestion, EvidencePayload, EvidenceRecord, EvidenceStore,
+    EvidenceType, EvidenceVerification, ExpectedVersion, IdempotencyKey, IngestionEnvelope,
+    IngestionOutcome, IngestionRequest, LedgerCursor, LedgerError, Normalization, Producer,
+    SourceRef, StoreError,
 };
 use hodei_evidence_storage::{HmacEnvelopeAuthenticator, ProducerCredentials};
 use kernel::Hrn;
@@ -289,6 +289,7 @@ impl Fixture {
     /// A delivery under a shared account tenant, speaking about one
     /// subject, with explicit schema and validity: the shape under
     /// which a legacy-key collision between two subjects can happen.
+    #[allow(clippy::too_many_arguments)]
     fn request_claim(
         &self,
         tenant: &Hrn,
@@ -672,7 +673,7 @@ async fn seed_legacy_acceptance(
     let moment = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     let legacy_id = legacy_identity(
         tenant,
-        &[subject.clone()],
+        std::slice::from_ref(subject),
         &evidence_type,
         &producer.id,
         "immutable-run",
@@ -904,7 +905,11 @@ async fn legacy_event_of_the_same_claim_still_confirms_on_retry() {
         None,
         None,
     );
-    let outcome = fixture.service.ingest(request).await.expect("the retry reconciles");
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("the retry reconciles");
     assert_eq!(
         outcome,
         IngestionOutcome::AlreadyAccepted {
@@ -1053,7 +1058,11 @@ async fn a_historical_record_without_schema_reuses_for_a_schemaless_delivery() {
         None,
     );
     let historical_id = seed_historical_record(&fixture, &request).await;
-    let outcome = fixture.service.ingest(request).await.expect("the retry reconciles");
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("the retry reconciles");
     assert_eq!(
         outcome,
         IngestionOutcome::AlreadyAccepted {
