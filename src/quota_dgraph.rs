@@ -64,6 +64,25 @@
 //! so an intention is never destroyed before it is reconciled. The
 //! receipt gate arbitrates every race among settlers, adopters and
 //! the reconciler, and nothing here ever deletes shared content.
+//!
+//! # The persisted transition (HSP-586)
+//!
+//! The declaration also persists **which** transition the intent
+//! stands for -- `settle` when this attempt introduces the physical
+//! bytes, `adopt` when the CAS already held them -- on the ticket
+//! itself. Completion is where the kind decides: a settler's expired
+//! intent charges as HSP-507 left it, but an adopter's expired
+//! intent settles at **zero**, creating the digest receipt unless a
+//! settler's intent for the same digest still stands (then it
+//! defers without a receipt, exactly as a live adoption does). The
+//! crossing this closes is a legacy charge (bytes imputed without a
+//! digest receipt) whose adopter dies after declaring: without the
+//! persisted kind, completion could not tell that intent from an
+//! introducer's and charged the already-imputed bytes a second
+//! time. Tickets declared before the predicate existed carry no
+//! kind and complete as settlers -- the previous behaviour, kept
+//! for reservations already standing at upgrade; the predicate is
+//! additive, so no migration rewrites them.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,8 +98,8 @@ use kernel::application::ports::clock::{Clock, SystemClock};
 use serde_json::Value;
 
 use crate::quota::{
-    PendingContent, QuotaAuthorityFailure, QuotaLimits, QuotaRefusal, QuotaUsage,
-    StoredBytesAuthority,
+    ContentTransition, PendingContent, QuotaAuthorityFailure, QuotaLimits, QuotaRefusal,
+    QuotaUsage, StoredBytesAuthority,
 };
 
 /// How many attempts a quota operation may lose before giving up. Every
@@ -131,6 +150,7 @@ hodei.quota.ticket.owner: string .
 hodei.quota.ticket.lease_until: datetime .
 hodei.quota.ticket.content: string @index(exact) .
 hodei.quota.ticket.content_bytes: int .
+hodei.quota.ticket.content_transition: string @index(exact) .
 hodei.quota.receipt.key: string @index(exact) @upsert .
 hodei.quota.receipt.tenant: string @index(exact) .
 hodei.quota.receipt.account: string @index(exact) .
@@ -158,6 +178,7 @@ type HodeiQuotaTicket {
   hodei.quota.ticket.lease_until
   hodei.quota.ticket.content
   hodei.quota.ticket.content_bytes
+  hodei.quota.ticket.content_transition
 }
 type HodeiQuotaReceipt {
   hodei.quota.receipt.key
@@ -375,6 +396,10 @@ struct TicketRead {
     content: Option<String>,
     /// The byte length the intent declared with the digest.
     content_bytes: Option<u64>,
+    /// The transition the declared intent stands for (HSP-586), as
+    /// persisted: `settle` or `adopt`. Tickets declared before the
+    /// predicate existed carry none and complete as settlers.
+    content_transition: Option<String>,
 }
 
 /// One scope read: the ledger as the graph holds it now, plus the rows the
@@ -488,7 +513,8 @@ impl DgraphQuotaStore {
                 "  tick(func: eq(hodei.quota.ticket.key, {ticket})) {{ \
                  hodei.quota.ticket.bytes hodei.quota.ticket.state \
                  hodei.quota.ticket.lease_until hodei.quota.ticket.content \
-                 hodei.quota.ticket.content_bytes }}\n",
+                 hodei.quota.ticket.content_bytes \
+                 hodei.quota.ticket.content_transition }}\n",
                 ticket = dql_string(ticket),
             ));
         }
@@ -574,6 +600,10 @@ impl DgraphQuotaStore {
                                 .map(|instant| instant.with_timezone(&Utc)),
                             content: text_of(node, "hodei.quota.ticket.content"),
                             content_bytes: counter_of(node, "hodei.quota.ticket.content_bytes"),
+                            content_transition: text_of(
+                                node,
+                                "hodei.quota.ticket.content_transition",
+                            ),
                         })
                     }
                     n => {
@@ -829,6 +859,11 @@ impl DgraphQuotaStore {
     /// ticket, which the reconciler answers without a new upload.
     /// Re-declaring the same digest is a constata; declaring a second
     /// digest on one ticket contradicts the contract.
+    ///
+    /// `transition` (HSP-586) is persisted beside the digest: whether
+    /// this attempt introduces the bytes or adopts content the CAS
+    /// already held is the fact completion needs after a crash to
+    /// avoid charging already-imputed bytes a second time.
     #[allow(clippy::too_many_arguments)]
     pub async fn declare_content(
         &self,
@@ -837,6 +872,7 @@ impl DgraphQuotaStore {
         ticket_id: &str,
         content_id: &str,
         length: u64,
+        transition: ContentTransition,
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaGraphError> {
@@ -885,6 +921,7 @@ impl DgraphQuotaStore {
                     ScopeAdvance::Declare {
                         content_id,
                         length,
+                        transition,
                         lease_until,
                     },
                 )
@@ -1027,6 +1064,43 @@ impl DgraphQuotaStore {
             .unwrap_or_default();
         Ok(nodes.iter().any(|node| {
             text_of(node, "hodei.quota.ticket.key").as_deref() != Some(own_ticket_key)
+        }))
+    }
+
+    /// Whether some *other* reserved ticket in this tenant still
+    /// carries a **settler's** intent for `content_id` (HSP-586): a
+    /// standing settle intent owns the digest's charge (its owner's
+    /// settlement, or its completion after expiry), so completing an
+    /// adopter's expired intent defers to it -- zero bytes, no
+    /// receipt -- instead of creating the receipt at zero and
+    /// stranding the owed charge. The completing ticket's own intent
+    /// never counts. An intent with no persisted transition (declared
+    /// before HSP-586) reads as a settler, the previous behaviour.
+    async fn other_settle_intent_stands(
+        &self,
+        tenant: &Tenant,
+        content_id: &str,
+        own_ticket_key: &str,
+    ) -> Result<bool, QuotaGraphError> {
+        let query = format!(
+            "{{ q(func: eq(hodei.quota.ticket.content, {content})) \
+             @filter(eq(hodei.quota.ticket.state, \"reserved\") \
+             AND eq(hodei.quota.ticket.tenant, {tenant})) \
+             {{ hodei.quota.ticket.key hodei.quota.ticket.content_transition }} }}",
+            content = dql_string(content_id),
+            tenant = dql_string(tenant.as_str()),
+        );
+        let response = query_json(&self.client, &query).await?;
+        let nodes = response
+            .get("q")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(nodes.iter().any(|node| {
+            text_of(node, "hodei.quota.ticket.key").as_deref() != Some(own_ticket_key)
+                && ContentTransition::from_persisted(
+                    text_of(node, "hodei.quota.ticket.content_transition").as_deref(),
+                ) == ContentTransition::Settle
         }))
     }
 
@@ -1383,6 +1457,17 @@ impl DgraphQuotaStore {
     /// settled by this call, already settled by a racer, or no longer
     /// reserved. A ticket that is alive again or no longer carries
     /// the declared digest is left untouched (`false`).
+    ///
+    /// The persisted transition arbitrates the charge (HSP-586): a
+    /// settler's intent charges as above, but an adopter's intent --
+    /// bytes already imputed, perhaps by the legacy protocol without
+    /// a digest receipt -- settles at zero and never charges again.
+    /// Creating the receipt at zero is withheld while another
+    /// ticket's settle intent for the digest still stands, exactly
+    /// as a live adoption defers: the standing settler owns the
+    /// charge, and a receipt created here would strand it. An
+    /// intent with no persisted transition completes as a settler's,
+    /// the behaviour before HSP-586.
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_content_intent(
         &self,
@@ -1430,11 +1515,27 @@ impl DgraphQuotaStore {
                 // Alive again (or lease unreadable): not ours to settle.
                 return Ok(false);
             }
-            let creating_digest = !read.digest_receipt_present;
+            // The persisted transition arbitrates the charge
+            // (HSP-586): an adopter's expired intent settles at zero
+            // -- its bytes were already imputed, perhaps without a
+            // digest receipt, and must never be charged again for
+            // that absence. The receipt at zero is created only when
+            // no settler's intent still stands; while one stands,
+            // completion defers without a receipt, exactly as a live
+            // adoption does, so the owed charge is not stranded.
+            let adopting = ContentTransition::from_persisted(
+                ticket.content_transition.as_deref(),
+            ) == ContentTransition::Adopt;
+            let deferring_to_settle_intent = adopting
+                && !read.digest_receipt_present
+                && self
+                    .other_settle_intent_stands(tenant, content_id, &ticket_graph_key)
+                    .await?;
+            let creating_digest = !read.digest_receipt_present && !deferring_to_settle_intent;
             // The length the ticket itself declared wins over the
             // caller's copy: the intent on the row is the authority.
             let declared_length = ticket.content_bytes.unwrap_or(length);
-            let effective_bytes = if creating_digest {
+            let effective_bytes = if creating_digest && !adopting {
                 declared_length
             } else {
                 0
@@ -1738,17 +1839,20 @@ impl DgraphQuotaStore {
             ScopeAdvance::Declare {
                 content_id,
                 length,
+                transition,
                 lease_until,
             } => format!(
                 "uid(led) <hodei.quota.revision> \"{revision}\" .\n\
                  uid(led) <hodei.quota.updated_at> {now} .\n\
                  uid(tick) <hodei.quota.ticket.content> {content} .\n\
                  uid(tick) <hodei.quota.ticket.content_bytes> \"{length}\" .\n\
+                 uid(tick) <hodei.quota.ticket.content_transition> {transition} .\n\
                  uid(tick) <hodei.quota.ticket.lease_until> {until} .\n",
                 revision = next,
                 now = updated_at,
                 content = dql_string(content_id),
                 length = length,
+                transition = dql_string(transition.as_str()),
                 until = dql_string(&lease_until.to_rfc3339()),
             ),
             ScopeAdvance::Release { ticket_bytes, .. } => {
@@ -1880,10 +1984,12 @@ enum ScopeAdvance<'a> {
     },
     /// A durable intent declaration (HSP-507): the ticket's content
     /// predicates are written and its lease renewed; the ledger
-    /// counters do not move.
+    /// counters do not move. The transition kind (HSP-586) is
+    /// persisted beside them.
     Declare {
         content_id: &'a str,
         length: u64,
+        transition: ContentTransition,
         lease_until: DateTime<Utc>,
     },
     /// An abort: the ticket's reservation comes back.
@@ -2268,6 +2374,7 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
         ticket: &str,
         content_id: &str,
         length: u64,
+        transition: ContentTransition,
     ) -> Result<(), QuotaAuthorityFailure> {
         let now = self.clock.now();
         self.store
@@ -2277,6 +2384,7 @@ impl StoredBytesAuthority for DgraphQuotaAuthority {
                 ticket,
                 content_id,
                 length,
+                transition,
                 self.lease_until(now),
                 now,
             )
