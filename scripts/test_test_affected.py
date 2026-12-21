@@ -4488,6 +4488,230 @@ class TargetScopedPreflightAndVerdictTests(unittest.TestCase):
             self.assertIn("--lib", mixed_req["pure_command"])
 
 
+class SelectorBinariesAndBehaviourTests(unittest.TestCase):
+    def _package(self, root: Path) -> object:
+        return planner.Package(
+            {
+                "name": "demo-api",
+                "manifest_path": str(root / "Cargo.toml"),
+                "targets": [
+                    {"name": "demo_api", "kind": ["lib"], "src_path": str(root / "src" / "lib.rs")},
+                    {"name": "demo-api", "kind": ["bin"], "src_path": str(root / "src" / "main.rs")},
+                    {"name": "demo-tool", "kind": ["bin"], "src_path": str(root / "src" / "tool.rs")},
+                    {"name": "demo_contract", "kind": ["test"], "src_path": str(root / "tests" / "demo_contract.rs")},
+                    {"name": "demo_dgraph_it", "kind": ["test"], "src_path": str(root / "tests" / "demo_dgraph_it.rs")},
+                ],
+                "dependencies": [],
+            }
+        )
+
+    def test_package_union_includes_lib_bins_and_tests_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = self._package(root)
+            resolved = planner.resolve_gate_targets("cargo test -p demo-api", package, {})
+            union = [entry["target"] for entry in resolved]
+            self.assertEqual(
+                sorted(union),
+                ["bin:demo-api", "bin:demo-tool", "demo_contract", "demo_dgraph_it", "lib"],
+            )
+            self.assertEqual(len(union), len(set(union)))
+            reqs = planner.compute_gate_requirements(
+                {"gate": "test:demo-api", "kind": "test", "package": "demo-api",
+                 "command": "cargo test -p demo-api", "requirements": {}},
+                package, {},
+            )
+            self.assertIn("--bin demo-api", reqs["pure_command"])
+            self.assertIn("--bin demo-tool", reqs["pure_command"])
+            self.assertIn("--lib", reqs["pure_command"])
+            self.assertIn("--test demo_contract", reqs["pure_command"])
+            self.assertIn("--test demo_dgraph_it", reqs["integration_command"])
+            self.assertNotIn("--bin demo-api", reqs["integration_command"])
+            compile_cmd, covered = planner._compile_command_for_filtered_gates([
+                {"gate": "test:demo-api:pure", "package": "demo-api", "command": reqs["pure_command"]},
+                {"gate": "test:demo-api:it", "package": "demo-api", "command": reqs["integration_command"]},
+            ])
+            self.assertEqual(sorted(covered), ["test:demo-api:it", "test:demo-api:pure"])
+            self.assertIn("--bin demo-api", compile_cmd)
+            self.assertIn("--bin demo-tool", compile_cmd)
+            self.assertIn("--test demo_contract", compile_cmd)
+            self.assertIn("--test demo_dgraph_it", compile_cmd)
+
+    def test_real_workspace_union_conserves_binaries(self):
+        meta = planner.load_metadata(str(REPO_ROOT))
+        packages = {p.name: p for p in planner.build_packages(meta)}
+        suites = planner.parse_pipeline_suites(str(REPO_ROOT))
+        target_to_suite = {t: s for s, targets in suites.items() for t in targets}
+        for name in ("hodei-artifacts-api", "hodei-artifacts-cli"):
+            package = packages[name]
+            resolved = planner.resolve_gate_targets(f"cargo test -p {name}", package, target_to_suite)
+            union = [entry["target"] for entry in resolved]
+            expected = (
+                ["lib"]
+                + [f"bin:{t['name']}" for t in package.targets if "bin" in t["kind"]]
+                + [t["name"] for t in package.targets if "test" in t["kind"]]
+            )
+            self.assertEqual(sorted(union), sorted(expected), name)
+            self.assertEqual(len(union), len(set(union)), name)
+
+    def test_memory_iam_target_without_suite_does_not_require_podman(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "hsp572_iam_admin_it.rs"
+            src.write_text("struct InMemoryStore;\n#[test] fn t() {}\n", encoding="utf-8")
+            info = planner.classify_target_requirements("hsp572_iam_admin_it", "test", str(src), {})
+            self.assertTrue(info["pure"])
+            self.assertFalse(info["requires_podman"])
+            self.assertEqual(info["required_env"], [])
+
+    def test_podman_behaviour_in_sources_requires_podman_without_name_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "neutral_local.rs"
+            src.write_text('fn t() { let _ = std::process::Command::new("podman"); }\n', encoding="utf-8")
+            info = planner.classify_target_requirements("neutral_local", "test", str(src), {})
+            self.assertFalse(info["pure"])
+            self.assertTrue(info["requires_podman"])
+
+    def test_name_fallback_stays_conservative_without_source(self):
+        info = planner.classify_target_requirements("x_dgraph_it", "test", None, {})
+        self.assertTrue(info["requires_podman"])
+        self.assertFalse(info["pure"])
+
+    def test_source_closure_follows_included_modules_for_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "support").mkdir()
+            (root / "support" / "graph.rs").write_text(
+                'fn ep() -> String { std::env::var("HODEI_GRAPH_IT_ENDPOINT").unwrap() }\n',
+                encoding="utf-8",
+            )
+            src = root / "iam_local_it.rs"
+            src.write_text('#[path = "support/graph.rs"]\nmod graph;\n', encoding="utf-8")
+            assigned = planner.classify_target_requirements(
+                "iam_local_it", "test", str(src),
+                {"iam_local_it": "infrastructure (boot and processes)"},
+            )
+            self.assertEqual(assigned["required_env"], ["HODEI_GRAPH_IT_ENDPOINT"])
+            self.assertTrue(assigned["requires_dgraph"])
+            (root / "support" / "mod.rs").write_text(
+                'pub fn ep() -> String { std::env::var("HODEI_GRAPH_IT_ENDPOINT").unwrap() }\n',
+                encoding="utf-8",
+            )
+            src2 = root / "other_it.rs"
+            src2.write_text("mod support;\n", encoding="utf-8")
+            unassigned = planner.classify_target_requirements("other_it", "test", str(src2), {})
+            self.assertEqual(unassigned["required_env"], ["HODEI_GRAPH_IT_ENDPOINT"])
+            self.assertTrue(unassigned["requires_dgraph"])
+
+    def test_doc_command_sole_kind_and_mixed_rejected(self):
+        self.assertEqual(
+            planner._build_target_command("kernel", [{"target": "doc", "target_kind": "doc"}]),
+            "cargo test -p kernel --doc",
+        )
+        # Every --doc mixture fails clean through the planner channel
+        # (SystemExit 2 with the cause), never a traceback and never a
+        # command cargo would reject at run time.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            planner._build_target_command("kernel", [
+                {"target": "doc", "target_kind": "doc"},
+                {"target": "lib", "target_kind": "lib"},
+            ])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--doc", stderr.getvalue())
+        for command in (
+            "cargo test -p kernel --doc --lib",
+            "cargo test -p kernel --doc --test demo_contract",
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.compute_gate_requirements(
+                    {"gate": "doctest", "kind": "test", "package": "kernel",
+                     "command": command, "requirements": {}},
+                    None, {},
+                )
+            self.assertEqual(caught.exception.code, 2, command)
+            self.assertIn("--doc", stderr.getvalue(), command)
+        reqs = planner.compute_gate_requirements(
+            {"gate": "doctest", "kind": "test", "package": "kernel",
+             "command": "cargo test -p kernel --doc", "requirements": {}},
+            None, {},
+        )
+        self.assertEqual(reqs["scope"], "doc")
+
+    def test_incomplete_closure_never_clears_a_target_to_pure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Referenced file missing + incidental localhost token: the
+            # partial closure proves nothing, so resources are declared.
+            src = root / "local_thing.rs"
+            src.write_text(
+                '#[path = "support/missing.rs"]\nmod m;\n// talks to 127.0.0.1 only\n',
+                encoding="utf-8",
+            )
+            info = planner.classify_target_requirements("local_thing", "test", str(src), {})
+            self.assertFalse(info["pure"])
+            self.assertTrue(info["requires_podman"])
+            # include! is not followed: same conservative outcome even
+            # with an in-memory token and an integration-sounding name.
+            src2 = root / "hsp999_iam_admin_it.rs"
+            src2.write_text(
+                'include!("generated.rs");\nstruct InMemoryStore;\n', encoding="utf-8"
+            )
+            info2 = planner.classify_target_requirements(
+                "hsp999_iam_admin_it", "test", str(src2), {}
+            )
+            self.assertFalse(info2["pure"])
+            self.assertTrue(info2["requires_podman"])
+
+    def test_real_iam_targets_keep_their_declared_behaviour(self):
+        meta = planner.load_metadata(str(REPO_ROOT))
+        packages = {p.name: p for p in planner.build_packages(meta)}
+        suites = planner.parse_pipeline_suites(str(REPO_ROOT))
+        target_to_suite = {t: s for s, targets in suites.items() for t in targets}
+        api = packages["hodei-artifacts-api"]
+        local = next(t for t in api.targets if t["name"] == "hsp572_iam_admin_it")
+        info = planner.classify_target_requirements(
+            "hsp572_iam_admin_it", "test", local["src_path"], target_to_suite
+        )
+        self.assertTrue(info["pure"])
+        self.assertFalse(info["requires_podman"])
+        real = next(t for t in api.targets if t["name"] == "iam_scope")
+        info = planner.classify_target_requirements(
+            "iam_scope", "test", real["src_path"], target_to_suite
+        )
+        self.assertFalse(info["pure"])
+        self.assertTrue(info["requires_podman"])
+        self.assertEqual(info["required_env"], ["HODEI_GRAPH_IT_ENDPOINT"])
+
+    def test_cargo_absent_from_path_is_tool_absence(self):
+        stderr = io.StringIO()
+        with mock.patch.object(planner.shutil, "which", return_value=None):
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.load_metadata(str(REPO_ROOT))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("ausencia de herramienta", stderr.getvalue())
+
+    def test_cargo_exec_environment_error_is_config_not_absence(self):
+        stderr = io.StringIO()
+        with mock.patch.object(
+            planner.subprocess, "run", side_effect=PermissionError("denied")
+        ):
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.load_metadata(str(REPO_ROOT))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("configuracion", stderr.getvalue())
+        self.assertNotIn("ausencia de herramienta", stderr.getvalue())
+
+    def test_missing_cargo_is_tool_absence_not_product_failure(self):
+        stderr = io.StringIO()
+        with mock.patch.object(planner.subprocess, "run", side_effect=FileNotFoundError("cargo")):
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.load_metadata(str(REPO_ROOT))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("ausencia de herramienta", stderr.getvalue())
+        self.assertIn("no fallo del producto", stderr.getvalue())
+
+
 def _rmtree(path: Path) -> None:
     import shutil
 
