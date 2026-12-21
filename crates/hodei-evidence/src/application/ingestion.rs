@@ -663,7 +663,12 @@ impl EvidenceIngestion {
                 // carries a legacy key. Probe it so a retry straddling
                 // the change confirms that event instead of appending
                 // a second acceptance for the same delivery; the
-                // recorded payload is still verified field by field.
+                // recorded payload is still verified field by field,
+                // and the claim is then proven against the record the
+                // event names (or its recomputed legacy identity): the
+                // legacy payload alone -- no subjects, no kind -- cannot
+                // tell this delivery from another one under the same
+                // tenant, producer, external identity and digest.
                 let legacy = IdempotencyKey::derive(
                     &envelope.producer,
                     &envelope.source,
@@ -678,19 +683,74 @@ impl EvidenceIngestion {
                     .find_by_idempotency_key(stream, &legacy, event_type)
                     .await
                 {
-                    Ok(Some(stored)) => Self::verify_recorded(
-                        &stored,
-                        event_type,
-                        envelope,
-                        intended,
-                        supersedes_known,
-                    )
-                    .map(Some),
+                    Ok(Some(stored)) => {
+                        let event_id = Self::verify_recorded(
+                            &stored,
+                            event_type,
+                            envelope,
+                            intended,
+                            supersedes_known,
+                        )?;
+                        if self
+                            .is_legacy_claim_of_this_delivery(&stored, envelope)
+                            .await?
+                        {
+                            Ok(Some(event_id))
+                        } else {
+                            Ok(None)
+                        }
+                    }
                     Ok(None) => Ok(None),
                     Err(error) => Err(Self::unconfirmed(stream, error)),
                 }
             }
             Err(error) => Err(Self::unconfirmed(stream, error)),
+        }
+    }
+
+    /// Whether the event found by the legacy probe is this delivery's.
+    ///
+    /// The legacy payload cannot prove the claim: it carries no
+    /// subjects (empty by default in that era) and no evidence kind,
+    /// and its record identity is tolerated against the current
+    /// derivation. A foreign legacy event -- same tenant, producer,
+    /// external identity, digest and normalizer major -- would pass
+    /// `verify_recorded` and confirm a delivery that is not its own,
+    /// leaving the new record with no event of its own. So the probe
+    /// resolves the record the event names: when it has landed, the
+    /// claim this delivery intends must be the claim that record
+    /// carries; when it has not -- the first delivery was interrupted
+    /// between event and record -- the identity the event names must
+    /// recompute from this envelope under a legacy derivation that
+    /// names the claim. Anything else is not this delivery: the
+    /// caller appends this delivery's own event instead of confirming
+    /// a foreign one. An event that names no record at all predates
+    /// the field and keeps the confirmation `verify_recorded` granted.
+    ///
+    /// Residual: a foreign event whose record never landed and whose
+    /// identity derivation cannot encode what differs -- the
+    /// kind-only derivation cannot separate two subjects, no
+    /// derivation here names the producer kind, and none names schema,
+    /// verification or validity -- still confirms. Landing the record
+    /// (the normal completion of its delivery) closes that corner
+    /// through the resolution above.
+    async fn is_legacy_claim_of_this_delivery(
+        &self,
+        stored: &EventEnvelope,
+        envelope: &IngestionEnvelope,
+    ) -> Result<bool, IngestionError> {
+        let payload = stored.payload_as::<EvidencePayload>().map_err(|_| {
+            IngestionError::Contract(
+                "the event recorded for this delivery has a payload of an unexpected shape".into(),
+            )
+        })?;
+        let Some(recorded_id) = &payload.record_id else {
+            return Ok(true);
+        };
+        match self.evidence_store.get(recorded_id).await {
+            Ok(Some(recorded)) => Ok(same_claim(&recorded, &record_from(envelope))),
+            Ok(None) => Ok(legacy_identity_matches(envelope, recorded_id)),
+            Err(error) => Err(IngestionError::Store(error.to_string())),
         }
     }
 
@@ -897,6 +957,49 @@ fn enc_optional(out: &mut String, value: Option<&str>) {
     }
 }
 
+/// Whether an identity recorded under a legacy derivation is the one
+/// this envelope derives under that same derivation.
+///
+/// Two derivations precede the current one: kind, producer id,
+/// external identity and digest joined with `-`, and the same tuple
+/// preceded by tenant and subjects. Both are boundary-ambiguous --
+/// the defect the current derivation exists to close -- so they never
+/// name new records; but recomputing them still separates deliveries
+/// whose claims differ in what the derivation encodes. The earliest
+/// derivation named only the digest: it cannot prove any claim and
+/// does not confirm here. The current derivation also matches: the
+/// identity changed before the key did, so an event of that window
+/// already names the current identity under the legacy key.
+fn legacy_identity_matches(envelope: &IngestionEnvelope, recorded: &EvidenceId) -> bool {
+    let external = envelope.source.external_id.as_deref().unwrap_or("none");
+    let kind_only = format!(
+        "evd-{}-{}-{}-{}",
+        envelope.evidence_type, envelope.producer.id, external, envelope.content_digest
+    );
+    let subjects = if envelope.subject_refs.is_empty() {
+        "none".to_string()
+    } else {
+        envelope
+            .subject_refs
+            .iter()
+            .map(|subject| subject.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let with_subjects = format!(
+        "evd-{}-{}-{}-{}-{}-{}",
+        envelope.tenant_hrn,
+        subjects,
+        envelope.evidence_type,
+        envelope.producer.id,
+        external,
+        envelope.content_digest
+    );
+    recorded.as_str() == kind_only
+        || recorded.as_str() == with_subjects
+        || recorded.as_str() == evidence_identity(envelope).as_str()
+}
+
 /// The identity of a piece of evidence, derived from what makes it
 /// different from another one.
 ///
@@ -946,6 +1049,15 @@ pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
 /// normalization reading beyond its major version, which the shortcut
 /// checks separately. A delivery whose claim differs in any of these
 /// is a new delivery, never a repetition of the stored record.
+///
+/// Absent is comparable only against absent. Records stored before
+/// schema and validity were copied from the envelope carry `None`
+/// there whatever the delivery declared, so a delivery that declares
+/// a schema (or a start of validity) against such a record is a real
+/// mismatch: it does not reuse the record silently. Under the same
+/// identity that surfaces as the explicit contract refusal in
+/// `ingest`; under another identity (another digest) the delivery is
+/// its own acceptance.
 fn same_claim(record: &EvidenceRecord, intended: &EvidenceRecord) -> bool {
     record.tenant_hrn() == intended.tenant_hrn()
         && record.subject_refs() == intended.subject_refs()
@@ -989,6 +1101,15 @@ fn record_from(envelope: &IngestionEnvelope) -> EvidenceRecord {
     .verification(envelope.verification.clone())
     .normalization(envelope.normalization.clone())
     .correlation_id(envelope.correlation_id.clone().unwrap_or_default());
+    if let Some(schema_uri) = &envelope.schema_uri {
+        builder = builder.schema_uri(schema_uri.clone());
+    }
+    if let Some(schema_version) = &envelope.schema_version {
+        builder = builder.schema_version(schema_version.clone());
+    }
+    if let Some(valid_from) = envelope.valid_from {
+        builder = builder.valid_from(valid_from);
+    }
     if let Some(valid_to) = envelope.valid_to {
         builder = builder.valid_to(valid_to);
     }

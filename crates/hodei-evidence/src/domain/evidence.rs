@@ -510,6 +510,18 @@ impl EvidenceRecordBuilder {
         self
     }
 
+    /// Only the schema the evidence follows, when its version is not stated.
+    pub fn schema_uri(mut self, uri: impl Into<String>) -> Self {
+        self.schema_uri = Some(uri.into());
+        self
+    }
+
+    /// Only the version of that schema, when its uri is not stated.
+    pub fn schema_version(mut self, version: impl Into<String>) -> Self {
+        self.schema_version = Some(version.into());
+        self
+    }
+
     /// Who produced it.
     pub fn producer(mut self, producer: Producer) -> Self {
         self.producer = producer;
