@@ -2,7 +2,12 @@
 """Merge the conformance receipts of one build into its release report.
 
 Usage:
-    merge-conformance-receipts.py <out> <release-commit> <declared.json> <receipt>...
+    merge-conformance-receipts.py <out> <release-commit> <declared.json>
+        <source-of-declared>... -- <receipt>...
+
+The sources are the files that generate the manifest:
+`crates/hodei-catalog/src/conformance.rs` and the matrix test that
+renders it (`tests/hsp142_capability_matrix.rs`).
 
 Every receipt is an ObservationReport: an envelope naming the build
 whose run produced the observations it carries. Only observations
@@ -18,6 +23,14 @@ attributable to THIS release travel into the report (HSP-593 AC3):
   the same Rust registry the verifier reads, so this script carries no
   second copy of the matrix. An observation of a case nobody declares
   is excluded and the log says so;
+- fresh manifest (HSP-593 amendment): the manifest must be strictly
+  newer than every source that generates it. A manifest rendered by
+  an earlier selection, left on disk while the registry moved, is
+  stale: nothing is attributable against it (exit 3, the log names
+  the newer source). The packager does not re-render it — rendering
+  is the selection test's job, run before packaging as the release
+  gate does — so a stale or missing source fails closed here instead
+  of silently attributing against yesterday's declaration;
 - same client (native cases only): the recorded `client_version`
   names the declared client and a version of it — the mirror of
   `client_version_is_compatible` in `crates/hodei-catalog` — and the
@@ -30,15 +43,17 @@ attributable to THIS release travel into the report (HSP-593 AC3):
 Two receipts observing the same declared case contradict each other:
 the merge refuses and packages nothing. Absence is never turned into
 verification: no attributable observations — wrong build, undeclared
-cases, foreign clients, or a missing/unreadable declared-cases
-manifest — exits 3, and the caller ships the release without a
-report and says so. Receipts the grammar cannot read exit 1.
+cases, foreign clients, a missing/unreadable declared-cases
+manifest, or a stale one — exits 3, and the caller ships the release
+without a report and says so. Receipts the grammar cannot read
+exit 1.
 
 Exit codes: 0 report written, 1 unreadable/contradictory receipts,
 3 nothing attributable to this build.
 """
 
 import json
+import os
 import re
 import sys
 
@@ -132,8 +147,55 @@ def is_attributable(observation, declared_case):
     return True, ""
 
 
+def stale_reason(declared_path, source_paths):
+    """Why the manifest cannot be trusted as fresh, or None when it can.
+
+    Fresh means strictly newer than every source that generates it:
+    an equal timestamp proves nothing about the order the render and
+    the edit happened in, so equal is stale too. A missing source
+    cannot prove freshness either. A missing manifest answers None
+    here — `load_declared` already refuses it with its own log.
+    """
+    try:
+        declared_mtime = os.stat(declared_path).st_mtime_ns
+    except OSError:
+        return None
+    for source in source_paths:
+        try:
+            source_mtime = os.stat(source).st_mtime_ns
+        except OSError as error:
+            return f"the manifest source {source} cannot be read ({error})"
+        if declared_mtime <= source_mtime:
+            return (
+                f"the declared-cases manifest {declared_path} is not newer "
+                f"than its source {source}: it may predate the current "
+                "registry declaration"
+            )
+    return None
+
+
 def main(argv):
-    out_path, release_commit, declared_path, *receipt_paths = argv[1:]
+    if "--" not in argv:
+        print(
+            "usage: merge-conformance-receipts.py <out> <commit> <declared.json> "
+            "<source>... -- <receipt>...",
+            file=sys.stderr,
+        )
+        return 1
+    separator = argv.index("--")
+    fixed, receipt_paths = argv[1:separator], argv[separator + 1 :]
+    if len(fixed) < 4:
+        print(
+            "usage: merge-conformance-receipts.py <out> <commit> <declared.json> "
+            "<source>... -- <receipt>...",
+            file=sys.stderr,
+        )
+        return 1
+    out_path, release_commit, declared_path, *source_paths = fixed
+    stale = stale_reason(declared_path, source_paths)
+    if stale is not None:
+        print(f"declared-cases manifest stale: {stale}: nothing is attributable", file=sys.stderr)
+        return 3
     declared = load_declared(declared_path)
     if declared is None:
         return 3

@@ -16,6 +16,7 @@ Run: python3 -I scripts/test_merge_conformance_receipts.py
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -90,12 +91,37 @@ def observation(suite, case, **extra):
     return base
 
 
-def run_merge(work, receipts, declared=DECLARED, declared_name="declared.json"):
+SOURCE_NAMES = ("conformance.rs", "hsp142_capability_matrix.rs")
+# An epoch-old mtime for the sources: the manifest written by this
+# helper is newer (now) unless a case pins both timestamps.
+OLD_NS = 1_000_000_000_000_000_000
+
+
+def run_merge(
+    work,
+    receipts,
+    declared=DECLARED,
+    declared_name="declared.json",
+    declared_ns=None,
+    source_ns=OLD_NS,
+    omit_source=None,
+):
     declared_path = work / declared_name
     if declared is not None:
         declared_path.write_text(json.dumps(declared), encoding="utf-8")
+        if declared_ns is not None:
+            os.utime(declared_path, ns=(declared_ns, declared_ns))
     else:
         declared_path.unlink(missing_ok=True)
+    sources = []
+    for name in SOURCE_NAMES:
+        source = work / name
+        if name == omit_source:
+            source.unlink(missing_ok=True)
+        else:
+            source.write_text("// fixture source\n", encoding="utf-8")
+            os.utime(source, ns=(source_ns, source_ns))
+        sources.append(source)
     out = work / "report.json"
     out.unlink(missing_ok=True)
     proc = subprocess.run(
@@ -106,6 +132,8 @@ def run_merge(work, receipts, declared=DECLARED, declared_name="declared.json"):
             str(out),
             COMMIT,
             str(declared_path),
+            *[str(s) for s in sources],
+            "--",
             *[str(p) for p in receipts],
         ],
         capture_output=True,
@@ -251,6 +279,64 @@ def main():
             "missing declared manifest merges nothing (exit 3)",
             proc.returncode == 3 and not out.exists(),
             f"rc={proc.returncode} out={report}",
+        )
+
+        # A stale manifest — rendered by an earlier selection and left
+        # on disk while a generating source moved — attributes
+        # nothing (HSP-593 amendment): the merge fails closed with
+        # exit 3 and no report, and the log names the newer source.
+        # The packager does not re-render; freshness is the gate's
+        # proof, checked here against mtimes.
+        pinned = 2_000_000_000_000_000_000
+        proc, out, report = run_merge(
+            work,
+            [work / "dup-a.json"],
+            declared_ns=pinned,
+            source_ns=pinned + 1,
+        )
+        check(
+            "stale manifest merges nothing (exit 3, no report)",
+            proc.returncode == 3 and not out.exists() and report is None,
+            f"rc={proc.returncode} err={proc.stderr}",
+        )
+        check(
+            "the stale log names the newer source",
+            "stale" in proc.stderr and "conformance.rs" in proc.stderr,
+            proc.stderr,
+        )
+        # Equal timestamps prove no order: also stale.
+        proc, out, report = run_merge(
+            work,
+            [work / "dup-a.json"],
+            declared_ns=pinned,
+            source_ns=pinned,
+        )
+        check(
+            "manifest as new as its source is stale too (exit 3)",
+            proc.returncode == 3 and not out.exists(),
+            f"rc={proc.returncode} err={proc.stderr}",
+        )
+        # A missing source cannot prove freshness either.
+        proc, out, report = run_merge(
+            work, [work / "dup-a.json"], omit_source="hsp142_capability_matrix.rs"
+        )
+        check(
+            "missing manifest source merges nothing (exit 3)",
+            proc.returncode == 3 and not out.exists(),
+            f"rc={proc.returncode} err={proc.stderr}",
+        )
+        # And a fresh manifest (strictly newer than both sources)
+        # follows the ordinary path to a report.
+        proc, _out, report = run_merge(
+            work,
+            [work / "dup-a.json"],
+            declared_ns=pinned + 10,
+            source_ns=pinned,
+        )
+        check(
+            "fresh manifest merges normally (exit 0)",
+            proc.returncode == 0 and len(references(report)) == 1,
+            f"rc={proc.returncode} err={proc.stderr}",
         )
 
         # A protocol case binds no client identity: its pass is shown

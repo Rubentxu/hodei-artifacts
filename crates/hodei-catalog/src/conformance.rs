@@ -2817,8 +2817,8 @@ pub fn verify_observation(
     }
 }
 
-/// Counts how many recorded observations of one case verify for the build
-/// `deployment_commit`.
+/// Counts the distinct verified cases among `observations` for the
+/// build `deployment_commit`, restricted to `case`.
 ///
 /// Answering "does this case already carry a usable receipt for this
 /// build?" should not require opening every report and replaying
@@ -2826,26 +2826,34 @@ pub fn verify_observation(
 /// Each observation is offered to [`verify_observation`] on its own, so a
 /// receipt only counts when it verifies alone — a `NOT_RUN`, a failure, a
 /// pass of another build, or an anonymous native pass counts as nothing.
-/// The count says how many receipts exist; it does not say the case is
-/// accredited: that verdict stays with [`verify_cell`].
+///
+/// The count is of **cases**, deduplicated by case reference, never of
+/// receipts (HSP-593 amendment): the same case carrying two usable
+/// receipts counts once, so no caller can read `2` as two cases. For
+/// the single `case` asked about the answer is therefore `1` when at
+/// least one of its receipts verifies on its own and `0` otherwise.
+/// The count does not say the case is accredited: that verdict stays
+/// with [`verify_cell`].
 pub fn count_verified_observations(
     case: &ConformanceCase,
     observations: &[CaseObservation],
     deployment_commit: &str,
     format: RepositoryFormat,
 ) -> usize {
-    observations
-        .iter()
-        .filter(|observation| {
-            verify_observation(
-                case,
-                std::slice::from_ref(observation),
-                deployment_commit,
-                format,
-            )
-            .is_verified()
-        })
-        .count()
+    let mut verified: BTreeSet<String> = BTreeSet::new();
+    for observation in observations {
+        if verify_observation(
+            case,
+            std::slice::from_ref(observation),
+            deployment_commit,
+            format,
+        )
+        .is_verified()
+        {
+            verified.insert(case.reference());
+        }
+    }
+    verified.len()
 }
 
 /// Whether the declared evidence of one cell is verified for the build
@@ -3568,11 +3576,13 @@ mod tests {
         assert!(verdict.is_verified());
     }
 
-    /// The receipt count a reviewer reads before deciding whether a
-    /// guarantee already has usable evidence for one build: a pass of this
-    /// build counts (with the client identity a native case demands), and
-    /// a NOT_RUN, a failure, a pass of another build, or an anonymous
-    /// native pass counts as nothing.
+    /// The verified-case count a reviewer reads before deciding whether
+    /// a guarantee already has usable evidence for one build: a pass of
+    /// this build counts (with the client identity a native case
+    /// demands), and a NOT_RUN, a failure, a pass of another build, or
+    /// an anonymous native pass counts as nothing. Two usable receipts
+    /// for the same case count once: the count is of cases, never of
+    /// receipts (HSP-593 amendment).
     #[test]
     fn counted_observations_are_only_the_ones_that_verify() {
         let cargo_proxy = cell(RepositoryFormat::Cargo, RepositoryMode::Proxy);
@@ -3598,10 +3608,15 @@ mod tests {
             // An anonymous native pass is declared support, not a receipt.
             the_observation(Outcome::Pass, "b1", None),
         ];
+        // A second usable receipt for the same case changes nothing:
+        // the count is of distinct verified cases, so it stays 1 and
+        // never reads as two cases (HSP-593 amendment).
+        let mut observations = observations;
+        observations.push(observations[0].clone());
         assert_eq!(
             count_verified_observations(case, &observations, "b1", RepositoryFormat::Cargo),
             1,
-            "only the honest receipt of this build counts"
+            "only the honest receipt of this build counts, and its duplicate counts once"
         );
         assert_eq!(
             count_verified_observations(case, &observations, "b2", RepositoryFormat::Cargo),

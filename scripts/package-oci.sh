@@ -354,7 +354,13 @@ PROVENANCE_SHA256="$(sha256sum "$PROVENANCE_FILE" | cut -d' ' -f1)"
 # against are rendered by the matrix test (hsp142) from the Rust
 # registry into target/uat/hsp142-declared-cases.json; without that
 # manifest nothing is attributable and the release ships without a
-# report, saying so. Receipts are scanned in every
+# report, saying so. The packager does not re-render the manifest
+# (HSP-593 amendment): rendering is the selection test's job, run
+# before packaging, and the merge fails closed when the manifest on
+# disk is not strictly newer than the two sources that generate it
+# (conformance.rs and the matrix test) — a stale manifest from an
+# earlier selection attributes nothing instead of silently
+# accrediting against an old declaration. Receipts are scanned in every
 # target/uat/*-receipts/ directory a suite writes (HSP-593): scanning
 # only the npm directory made every other suite's receipt invisible at
 # packaging time. No attributable observation is NOT an error and NOT
@@ -381,7 +387,9 @@ if [ "${#RECEIPT_FILES[@]}" -gt 0 ]; then
   python3 -I "$ROOT/scripts/merge-conformance-receipts.py" \
     "$CONFORMANCE_REPORT_FILE" "$COMMIT" \
     "$TARGET_DIR/uat/hsp142-declared-cases.json" \
-    "${RECEIPT_FILES[@]}" || MERGE_STATUS=$?
+    "$ROOT/crates/hodei-catalog/src/conformance.rs" \
+    "$ROOT/tests/hsp142_capability_matrix.rs" \
+    -- "${RECEIPT_FILES[@]}" || MERGE_STATUS=$?
   if [ "$MERGE_STATUS" -eq 0 ]; then
     CONFORMANCE_REPORT_SHA256="$(sha256sum "$CONFORMANCE_REPORT_FILE" | cut -d' ' -f1)"
     CONFORMANCE_REPORT_COUNT="$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["observations"]))' "$CONFORMANCE_REPORT_FILE")"
