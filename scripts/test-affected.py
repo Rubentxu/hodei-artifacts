@@ -757,15 +757,45 @@ def parse_cargo_test_command(command):
     }
 
 
+def _source_closure_text(src_path):
+    """Text of a target source file plus the modules it explicitly includes.
+
+    Follows `#[path = "..."]` attributes and `mod name;` declarations found
+    in the included files (each file once): integration targets declare
+    their harness in included modules (e.g. tests/support/), so the
+    endpoint or container behaviour they need may only appear there.
+    """
+    seen = set()
+    texts = []
+    stack = [src_path] if src_path else []
+    while stack:
+        path = os.path.normpath(stack.pop())
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        texts.append(text)
+        base = os.path.dirname(path)
+        for rel in re.findall(r'#\[path\s*=\s*"([^"]+)"\]', text):
+            stack.append(os.path.join(base, rel))
+        for mod_name in re.findall(
+            r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+            text,
+        ):
+            stack.append(os.path.join(base, mod_name + ".rs"))
+            stack.append(os.path.join(base, mod_name, "mod.rs"))
+    return "\n".join(texts)
+
+
 def _source_references_env(src_path, env_var):
-    """Return True if the single target source file references env_var."""
+    """Return True if the target source closure references env_var."""
     if not src_path or not os.path.isfile(src_path):
         return False
-    try:
-        with open(src_path, encoding="utf-8", errors="replace") as handle:
-            return env_var in handle.read()
-    except OSError:
-        return False
+    return env_var in _source_closure_text(src_path)
 
 
 def classify_target_requirements(target_name, target_kind, src_path, target_to_suite):
@@ -823,10 +853,11 @@ def classify_target_requirements(target_name, target_kind, src_path, target_to_s
         }
 
     # Target is not listed in pipeline.kts (e.g. fixture repos or newly added tests).
-    # Inspect only this target's own source file, never unrelated package directories.
+    # Inspect only this target's own source closure, never unrelated package directories.
     lower = target_name.lower()
     file_exists = bool(src_path and os.path.isfile(src_path))
-    src_has_ep = _source_references_env(src_path, "HODEI_GRAPH_IT_ENDPOINT") if file_exists else False
+    closure = _source_closure_text(src_path) if file_exists else ""
+    src_has_ep = "HODEI_GRAPH_IT_ENDPOINT" in closure
     name_is_dgraph_it = any(tok in lower for tok in ("dgraph", "_it"))
     name_is_podman = any(
         tok in lower for tok in ("oci_e2e", "compose", "podman", "backup_restore", "ha_failover")
@@ -846,7 +877,18 @@ def classify_target_requirements(target_name, target_kind, src_path, target_to_s
             "requires_dgraph": True,
             "requires_podman": True,
         }
-    if name_is_dgraph_it or name_is_podman:
+    # Behaviour declared by the target's own sources wins over its name: a
+    # local target (memory/loopback only) does not demand Podman just
+    # because its name carries a suffix, and a target whose sources drive
+    # containers demands it whatever it is called. The name only decides
+    # when the sources are unavailable or declare neither behaviour
+    # (conservative: widens to exclusive).
+    beh_podman = "podman" in closure.lower()
+    beh_local = any(
+        tok in closure for tok in ("InMemory", "in_memory", "127.0.0.1", "localhost")
+    )
+    name_suggests_integration = name_is_dgraph_it or name_is_podman
+    if beh_podman or (name_suggests_integration and not (file_exists and beh_local)):
         return {
             "target_kind": "test",
             "suite": "exclusive-inferred",
@@ -878,6 +920,15 @@ def resolve_gate_targets(command, pkg_obj, target_to_suite):
     parsed = parse_cargo_test_command(command)
     if not parsed["is_cargo_test"]:
         return []
+
+    def _unique(entries):
+        seen = set()
+        unique = []
+        for entry in entries:
+            if entry["target"] not in seen:
+                seen.add(entry["target"])
+                unique.append(entry)
+        return unique
 
     lib_targets = []
     bin_targets = []
@@ -947,7 +998,7 @@ def resolve_gate_targets(command, pkg_obj, target_to_suite):
                     **classify_target_requirements(tname, "test", src, target_to_suite),
                 }
             )
-        return resolved
+        return _unique(resolved)
 
     if pkg_obj is None:
         return []
@@ -969,17 +1020,20 @@ def resolve_gate_targets(command, pkg_obj, target_to_suite):
                 **classify_target_requirements(tname, "test", src, target_to_suite),
             }
         )
-    if not resolved and bin_targets:
-        for bt in bin_targets:
-            resolved.append(
-                {
-                    "target": f"bin:{bt['name']}",
-                    **classify_target_requirements(
-                        bt["name"], "bin", bt["src_path"], target_to_suite
-                    ),
-                }
-            )
-    return resolved
+    # A bare `cargo test -p <pkg>` also runs every binary's own tests, so
+    # the binaries belong to the selection even when lib/tests are present;
+    # dropping them here would lose the binary (and its tests) from both
+    # halves of a pure/integration split.
+    for bt in bin_targets:
+        resolved.append(
+            {
+                "target": f"bin:{bt['name']}",
+                **classify_target_requirements(
+                    bt["name"], "bin", bt["src_path"], target_to_suite
+                ),
+            }
+        )
+    return _unique(resolved)
 
 
 def _build_target_command(package_name, targets):
@@ -992,6 +1046,16 @@ def _build_target_command(package_name, targets):
         if t["target_kind"] == "bin" and ":" in t["target"]
     ]
     test_names = sorted(t["target"] for t in targets if t["target_kind"] == "test")
+    has_doc = any(t["target_kind"] == "doc" for t in targets)
+    if has_doc and (has_lib or bin_names or test_names):
+        # Cargo refuses to mix --doc with other target-selecting options;
+        # fail loud instead of silently dropping the doctests.
+        raise ValueError(
+            "cannot split a --doc selection together with other target kinds: "
+            "cargo refuses to mix --doc with other target-selecting options"
+        )
+    if has_doc:
+        args.append("--doc")
     if has_lib:
         args.append("--lib")
     for bname in sorted(set(bin_names)):
@@ -1381,20 +1445,30 @@ class Package:
 
 def load_metadata(root):
     """Los metadatos del workspace: la fuente de verdad del grafo."""
-    completed = subprocess.run(
-        [
-            "cargo",
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--manifest-path",
-            os.path.join(root, "Cargo.toml"),
-        ],
-        capture_output=True,
-        text=True,
-        cwd=root,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                "cargo",
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--manifest-path",
+                os.path.join(root, "Cargo.toml"),
+            ],
+            capture_output=True,
+            text=True,
+            cwd=root,
+        )
+    except OSError as error:
+        # A missing cargo is a missing tool, not a product failure: fail
+        # closed (exit 2, never a silent green) but say so explicitly so
+        # the omission is not mistaken for a red gate of the product.
+        fail(
+            "cargo no esta disponible: ausencia de herramienta, no fallo del "
+            f"producto ({error}); sin metadatos no se puede ejecutar ninguna "
+            "seleccion (omision registrada, nunca verde)"
+        )
     if completed.returncode != 0:
         fail(
             "los metadatos del workspace no se pudieron leer; sin ellos no se puede saber "
