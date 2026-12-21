@@ -5,6 +5,16 @@ Reuses existing reports from `scripts/test-affected.sh`, `pipeline.kts`, and
 `target/uat/perf-lab-*.json` to produce per-run JSON files under
 `target/reports/runs/` and a 100% offline static HTML trend report at
 `target/reports/index.html`.
+
+HSP-591 duration contract (additive, backward compatible): new records
+carry `wall_duration_ms` (clock time), `accumulated_work_ms` (sum of
+counted phases, the same value as the retained `total_duration_ms`
+alias), `overlap_ms`, and a `comparability_key` (selection, effective
+resources including `effective_jobs`, `configuration`, and
+`cache_temperature`). Legacy records without the key stay comparable
+with each other; a declared UNKNOWN factor never compares equal, and
+concurrent trials / UNKNOWN limits are excluded from -- never mixed
+into -- the p50/p95 summaries. Summaries are read-only.
 """
 
 from __future__ import annotations
@@ -271,6 +281,8 @@ def _make_phase(
     duration_measured: bool = True,
     mandatory: bool = True,
     skip_legitimate: bool = False,
+    started_at_ms: Any = None,
+    ended_at_ms: Any = None,
 ) -> dict[str, Any]:
     duration = max(0, int(duration_ms))
     cpu_user = _resource_or_unknown(cpu_user_ms, int)
@@ -294,6 +306,11 @@ def _make_phase(
     }
     if skip_legitimate:
         phase_dict["skip_legitimate"] = True
+    # Optional epoch bounds let a reader derive the run wall span and the
+    # overlap between parallel branches; absent on legacy phases.
+    if isinstance(started_at_ms, int) and isinstance(ended_at_ms, int) and ended_at_ms >= started_at_ms:
+        phase_dict["started_at_ms"] = started_at_ms
+        phase_dict["ended_at_ms"] = ended_at_ms
     return phase_dict
 
 
@@ -335,12 +352,19 @@ def summarize_run_phases(phases: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(phase.get("max_rss_kib"), (int, float)):
                 rss_vals.append(int(phase["max_rss_kib"]))
 
+    accumulated = sum(by_phase.values())
+    span_wall = _phase_span_wall_ms(phases)
     return {
         "setup_ms": by_phase["setup"],
         "compile_ms": by_phase["compile"],
         "link_ms": by_phase["link"],
         "compile_and_link_ms": by_phase["compile"] + by_phase["link"],
         "execution_ms": by_phase["execution"],
+        # Accumulated phase work and wall span are different quantities:
+        # parallel branches inflate the sum without inflating the wait.
+        "accumulated_work_ms": accumulated,
+        "wall_duration_ms": span_wall if span_wall is not None else UNKNOWN,
+        "overlap_ms": (accumulated - span_wall) if span_wall is not None else UNKNOWN,
         "not_run_phases": not_run_phases,
         "cpu_user_ms": sum(cpu_user_vals) if cpu_user_vals else UNKNOWN,
         "cpu_sys_ms": sum(cpu_sys_vals) if cpu_sys_vals else UNKNOWN,
@@ -349,7 +373,14 @@ def summarize_run_phases(phases: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Aggregate per-phase p50/p95 wall times and CPU/RSS across runs, separating NOT_RUN."""
+    """Aggregate per-phase p50/p95 across runs, separating NOT_RUN.
+
+    Read-only: `runs` is never mutated. A concurrent trial (timing
+    contaminated by another concurrent run) and a run with UNKNOWN
+    limits never feed the percentiles; they are counted as exclusions
+    next to the figures instead of being silently mixed into them.
+    Percentiles are interpretable only over the included samples.
+    """
     buckets: dict[str, dict[str, Any]] = {
         name: {
             "durations": [],
@@ -357,11 +388,15 @@ def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "cpu_sys": [],
             "max_rss": [],
             "not_run": 0,
+            "excluded_concurrent": 0,
+            "excluded_unknown_limits": 0,
         }
         for name in VALID_PHASES
     }
 
     for run in runs:
+        concurrent = _is_concurrent_trial(run)
+        unknown_limits = _limits_class(run) == UNKNOWN
         for phase in run.get("phases", []):
             name = _normalize_phase(str(phase.get("name", "execution")))
             bucket = buckets[name]
@@ -372,6 +407,12 @@ def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             if not phase.get("duration_measured", True):
                 continue
             if not phase.get("counted_in_total", True):
+                continue
+            if concurrent:
+                bucket["excluded_concurrent"] += 1
+                continue
+            if unknown_limits:
+                bucket["excluded_unknown_limits"] += 1
                 continue
             bucket["durations"].append(max(0, int(phase.get("duration_ms") or 0)))
             if isinstance(phase.get("cpu_user_ms"), (int, float)):
@@ -388,12 +429,24 @@ def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         cpu_user = bucket["cpu_user"]
         cpu_sys = bucket["cpu_sys"]
         max_rss = bucket["max_rss"]
+        interpretable = len(durations) >= 1
+        reasons: list[str] = []
+        if bucket["excluded_concurrent"]:
+            reasons.append("CONCURRENT_TRIAL_EXCLUDED")
+        if bucket["excluded_unknown_limits"]:
+            reasons.append("UNKNOWN_LIMITS_EXCLUDED")
+        if not interpretable:
+            reasons.append("NO_INTERPRETABLE_SAMPLES")
         summary[name] = {
             "samples": len(durations),
             "not_run": bucket["not_run"],
+            "excluded_concurrent": bucket["excluded_concurrent"],
+            "excluded_unknown_limits": bucket["excluded_unknown_limits"],
+            "interpretable": interpretable,
+            "reasons": reasons,
             "total_ms": sum(durations),
-            "p50_ms": compute_percentile(durations, 50.0),
-            "p95_ms": compute_percentile(durations, 95.0),
+            "p50_ms": compute_percentile(durations, 50.0) if interpretable else None,
+            "p95_ms": compute_percentile(durations, 95.0) if interpretable else None,
             "cpu_user_p50_ms": compute_percentile(cpu_user, 50.0) if cpu_user else UNKNOWN,
             "cpu_user_p95_ms": compute_percentile(cpu_user, 95.0) if cpu_user else UNKNOWN,
             "cpu_sys_p50_ms": compute_percentile(cpu_sys, 50.0) if cpu_sys else UNKNOWN,
@@ -406,8 +459,120 @@ def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def comparable_total_ms(phases: list[dict[str, Any]]) -> int:
-    """Sum of the phases that belong to the comparable total (seeding is excluded)."""
+    """Sum of the phases that belong to the comparable total (seeding is excluded).
+
+    This is accumulated phase work, not wall time: overlapping parallel
+    branches are summed, so it can exceed `wall_duration_ms`. New records
+    expose it as `accumulated_work_ms` and keep `total_duration_ms` as
+    the compatible alias.
+    """
     return sum(int(p["duration_ms"]) for p in phases if p.get("counted_in_total", True))
+
+
+def _phase_span_wall_ms(phases: list[dict[str, Any]]) -> int | None:
+    """Wall span from phase epoch bounds, or None unless every phase has both."""
+    if not phases:
+        return None
+    starts: list[int] = []
+    ends: list[int] = []
+    for phase in phases:
+        start, end = phase.get("started_at_ms"), phase.get("ended_at_ms")
+        if not isinstance(start, int) or not isinstance(end, int) or end < start:
+            return None
+        starts.append(start)
+        ends.append(end)
+    return max(0, max(ends) - min(starts))
+
+
+def _normalize_cache_temperature(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in ("cold", "warm") else "unknown"
+
+
+def _normalize_effective_jobs(value: Any) -> Any:
+    """Effective parallelism (jobs/branches), or UNKNOWN when not declared."""
+    if isinstance(value, bool) or value is None or value == "" or value == UNKNOWN:
+        return UNKNOWN
+    try:
+        jobs = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return UNKNOWN
+    return jobs if jobs > 0 else UNKNOWN
+
+
+def _normalize_configuration(value: Any) -> str:
+    text = redact_text(str(value or "")).strip()
+    return text if text and text != UNKNOWN else UNKNOWN
+
+
+def comparability_key_for(
+    *,
+    selected_suite: str,
+    mode: str,
+    counts_unit: str,
+    resources: dict[str, Any] | None,
+    effective_jobs: Any = UNKNOWN,
+    cache_temperature: Any = "unknown",
+    configuration: Any = UNKNOWN,
+) -> dict[str, Any]:
+    """The factors that must match before two durations may be compared.
+
+    Selection, effective resources (including parallelism), configuration,
+    and cache temperature. An undeclared factor stays UNKNOWN and, like an
+    UNKNOWN limit, is never equal to anything.
+    """
+    res = resources or {}
+    raw_limits = str(res.get("limits") or UNKNOWN).strip()
+    return {
+        "selected_suite": str(selected_suite or UNKNOWN),
+        "mode": str(mode or UNKNOWN),
+        "counts_unit": str(counts_unit or UNKNOWN),
+        "limits_class": raw_limits.split()[0] if raw_limits else UNKNOWN,
+        "cpu_cores": res.get("cpu_cores", UNKNOWN),
+        "mem_total_kib": res.get("mem_total_kib", UNKNOWN),
+        "effective_jobs": _normalize_effective_jobs(effective_jobs),
+        "cache_temperature": _normalize_cache_temperature(cache_temperature),
+        "configuration": _normalize_configuration(configuration),
+    }
+
+
+_LEGACY_MISSING = object()
+
+
+def _comparability_value(run: dict[str, Any], field: str) -> Any:
+    """A comparability factor, or _LEGACY_MISSING on pre-key records."""
+    key = run.get("comparability_key")
+    if isinstance(key, dict) and field in key:
+        return key[field]
+    if field in run:
+        return run[field]
+    return _LEGACY_MISSING
+
+
+def _is_concurrent_trial(run: dict[str, Any]) -> bool:
+    return run.get("concurrent_trial") is True
+
+
+def duration_fields(phases: list[dict[str, Any]], wall_ms: Any = None) -> dict[str, Any]:
+    """Separate wall time from accumulated phase work for one run.
+
+    `total_duration_ms` stays as the compatible alias of
+    `accumulated_work_ms`; overlap is accumulated minus wall when both
+    are known (negative values mean idle gaps between serial phases).
+    """
+    accumulated = comparable_total_ms(phases)
+    wall: Any = UNKNOWN
+    if isinstance(wall_ms, int) and not isinstance(wall_ms, bool) and wall_ms >= 0:
+        wall = wall_ms
+    else:
+        span = _phase_span_wall_ms(phases)
+        if span is not None:
+            wall = span
+    return {
+        "accumulated_work_ms": accumulated,
+        "wall_duration_ms": wall,
+        "overlap_ms": (accumulated - wall) if isinstance(wall, int) else UNKNOWN,
+    }
 
 
 def _git_info_from_cwd() -> dict[str, str]:
@@ -721,6 +886,17 @@ def build_run_from_test_affected(
         "phases": phases,
         "phase_summary": summarize_run_phases(phases),
         "total_duration_ms": comparable_total_ms(phases),
+        **duration_fields(phases, data.get("wall_duration_ms")),
+        "comparability_key": comparability_key_for(
+            selected_suite=selected_suite,
+            mode=str(data.get("mode") or "run"),
+            counts_unit="tests",
+            resources=resources,
+            effective_jobs=data.get("effective_jobs", data.get("parallelism", UNKNOWN)),
+            cache_temperature=data.get("cache_temperature", "unknown"),
+            configuration=data.get("configuration", UNKNOWN),
+        ),
+        "concurrent_trial": bool(data.get("concurrent_trial", False)),
         "counts_unit": "tests",
         "test_counts": {
             "PASSED": total_passed,
@@ -834,6 +1010,17 @@ def build_run_from_perf_lab(
             "phase_summary": summarize_run_phases(phases),
             # Seeding is setup, not workload: it never enters the comparable total.
             "total_duration_ms": comparable_total_ms(phases),
+            **duration_fields(phases, data.get("wall_duration_ms", meta.get("wall_duration_ms"))),
+            "comparability_key": comparability_key_for(
+                selected_suite=f"perf-lab:{profile}",
+                mode="lab",
+                counts_unit="replicas",
+                resources=resources,
+                effective_jobs=meta.get("effective_jobs", meta.get("parallelism", UNKNOWN)),
+                cache_temperature=meta.get("cache_temperature", "unknown"),
+                configuration=meta.get("configuration", UNKNOWN),
+            ),
+            "concurrent_trial": bool(meta.get("concurrent_trial", data.get("concurrent_trial", False))),
             "counts_unit": "replicas",
             "test_counts": {
                 "PASSED": replicas_completed,
@@ -935,6 +1122,7 @@ def measure_command(
 ) -> tuple[int, dict[str, Any]]:
     """Run a command, measure wall time + CPU/RSS via wait4, and apply the unified verdict."""
     start = time.monotonic()
+    started_epoch_ms = int(time.time() * 1000)
     proc = subprocess.Popen(
         command,
         cwd=str(cwd) if cwd is not None else None,
@@ -1002,6 +1190,8 @@ def measure_command(
         duration_measured=True,
         mandatory=mandatory,
         skip_legitimate=skip_legitimate,
+        started_at_ms=started_epoch_ms,
+        ended_at_ms=int(time.time() * 1000),
     )
     record: dict[str, Any] = {
         **phase_entry,
@@ -1062,6 +1252,8 @@ def build_run_from_pipeline_args(
                 duration_measured=bool(item.get("duration_measured", True)),
                 mandatory=item_mandatory,
                 skip_legitimate=(not item_mandatory and item_status == "NOT_RUN"),
+                started_at_ms=item.get("started_at_ms"),
+                ended_at_ms=item.get("ended_at_ms"),
             )
             phases.append(phase_obj)
             item_counts = item.get("counts")
@@ -1140,6 +1332,25 @@ def build_run_from_pipeline_args(
         strict_delivery=True,
     )
 
+    # Comparability factors: explicit record flags win, then the start
+    # stamp (pipeline-start), then UNKNOWN/unknown -- never invented.
+    stamp = stamp or {}
+    effective_jobs = getattr(args, "effective_jobs", UNKNOWN)
+    if effective_jobs == UNKNOWN and stamp.get("effective_jobs") is not None:
+        effective_jobs = stamp.get("effective_jobs")
+    cache_temperature = getattr(args, "cache_temperature", "unknown")
+    if _normalize_cache_temperature(cache_temperature) == "unknown" and stamp.get("cache_temperature"):
+        cache_temperature = stamp.get("cache_temperature")
+    configuration = getattr(args, "configuration", UNKNOWN)
+    if configuration == UNKNOWN and stamp.get("configuration"):
+        configuration = stamp.get("configuration")
+    limits_value = getattr(args, "limits", UNKNOWN) or UNKNOWN
+    if limits_value == UNKNOWN and stamp.get("limits"):
+        limits_value = stamp.get("limits")
+    concurrent_trial = bool(getattr(args, "concurrent_trial", False) or stamp.get("concurrent_trial", False))
+    selected_suite = args.suite or f"pipeline:{args.stage}"
+    resources = collect_initial_resources(limits=limits_value)
+
     run_id = f"{ts.replace(':', '').replace('-', '')}-{sha[:7]}"
     payload: dict[str, Any] = {
         "schema": SCHEMA,
@@ -1152,22 +1363,31 @@ def build_run_from_pipeline_args(
             "branch": branch,
             "base_commit": "",
         },
-        "selected_suite": args.suite or f"pipeline:{args.stage}",
+        "selected_suite": selected_suite,
         "delivery_verdict": verdict,
         "phases": phases,
         "phase_summary": summarize_run_phases(phases),
         "total_duration_ms": comparable_total_ms(phases),
+        **duration_fields(phases, wall_duration_ms),
+        "comparability_key": comparability_key_for(
+            selected_suite=selected_suite,
+            mode="pipeline",
+            counts_unit="stages",
+            resources=resources,
+            effective_jobs=effective_jobs,
+            cache_temperature=cache_temperature,
+            configuration=configuration,
+        ),
+        "concurrent_trial": concurrent_trial,
         "counts_unit": "stages",
         "test_counts": {
             "PASSED": passed,
             "FAILED": failed,
             "NOT_RUN": not_run,
         },
-        "initial_resources": collect_initial_resources(limits=args.limits),
+        "initial_resources": resources,
         "failures": failures,
     }
-    if wall_duration_ms is not None:
-        payload["wall_duration_ms"] = wall_duration_ms
     if any(observed_tests.values()):
         payload["observed_test_counts"] = observed_tests
     return sanitize_value(payload)
@@ -1222,6 +1442,21 @@ def validate_run(run: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"total_duration_ms {run['total_duration_ms']} != sum of counted phases {expected}"
                 )
+            # HSP-591: accumulated work is the same sum under its own name;
+            # wall time is separate and may be smaller (parallel overlap).
+            if "accumulated_work_ms" in run and run["accumulated_work_ms"] != expected:
+                errors.append(
+                    f"accumulated_work_ms {run['accumulated_work_ms']} != sum of counted phases {expected}"
+                )
+
+    if "wall_duration_ms" in run:
+        wall = run["wall_duration_ms"]
+        if wall != UNKNOWN and not (isinstance(wall, int) and not isinstance(wall, bool) and wall >= 0):
+            errors.append("wall_duration_ms must be a non-negative int or UNKNOWN")
+    if "comparability_key" in run and not isinstance(run["comparability_key"], dict):
+        errors.append("comparability_key must be an object")
+    if "concurrent_trial" in run and not isinstance(run["concurrent_trial"], bool):
+        errors.append("concurrent_trial must be a bool")
 
     resources = run.get("initial_resources")
     if not isinstance(resources, dict):
@@ -1286,6 +1521,27 @@ def comparability_mismatch(current: dict[str, Any], previous: dict[str, Any]) ->
         cur_val, prev_val = cur_res.get(key, UNKNOWN), prev_res.get(key, UNKNOWN)
         if cur_val == UNKNOWN or prev_val == UNKNOWN or cur_val != prev_val:
             return "RESOURCES_MISMATCH"
+    if _is_concurrent_trial(current) or _is_concurrent_trial(previous):
+        return "CONCURRENT_TRIAL"
+    # HSP-591 factors: parallelism, configuration, cache temperature.
+    # Both-legacy records (no key anywhere) stay comparable for
+    # compatibility; a declared UNKNOWN never equals anything.
+    factor_reasons = (
+        ("effective_jobs", "PARALLELISM_MISMATCH", lambda v: _normalize_effective_jobs(v)),
+        ("configuration", "CONFIGURATION_MISMATCH", lambda v: _normalize_configuration(v)),
+        ("cache_temperature", "CACHE_TEMPERATURE_MISMATCH", lambda v: _normalize_cache_temperature(v)),
+    )
+    for field, reason, normalize in factor_reasons:
+        cur_raw = _comparability_value(current, field)
+        prev_raw = _comparability_value(previous, field)
+        if cur_raw is _LEGACY_MISSING and prev_raw is _LEGACY_MISSING:
+            continue
+        if cur_raw is _LEGACY_MISSING or prev_raw is _LEGACY_MISSING:
+            return reason
+        cur_val, prev_val = normalize(cur_raw), normalize(prev_raw)
+        unknown_marker = UNKNOWN if field != "cache_temperature" else "unknown"
+        if cur_val == unknown_marker or prev_val == unknown_marker or cur_val != prev_val:
+            return reason
     return None
 
 
@@ -1295,9 +1551,30 @@ def _no_baseline(reason: str) -> dict[str, Any]:
         "reason": reason,
         "baseline_run_id": None,
         "baseline_commit": None,
+        # `delta_ms`/`savings_pct` are the accumulated-work figures kept
+        # for compatibility; wall figures travel under their own names.
         "delta_ms": None,
+        "accumulated_delta_ms": None,
+        "wall_delta_ms": None,
         "savings_pct": None,
+        "wall_savings_pct": None,
     }
+
+
+def _run_wall_ms(run: dict[str, Any]) -> Any:
+    wall = run.get("wall_duration_ms")
+    if isinstance(wall, int) and not isinstance(wall, bool):
+        return wall
+    span = _phase_span_wall_ms(run.get("phases", []))
+    return span if span is not None else UNKNOWN
+
+
+def _run_accumulated_ms(run: dict[str, Any]) -> int:
+    if isinstance(run.get("accumulated_work_ms"), int):
+        return int(run["accumulated_work_ms"])
+    if isinstance(run.get("total_duration_ms"), int):
+        return int(run["total_duration_ms"])
+    return comparable_total_ms(run.get("phases", []))
 
 
 def compute_trends(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1317,15 +1594,25 @@ def compute_trends(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     continue
                 mismatch = comparability_mismatch(item, prev)
                 if mismatch is None:
-                    cur_ms = int(item.get("total_duration_ms") or 0)
-                    base_ms = int(prev.get("total_duration_ms") or 0)
+                    cur_ms = _run_accumulated_ms(item)
+                    base_ms = _run_accumulated_ms(prev)
+                    cur_wall = _run_wall_ms(item)
+                    base_wall = _run_wall_ms(prev)
+                    wall_delta = (cur_wall - base_wall) if isinstance(cur_wall, int) and isinstance(base_wall, int) else None
                     comparison = {
                         "status": "COMPARABLE",
                         "reason": "SAME_SUITE_LIMITS_AND_RESOURCES",
                         "baseline_run_id": prev.get("run_id"),
                         "baseline_commit": prev.get("commit", {}).get("short"),
                         "delta_ms": cur_ms - base_ms,
+                        "accumulated_delta_ms": cur_ms - base_ms,
+                        "wall_delta_ms": wall_delta,
                         "savings_pct": round(((base_ms - cur_ms) / base_ms) * 100.0, 2) if base_ms > 0 else None,
+                        "wall_savings_pct": (
+                            round(((base_wall - cur_wall) / base_wall) * 100.0, 2)
+                            if wall_delta is not None and isinstance(base_wall, int) and base_wall > 0
+                            else None
+                        ),
                     }
                     first_reason = None
                     break
@@ -1334,6 +1621,13 @@ def compute_trends(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 comparison = _no_baseline(first_reason)
 
         item["phase_summary"] = summarize_run_phases(item.get("phases", []))
+        # Read-only derived view: wall and accumulated work stay separate
+        # even on legacy records that only carry `total_duration_ms`.
+        accumulated = _run_accumulated_ms(item)
+        wall = _run_wall_ms(item)
+        item["accumulated_work_ms"] = accumulated
+        item["wall_duration_ms"] = wall
+        item["overlap_ms"] = (accumulated - wall) if isinstance(wall, int) else UNKNOWN
         item["baseline_comparison"] = comparison
         enriched.append(item)
 
@@ -1354,11 +1648,16 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
         cpu_p50 = f"{metrics['cpu_user_p50_ms']} ms" if metrics["cpu_user_p50_ms"] != UNKNOWN else UNKNOWN
         cpu_p95 = f"{metrics['cpu_user_p95_ms']} ms" if metrics["cpu_user_p95_ms"] != UNKNOWN else UNKNOWN
         rss_p95 = f"{metrics['max_rss_p95_kib']} KiB" if metrics["max_rss_p95_kib"] != UNKNOWN else UNKNOWN
+        excluded = metrics.get("excluded_concurrent", 0) + metrics.get("excluded_unknown_limits", 0)
+        if not metrics.get("interpretable", metrics["samples"] >= 1):
+            p50 = "N/A"
+            p95 = "N/A"
         phase_rows_html.append(
             "<tr>"
             f"<td><code>{html.escape(phase_name)}</code></td>"
             f"<td>{metrics['samples']}</td>"
             f"<td><span class=\"badge badge-not-run\">{metrics['not_run']}</span></td>"
+            f"<td>{excluded} <small>({html.escape(', '.join(metrics.get('reasons', [])))})</small></td>"
             f"<td>{html.escape(p50)}</td>"
             f"<td>{html.escape(p95)}</td>"
             f"<td>{html.escape(cpu_p50)} / {html.escape(cpu_p95)}</td>"
@@ -1480,6 +1779,7 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
           <th>Phase</th>
           <th>Measured Samples</th>
           <th>NOT_RUN</th>
+          <th>Excluded (concurrent / unknown limits)</th>
           <th>Wall p50</th>
           <th>Wall p95</th>
           <th>CPU User p50 / p95</th>
@@ -1505,7 +1805,7 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
           <th>Commit</th>
           <th>Suite</th>
           <th>Phases (ms)</th>
-          <th>Total</th>
+          <th>Wall / Accumulated work</th>
           <th>Counts (PASSED / FAILED / NOT_RUN)</th>
           <th>CPU / Max RSS</th>
           <th>Initial Resources</th>
@@ -1547,17 +1847,21 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
         suiteFilter.appendChild(opt);
       }});
 
+      function wallOrAccum(r) {{
+        return (typeof r.wall_duration_ms === "number") ? r.wall_duration_ms : (r.accumulated_work_ms ?? r.total_duration_ms ?? 0);
+      }}
+
       function renderTrend(filtered) {{
         svg.innerHTML = "";
         if (!filtered.length) return;
-        const maxMs = Math.max(1, ...filtered.map(r => r.total_duration_ms || 0));
+        const maxMs = Math.max(1, ...filtered.map(wallOrAccum));
         const w = 800;
         const h = 140;
         const pad = 16;
         const step = filtered.length > 1 ? (w - pad * 2) / (filtered.length - 1) : 0;
         const pts = filtered.map((r, i) => {{
           const x = filtered.length > 1 ? pad + i * step : w / 2;
-          const y = h - pad - ((r.total_duration_ms || 0) / maxMs) * (h - pad * 2);
+          const y = h - pad - (wallOrAccum(r) / maxMs) * (h - pad * 2);
           return `${{x.toFixed(1)}},${{y.toFixed(1)}}`;
         }}).join(" ");
         if (filtered.length > 1) {{
@@ -1565,8 +1869,8 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
         }}
         filtered.forEach((r, i) => {{
           const x = filtered.length > 1 ? pad + i * step : w / 2;
-          const y = h - pad - ((r.total_duration_ms || 0) / maxMs) * (h - pad * 2);
-          svg.innerHTML += `<circle cx="${{x.toFixed(1)}}" cy="${{y.toFixed(1)}}" r="4" fill="#38bdf8"><title>${{esc(r.commit.short)}}: ${{r.total_duration_ms}} ms</title></circle>`;
+          const y = h - pad - (wallOrAccum(r) / maxMs) * (h - pad * 2);
+          svg.innerHTML += `<circle cx="${{x.toFixed(1)}}" cy="${{y.toFixed(1)}}" r="4" fill="#38bdf8"><title>${{esc(r.commit.short)}}: wall ${{wallOrAccum(r)}} ms, accumulated ${{r.accumulated_work_ms ?? r.total_duration_ms}} ms</title></circle>`;
         }});
       }}
 
@@ -1589,7 +1893,7 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
           const ir = r.initial_resources || {{}};
           const bc = r.baseline_comparison || {{ status: "NO_COMPARABLE_BASELINE" }};
           const bcHtml = bc.status === "COMPARABLE"
-            ? `${{bc.delta_ms >= 0 ? "+" : ""}}${{bc.delta_ms}} ms (${{bc.savings_pct !== null ? bc.savings_pct + "% saved" : "N/A"}} vs <code>${{esc(bc.baseline_commit)}}</code>)`
+            ? `accum ${{bc.delta_ms >= 0 ? "+" : ""}}${{bc.delta_ms}} ms (${{bc.savings_pct !== null ? bc.savings_pct + "% saved" : "N/A"}}), wall ${{bc.wall_delta_ms === null || bc.wall_delta_ms === undefined ? "UNKNOWN" : (bc.wall_delta_ms >= 0 ? "+" : "") + bc.wall_delta_ms + " ms"}} vs <code>${{esc(bc.baseline_commit)}}</code>`
             : `<span class="badge badge-unknown">NO_COMPARABLE_BASELINE</span> <small>${{esc(bc.reason || "")}}</small>`;
 
           const tr = document.createElement("tr");
@@ -1598,7 +1902,7 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
             <td><code>${{esc(r.commit.short)}}</code><br><small>${{esc(r.commit.branch)}}</small></td>
             <td>${{esc(r.selected_suite)}}</td>
             <td>${{phasesHtml}}</td>
-            <td><strong>${{r.total_duration_ms}} ms</strong></td>
+            <td>wall: <strong>${{esc(r.wall_duration_ms ?? "UNKNOWN")}} ms</strong><br>accumulated: <strong>${{r.accumulated_work_ms ?? r.total_duration_ms}} ms</strong><br><small>overlap: ${{esc(r.overlap_ms ?? "UNKNOWN")}} ms</small></td>
             <td>
               <small>unit: ${{esc(r.counts_unit || "UNKNOWN")}}</small><br>
               <span class="badge badge-pass">PASSED: ${{tc.PASSED ?? 0}}</span>
@@ -1691,6 +1995,17 @@ def _write_run(run: dict[str, Any], out_dir: Path, root: Path, render: bool) -> 
         return 1
 
     out_file = runs_dir / f"{run['run_id']}.json"
+    # Two runs recorded in the same second on the same commit (parallel
+    # branches) must not overwrite each other's history: keep both files
+    # under distinct identifiers.
+    if out_file.exists():
+        existing = out_file.read_text(encoding="utf-8")
+        if existing != json.dumps(run, indent=2, ensure_ascii=False) + "\n":
+            suffix = 2
+            while (runs_dir / f"{run['run_id']}-{suffix}.json").exists():
+                suffix += 1
+            run = {**run, "run_id": f"{run['run_id']}-{suffix}"}
+            out_file = runs_dir / f"{run['run_id']}.json"
     out_file.write_text(json.dumps(run, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"recorded: {out_file}")
 
@@ -1989,6 +2304,25 @@ def cmd_summary(args: argparse.Namespace) -> int:
         "schema": SCHEMA,
         "runs": len(enriched),
         "phase_metrics": summarize_phases(enriched),
+        # Read-only duration view: wall vs accumulated work per run, plus
+        # the trials excluded from comparable statistics.
+        "duration_runs": [
+            {
+                "run_id": r.get("run_id"),
+                "wall_duration_ms": r.get("wall_duration_ms", UNKNOWN),
+                "accumulated_work_ms": r.get("accumulated_work_ms", UNKNOWN),
+                "overlap_ms": r.get("overlap_ms", UNKNOWN),
+                "concurrent_trial": bool(r.get("concurrent_trial", False)),
+                "limits_class": _limits_class(r),
+                "comparability_key": r.get("comparability_key", UNKNOWN),
+                "baseline_comparison": r.get("baseline_comparison"),
+            }
+            for r in enriched
+        ],
+        "excluded_trials": {
+            "concurrent": sum(1 for r in enriched if _is_concurrent_trial(r)),
+            "unknown_limits": sum(1 for r in enriched if _limits_class(r) == UNKNOWN),
+        },
     }
     print(json.dumps(sanitize_value(payload), indent=2, ensure_ascii=False))
     return 0
@@ -2028,7 +2362,11 @@ def _finalize_failed_run(root: Path, phases_path: Path) -> None:
             cpu_sys_ms=UNKNOWN,
             cpu_pct=UNKNOWN,
             max_rss_kib=UNKNOWN,
-            limits=UNKNOWN,
+            limits=str((stamp or {}).get("limits") or UNKNOWN),
+            effective_jobs=(stamp or {}).get("effective_jobs", UNKNOWN),
+            cache_temperature=str((stamp or {}).get("cache_temperature") or "unknown"),
+            configuration=str((stamp or {}).get("configuration") or UNKNOWN),
+            concurrent_trial=bool((stamp or {}).get("concurrent_trial", False)),
             passed=None,
             failed=None,
             not_run=None,
@@ -2084,6 +2422,11 @@ def cmd_pipeline_start(args: argparse.Namespace) -> int:
             "its duration is not measured"
         )
         abandoned.passed = abandoned.failed = abandoned.not_run = None
+        abandoned.limits = str(previous.get("limits") or UNKNOWN)
+        abandoned.effective_jobs = previous.get("effective_jobs", UNKNOWN)
+        abandoned.cache_temperature = str(previous.get("cache_temperature") or "unknown")
+        abandoned.configuration = str(previous.get("configuration") or UNKNOWN)
+        abandoned.concurrent_trial = bool(previous.get("concurrent_trial", False))
         if prior_phases:
             prior_phases.append(
                 {
@@ -2114,6 +2457,11 @@ def cmd_pipeline_start(args: argparse.Namespace) -> int:
                 "sha": git_info["sha"],
                 "branch": git_info["branch"],
                 "suite": args.suite or "pipeline:full",
+                "limits": getattr(args, "limits", UNKNOWN) or UNKNOWN,
+                "effective_jobs": _normalize_effective_jobs(getattr(args, "effective_jobs", UNKNOWN)),
+                "cache_temperature": _normalize_cache_temperature(getattr(args, "cache_temperature", "unknown")),
+                "configuration": _normalize_configuration(getattr(args, "configuration", UNKNOWN)),
+                "concurrent_trial": bool(getattr(args, "concurrent_trial", False)),
             }
         )
         + "\n",
@@ -2181,6 +2529,10 @@ def main() -> int:
     rec.add_argument("--cpu-pct", default=UNKNOWN)
     rec.add_argument("--max-rss-kib", default=UNKNOWN)
     rec.add_argument("--limits", default=UNKNOWN)
+    rec.add_argument("--effective-jobs", default=UNKNOWN, help="effective parallelism (jobs/branches); UNKNOWN when not declared")
+    rec.add_argument("--cache-temperature", default="unknown", choices=("cold", "warm", "unknown", UNKNOWN))
+    rec.add_argument("--configuration", default=UNKNOWN, help="configuration fingerprint for comparability")
+    rec.add_argument("--concurrent-trial", action="store_true", help="mark timing as contaminated by a concurrent trial")
     rec.add_argument("--exit-code", type=int, default=None)
     rec.add_argument("--failure-summary", default="")
     rec.set_defaults(handler=cmd_record)
@@ -2194,6 +2546,10 @@ def main() -> int:
     start.add_argument("--out-dir", default="target/reports")
     start.add_argument("--suite", default="pipeline:full")
     start.add_argument("--limits", default=UNKNOWN)
+    start.add_argument("--effective-jobs", default=UNKNOWN)
+    start.add_argument("--cache-temperature", default="unknown", choices=("cold", "warm", "unknown", UNKNOWN))
+    start.add_argument("--configuration", default=UNKNOWN)
+    start.add_argument("--concurrent-trial", action="store_true")
     start.add_argument("--now-ms", type=int, default=None, help=argparse.SUPPRESS)
     for name, kw in (("--cpu-user-ms", UNKNOWN), ("--cpu-sys-ms", UNKNOWN), ("--cpu-pct", UNKNOWN), ("--max-rss-kib", UNKNOWN)):
         start.add_argument(name, default=kw, help=argparse.SUPPRESS)

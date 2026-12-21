@@ -90,6 +90,18 @@ val pipelineMode =
     }
 val pipelineBase = (System.getenv("HODEI_PIPELINE_BASE") ?: "main").trim().ifEmpty { "main" }
 
+// Cost-history comparability factors (HSP-591): full-mode stages run
+// without the `bounded` cap, so their limits class is `none`; selective
+// mode delegates caps to test-affected.sh and stays UNKNOWN here.
+// Parallelism, cache temperature, and configuration are operator
+// declarations passed through the environment, never invented.
+val costLimitsClass = if (pipelineMode == "full") "none" else "UNKNOWN"
+val costComparabilityFlags =
+    "--limits $costLimitsClass " +
+        "--effective-jobs \${HODEI_EFFECTIVE_JOBS:-UNKNOWN} " +
+        "--cache-temperature \${HODEI_CACHE_TEMPERATURE:-unknown} " +
+        "--configuration \${HODEI_CONFIGURATION:-UNKNOWN}"
+
 // Each pipeline run owns its history directory; run IDs are safe path components.
 fun generatedUatRunId(): String = java.util.UUID.randomUUID().toString()
 val uatRunId = (System.getenv("HODEI_UAT_RUN_ID") ?: generatedUatRunId()).trim()
@@ -179,7 +191,7 @@ pipeline {
                     sh("mkdir -p target/uat/runs && mkdir \"\$HODEI_UAT_ROOT\"")
                     sh("mkdir -p target/uat-archive && mkdir \"target/uat-archive/\$HODEI_UAT_RUN_ID\"")
                     sh("mkdir -p $pipelineReportsDir/runs")
-                    sh("python3 scripts/test-cost-history.py pipeline-start --out-dir $pipelineReportsDir --suite 'pipeline:$pipelineMode'")
+                    sh("python3 scripts/test-cost-history.py pipeline-start --out-dir $pipelineReportsDir --suite 'pipeline:$pipelineMode' $costComparabilityFlags")
                     // The root of the evidence of this run. It is empty when
                     // the run starts, so a report that is inside it is a
                     // report of this run and not of another one. The stamp
@@ -1601,6 +1613,7 @@ pipeline {
                         "--started-at-file $pipelineReportsDir/.pipeline-start.json " +
                         "--phases-file $pipelineReportsDir/.pipeline-phases.jsonl " +
                         "--suite 'pipeline:$pipelineMode' " +
+                        "$costComparabilityFlags " +
                         "--out-dir $pipelineReportsDir " +
                         "--verdict-out $pipelineReportsDir/delivery-verdict.json " +
                         "--render"
