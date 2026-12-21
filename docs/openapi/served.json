@@ -233,7 +233,7 @@
             ]
           },
           "cedar_resource": {
-            "description": "What the Cedar decision is made on, when a decision is asked. The\nadministrative surface is decided on the HRN the gate derives from\nthe method and the route -- in full,\n`hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,\nof which this field carries the resource fragment. Everything else\nis decided on the HRN the handler resolves from the request (the\nrepository, the artifact, the subjects), named by its shape here.",
+            "description": "What the Cedar decision is made on, when a decision is asked. The\nadministrative surface is decided on the HRN the gate derives from\nthe method and the route -- in full,\n`hrn:hodei:admin:global:{cuenta verificada}:adminapi/{metodo}-{ruta}`,\nof which this field carries the resource fragment. Everything else\nis decided on the HRN the handler resolves from the request (the\nrepository, the artifact, the subjects), named by its shape here.",
             "type": [
               "string",
               "null"
@@ -6066,6 +6066,33 @@
               "$ref": "#/components/schemas/NodeView"
             },
             "type": "array"
+          },
+          "projection_checkpoint": {
+            "description": "Where the evidence projector (HSP-589) stands for this\naccount: the next ledger position it has yet to project, or\nabsent when it has not started. `null` is not zero.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "projection_head": {
+            "description": "The head of the account's ledger: the last delivered\nposition, or absent when nothing was delivered or the head\ncould not be read.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "projection_lag": {
+            "description": "How many delivered events the graph has not absorbed yet:\nthe delivered end (head + 1) minus the checkpoint. Zero says\nthe graph holds every delivery; a positive lag says the\nanswer may miss the latest relations and the coverage says so.\nAbsent when the position could not be read.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "read_set": {
             "$ref": "#/components/schemas/ReadSetDimension",
@@ -16892,7 +16919,7 @@
     },
     "/api/v1/metrics": {
       "get": {
-        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe process instance UUID is initialized on the first authorized snapshot\nand survives state recomposition. It is not a timestamp, PID, metric label\nor proof that the retained sources reset their counters.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nA content store that is not S3 has neither S3 route counters nor a backend;\nthe ledger is explicitly not measured, and neither absence is ever a\nfabricated zero counter.",
+        "description": "Disabled by default. Requires the administrative API opt-in, a configured\nauthenticator and authorizer, a verified Bearer JWT, and a Cedar\n`AccessAdminApi` permit for the account's `adminapi/get-metrics` resource.\nThis is a process-wide observation, not a tenant-isolated view.\n\nThe process instance UUID is initialized on the first authorized snapshot\nand survives state recomposition. It is not a timestamp, PID, metric label\nor proof that the retained sources reset their counters.\n\nThe epoch identifies application-state composition, not counter creation:\nretained source instances can keep their counters across recomposition.\nReads are approximate and non-transactional, with no global aggregation,\npersistence or atomic snapshot guarantee. An unconfigured proxy has neither\nbackend nor counters. Budget measurements are separate from configuration\ndeclarations; an unlimited spool is not measured, not zero available bytes.\nA content store that is not S3 has neither S3 route counters nor a backend;\nthe ledger is explicitly not measured, and neither absence is ever a\nfabricated zero counter.",
         "operationId": "get_metrics",
         "responses": {
           "200": {

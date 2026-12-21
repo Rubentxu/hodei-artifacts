@@ -1415,12 +1415,17 @@ async fn admin_gate(
     // Include the HTTP method so a policy cannot grant "list" and silently
     // grant "create" on the same path.
     let resource_path = format!("{}-{route}", req.method().as_str().to_ascii_lowercase());
+    // The resource type is the canonical lower-case `adminapi`: the
+    // production HRN/Cedar mapper accepts only that spelling (an
+    // upper-case variant is rejected fail-closed, which answered every
+    // administrative request with Indeterminate; HSP-597, same pattern
+    // as the `evidence` rename in HSP-589).
     let resource = Hrn::with_region(
         "hodei".to_string(),
         "admin".to_string(),
         "global".to_string(),
         context.account().as_str().to_string(),
-        "AdminApi".to_string(),
+        "adminapi".to_string(),
         resource_path,
     );
     let outcome =

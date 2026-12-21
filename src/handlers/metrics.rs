@@ -10,7 +10,7 @@ use crate::{app_state::AppState, upload_budget::BudgetPulse};
 ///
 /// Disabled by default. Requires the administrative API opt-in, a configured
 /// authenticator and authorizer, a verified Bearer JWT, and a Cedar
-/// `AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.
+/// `AccessAdminApi` permit for the account's `adminapi/get-metrics` resource.
 /// This is a process-wide observation, not a tenant-isolated view.
 ///
 /// The process instance UUID is initialized on the first authorized snapshot
@@ -920,7 +920,7 @@ mod snapshot_pull_tests {
         }
     }
 
-    const SCHEMA: &str = r#"{"Iam":{"entityTypes":{"User":{}},"actions":{}},"Admin":{"entityTypes":{"AdminApi":{}},"actions":{"AccessAdminApi":{"appliesTo":{"principalTypes":["Iam::User"],"resourceTypes":["Admin::AdminApi"]}}}}}"#;
+    const SCHEMA: &str = r#"{"Iam":{"entityTypes":{"User":{}},"actions":{}},"Admin":{"entityTypes":{"Adminapi":{}},"actions":{"AccessAdminApi":{"appliesTo":{"principalTypes":["Iam::User"],"resourceTypes":["Admin::Adminapi"]}}}}}"#;
 
     fn state(policy: Option<&str>) -> crate::AppState {
         let storage = Arc::new(MemoryIamStorage::default());
@@ -950,8 +950,8 @@ mod snapshot_pull_tests {
             )))
     }
 
-    const EXACT: &str = r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-metrics");"#;
-    const OTHER: &str = r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/get-schemas-load");"#;
+    const EXACT: &str = r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::Adminapi::"hrn:hodei:admin:global:acme:adminapi/get-metrics");"#;
+    const OTHER: &str = r#"permit(principal, action == Admin::Action::"AccessAdminApi", resource == Admin::Adminapi::"hrn:hodei:admin:global:acme:adminapi/get-schemas-load");"#;
 
     #[tokio::test]
     async fn metrics_require_opt_in_complete_authentication_and_exact_cedar_permission() {

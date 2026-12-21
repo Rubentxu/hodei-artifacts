@@ -561,7 +561,7 @@ security:
         },
         "Admin": {
           "entityTypes": {
-            "AdminApi": {
+            "Adminapi": {
               "shape": {
                 "type": "Record",
                 "attributes": {}
@@ -575,7 +575,7 @@ security:
                   "Iam::User"
                 ],
                 "resourceTypes": [
-                  "Admin::AdminApi"
+                  "Admin::Adminapi"
                 ]
               }
             }
