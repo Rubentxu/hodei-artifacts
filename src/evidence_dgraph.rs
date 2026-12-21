@@ -7,13 +7,144 @@
 //! would read as "no evidence" and a trust decision would be taken on it.
 
 use async_trait::async_trait;
+use hodei_evidence::application::projection::project_stream_via_frontier;
 use hodei_evidence::domain::evidence::EvidenceRecord;
 use hodei_evidence::ports::EvidenceStore;
-use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore};
+use hodei_evidence_storage::{
+    DgraphEventLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
+};
+use hodei_graph_client::GraphClient;
 use kernel::Hrn;
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::evidence::{EvidenceReader, EvidenceStoreError};
+
+/// The consumer of the evidence projection (HSP-589): the durable
+/// checkpoint of this consumer, per account stream, is the position
+/// the knowledge query reports against the ledger head.
+pub const EVIDENCE_PROJECTOR_CONSUMER: &str = "evidence-graph-projector";
+
+/// How often the projector wakes to catch the registered streams up.
+/// A projection pass that finds nothing new is one ledger read per
+/// stream; the interval bounds how long an admission stays invisible
+/// to the graph, and the query declares the lag while it lasts.
+const PROJECTOR_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The account streams the projector has been told about.
+///
+/// A stream is discovered server-side, never declared by a client:
+/// an admission registers its (verified) account, and so does a
+/// knowledge query -- the first read after a restart re-registers the
+/// account, and the projector resumes from the durable checkpoint
+/// instead of replaying the ledger. An account nobody admitted or
+/// queried for has no stream to project, which is the closed default:
+/// nothing is projected for a tenant the deployment never served.
+#[derive(Debug, Default)]
+pub struct ProjectionStreams {
+    streams: Mutex<BTreeSet<String>>,
+}
+
+impl ProjectionStreams {
+    /// An empty registry: no stream is projected until one is named.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Names the stream of one account for projection.
+    pub fn register(&self, account: &str) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.insert(format!("tenant-{account}"));
+        }
+    }
+
+    /// The streams named so far, in order.
+    fn snapshot(&self) -> Vec<String> {
+        self.streams
+            .lock()
+            .map(|streams| streams.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Spawns the evidence projector (HSP-589): the loop that carries the
+/// accepted evidence of every registered account stream from its
+/// ledger into the graph, through the frontier.
+///
+/// The frontier commits each changeset and the checkpoint in ONE
+/// transaction, keyed by the delivery identity (consumer, stream,
+/// position, event id): a restart resumes at the durable checkpoint,
+/// a re-delivered event answers with its committed receipt instead of
+/// writing twice, and two replicas racing the same stream serialize
+/// on the checkpoint guard. The projector itself is the pure
+/// [`hodei_evidence::EvidenceGraphProjector`] the rebuild replays, so
+/// the live graph and a rebuild are the same projection said twice.
+///
+/// There is no external projector in the canonical deployment to
+/// document instead: before HSP-589 nothing spawned this loop, and
+/// the graph only moved when a caller replayed the ledger by hand.
+/// Activation is the graph profile's knowledge wiring itself -- when
+/// the profile mounts, the projector runs; observation is the
+/// projection position the knowledge query carries (checkpoint,
+/// ledger head and lag, HSP-589 AC2).
+pub fn spawn_evidence_projector(
+    client: Arc<GraphClient>,
+    frontier: Arc<DgraphProjectionFrontier>,
+    evidence: Arc<dyn EvidenceStore>,
+    streams: Arc<ProjectionStreams>,
+) {
+    tokio::spawn(async move {
+        let projector = hodei_evidence::EvidenceGraphProjector::new();
+        let mut tick = tokio::time::interval(PROJECTOR_INTERVAL);
+        loop {
+            tick.tick().await;
+            for stream in streams.snapshot() {
+                let Some(account) = stream.strip_prefix("tenant-") else {
+                    continue;
+                };
+                let ledger = match DgraphEventLedger::open(client.clone(), account).await {
+                    Ok(ledger) => ledger,
+                    Err(error) => {
+                        tracing::warn!(%stream, %error, "the evidence projector could not open the ledger");
+                        continue;
+                    }
+                };
+                match project_stream_via_frontier::<
+                    DgraphEventLedger,
+                    hodei_evidence::EvidenceGraphProjector,
+                    DgraphProjectionFrontier,
+                >(
+                    &ledger,
+                    &projector,
+                    frontier.as_ref(),
+                    evidence.as_ref(),
+                    EVIDENCE_PROJECTOR_CONSUMER,
+                    &stream,
+                )
+                .await
+                {
+                    Ok(report) if report.events_read > 0 => {
+                        tracing::debug!(
+                            %stream,
+                            events_read = report.events_read,
+                            events_applied = report.events_applied,
+                            checkpoint = report.checkpoint,
+                            "the evidence projector caught a stream up"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        // The checkpoint did not move: the lag stays
+                        // visible to the query and the next pass tries
+                        // the same event again.
+                        tracing::warn!(%stream, %error, "the evidence projector could not project");
+                    }
+                }
+            }
+        }
+    });
+}
 
 /// The reader of the accepted evidence, over Dgraph.
 pub struct DgraphEvidenceReader {
@@ -105,6 +236,32 @@ pub async fn wire_graph_evidence_reader(
             ttl_secs: deployments.ttl_secs,
         }
     });
+    // The evidence projector (HSP-589): the loop that carries accepted
+    // evidence from each account's ledger into the graph, checkpointed
+    // durably in the frontier. It runs with the profile -- an admission
+    // or a query registers its account stream -- and the knowledge
+    // surface reads its position back for every answer, so a lagging
+    // projection is declared instead of read as absence. A frontier
+    // that cannot open stops the boot, like every store of the profile:
+    // a knowledge surface whose graph silently never moves is worse
+    // than none.
+    let frontier = Arc::new(
+        DgraphProjectionFrontier::open(graph.client.clone(), graph.tenant.as_str())
+            .await
+            .map_err(|error| format!("the evidence projection frontier could not open: {error}"))?,
+    );
+    let projection_streams = Arc::new(ProjectionStreams::new());
+    let evidence_port: Arc<dyn EvidenceStore> = store.clone();
+    spawn_evidence_projector(
+        graph.client.clone(),
+        frontier.clone(),
+        evidence_port,
+        projection_streams.clone(),
+    );
+    tracing::info!(
+        consumer = EVIDENCE_PROJECTOR_CONSUMER,
+        "the evidence projector is running with the graph profile"
+    );
     let knowledge = Arc::new(crate::handlers::knowledge::KnowledgeStores {
         evidence: store.clone(),
         graph: Arc::new(DgraphGraphStore::new(graph.client.clone())),
@@ -112,6 +269,8 @@ pub async fn wire_graph_evidence_reader(
         blob: blob.clone(),
         profiles: profiles.clone(),
         deployment_inventory,
+        projection_streams,
+        projection_frontier: frontier,
     });
     if deployments.enabled {
         // A collector that cannot resolve how it authenticates stops
