@@ -507,6 +507,19 @@ impl SupportReads {
     }
 }
 
+/// The one temporal rule every view of an observation shares
+/// (HSP-590): a validity that ends at `valid_to` is expired **at**
+/// `valid_to` — the instant itself no longer counts as valid.
+///
+/// The runtime-observations API and this graph freshness dimension
+/// both ask this question, and they must answer it identically: at
+/// the exact expiry instant both views declare the support expired,
+/// never one while the other still presents it as current. The
+/// interval a validity covers is therefore `[valid_from, valid_to)`.
+pub fn validity_expired(valid_to: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    valid_to <= now
+}
+
 /// The verdict of one support about the edge it backs.
 fn support_verdict(record: &EvidenceRecord) -> bool {
     record.verification().proves()
@@ -712,7 +725,7 @@ pub fn knowledge_report(
     let expired = supports
         .records
         .iter()
-        .filter(|(_, record)| matches!(record.valid_to(), Some(until) if until < now))
+        .filter(|(_, record)| matches!(record.valid_to(), Some(until) if validity_expired(until, now)))
         .count();
     let freshness = FreshnessDimension {
         state: if supports.all_unread() {
@@ -1063,6 +1076,51 @@ mod tests {
         );
         assert_eq!(with_unread.freshness.state, DimensionState::Partial);
         assert_eq!(with_unread.freshness.unread_supports, 1);
+    }
+
+    /// The shared temporal rule (HSP-590): valid before `valid_to`,
+    /// expired at `valid_to` itself and after it — the one answer
+    /// both the graph freshness and the observations API give.
+    #[test]
+    fn the_shared_temporal_rule_expires_at_valid_to_not_after() {
+        assert!(!validity_expired(now(), now() - chrono::Duration::seconds(1)));
+        assert!(validity_expired(now(), now()), "the expiry instant itself is expired");
+        assert!(validity_expired(now(), now() + chrono::Duration::seconds(1)));
+    }
+
+    /// At the exact expiry instant the graph freshness agrees with
+    /// the observations API (HSP-590 AC2): `valid_to == now` already
+    /// counts as an expired support.
+    #[test]
+    fn freshness_boundary_counts_expired_at_the_valid_to_instant() {
+        let mut record = support_record("evd-1", true);
+        record = EvidenceRecord::builder(record.id().clone(), tenant())
+            .subjects(record.subject_refs().to_vec())
+            .evidence_type(record.evidence_type().clone())
+            .producer(record.producer().clone())
+            .source(record.source().clone())
+            .content(record.content().clone())
+            .observed_at(record.observed_at())
+            .valid_to(now())
+            .verification(record.verification().clone())
+            .build();
+        let edges = vec![edge(RelationType::DescribedBy, "a", "b", "evd-1")];
+        let report = knowledge_report(
+            None,
+            1,
+            1,
+            true,
+            false,
+            false,
+            &edges,
+            &reads(&edges, &[record], &[]),
+            ReadSet::empty(),
+            now(),
+        );
+        assert_eq!(
+            report.freshness.expired_supports, 1,
+            "valid_to == now must count as expired in the graph view"
+        );
     }
 
     /// The manifest of an answer stamps every returned edge and every
