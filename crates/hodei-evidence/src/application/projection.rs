@@ -171,7 +171,14 @@ async fn record_missing(
 /// Anything else names no record this way.
 fn record_id_of_claim(claim: &RelationClaim) -> Option<EvidenceId> {
     let text = claim.to.to_string();
-    let resource = text.split_once(":Evidence/")?.1;
+    // Both spellings name the same node: the legacy upper-case
+    // `Evidence/` of graphs projected before HSP-589 and the canonical
+    // lower-case `evidence/` the projector writes now. A historical
+    // claim recorded under either still names its record this way.
+    let resource = text
+        .split_once(":evidence/")
+        .or_else(|| text.split_once(":Evidence/"))?
+        .1;
     let tail = "-sha256-";
     let hex_start = resource.len().checked_sub(tail.len() + 64)?;
     let (prefix, tail_and_hex) = resource.split_at(hex_start);
@@ -422,14 +429,21 @@ mod tests {
     }
 
     /// A claim as historical events recorded it: the evidence node
-    /// named by the identity with its colons flattened.
+    /// named by the identity with its colons flattened. Both
+    /// spellings occur in ledgers: the legacy upper-case `Evidence/`
+    /// and the canonical lower-case `evidence/` (HSP-589).
     fn legacy_claim_to(identity: &str) -> RelationClaim {
+        legacy_claim_to_spelled(identity, "Evidence")
+    }
+
+    fn legacy_claim_to_spelled(identity: &str, spelling: &str) -> RelationClaim {
         let tenant = kernel::Hrn::from_string("hrn:hodei:artifacts:eu:acme:Artifact/repo-a/x")
             .expect("an hrn");
         let flattened = identity.replace(':', "-");
-        let to =
-            kernel::Hrn::from_string(&format!("hrn:hodei:artifacts:eu:acme:Evidence/{flattened}"))
-                .expect("a legacy evidence hrn");
+        let to = kernel::Hrn::from_string(&format!(
+            "hrn:hodei:artifacts:eu:acme:{spelling}/{flattened}"
+        ))
+        .expect("a legacy evidence hrn");
         RelationClaim {
             relation: RelationType::Produced,
             from: tenant,
@@ -451,6 +465,13 @@ mod tests {
             format!("evd2-71-x/y/z-sbom71-sha256:{hex}"),
             format!("evd-sbom-p1-acme/path/file.bin-sha256:{hex}"),
         ] {
+            // The legacy upper-case spelling and the canonical
+            // lower-case one both resolve back to the same record.
+            for spelling in ["Evidence", "evidence"] {
+                let recovered = record_id_of_claim(&legacy_claim_to_spelled(&identity, spelling))
+                    .expect("the claim names a record");
+                assert_eq!(recovered.as_str(), identity);
+            }
             let recovered =
                 record_id_of_claim(&legacy_claim_to(&identity)).expect("the claim names a record");
             assert_eq!(recovered.as_str(), identity);

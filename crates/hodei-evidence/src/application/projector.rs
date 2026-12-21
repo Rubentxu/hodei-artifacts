@@ -33,11 +33,20 @@ use crate::ports::graph::GraphProjector;
 /// hash is one-way on purpose -- the node is an anchor in the graph,
 /// and the identity itself travels in the record, in the event payload
 /// and in the relation support that names it.
+///
+/// The resource type is the canonical lower-case `evidence` -- the
+/// same spelling [`crate::domain::graph::NodeKind::Evidence`] reads
+/// back, and the only spelling the authorization mapper models: an
+/// upper-case variant is rejected fail-closed there, which held back
+/// every edge pointing at an evidence node (HSP-589). Graphs projected
+/// before the rename carry the legacy `Evidence/` spelling; the
+/// rebuild projects the new spelling from the ledger, and the rebuild
+/// comparison treats both as the same node (see `rebuild`).
 pub fn evidence_hrn(tenant: &kernel::Hrn, id: &crate::domain::evidence::EvidenceId) -> kernel::Hrn {
     use sha2::Digest;
     let hashed = format!("{:x}", sha2::Sha256::digest(id.as_str().as_bytes()));
     kernel::Hrn::from_string(&format!(
-        "hrn:{}:{}:{}:{}:Evidence/{}",
+        "hrn:{}:{}:{}:{}:evidence/{}",
         tenant.partition(),
         tenant.service(),
         tenant.region(),

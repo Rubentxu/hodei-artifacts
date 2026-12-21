@@ -144,6 +144,20 @@ pub struct GraphFingerprint {
     pub relations: BTreeSet<String>,
 }
 
+/// The name a comparison uses for one node identity.
+///
+/// Evidence nodes were projected under the legacy upper-case
+/// `Evidence/` resource type until HSP-589; the projector writes the
+/// canonical lower-case `evidence/` now, and a rebuild replays the
+/// ledger into the new spelling. Both spellings name the same node,
+/// so the comparison canonicalizes the legacy one instead of
+/// reporting a difference that a re-projection erases: equivalence
+/// holds across the rename, and promoting a rebuilt graph is the
+/// migration that retires the legacy spelling from the store.
+fn canonical_node_name(identity: &str) -> String {
+    identity.replace(":Evidence/", ":evidence/")
+}
+
 /// The fingerprint of a graph, of an account.
 pub async fn fingerprint<Q: GraphQuery + ?Sized>(
     graph: &Q,
@@ -153,6 +167,10 @@ pub async fn fingerprint<Q: GraphQuery + ?Sized>(
 
     let mut fingerprint = GraphFingerprint::default();
 
+    // The names as stored, for the relation walk below: a legacy
+    // `Evidence/` node is reached by its legacy name, while the
+    // fingerprint records the canonical one.
+    let mut stored_names: Vec<String> = Vec::new();
     for kind in [
         NodeKind::Repository,
         NodeKind::SourceRevision,
@@ -162,17 +180,21 @@ pub async fn fingerprint<Q: GraphQuery + ?Sized>(
         NodeKind::Evidence,
     ] {
         for node in graph.nodes(tenant, kind).await? {
-            fingerprint
-                .nodes
-                .insert(format!("{}|{}", node.kind.as_str(), node.id));
+            stored_names.push(node.id.to_string());
+            fingerprint.nodes.insert(format!(
+                "{}|{}",
+                node.kind.as_str(),
+                canonical_node_name(&node.id.to_string())
+            ));
         }
     }
 
     // The relations are reached from the nodes: every relation starts or
-    // ends at one of them.
+    // ends at one of them. The walk uses the name as stored, while the
+    // fingerprint records the canonical name, so a legacy graph and its
+    // rebuild compare equal (see `canonical_node_name`).
     let mut seen = BTreeSet::new();
-    for node in &fingerprint.nodes {
-        let identity = node.split_once('|').map(|(_, id)| id).unwrap_or(node);
+    for identity in &stored_names {
         let hrn = Hrn::from_string(identity).ok_or_else(|| {
             GraphError::Rejected(format!("the identity of a node is not an HRN: {identity}"))
         })?;
@@ -180,8 +202,8 @@ pub async fn fingerprint<Q: GraphQuery + ?Sized>(
             seen.insert(format!(
                 "{}|{}|{}|{}",
                 relation.relation.as_str(),
-                relation.from,
-                relation.to,
+                canonical_node_name(&relation.from.to_string()),
+                canonical_node_name(&relation.to.to_string()),
                 relation.evidence_id.as_str()
             ));
         }
@@ -189,8 +211,8 @@ pub async fn fingerprint<Q: GraphQuery + ?Sized>(
             seen.insert(format!(
                 "{}|{}|{}|{}",
                 relation.relation.as_str(),
-                relation.from,
-                relation.to,
+                canonical_node_name(&relation.from.to_string()),
+                canonical_node_name(&relation.to.to_string()),
                 relation.evidence_id.as_str()
             ));
         }
@@ -258,4 +280,22 @@ pub async fn read_events<L: EventLedger + ?Sized>(
         cursor = next;
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_node_name;
+
+    /// The legacy spelling and the canonical one are the same node for
+    /// the comparison: a rebuild of a graph projected before the
+    /// HSP-589 rename is equivalent to the graph in use.
+    #[test]
+    fn both_evidence_spellings_canonicalize_to_the_same_name() {
+        let legacy = "hrn:hodei:artifacts:eu:acme:Evidence/9c82abaa";
+        let current = "hrn:hodei:artifacts:eu:acme:evidence/9c82abaa";
+        assert_eq!(canonical_node_name(legacy), current);
+        assert_eq!(canonical_node_name(current), current);
+        let artifact = "hrn:hodei:artifacts:eu:acme:artifact/widgets/sha256-9c82abaa";
+        assert_eq!(canonical_node_name(artifact), artifact);
+    }
 }
