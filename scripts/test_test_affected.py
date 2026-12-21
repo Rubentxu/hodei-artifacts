@@ -426,6 +426,54 @@ class ResourceIsolationTests(unittest.TestCase):
         all_targets = [t for targets in suites.values() for t in targets]
         self.assertEqual(len(all_targets), len(set(all_targets)))
 
+    def test_suite_inventory_problems_detects_missing_duplicated_and_nonexistent(self):
+        inventory = {"present", "omitted_target", "duplicated_target"}
+        suites = {
+            "fast (unit and contract)": ["present", "duplicated_target"],
+            "integration (database)": ["duplicated_target", "ghost_target"],
+        }
+        problems = planner.pipeline_suite_inventory_problems(suites, inventory)
+        self.assertEqual(problems["missing"], ["omitted_target"])
+        self.assertEqual(problems["duplicated"], ["duplicated_target"])
+        self.assertEqual(problems["nonexistent"], ["ghost_target"])
+
+        clean = planner.pipeline_suite_inventory_problems(
+            {"fast (unit and contract)": ["present"]}, {"present"}
+        )
+        self.assertEqual(clean, {"missing": [], "duplicated": [], "nonexistent": []})
+
+    def test_real_workspace_targets_appear_exactly_once_in_pipeline_suites(self):
+        suites = planner.parse_pipeline_suites(str(REPO_ROOT))
+        inventory = planner.workspace_test_targets(planner.load_metadata(str(REPO_ROOT)))
+        problems = planner.pipeline_suite_inventory_problems(suites, inventory)
+        self.assertEqual(problems, {"missing": [], "duplicated": [], "nonexistent": []})
+
+        # The six targets whose absence motivated this check: each one is in
+        # the derived workspace inventory and in exactly one suite, the fast
+        # one (in-process doubles or ephemeral loopback, no Dgraph/Podman).
+        for target in (
+            "hsp570_oidc_login_it",
+            "hsp571_session_it",
+            "hsp572_iam_admin_it",
+            "hsp574_passrole",
+            "audit_delivery_contract",
+            "hsp579_role_provisioning_it",
+        ):
+            self.assertIn(target, inventory)
+            owners = [name for name, targets in suites.items() if target in targets]
+            self.assertEqual(owners, ["fast (unit and contract)"], target)
+
+    def test_check_pipeline_suites_command_passes_on_real_root(self):
+        args = argparse.Namespace(root=str(REPO_ROOT))
+        self.assertEqual(planner.cmd_check_pipeline_suites(args), 0)
+
+    def test_pipeline_checks_suite_inventory_before_clippy_and_compile_tests(self):
+        text = (REPO_ROOT / "pipeline.kts").read_text(encoding="utf-8")
+        validate = text[text.index('stage("validate') :]
+        check = validate.index("check-pipeline-suites")
+        self.assertLess(check, validate.index("cargo clippy"))
+        self.assertLess(check, validate.index("cargo test --no-run --workspace"))
+
 
 def _make_executor_repo(
     root: Path,

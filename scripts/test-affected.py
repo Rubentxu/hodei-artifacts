@@ -369,6 +369,72 @@ def parse_pipeline_suites(root):
     return suites
 
 
+def workspace_test_targets(metadata):
+    """Los nombres de los targets `test` de todos los miembros del workspace.
+
+    Se derivan de los metadatos de Cargo (`load_metadata`), no de una lista
+    escrita a mano: un target nuevo entra en el inventario el momento en
+    que nace, y si ninguna fase lo nombra el chequeo de inventario lo
+    declara omitido antes de compilar nada.
+    """
+    names = set()
+    for package in metadata.get("packages", []):
+        for target in package.get("targets", []):
+            if "test" in target.get("kind", []):
+                names.add(target["name"])
+    return names
+
+
+def pipeline_suite_inventory_problems(suites, inventory):
+    """Contraste entre las fases del pipeline y el inventario del workspace.
+
+    Devuelve tres listas ordenadas: `missing` (targets del workspace que
+    ninguna fase nombra: dejarian de ejecutarse en silencio), `duplicated`
+    (targets nombrados mas de una vez entre todas las fases) y
+    `nonexistent` (targets que una fase nombra y no existen en el
+    workspace). Vacio en las tres: cada target aparece exactamente una vez.
+    """
+    counts = {}
+    for targets in suites.values():
+        for name in targets:
+            counts[name] = counts.get(name, 0) + 1
+    inventory = set(inventory)
+    return {
+        "missing": sorted(inventory - counts.keys()),
+        "duplicated": sorted(name for name, count in counts.items() if count > 1),
+        "nonexistent": sorted(counts.keys() - inventory),
+    }
+
+
+def cmd_check_pipeline_suites(args):
+    """Comprobar que cada target test del workspace tiene exactamente una fase.
+
+    Es el paso `validate:suite-inventory` del pipeline: corre antes de
+    clippy y de compilar las pruebas, y deriva el inventario de los
+    metadatos del workspace. Sale 1 si hay omitidos, duplicados o
+    inexistentes; los metadatos ilegibles son el fallo cerrado de
+    `load_metadata` (exit 2), nunca un pase.
+    """
+    root = os.path.abspath(args.root)
+    suites = parse_pipeline_suites(root)
+    problems = pipeline_suite_inventory_problems(
+        suites, workspace_test_targets(load_metadata(root))
+    )
+    if any(problems.values()):
+        for kind in ("missing", "duplicated", "nonexistent"):
+            if problems[kind]:
+                print(f"FAIL\t{kind}\t{','.join(problems[kind])}", file=sys.stderr)
+        print(
+            "pipeline.kts debe nombrar cada target test del workspace "
+            "exactamente una vez (check-pipeline-suites)",
+            file=sys.stderr,
+        )
+        return 1
+    named = sum(len(targets) for targets in suites.values())
+    print(f"OK\tpipeline-suites\t{named} targets exactamente una vez cada uno")
+    return 0
+
+
 def classify_suite_resources(suite_name):
     """Classify a PipelineK suite as isolated (parallelizable) or exclusive (serialized)."""
     if suite_name in ISOLATED_SUITES:
@@ -3906,6 +3972,13 @@ def main():
     recover.add_argument("--writers-ceased", action="store_true",
                          help="operator attests ALL writers ceased; a missing PID is NOT evidence")
     recover.set_defaults(handler=cmd_receipts_v4_recover)
+
+    check_pipeline_suites = subparsers.add_parser(
+        "check-pipeline-suites",
+        help="verifica que cada target test del workspace aparece exactamente una vez en pipeline.kts",
+    )
+    check_pipeline_suites.add_argument("--root", required=True)
+    check_pipeline_suites.set_defaults(handler=cmd_check_pipeline_suites)
 
     check_omissions = subparsers.add_parser(
         "check-omissions",
