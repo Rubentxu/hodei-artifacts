@@ -46,9 +46,9 @@ const SCHEMA: &str = r#"{
     }
   },
   "Admin": {
-    "entityTypes": { "AdminApi": { "shape": { "type": "Record", "attributes": {} } } },
+    "entityTypes": { "Adminapi": { "shape": { "type": "Record", "attributes": {} } } },
     "actions": {
-      "AccessAdminApi": { "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::AdminApi"] } }
+      "AccessAdminApi": { "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::Adminapi"] } }
     }
   }
 }"#;
@@ -685,7 +685,7 @@ mod partial_iam_permissions {
         let policy = r#"permit(
             principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
             action == Admin::Action::"AccessAdminApi",
-            resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/post-iam-policies"
+            resource == Admin::Adminapi::"hrn:hodei:admin:global:acme:adminapi/post-iam-policies"
         );"#;
         let cedar = CedarAuthorizer::from_policies(
             policy,
@@ -838,4 +838,34 @@ async fn jwks_rejects_unknown_and_missing_kid_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// HSP-597 control (AC3): the real published mapper accepts the
+/// canonical lower-case `adminapi` segment the gate builds and
+/// keeps rejecting non-canonical upper-case resource types,
+/// legacy `AdminApi` included. The rejection lives in
+/// hodei-authz and this rename does not relax it.
+#[test]
+fn real_mapper_accepts_adminapi_and_keeps_rejecting_uppercase_types() {
+    use hodei_authz::{hodei_hrn::Hrn, hrn_mapper::HrnCedarMapper};
+
+    let canonical: Hrn = "hrn:hodei:admin:global:acme:adminapi/post-iam-policies"
+        .parse()
+        .expect("canonical admin HRN parses");
+    let uid = HrnCedarMapper::hrn_to_uid(&canonical).expect("mapper accepts adminapi");
+    assert_eq!(
+        uid.to_string(),
+        r#"Admin::Adminapi::"hrn:hodei:admin:global:acme:adminapi/post-iam-policies""#
+    );
+
+    for legacy in [
+        "hrn:hodei:admin:global:acme:AdminApi/post-iam-policies",
+        "hrn:hodei:admin:global:acme:FooBar/post-iam-policies",
+    ] {
+        let hrn: Hrn = legacy.parse().expect("legacy HRN parses as HRN");
+        assert!(
+            HrnCedarMapper::hrn_to_uid(&hrn).is_err(),
+            "mapper must keep rejecting {legacy}"
+        );
+    }
 }

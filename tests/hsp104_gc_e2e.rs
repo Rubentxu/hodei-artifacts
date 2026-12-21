@@ -46,10 +46,10 @@ fn the_catalog_can_be_seeded() {
 fn the_schema() -> String {
     let mut schema: Value = serde_json::from_str(support::SCHEMA).expect("the schema parses");
     schema["Admin"] = serde_json::json!({
-        "entityTypes": { "AdminApi": { "shape": { "type": "Record", "attributes": {} } } },
+        "entityTypes": { "Adminapi": { "shape": { "type": "Record", "attributes": {} } } },
         "actions": {
             "AccessAdminApi": {
-                "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::AdminApi"] }
+                "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::Adminapi"] }
             }
         }
     });
@@ -63,7 +63,7 @@ fn the_schema() -> String {
 fn the_policy() -> String {
     format!(
         "{}\npermit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/{ALICE}\", action == Admin::Action::\"AccessAdminApi\", resource);\n\
-         permit(principal == Iam::User::\"hrn:hodei:iam::{SECOND_ACCOUNT}:User/{BOB}\", action == Admin::Action::\"AccessAdminApi\", resource == Admin::AdminApi::\"hrn:hodei:admin:global:{SECOND_ACCOUNT}:AdminApi/get-gc-plan\");\n",
+         permit(principal == Iam::User::\"hrn:hodei:iam::{SECOND_ACCOUNT}:User/{BOB}\", action == Admin::Action::\"AccessAdminApi\", resource == Admin::Adminapi::\"hrn:hodei:admin:global:{SECOND_ACCOUNT}:adminapi/get-gc-plan\");\n",
         support::the_policy()
     )
 }

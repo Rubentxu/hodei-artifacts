@@ -69,12 +69,12 @@ const SHARED_SCHEMA_JSON: &str = r#"{
     "actions": {}
   },
   "Admin": {
-    "entityTypes": { "AdminApi": { "shape": { "type": "Record", "attributes": {} } } },
+    "entityTypes": { "Adminapi": { "shape": { "type": "Record", "attributes": {} } } },
     "actions": {
       "AccessAdminApi": {
         "appliesTo": {
           "principalTypes": ["Iam::User"],
-          "resourceTypes": ["Admin::AdminApi"]
+          "resourceTypes": ["Admin::Adminapi"]
         }
       }
     }
@@ -608,10 +608,10 @@ async fn a_bundle_that_disagrees_with_the_service_does_not_start() {
   "": { "entityTypes": {}, "actions": {} },
   "Iam": { "entityTypes": { "User": { "shape": { "type": "Record", "attributes": {} } } }, "actions": {} },
   "Admin": {
-    "entityTypes": { "AdminApi": { "shape": { "type": "Record", "attributes": {} } } },
+    "entityTypes": { "Adminapi": { "shape": { "type": "Record", "attributes": {} } } },
     "actions": {
       "AccessAdminApi": {
-        "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::AdminApi"] }
+        "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::Adminapi"] }
       }
     }
   },

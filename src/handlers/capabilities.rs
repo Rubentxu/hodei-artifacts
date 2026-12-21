@@ -331,7 +331,7 @@ pub struct ActionConditions {
     /// What the Cedar decision is made on, when a decision is asked. The
     /// administrative surface is decided on the HRN the gate derives from
     /// the method and the route -- in full,
-    /// `hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,
+    /// `hrn:hodei:admin:global:{cuenta verificada}:adminapi/{metodo}-{ruta}`,
     /// of which this field carries the resource fragment. Everything else
     /// is decided on the HRN the handler resolves from the request (the
     /// repository, the artifact, the subjects), named by its shape here.
@@ -1792,7 +1792,7 @@ fn the_admin_resource(method: &str, path: &str) -> String {
         .unwrap_or(path)
         .replace('/', "-")
         .replace(['{', '}'], "");
-    format!("AdminApi/{}-{}", method.to_ascii_lowercase(), route)
+    format!("adminapi/{}-{}", method.to_ascii_lowercase(), route)
 }
 
 /// Every operation of the served contract, with the runtime prefix on it.

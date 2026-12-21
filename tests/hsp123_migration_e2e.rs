@@ -267,10 +267,10 @@ fn admin_deployment() -> Deployment {
     let deployment = Deployment::new();
     let mut schema: Value = serde_json::from_str(support::SCHEMA).expect("the schema parses");
     schema["Admin"] = json!({
-        "entityTypes": { "AdminApi": { "shape": { "type": "Record", "attributes": {} } } },
+        "entityTypes": { "Adminapi": { "shape": { "type": "Record", "attributes": {} } } },
         "actions": {
             "AccessAdminApi": {
-                "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::AdminApi"] }
+                "appliesTo": { "principalTypes": ["Iam::User"], "resourceTypes": ["Admin::Adminapi"] }
             }
         },
     });

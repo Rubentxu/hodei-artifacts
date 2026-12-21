@@ -367,7 +367,7 @@ const writeBundle = directory => {
     `permit(principal == Iam::User::"${subjectOf('carol')}", action == Admin::Action::"AccessAdminApi", resource);`,
     ...theStudioReads.map(
       route =>
-        `permit(principal == Iam::User::"${subjectOf('viewer')}", action == Admin::Action::"AccessAdminApi", resource == Admin::AdminApi::"hrn:hodei:admin:global:acme:AdminApi/${route}");`
+        `permit(principal == Iam::User::"${subjectOf('viewer')}", action == Admin::Action::"AccessAdminApi", resource == Admin::Adminapi::"hrn:hodei:admin:global:acme:adminapi/${route}");`
     ),
   ];
   writeFileSync(

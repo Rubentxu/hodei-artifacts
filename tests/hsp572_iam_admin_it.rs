@@ -35,7 +35,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use cedar_policy::{Entities, EntityUid};
+use cedar_policy::Entities;
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::config::SecurityConfig;
@@ -49,13 +49,13 @@ use hodei_artifacts_api::iam_admin::{
     InMemoryIamStore,
 };
 use hodei_authn::IdentityLinkResolver;
-use hodei_authz::cedar::{CedarAuthorizer, CedarEntityMapper, CedarMappingError};
+use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
     AccountId, ActionId, AuthenticationError, AuthorizationOutcome, AuthorizationPort,
     AuthorizationRequest, Credentials, DenyReason, ExternalIdentity, GroupId, IndeterminateReason,
     PrincipalAuthenticator, PrincipalClaims, PrincipalId, ResourceRef, VerifiedContext,
-    VerifiedPrincipal, verify_principal,
+    verify_principal,
 };
 
 const ISSUER: &str = "https://idp.example.test";
@@ -743,69 +743,11 @@ fn globex_principal(short: &str) -> PrincipalId {
     PrincipalId::new(format!("hrn:hodei:iam::globex:User/{short}")).unwrap()
 }
 
-/// Test mapper: the shipped `HrnCedarMapper` rejects the
-/// `AdminApi` resource segment the admin gate builds (pre-existing
-/// at this base: `production_auth` fails the same way), so the
-/// gate would answer Indeterminate for every caller. Normalize
-/// only that segment's case and delegate everything else; policy
-/// evaluation itself stays the real Cedar stack.
-struct AdminApiTolerantMapper(HrnCedarMapper);
-
-impl AdminApiTolerantMapper {
-    fn normalized(resource: &ResourceRef) -> Option<ResourceRef> {
-        let hrn = resource.hrn();
-        let fixed = hodei_authz::hodei_hrn::Hrn::new(
-            hrn.partition(),
-            hrn.service(),
-            hrn.region(),
-            hrn.account(),
-            &hrn.resource_type().to_lowercase(),
-            hrn.resource_path(),
-        )
-        .ok()?;
-        ResourceRef::new(fixed).ok()
-    }
-}
-
-impl CedarEntityMapper for AdminApiTolerantMapper {
-    fn principal_uid(&self, principal: &VerifiedPrincipal) -> Result<EntityUid, CedarMappingError> {
-        self.0.principal_uid(principal)
-    }
-
-    fn resource_uid(&self, resource: &ResourceRef) -> Result<EntityUid, CedarMappingError> {
-        match self.0.resource_uid(resource) {
-            Ok(uid) => Ok(uid),
-            Err(_) => match Self::normalized(resource) {
-                Some(fixed) => self.0.resource_uid(&fixed),
-                None => self.0.resource_uid(resource),
-            },
-        }
-    }
-
-    fn principal_parents(
-        &self,
-        principal: &VerifiedPrincipal,
-    ) -> Result<std::collections::HashSet<EntityUid>, CedarMappingError> {
-        self.0.principal_parents(principal)
-    }
-
-    fn resource_parents(
-        &self,
-        resource: &ResourceRef,
-    ) -> Result<std::collections::HashSet<EntityUid>, CedarMappingError> {
-        match self.0.resource_parents(resource) {
-            Ok(parents) => Ok(parents),
-            Err(_) => match Self::normalized(resource) {
-                Some(fixed) => self.0.resource_parents(&fixed),
-                None => Ok(std::collections::HashSet::new()),
-            },
-        }
-    }
-
-    fn entity_reference(&self, value: &str) -> Result<EntityUid, CedarMappingError> {
-        self.0.entity_reference(value)
-    }
-}
+// HSP-597: the audit read below runs on the real production
+// `HrnCedarMapper`. The gate builds the canonical lower-case
+// `adminapi` segment, which that mapper accepts; the tolerant
+// test mapper HSP-580 needed while the gate built `AdminApi`
+// is gone.
 
 fn cedar_audit() -> Arc<CedarAuthorizer> {
     Arc::new(
@@ -819,7 +761,7 @@ fn cedar_audit() -> Arc<CedarAuthorizer> {
                  permit(principal == Iam::User::\"hrn:hodei:iam::globex:User/root\", action == Admin::Action::\"AccessAdminApi\", resource);\n"
             ),
             Entities::empty(),
-            Arc::new(AdminApiTolerantMapper(HrnCedarMapper)),
+            Arc::new(HrnCedarMapper),
         )
         .unwrap(),
     )
