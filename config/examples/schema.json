@@ -31,6 +31,12 @@
           "type": "Record",
           "attributes": {}
         }
+      },
+      "Audit": {
+        "shape": {
+          "type": "Record",
+          "attributes": {}
+        }
       }
     },
     "actions": {
@@ -135,6 +141,17 @@
             "Iam::User",
             "Iam::Group",
             "Iam::Policy"
+          ]
+        }
+      },
+      "QueryAudit": {
+        "appliesTo": {
+          "principalTypes": [
+            "Iam::User",
+            "Iam::Group"
+          ],
+          "resourceTypes": [
+            "Iam::Audit"
           ]
         }
       },

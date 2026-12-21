@@ -86,6 +86,13 @@ permit(
     action == Iam::Action::"UnassignPolicy",
     resource
 );
+// Audit read (HSP-580): the same administrators read only their
+// own account's trail; without this permit the read is refused.
+permit(
+    principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins",
+    action == Iam::Action::"QueryAudit",
+    resource
+);
 // Role provisioning (HSP-579): defining, assigning, unassigning
 // and deactivating roles in acme. AssumeRole is declared by the
 // schema so the evaluator resolves it, but this example grants

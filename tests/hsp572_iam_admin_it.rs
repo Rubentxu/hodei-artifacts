@@ -35,7 +35,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use cedar_policy::Entities;
+use cedar_policy::{Entities, EntityUid};
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::config::SecurityConfig;
@@ -49,13 +49,13 @@ use hodei_artifacts_api::iam_admin::{
     InMemoryIamStore,
 };
 use hodei_authn::IdentityLinkResolver;
-use hodei_authz::cedar::CedarAuthorizer;
+use hodei_authz::cedar::{CedarAuthorizer, CedarEntityMapper, CedarMappingError};
 use hodei_authz::hrn_mapper::HrnCedarMapper;
 use hodei_authz::{
     AccountId, ActionId, AuthenticationError, AuthorizationOutcome, AuthorizationPort,
-    AuthorizationRequest, Credentials, DenyReason, ExternalIdentity, GroupId,
+    AuthorizationRequest, Credentials, DenyReason, ExternalIdentity, GroupId, IndeterminateReason,
     PrincipalAuthenticator, PrincipalClaims, PrincipalId, ResourceRef, VerifiedContext,
-    verify_principal,
+    VerifiedPrincipal, verify_principal,
 };
 
 const ISSUER: &str = "https://idp.example.test";
@@ -85,6 +85,7 @@ permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action =
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"ManageMembership", resource);
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"AssignPolicy", resource);
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"UnassignPolicy", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"QueryAudit", resource);
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/readers", action == Artifacts::Action::"ReadRepository", resource);
 "#;
 
@@ -726,5 +727,573 @@ async fn iam_admin_routes_exist_only_when_wired_and_deny_without_mutation() {
         service.current_revision(),
         revision_before,
         "the refused mutation must not advance the revision"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HSP-580: the HTTP audit read obeys `iam/QueryAudit` and the verified
+// account, and serves events and revision from the same cut.
+// ---------------------------------------------------------------------------
+
+fn globex_account() -> AccountId {
+    AccountId::new("globex").unwrap()
+}
+
+fn globex_principal(short: &str) -> PrincipalId {
+    PrincipalId::new(format!("hrn:hodei:iam::globex:User/{short}")).unwrap()
+}
+
+/// Test mapper: the shipped `HrnCedarMapper` rejects the
+/// `AdminApi` resource segment the admin gate builds (pre-existing
+/// at this base: `production_auth` fails the same way), so the
+/// gate would answer Indeterminate for every caller. Normalize
+/// only that segment's case and delegate everything else; policy
+/// evaluation itself stays the real Cedar stack.
+struct AdminApiTolerantMapper(HrnCedarMapper);
+
+impl AdminApiTolerantMapper {
+    fn normalized(resource: &ResourceRef) -> Option<ResourceRef> {
+        let hrn = resource.hrn();
+        let fixed = hodei_authz::hodei_hrn::Hrn::new(
+            hrn.partition(),
+            hrn.service(),
+            hrn.region(),
+            hrn.account(),
+            &hrn.resource_type().to_lowercase(),
+            hrn.resource_path(),
+        )
+        .ok()?;
+        ResourceRef::new(fixed).ok()
+    }
+}
+
+impl CedarEntityMapper for AdminApiTolerantMapper {
+    fn principal_uid(&self, principal: &VerifiedPrincipal) -> Result<EntityUid, CedarMappingError> {
+        self.0.principal_uid(principal)
+    }
+
+    fn resource_uid(&self, resource: &ResourceRef) -> Result<EntityUid, CedarMappingError> {
+        match self.0.resource_uid(resource) {
+            Ok(uid) => Ok(uid),
+            Err(_) => match Self::normalized(resource) {
+                Some(fixed) => self.0.resource_uid(&fixed),
+                None => self.0.resource_uid(resource),
+            },
+        }
+    }
+
+    fn principal_parents(
+        &self,
+        principal: &VerifiedPrincipal,
+    ) -> Result<std::collections::HashSet<EntityUid>, CedarMappingError> {
+        self.0.principal_parents(principal)
+    }
+
+    fn resource_parents(
+        &self,
+        resource: &ResourceRef,
+    ) -> Result<std::collections::HashSet<EntityUid>, CedarMappingError> {
+        match self.0.resource_parents(resource) {
+            Ok(parents) => Ok(parents),
+            Err(_) => match Self::normalized(resource) {
+                Some(fixed) => self.0.resource_parents(&fixed),
+                None => Ok(std::collections::HashSet::new()),
+            },
+        }
+    }
+
+    fn entity_reference(&self, value: &str) -> Result<EntityUid, CedarMappingError> {
+        self.0.entity_reference(value)
+    }
+}
+
+fn cedar_audit() -> Arc<CedarAuthorizer> {
+    Arc::new(
+        CedarAuthorizer::from_policies_unchecked(
+            &format!(
+                "{POLICIES}\n\
+                 permit(principal == Iam::User::\"hrn:hodei:iam::acme:User/root\", action == Admin::Action::\"AccessAdminApi\", resource);\n\
+                 permit(principal == Iam::User::\"hrn:hodei:iam::acme:User/bob\", action == Admin::Action::\"AccessAdminApi\", resource);\n\
+                 permit(principal in Iam::Group::\"hrn:hodei:iam::globex:Group/iam-admins\", action == Iam::Action::\"CreateGroup\", resource);\n\
+                 permit(principal in Iam::Group::\"hrn:hodei:iam::globex:Group/iam-admins\", action == Iam::Action::\"QueryAudit\", resource);\n\
+                 permit(principal == Iam::User::\"hrn:hodei:iam::globex:User/root\", action == Admin::Action::\"AccessAdminApi\", resource);\n"
+            ),
+            Entities::empty(),
+            Arc::new(AdminApiTolerantMapper(HrnCedarMapper)),
+        )
+        .unwrap(),
+    )
+}
+
+/// Token authenticator for the audit-read proofs: two account
+/// administrators (acme + globex), a caller admitted to the admin
+/// surface without any `Iam` permission (bob), and a caller with no
+/// permission at all (mallory, stopped by the administrative gate).
+struct AuditAuthenticator;
+
+#[async_trait]
+impl PrincipalAuthenticator for AuditAuthenticator {
+    async fn authenticate(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        let Credentials::Bearer(token) = credentials else {
+            return Err(AuthenticationError::MissingCredentials);
+        };
+        match token.as_str() {
+            "root" => Ok(PrincipalClaims::new(principal("root"), account())
+                .with_groups([group("iam-admins")])),
+            "root-globex" => Ok(
+                PrincipalClaims::new(globex_principal("root"), globex_account())
+                    .with_groups([group("iam-admins")]),
+            ),
+            "bob" => Ok(PrincipalClaims::new(principal("bob"), account())),
+            "mallory" => Ok(PrincipalClaims::new(principal("mallory"), account())),
+            _ => Err(AuthenticationError::InvalidCredentials),
+        }
+    }
+}
+
+fn audit_state(service: Arc<IamAdminService>, authorizer: Arc<dyn AuthorizerPort>) -> AppState {
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    AppState::from_composition_root("test".to_string(), root)
+        .with_authenticator(Arc::new(AuditAuthenticator))
+        .with_authorization(authorizer)
+        .with_iam_admin(service)
+}
+
+fn audit_service(authorizer: Arc<dyn AuthorizerPort>) -> Arc<IamAdminService> {
+    Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        hodei_artifacts_api::iam_admin::authorization_port(authorizer),
+    ))
+}
+
+fn bootstrap_acme(service: &IamAdminService) {
+    service
+        .bootstrap_admin(
+            account(),
+            principal("root"),
+            ISSUER,
+            external("root"),
+            group("iam-admins"),
+        )
+        .expect("bootstrap");
+}
+
+async fn globex_admin_context() -> VerifiedContext {
+    VerifiedContext::from_principal(
+        verify_principal(&AuditAuthenticator, &Credentials::bearer("root-globex"))
+            .await
+            .expect("globex administrator must authenticate"),
+    )
+}
+
+async fn audit_request(app: &axum::Router, token: &str) -> (StatusCode, serde_json::Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/iam-admin/audit")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+async fn audit_read_returns_only_the_verified_account_events() {
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let service = audit_service(shared.clone());
+    bootstrap_acme(&service);
+
+    // One applied event per account in the same store: the globex
+    // administrator acts through its own verified context.
+    let root = context_for(service.clone(), "root").await;
+    service
+        .create_group(
+            &root,
+            key("acme-ops"),
+            service.current_revision(),
+            group("ops"),
+        )
+        .await
+        .expect("acme group");
+    let globex_root = globex_admin_context().await;
+    service
+        .create_group(
+            &globex_root,
+            key("globex-ops"),
+            service.current_revision(),
+            group("ops"),
+        )
+        .await
+        .expect("globex group");
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared), &config);
+
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "acme admin may read its audit trail: {body}"
+    );
+    assert_eq!(
+        body["revision"],
+        service.current_revision(),
+        "quiescent read must report the current revision"
+    );
+    let events = body["events"].as_array().expect("events array");
+    assert!(!events.is_empty(), "acme trail must not be empty");
+    assert!(
+        events.iter().all(|e| e["account"] == "acme"),
+        "acme read must return only acme events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["event"] == "BootstrapAdmin"),
+        "acme read must include its own bootstrap event: {events:?}"
+    );
+
+    let (status, body) = audit_request(&app, "root-globex").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "globex admin may read its audit trail: {body}"
+    );
+    let events = body["events"].as_array().expect("events array");
+    assert!(
+        !events.is_empty() && events.iter().all(|e| e["account"] == "globex"),
+        "globex read must return only globex events: {events:?}"
+    );
+
+    // The administrative gate still applies before the handler: a
+    // caller without AccessAdminApi never reaches the trail.
+    let (status, _) = audit_request(&app, "mallory").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "caller without administrative access must be refused by the gate"
+    );
+}
+
+#[tokio::test]
+async fn audit_read_denied_or_indeterminate_delivers_no_events() {
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let service = audit_service(shared.clone());
+    bootstrap_acme(&service);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared.clone()), &config);
+
+    // Bob passes the administrative gate (AccessAdminApi) but holds
+    // no iam/QueryAudit permission: the specific permission refuses.
+    let (status, body) = audit_request(&app, "bob").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "denied QueryAudit must refuse the read: {body}"
+    );
+    assert!(
+        body.get("events").is_none(),
+        "denied read must not deliver events: {body}"
+    );
+
+    // Indeterminate is not a permit: a gate that cannot decide
+    // QueryAudit must also refuse without delivering events.
+    struct IndeterminateQueryAudit(Arc<dyn AuthorizationPort>);
+    #[async_trait]
+    impl AuthorizationPort for IndeterminateQueryAudit {
+        async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            if request.action() == &ActionId::new("iam", "QueryAudit").unwrap() {
+                AuthorizationOutcome::Indeterminate(IndeterminateReason::EvaluationError)
+            } else {
+                self.0.decide(request).await
+            }
+        }
+    }
+    let indeterminate_service = Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        Arc::new(IndeterminateQueryAudit(
+            hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+        )),
+    ));
+    bootstrap_acme(&indeterminate_service);
+    let app = build_router(audit_state(indeterminate_service, shared), &config);
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "indeterminate QueryAudit must refuse the read: {body}"
+    );
+    assert!(
+        body.get("events").is_none(),
+        "indeterminate read must not deliver events: {body}"
+    );
+}
+
+#[tokio::test]
+async fn audit_read_is_coherent_under_a_concurrent_change() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Gate that applies one real mutation the first time QueryAudit
+    // is decided: the change lands between the handler's revision
+    // read and its event snapshot unless the read re-checks the cut.
+    struct ConcurrentChangePort {
+        inner: Arc<dyn AuthorizationPort>,
+        fired: AtomicBool,
+        service: std::sync::OnceLock<Arc<IamAdminService>>,
+    }
+    #[async_trait]
+    impl AuthorizationPort for ConcurrentChangePort {
+        async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            if request.action() == &ActionId::new("iam", "QueryAudit").unwrap()
+                && !self.fired.swap(true, Ordering::SeqCst)
+                && let Some(service) = self.service.get()
+            {
+                service
+                    .create_group(
+                        request.context(),
+                        key("concurrent-group"),
+                        service.current_revision(),
+                        group("concurrent"),
+                    )
+                    .await
+                    .expect("concurrent mutation applies");
+            }
+            self.inner.decide(request).await
+        }
+    }
+
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let port = Arc::new(ConcurrentChangePort {
+        inner: hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+        fired: AtomicBool::new(false),
+        service: std::sync::OnceLock::new(),
+    });
+    let service_gate: Arc<dyn AuthorizationPort> = port.clone();
+    let service = Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        service_gate,
+    ));
+    assert!(
+        port.service.set(service.clone()).is_ok(),
+        "service installed once"
+    );
+    bootstrap_acme(&service);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared), &config);
+
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "concurrent read must succeed: {body}"
+    );
+    let events = body["events"].as_array().expect("events array");
+    assert!(
+        events.iter().any(|e| e["event"] == "Iam.CreateGroup"),
+        "the concurrent change must be observed in the same cut: {events:?}"
+    );
+    assert_eq!(
+        body["revision"],
+        service.current_revision(),
+        "returned revision must be the quiescent current revision"
+    );
+    let observed = events
+        .iter()
+        .filter_map(|e| e["result_revision"].as_u64())
+        .max()
+        .expect("applied events carry a result revision");
+    assert_eq!(
+        observed, body["revision"],
+        "events and revision must correspond to the same cut"
+    );
+}
+
+#[tokio::test]
+async fn audit_read_exhaustion_returns_the_last_revision_read() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Gate that applies one real globex mutation on *every*
+    // QueryAudit decision: the global revision moves inside every
+    // attempt, so no cut ever stabilizes and the read must fall
+    // back. The caller's own snapshot never changes (globex
+    // events are filtered out), which isolates the revision half
+    // of the fallback.
+    struct OtherAccountChurnPort {
+        inner: Arc<dyn AuthorizationPort>,
+        service: std::sync::OnceLock<Arc<IamAdminService>>,
+        other: VerifiedContext,
+        counter: AtomicU64,
+    }
+    #[async_trait]
+    impl AuthorizationPort for OtherAccountChurnPort {
+        async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            if request.action() == &ActionId::new("iam", "QueryAudit").unwrap()
+                && let Some(service) = self.service.get()
+            {
+                let n = self.counter.fetch_add(1, Ordering::SeqCst);
+                service
+                    .create_group(
+                        &self.other,
+                        IdempotencyKey::new(format!("churn-key-{n}")).unwrap(),
+                        service.current_revision(),
+                        GroupId::new(format!("churn-{n}")).unwrap(),
+                    )
+                    .await
+                    .expect("other-account mutation applies");
+            }
+            self.inner.decide(request).await
+        }
+    }
+
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let port = Arc::new(OtherAccountChurnPort {
+        inner: hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+        service: std::sync::OnceLock::new(),
+        other: globex_admin_context().await,
+        counter: AtomicU64::new(0),
+    });
+    let service_gate: Arc<dyn AuthorizationPort> = port.clone();
+    let service = Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        service_gate,
+    ));
+    assert!(
+        port.service.set(service.clone()).is_ok(),
+        "service installed once"
+    );
+    bootstrap_acme(&service);
+    let revision_at_start = service.current_revision();
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared), &config);
+
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "exhausted read still answers: {body}"
+    );
+    let events = body["events"].as_array().expect("events array");
+    assert!(
+        events.iter().all(|e| e["account"] == "acme"),
+        "exhausted read must not leak other-account events: {events:?}"
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "only the caller's own bootstrap event is in the snapshot: {events:?}"
+    );
+    // 8 attempts (handler constant), 2 gate decisions per attempt,
+    // one globex mutation per decision: the final attempt read
+    // revision_at_start + 2 * 7 before its snapshots, and that
+    // read value — never 0, never an inferred stamp — is the
+    // fallback revision.
+    assert_eq!(
+        body["revision"],
+        revision_at_start + 14,
+        "fallback revision must be the last current_revision() value read"
+    );
+    assert_eq!(
+        service.current_revision(),
+        revision_at_start + 16,
+        "every decision really applied its other-account mutation"
+    );
+}
+
+#[tokio::test]
+async fn audit_read_retries_when_a_refused_event_lands_between_snapshots() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Gate that records one own-account refused event during the
+    // *second* snapshot's decision: revisions stay equal, so only
+    // the snapshot comparison can detect the change and retry.
+    struct RefusedOnSecondQueryPort {
+        inner: Arc<dyn AuthorizationPort>,
+        service: std::sync::OnceLock<Arc<IamAdminService>>,
+        refused_context: VerifiedContext,
+        seen: AtomicU64,
+    }
+    #[async_trait]
+    impl AuthorizationPort for RefusedOnSecondQueryPort {
+        async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+            if request.action() == &ActionId::new("iam", "QueryAudit").unwrap()
+                && self.seen.fetch_add(1, Ordering::SeqCst) == 1
+                && let Some(service) = self.service.get()
+            {
+                // Bob holds no CreateGroup permission: the attempt
+                // is refused and its refused event is appended
+                // without advancing the revision.
+                let refused = service
+                    .create_group(
+                        &self.refused_context,
+                        key("bob-refused-once"),
+                        service.current_revision(),
+                        group("bob-group"),
+                    )
+                    .await;
+                assert!(refused.is_err(), "bob's mutation must be refused");
+            }
+            self.inner.decide(request).await
+        }
+    }
+
+    let shared: Arc<dyn AuthorizerPort> = Arc::new(SharedAuthorizer::new(cedar_audit()));
+    let bob = VerifiedContext::from_principal(
+        verify_principal(&AuditAuthenticator, &Credentials::bearer("bob"))
+            .await
+            .expect("bob must authenticate"),
+    );
+    let port = Arc::new(RefusedOnSecondQueryPort {
+        inner: hodei_artifacts_api::iam_admin::authorization_port(shared.clone()),
+        service: std::sync::OnceLock::new(),
+        refused_context: bob,
+        seen: AtomicU64::new(0),
+    });
+    let service_gate: Arc<dyn AuthorizationPort> = port.clone();
+    let service = Arc::new(IamAdminService::new(
+        Arc::new(InMemoryIamStore::new()),
+        service_gate,
+    ));
+    assert!(
+        port.service.set(service.clone()).is_ok(),
+        "service installed once"
+    );
+    bootstrap_acme(&service);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = build_router(audit_state(service.clone(), shared), &config);
+
+    let (status, body) = audit_request(&app, "root").await;
+    assert_eq!(status, StatusCode::OK, "retried read must succeed: {body}");
+    let events = body["events"].as_array().expect("events array");
+    assert!(
+        events
+            .iter()
+            .any(|e| { e["outcome"] == "refused" && e["actor"] == "hrn:hodei:iam::acme:User/bob" }),
+        "the refused event between snapshots must be observed after retry: {events:?}"
+    );
+    assert_eq!(
+        body["revision"],
+        service.current_revision(),
+        "stable retry reports the current revision"
     );
 }

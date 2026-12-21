@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::iam_admin::{
-    AdminError, AssignmentTarget, AuditOutcome, IdempotencyKey, IdentityStatus, RoleTrust,
-    StoredMutation,
+    AdminError, AssignmentTarget, AuditEvent, AuditOutcome, IdempotencyKey, IdentityStatus,
+    RoleTrust, StoredMutation,
 };
 
 /// Shared error surface of the IAM administration endpoints.
@@ -535,9 +535,13 @@ pub async fn deactivate_role(
     Ok(mutation_response(stored))
 }
 
-/// The IAM audit trail and current revision, for the administrator
-/// who operates the surface. Read-only; the admin gate's route
-/// permission opens it.
+/// The IAM audit trail and current revision for the verified
+/// caller. Read-only. The router's administrative gate is the
+/// first control; the service then checks the specific
+/// `iam/QueryAudit` permission on the caller's account audit
+/// resource and returns only that account's events, so a denied
+/// or indeterminate decision delivers nothing. The raw in-process
+/// trail stays behind the service, never in this adapter.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditTrailResponse {
     pub revision: u64,
@@ -554,14 +558,51 @@ pub struct AuditEventResponse {
     pub result_revision: u64,
 }
 
+/// Attempts for one stable audit cut before falling back to the
+/// last observed snapshot. Each attempt re-reads the snapshot, so
+/// a writer cannot starve the read indefinitely.
+const AUDIT_CUT_ATTEMPTS: usize = 8;
+
 pub async fn audit_trail(
     State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
 ) -> Result<Json<AuditTrailResponse>, IamAdminApiError> {
     let service = service(&state)?;
+    // Events and revision must come from the same cut: the store
+    // exposes them separately, so bracket two snapshots with the
+    // revision. Equal revisions rule out an applied mutation in
+    // between; equal snapshots also rule out a refused append,
+    // which records an event without advancing the revision. If
+    // writers never settle (attempts exhausted), answer with the
+    // last observed snapshot and the last revision this request
+    // actually read from `current_revision()` — the `before` value
+    // of the final attempt — never a default of 0 or a stamp
+    // inferred from the events, so the client can only confirm a
+    // revision it could observe.
+    let mut observed: Vec<AuditEvent> = Vec::new();
+    let mut revision: Option<u64> = None;
+    for _ in 0..AUDIT_CUT_ATTEMPTS {
+        let before = service.current_revision();
+        let first = service.query_audit(&context).await?;
+        let second = service.query_audit(&context).await?;
+        let after = service.current_revision();
+        let fingerprint = |events: &[AuditEvent]| {
+            events
+                .iter()
+                .map(|event| (event.sequence, event.result_revision, event.event.clone()))
+                .collect::<Vec<_>>()
+        };
+        let stable = before == after && fingerprint(&first) == fingerprint(&second);
+        observed = second;
+        revision = Some(if stable { after } else { before });
+        if stable {
+            break;
+        }
+    }
+    let revision = revision.expect("at least one attempt reads the revision");
     Ok(Json(AuditTrailResponse {
-        revision: service.current_revision(),
-        events: service
-            .audit_trail()
+        revision,
+        events: observed
             .into_iter()
             .map(|event| AuditEventResponse {
                 sequence: event.sequence,
