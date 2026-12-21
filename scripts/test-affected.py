@@ -757,28 +757,40 @@ def parse_cargo_test_command(command):
     }
 
 
-def _source_closure_text(src_path):
-    """Text of a target source file plus the modules it explicitly includes.
+def _source_closure(src_path):
+    """(text, complete) for a target source file and its included modules.
 
     Follows `#[path = "..."]` attributes and `mod name;` declarations found
     in the included files (each file once): integration targets declare
     their harness in included modules (e.g. tests/support/), so the
     endpoint or container behaviour they need may only appear there.
+
+    `complete` is False when a referenced file is missing or unreadable or
+    an `include!(...)` was not followed: evidence found in such a partial
+    closure cannot prove the target is local, so callers must stay
+    conservative (declare resources) instead of pure.
     """
     seen = set()
     texts = []
+    complete = True
     stack = [src_path] if src_path else []
     while stack:
         path = os.path.normpath(stack.pop())
-        if path in seen or not os.path.isfile(path):
+        if path in seen:
             continue
         seen.add(path)
+        if not os.path.isfile(path):
+            complete = False
+            continue
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
                 text = handle.read()
         except OSError:
+            complete = False
             continue
         texts.append(text)
+        if re.search(r"\binclude!\s*\(", text):
+            complete = False
         base = os.path.dirname(path)
         for rel in re.findall(r'#\[path\s*=\s*"([^"]+)"\]', text):
             stack.append(os.path.join(base, rel))
@@ -786,16 +798,15 @@ def _source_closure_text(src_path):
             r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
             text,
         ):
-            stack.append(os.path.join(base, mod_name + ".rs"))
-            stack.append(os.path.join(base, mod_name, "mod.rs"))
-    return "\n".join(texts)
-
-
-def _source_references_env(src_path, env_var):
-    """Return True if the target source closure references env_var."""
-    if not src_path or not os.path.isfile(src_path):
-        return False
-    return env_var in _source_closure_text(src_path)
+            candidates = [
+                os.path.join(base, mod_name + ".rs"),
+                os.path.join(base, mod_name, "mod.rs"),
+            ]
+            existing = [cand for cand in candidates if os.path.isfile(cand)]
+            if not existing:
+                complete = False
+            stack.extend(existing)
+    return "\n".join(texts), complete
 
 
 def classify_target_requirements(target_name, target_kind, src_path, target_to_suite):
@@ -838,10 +849,13 @@ def classify_target_requirements(target_name, target_kind, src_path, target_to_s
             }
         lower = target_name.lower()
         file_exists = bool(src_path and os.path.isfile(src_path))
-        needs_ep = (
-            _source_references_env(src_path, "HODEI_GRAPH_IT_ENDPOINT")
-            if file_exists
-            else any(tok in lower for tok in ("dgraph", "_it"))
+        closure_text, closure_complete = (
+            _source_closure(src_path) if file_exists else ("", False)
+        )
+        # A partial closure cannot prove the endpoint is unneeded: only a
+        # complete one may clear it; otherwise fall back to the name.
+        needs_ep = "HODEI_GRAPH_IT_ENDPOINT" in closure_text or (
+            not closure_complete and any(tok in lower for tok in ("dgraph", "_it"))
         )
         return {
             "target_kind": "test",
@@ -856,13 +870,15 @@ def classify_target_requirements(target_name, target_kind, src_path, target_to_s
     # Inspect only this target's own source closure, never unrelated package directories.
     lower = target_name.lower()
     file_exists = bool(src_path and os.path.isfile(src_path))
-    closure = _source_closure_text(src_path) if file_exists else ""
+    closure, closure_complete = _source_closure(src_path) if file_exists else ("", False)
     src_has_ep = "HODEI_GRAPH_IT_ENDPOINT" in closure
     name_is_dgraph_it = any(tok in lower for tok in ("dgraph", "_it"))
     name_is_podman = any(
         tok in lower for tok in ("oci_e2e", "compose", "podman", "backup_restore", "ha_failover")
     )
-    needs_ep = src_has_ep or (name_is_dgraph_it and not file_exists)
+    needs_ep = src_has_ep or (
+        name_is_dgraph_it and not (file_exists and closure_complete)
+    )
 
     if needs_ep:
         return {
@@ -882,13 +898,19 @@ def classify_target_requirements(target_name, target_kind, src_path, target_to_s
     # because its name carries a suffix, and a target whose sources drive
     # containers demands it whatever it is called. The name only decides
     # when the sources are unavailable or declare neither behaviour
-    # (conservative: widens to exclusive).
+    # (conservative: widens to exclusive). A partial closure (a referenced
+    # file missing/unreadable, include! not followed) proves nothing: an
+    # incidental local token there never clears a target to pure.
     beh_podman = "podman" in closure.lower()
-    beh_local = any(
+    beh_local = closure_complete and any(
         tok in closure for tok in ("InMemory", "in_memory", "127.0.0.1", "localhost")
     )
     name_suggests_integration = name_is_dgraph_it or name_is_podman
-    if beh_podman or (name_suggests_integration and not (file_exists and beh_local)):
+    if (
+        beh_podman
+        or (file_exists and not closure_complete)
+        or (name_suggests_integration and not beh_local)
+    ):
         return {
             "target_kind": "test",
             "suite": "exclusive-inferred",
@@ -1048,11 +1070,13 @@ def _build_target_command(package_name, targets):
     test_names = sorted(t["target"] for t in targets if t["target_kind"] == "test")
     has_doc = any(t["target_kind"] == "doc" for t in targets)
     if has_doc and (has_lib or bin_names or test_names):
-        # Cargo refuses to mix --doc with other target-selecting options;
-        # fail loud instead of silently dropping the doctests.
-        raise ValueError(
-            "cannot split a --doc selection together with other target kinds: "
-            "cargo refuses to mix --doc with other target-selecting options"
+        # Cargo refuses to mix --doc with other target-selecting options:
+        # fail clean through the planner channel, never drop the doctests
+        # silently and never leak a traceback from the split.
+        fail(
+            "cargo no admite mezclar --doc con otros selectores de destino "
+            f"al dividir el paquete {package_name}: cargo rechaza --doc "
+            "combinado con cualquier otro selector; separalo en comandos distintos"
         )
     if has_doc:
         args.append("--doc")
@@ -1074,6 +1098,18 @@ def compute_gate_requirements(gate, pkg_obj, target_to_suite, command_override=N
 
     parsed = parse_cargo_test_command(command)
     if parsed["is_cargo_test"]:
+        if parsed["doc"] and any((
+            parsed["lib"], parsed["bins"], parsed["bin_targets"],
+            parsed["test_targets"], parsed["all_tests"], parsed["all_targets"],
+        )):
+            # Same clean failure as in _build_target_command, on every
+            # path: a pure-only --doc+--lib gate must not pass through as
+            # a command cargo would reject at run time.
+            fail(
+                "cargo no admite mezclar --doc con otros selectores de destino "
+                f"en el comando '{command}': cargo rechaza --doc combinado "
+                "con cualquier otro selector; separalo en comandos distintos"
+            )
         targets = resolve_gate_targets(command, pkg_obj, target_to_suite)
         pure_targets = [t["target"] for t in targets if t["pure"]]
         integration_targets = [t["target"] for t in targets if not t["pure"]]
@@ -1445,6 +1481,23 @@ class Package:
 
 def load_metadata(root):
     """Los metadatos del workspace: la fuente de verdad del grafo."""
+    # Distinguish a genuinely missing cargo from an environment/config
+    # failure before running anything: both fail closed with exit 2 (the
+    # code wrappers already consume), but only the first may be labelled
+    # tool absence. A broad OSError catch would mislabel cwd/permission
+    # errors as a missing tool.
+    if shutil.which("cargo") is None:
+        fail(
+            "cargo no esta en el PATH: ausencia de herramienta, no fallo del "
+            "producto; sin metadatos no se puede ejecutar ninguna seleccion "
+            "(omision registrada, nunca verde)"
+        )
+    if not os.path.isdir(root):
+        fail(
+            "error de configuracion del entorno: el directorio del workspace "
+            f"no existe ({root}); sin metadatos no se puede ejecutar ninguna "
+            "seleccion (nunca verde)"
+        )
     try:
         completed = subprocess.run(
             [
@@ -1460,14 +1513,19 @@ def load_metadata(root):
             text=True,
             cwd=root,
         )
-    except OSError as error:
-        # A missing cargo is a missing tool, not a product failure: fail
-        # closed (exit 2, never a silent green) but say so explicitly so
-        # the omission is not mistaken for a red gate of the product.
+    except FileNotFoundError as error:
+        # cargo was on the PATH a moment ago: ENOENT at exec time is the
+        # tool vanishing, still absence rather than a product failure.
         fail(
-            "cargo no esta disponible: ausencia de herramienta, no fallo del "
+            "cargo no se pudo ejecutar: ausencia de herramienta, no fallo del "
             f"producto ({error}); sin metadatos no se puede ejecutar ninguna "
             "seleccion (omision registrada, nunca verde)"
+        )
+    except OSError as error:
+        fail(
+            "error de configuracion del entorno al ejecutar cargo para leer "
+            f"los metadatos ({error}); sin metadatos no se puede ejecutar "
+            "ninguna seleccion (nunca verde)"
         )
     if completed.returncode != 0:
         fail(

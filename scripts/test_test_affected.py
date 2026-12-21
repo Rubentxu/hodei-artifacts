@@ -4607,11 +4607,100 @@ class SelectorBinariesAndBehaviourTests(unittest.TestCase):
             planner._build_target_command("kernel", [{"target": "doc", "target_kind": "doc"}]),
             "cargo test -p kernel --doc",
         )
-        with self.assertRaises(ValueError):
+        # Every --doc mixture fails clean through the planner channel
+        # (SystemExit 2 with the cause), never a traceback and never a
+        # command cargo would reject at run time.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
             planner._build_target_command("kernel", [
                 {"target": "doc", "target_kind": "doc"},
                 {"target": "lib", "target_kind": "lib"},
             ])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--doc", stderr.getvalue())
+        for command in (
+            "cargo test -p kernel --doc --lib",
+            "cargo test -p kernel --doc --test demo_contract",
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.compute_gate_requirements(
+                    {"gate": "doctest", "kind": "test", "package": "kernel",
+                     "command": command, "requirements": {}},
+                    None, {},
+                )
+            self.assertEqual(caught.exception.code, 2, command)
+            self.assertIn("--doc", stderr.getvalue(), command)
+        reqs = planner.compute_gate_requirements(
+            {"gate": "doctest", "kind": "test", "package": "kernel",
+             "command": "cargo test -p kernel --doc", "requirements": {}},
+            None, {},
+        )
+        self.assertEqual(reqs["scope"], "doc")
+
+    def test_incomplete_closure_never_clears_a_target_to_pure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Referenced file missing + incidental localhost token: the
+            # partial closure proves nothing, so resources are declared.
+            src = root / "local_thing.rs"
+            src.write_text(
+                '#[path = "support/missing.rs"]\nmod m;\n// talks to 127.0.0.1 only\n',
+                encoding="utf-8",
+            )
+            info = planner.classify_target_requirements("local_thing", "test", str(src), {})
+            self.assertFalse(info["pure"])
+            self.assertTrue(info["requires_podman"])
+            # include! is not followed: same conservative outcome even
+            # with an in-memory token and an integration-sounding name.
+            src2 = root / "hsp999_iam_admin_it.rs"
+            src2.write_text(
+                'include!("generated.rs");\nstruct InMemoryStore;\n', encoding="utf-8"
+            )
+            info2 = planner.classify_target_requirements(
+                "hsp999_iam_admin_it", "test", str(src2), {}
+            )
+            self.assertFalse(info2["pure"])
+            self.assertTrue(info2["requires_podman"])
+
+    def test_real_iam_targets_keep_their_declared_behaviour(self):
+        meta = planner.load_metadata(str(REPO_ROOT))
+        packages = {p.name: p for p in planner.build_packages(meta)}
+        suites = planner.parse_pipeline_suites(str(REPO_ROOT))
+        target_to_suite = {t: s for s, targets in suites.items() for t in targets}
+        api = packages["hodei-artifacts-api"]
+        local = next(t for t in api.targets if t["name"] == "hsp572_iam_admin_it")
+        info = planner.classify_target_requirements(
+            "hsp572_iam_admin_it", "test", local["src_path"], target_to_suite
+        )
+        self.assertTrue(info["pure"])
+        self.assertFalse(info["requires_podman"])
+        real = next(t for t in api.targets if t["name"] == "iam_scope")
+        info = planner.classify_target_requirements(
+            "iam_scope", "test", real["src_path"], target_to_suite
+        )
+        self.assertFalse(info["pure"])
+        self.assertTrue(info["requires_podman"])
+        self.assertEqual(info["required_env"], ["HODEI_GRAPH_IT_ENDPOINT"])
+
+    def test_cargo_absent_from_path_is_tool_absence(self):
+        stderr = io.StringIO()
+        with mock.patch.object(planner.shutil, "which", return_value=None):
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.load_metadata(str(REPO_ROOT))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("ausencia de herramienta", stderr.getvalue())
+
+    def test_cargo_exec_environment_error_is_config_not_absence(self):
+        stderr = io.StringIO()
+        with mock.patch.object(
+            planner.subprocess, "run", side_effect=PermissionError("denied")
+        ):
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                planner.load_metadata(str(REPO_ROOT))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("configuracion", stderr.getvalue())
+        self.assertNotIn("ausencia de herramienta", stderr.getvalue())
 
     def test_missing_cargo_is_tool_absence_not_product_failure(self):
         stderr = io.StringIO()
