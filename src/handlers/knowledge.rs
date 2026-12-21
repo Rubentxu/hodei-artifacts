@@ -185,6 +185,9 @@ pub enum KnowledgeApiError {
     Corrupted,
     /// The result the cursor pins is not the result of this answer.
     Moved,
+    /// The acceptance is recorded but not yet confirmed: the same
+    /// delivery retried reconciles it. Never a success, never a refusal.
+    Pending,
 }
 
 impl IntoResponse for KnowledgeApiError {
@@ -228,12 +231,20 @@ impl IntoResponse for KnowledgeApiError {
                     "the paged result moved since the page the cursor continues; query again",
                 ),
             ),
+            Self::Pending => (
+                StatusCode::ACCEPTED,
+                error_body(
+                    "pending",
+                    "the acceptance is not yet confirmed; retry the same delivery",
+                ),
+            ),
         };
         let mut response = (status, body).into_response();
         if status == StatusCode::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static("Bearer"),
+            );
         }
         response
     }
@@ -383,7 +394,10 @@ pub async fn evidence_detail(
             "the evidence identifier is not within the bounds of the deployment".to_string(),
         ));
     }
-    let stores = state.knowledge.as_ref().ok_or(KnowledgeApiError::NotEnabled)?;
+    let stores = state
+        .knowledge
+        .as_ref()
+        .ok_or(KnowledgeApiError::NotEnabled)?;
     let correlation = crate::handlers::correlation_id(&headers, &state.identity);
     let view = evidence_view(
         stores,
@@ -609,7 +623,10 @@ pub async fn knowledge_query(
             Authentication::Unauthorized => KnowledgeApiError::Unauthorized,
             Authentication::Unavailable => KnowledgeApiError::Unavailable,
         })?;
-    let stores = state.knowledge.as_ref().ok_or(KnowledgeApiError::NotEnabled)?;
+    let stores = state
+        .knowledge
+        .as_ref()
+        .ok_or(KnowledgeApiError::NotEnabled)?;
     let correlation = crate::handlers::correlation_id(&headers, &state.identity);
     let response = run_query(
         stores,
@@ -697,10 +714,8 @@ pub(crate) async fn run_query(
             Some(reached) => authorize_subject(state, context, &reached).is_ok(),
             None => false,
         });
-    let reached_by_allowed: std::collections::BTreeSet<String> = admitted
-        .iter()
-        .map(|edge| edge.to.clone())
-        .collect();
+    let reached_by_allowed: std::collections::BTreeSet<String> =
+        admitted.iter().map(|edge| edge.to.clone()).collect();
     let mut nodes = Vec::new();
     for node in &walk.nodes {
         let identity = node.id.to_string();
@@ -730,29 +745,26 @@ pub(crate) async fn run_query(
         std::collections::BTreeMap::new();
     let mut by_identity: std::collections::BTreeMap<String, EvidenceRecord> =
         std::collections::BTreeMap::new();
-    let subject_evidence_readable = match stores
-        .evidence
-        .evidence_of_subject(account, &subject)
-        .await
-    {
-        Ok(records) => {
-            for record in records {
-                by_digest
-                    .entry(record.content().digest.to_string())
-                    .and_modify(|held| {
-                        if (record.recorded_at(), record.id().as_str())
-                            > (held.recorded_at(), held.id().as_str())
-                        {
-                            *held = record.clone();
-                        }
-                    })
-                    .or_insert(record.clone());
-                by_identity.insert(record.id().to_string(), record);
+    let subject_evidence_readable =
+        match stores.evidence.evidence_of_subject(account, &subject).await {
+            Ok(records) => {
+                for record in records {
+                    by_digest
+                        .entry(record.content().digest.to_string())
+                        .and_modify(|held| {
+                            if (record.recorded_at(), record.id().as_str())
+                                > (held.recorded_at(), held.id().as_str())
+                            {
+                                *held = record.clone();
+                            }
+                        })
+                        .or_insert(record.clone());
+                    by_identity.insert(record.id().to_string(), record);
+                }
+                true
             }
-            true
-        }
-        Err(_) => false,
-    };
+            Err(_) => false,
+        };
 
     // The supports of the admitted edges, resolved through the map,
     // under the wall-clock budget. What the budget leaves behind is
@@ -826,7 +838,9 @@ pub(crate) async fn run_query(
         match &mut report.coverage.coverage {
             KnowledgeCoverage::Partial { missing: reasons } => reasons.push(missing),
             KnowledgeCoverage::Complete => {
-                report.coverage.coverage = KnowledgeCoverage::Partial { missing: vec![missing] };
+                report.coverage.coverage = KnowledgeCoverage::Partial {
+                    missing: vec![missing],
+                };
             }
             KnowledgeCoverage::Unmeasured => {}
         }
@@ -841,8 +855,10 @@ pub(crate) async fn run_query(
         .page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
-    let QueryPage { edges: page, next_cursor } =
-        knowledge::page_of(&edges, request.cursor.as_deref(), page_size)?;
+    let QueryPage {
+        edges: page,
+        next_cursor,
+    } = knowledge::page_of(&edges, request.cursor.as_deref(), page_size)?;
 
     Ok(KnowledgeQueryResponse {
         subject: subject.to_string(),
@@ -932,7 +948,10 @@ pub async fn admit_content(
             Authentication::Unauthorized => KnowledgeApiError::Unauthorized,
             Authentication::Unavailable => KnowledgeApiError::Unavailable,
         })?;
-    let stores = state.knowledge.as_ref().ok_or(KnowledgeApiError::NotEnabled)?;
+    let stores = state
+        .knowledge
+        .as_ref()
+        .ok_or(KnowledgeApiError::NotEnabled)?;
     let correlation = crate::handlers::correlation_id(&headers, &state.identity);
     let response = run_admission(
         &state,
@@ -972,7 +991,14 @@ pub(crate) async fn run_admission(
     if let ProfileDecision::Unconfigured | ProfileDecision::NotAllowed =
         stores.profiles.decide(&principal, &request.evidence_type)
     {
-        audit_admission(state, context, &action, "unprofiled admission", AuditResult::Denied, correlation);
+        audit_admission(
+            state,
+            context,
+            &action,
+            "unprofiled admission",
+            AuditResult::Denied,
+            correlation,
+        );
         return Err(KnowledgeApiError::Forbidden);
     }
 
@@ -988,20 +1014,31 @@ pub(crate) async fn run_admission(
     if origin.mode != hodei_catalog::RepositoryMode::Hosted {
         return Err(KnowledgeApiError::NotFound);
     }
-    if let Err(error) =
-        crate::resolution::authorize_repository(&state.authorize_resource, context, action.clone(), &origin)
-    {
+    if let Err(error) = crate::resolution::authorize_repository(
+        &state.authorize_resource,
+        context,
+        action.clone(),
+        &origin,
+    ) {
         let outcome = if matches!(error, crate::resolution::ResolutionError::Forbidden) {
             AuditResult::Denied
         } else {
             AuditResult::Failed
         };
-        audit_admission(state, context, &action, &origin.repo_key, outcome, correlation);
+        audit_admission(
+            state,
+            context,
+            &action,
+            &origin.repo_key,
+            outcome,
+            correlation,
+        );
         return Err(error.into());
     }
-    let asset = crate::resolution::the_current_asset(state, context, &request.repository, &request.path)
-        .await?
-        .ok_or(KnowledgeApiError::NotFound)?;
+    let asset =
+        crate::resolution::the_current_asset(state, context, &request.repository, &request.path)
+            .await?
+            .ok_or(KnowledgeApiError::NotFound)?;
     let digest = asset.digest.clone();
     let bytes = stores
         .blob
@@ -1053,8 +1090,7 @@ pub(crate) async fn run_admission(
     // is derived, so the edge's end is known before the pipeline
     // writes either of them.
     if let Some(relation) = &allowance.accredited_relation {
-        let evidence_node =
-            evidence_hrn(&subject, &EvidenceId::new(evidence_identity(&envelope)));
+        let evidence_node = evidence_hrn(&subject, &EvidenceId::new(evidence_identity(&envelope)));
         envelope.relation_claim = Some(RelationClaim {
             relation: relation.clone(),
             from: subject.clone(),
@@ -1093,7 +1129,10 @@ pub(crate) async fn run_admission(
             content: bytes,
         })
         .await
-        .map_err(|_| KnowledgeApiError::Unavailable)?;
+        .map_err(|error| match error {
+            hodei_evidence::IngestionError::Pending(_) => KnowledgeApiError::Pending,
+            _ => KnowledgeApiError::Unavailable,
+        })?;
     use hodei_evidence::IngestionOutcome;
     let (result, evidence_id) = match outcome {
         IngestionOutcome::Accepted { evidence_id, .. } => ("created", evidence_id.to_string()),
@@ -1113,7 +1152,14 @@ pub(crate) async fn run_admission(
             return Err(KnowledgeApiError::Unavailable);
         }
     };
-    audit_admission(state, context, &action, &subject.to_string(), AuditResult::Allowed, correlation);
+    audit_admission(
+        state,
+        context,
+        &action,
+        &subject.to_string(),
+        AuditResult::Allowed,
+        correlation,
+    );
     Ok(AdmissionResponse {
         result,
         evidence_id,
@@ -1347,7 +1393,14 @@ fn audit_admission(
     outcome: AuditResult,
     correlation: &str,
 ) {
-    crate::handlers::freezes::audit(state, context, &action.to_string(), resource, outcome, correlation);
+    crate::handlers::freezes::audit(
+        state,
+        context,
+        &action.to_string(),
+        resource,
+        outcome,
+        correlation,
+    );
 }
 
 #[cfg(test)]

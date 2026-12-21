@@ -965,10 +965,8 @@ async fn valid_to_of_the_envelope_lands_in_the_accepted_record() {
 async fn an_envelope_that_expires_before_it_starts_is_refused() {
     let fixture = Fixture::new();
     let mut request = fixture.request("1.0.0");
-    request.envelope.valid_from =
-        Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
-    request.envelope.valid_to =
-        Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
+    request.envelope.valid_from = Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
+    request.envelope.valid_to = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
     request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
     let outcome = fixture.service.ingest(request).await.unwrap();
     assert!(
@@ -981,4 +979,244 @@ async fn an_envelope_that_expires_before_it_starts_is_refused() {
         "{outcome:?}"
     );
     assert!(fixture.evidence.0.lock().unwrap().is_empty());
+}
+
+// --- HSP-587: a failed or unconfirmed acceptance event must not let the
+// client observe success without the event in the ledger. ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerFault {
+    /// The append fails before anything is written.
+    FailBeforeWrite,
+    /// The append commits and the response is lost: the caller sees a
+    /// conflict ...
+    CommitThenConflict,
+    /// ... or unavailability.
+    CommitThenUnavailable,
+}
+
+/// A ledger double over the RAM ledger that injects one fault, once.
+struct FlakyLedger {
+    inner: Arc<RamLedger>,
+    fault: Mutex<Option<LedgerFault>>,
+}
+
+impl FlakyLedger {
+    fn new(inner: Arc<RamLedger>) -> Self {
+        Self {
+            inner,
+            fault: Mutex::new(None),
+        }
+    }
+
+    fn arm(&self, fault: LedgerFault) {
+        *self.fault.lock().unwrap() = Some(fault);
+    }
+}
+
+#[async_trait]
+impl EventLedger for FlakyLedger {
+    async fn append(
+        &self,
+        expected: ExpectedVersion,
+        event: EventEnvelope,
+    ) -> Result<EventId, LedgerError> {
+        let fault = self.fault.lock().unwrap().take();
+        match fault {
+            Some(LedgerFault::FailBeforeWrite) => Err(LedgerError::Unavailable(
+                "injected failure before write".into(),
+            )),
+            Some(LedgerFault::CommitThenConflict) => {
+                self.inner.append(expected, event).await?;
+                Err(LedgerError::VersionConflict {
+                    expected: "injected".into(),
+                    actual: None,
+                })
+            }
+            Some(LedgerFault::CommitThenUnavailable) => {
+                self.inner.append(expected, event).await?;
+                Err(LedgerError::Unavailable("injected lost response".into()))
+            }
+            None => self.inner.append(expected, event).await,
+        }
+    }
+
+    async fn read(&self, cursor: LedgerCursor, limit: usize) -> Result<EventPage, LedgerError> {
+        self.inner.read(cursor, limit).await
+    }
+
+    async fn position(&self, stream_id: &str) -> Result<Option<u64>, LedgerError> {
+        self.inner.position(stream_id).await
+    }
+}
+
+fn flaky_service(fixture: &Fixture, ledger: Arc<FlakyLedger>) -> EvidenceIngestion {
+    EvidenceIngestion::new(
+        fixture.content.clone(),
+        fixture.evidence.clone(),
+        ledger,
+        fixture.auth.clone(),
+    )
+}
+
+fn request_with(fixture: &Fixture, content: &[u8], external_id: &str) -> IngestionRequest {
+    let mut request = fixture.request("1.0.0");
+    request.content = content.to_vec();
+    request.envelope.content_digest = ContentDigest::of_bytes(content);
+    request.envelope.source = SourceRef::by_external_id(external_id.to_string());
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    request
+}
+
+fn accepted_events(ledger: &RamLedger) -> Vec<EventEnvelope> {
+    ledger
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.event_type() == &EventType::EvidenceAccepted)
+        .cloned()
+        .collect()
+}
+
+/// AC1: the ledger fails once without writing. The first call must not
+/// report success, and a retry after a restart (a new ingestion service
+/// over the same stores) must leave exactly one record and one event.
+#[tokio::test]
+async fn a_failed_event_append_is_healed_by_the_retry_after_a_restart() {
+    let fixture = Fixture::new();
+    let flaky = Arc::new(FlakyLedger::new(fixture.ledger.clone()));
+    flaky.arm(LedgerFault::FailBeforeWrite);
+    let service = flaky_service(&fixture, flaky.clone());
+
+    let first = service.ingest(fixture.request("1.0.0")).await;
+    assert!(
+        first.is_err(),
+        "a delivery whose event was not written must not report success, got {first:?}"
+    );
+
+    // Restart: a new service over the same durable stores.
+    let restarted = flaky_service(&fixture, flaky.clone());
+    let outcome = restarted
+        .ingest(fixture.request("1.0.0"))
+        .await
+        .expect("the retry after a restart completes the acceptance");
+    assert!(outcome.is_accepted(), "{outcome:?}");
+
+    assert_eq!(
+        fixture.evidence.0.lock().unwrap().len(),
+        1,
+        "exactly one evidence record"
+    );
+    let events = accepted_events(&fixture.ledger);
+    assert_eq!(events.len(), 1, "exactly one accepted event: {events:?}");
+    assert_eq!(events[0].id(), outcome_event_id(&outcome));
+}
+
+/// AC2: the event was written and only the response was lost. The
+/// delivery is confirmed by its stable key and is never duplicated.
+#[tokio::test]
+async fn a_lost_response_after_the_write_is_confirmed_without_duplicate() {
+    let fixture = Fixture::new();
+    let flaky = Arc::new(FlakyLedger::new(fixture.ledger.clone()));
+    flaky.arm(LedgerFault::CommitThenUnavailable);
+    let service = flaky_service(&fixture, flaky.clone());
+
+    let first = service
+        .ingest(fixture.request("1.0.0"))
+        .await
+        .expect("a committed event whose response was lost is confirmed, not failed");
+    assert!(
+        matches!(first, IngestionOutcome::Accepted { .. }),
+        "{first:?}"
+    );
+
+    let retried = service.ingest(fixture.request("1.0.0")).await.unwrap();
+    assert!(
+        matches!(retried, IngestionOutcome::AlreadyAccepted { .. }),
+        "{retried:?}"
+    );
+    assert_eq!(accepted_events(&fixture.ledger).len(), 1);
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+}
+
+/// AC2 (conflict form): a misleading conflict after the commit must not
+/// make the write loop append the same event at the next position.
+#[tokio::test]
+async fn a_misleading_conflict_after_commit_does_not_duplicate_the_event() {
+    let fixture = Fixture::new();
+    let flaky = Arc::new(FlakyLedger::new(fixture.ledger.clone()));
+    flaky.arm(LedgerFault::CommitThenConflict);
+    let service = flaky_service(&fixture, flaky.clone());
+
+    let outcome = service.ingest(fixture.request("1.0.0")).await.unwrap();
+    assert!(outcome.is_accepted(), "{outcome:?}");
+    assert_eq!(
+        accepted_events(&fixture.ledger).len(),
+        1,
+        "the same delivery is one event, wherever the stream has moved"
+    );
+}
+
+/// AC2 (revision form): a new revision whose response was lost keeps
+/// the antecedent: both records and both events, exactly once each.
+#[tokio::test]
+async fn a_revision_with_a_lost_response_keeps_its_antecedent() {
+    let fixture = Fixture::new();
+    let v1 = fixture.accept_v1().await;
+
+    let flaky = Arc::new(FlakyLedger::new(fixture.ledger.clone()));
+    flaky.arm(LedgerFault::CommitThenUnavailable);
+    let service = flaky_service(&fixture, flaky.clone());
+    let revision = request_with(&fixture, b"a corrected immutable document", "immutable-run");
+
+    let outcome = service
+        .ingest(revision.clone())
+        .await
+        .expect("the revision's committed event is confirmed despite the lost response");
+    let v2_id = outcome.evidence_id().unwrap().clone();
+    let outcome_event_id = outcome_event_id(&outcome).clone();
+    match &outcome {
+        IngestionOutcome::Revised { supersedes, .. } => {
+            assert_eq!(supersedes, v1.id(), "the revision names its antecedent");
+        }
+        other => panic!("expected a revision, got {other:?}"),
+    }
+
+    let retried = service.ingest(revision).await.unwrap();
+    assert!(
+        matches!(retried, IngestionOutcome::AlreadyAccepted { .. }),
+        "{retried:?}"
+    );
+
+    assert_eq!(
+        fixture.evidence.0.lock().unwrap().len(),
+        2,
+        "both revisions kept"
+    );
+    assert_eq!(
+        fixture.evidence.get(v1.id()).await.unwrap(),
+        Some(v1.clone()),
+        "the antecedent record is preserved"
+    );
+    let events = accepted_events(&fixture.ledger);
+    assert_eq!(events.len(), 2, "one event per revision: {events:?}");
+    let revision_event = events
+        .iter()
+        .find(|event| event.id() == &outcome_event_id)
+        .expect("the revision event is in the ledger");
+    assert_eq!(
+        revision_event.payload()["supersedes"],
+        serde_json::to_value(v1.id().as_str()).unwrap(),
+        "the revision event names its antecedent"
+    );
+    assert_ne!(v2_id, *v1.id());
+}
+
+fn outcome_event_id(outcome: &IngestionOutcome) -> &EventId {
+    match outcome {
+        IngestionOutcome::Accepted { event_id, .. } => event_id,
+        IngestionOutcome::Revised { event_id, .. } => event_id,
+        other => panic!("outcome has no event id: {other:?}"),
+    }
 }

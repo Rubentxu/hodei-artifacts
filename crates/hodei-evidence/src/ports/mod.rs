@@ -13,8 +13,9 @@
 //! from a new fact.
 
 use crate::domain::content::ContentDigest;
-use crate::domain::event::{EventEnvelope, EventId};
+use crate::domain::event::{EventEnvelope, EventId, EventType};
 use crate::domain::evidence::{EvidenceId, EvidenceRecord};
+use crate::domain::idempotency::IdempotencyKey;
 use crate::domain::ingestion::IngestionEnvelope;
 
 pub mod graph;
@@ -253,7 +254,52 @@ pub trait EventLedger: Send + Sync {
     /// the stream has no events yet. A writer asks for it before it writes,
     /// and writes at the position that follows.
     async fn position(&self, stream_id: &str) -> Result<Option<u64>, LedgerError>;
+
+    /// Finds the event a delivery already recorded, by its stable key.
+    ///
+    /// The key is the identity of the delivery, so the same delivery
+    /// retried after an interruption -- including one whose response was
+    /// lost after the write -- finds the event it already wrote, at
+    /// whatever position the stream has reached since, instead of
+    /// appending a second copy. Absence is `Ok(None)`: the caller may
+    /// append. An unavailable store is an error, never an absence: a
+    /// caller that cannot tell whether the event is there must not
+    /// write blindly nor report success.
+    ///
+    /// The default implementation scans the stream by pages, which
+    /// keeps every adapter correct without new obligations; an adapter
+    /// with a keyed lookup overrides it.
+    async fn find_by_idempotency_key(
+        &self,
+        stream_id: &str,
+        key: &IdempotencyKey,
+        event_type: &EventType,
+    ) -> Result<Option<EventId>, LedgerError> {
+        let mut cursor = LedgerCursor::start_of(stream_id);
+        loop {
+            let page = self.read(cursor.clone(), FIND_SCAN_PAGE).await?;
+            for event in &page.events {
+                if event.event_type() == event_type && event.idempotency_key() == Some(key) {
+                    return Ok(Some(event.id().clone()));
+                }
+            }
+            match page.next_cursor {
+                Some(next) => {
+                    if next.next_position <= cursor.next_position {
+                        return Err(LedgerError::InvalidEvent(format!(
+                            "the stream '{stream_id}' did not advance while being scanned"
+                        )));
+                    }
+                    cursor = next;
+                }
+                None => return Ok(None),
+            }
+        }
+    }
 }
+
+/// The page size of the default stable-key scan.
+const FIND_SCAN_PAGE: usize = 1_000;
 
 /// The error of a store that cannot do its job.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

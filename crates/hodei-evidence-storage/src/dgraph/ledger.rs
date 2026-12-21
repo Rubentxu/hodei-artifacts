@@ -49,8 +49,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hodei_evidence::{
-    EventEnvelope, EventId, EventLedger, EventPage, ExpectedVersion, IdempotencyKey, LedgerCursor,
-    LedgerError, MeteredLedger, Producer, SchemaVersion,
+    EventEnvelope, EventId, EventLedger, EventPage, EventType, ExpectedVersion, IdempotencyKey,
+    LedgerCursor, LedgerError, MeteredLedger, Producer, SchemaVersion,
 };
 use hodei_graph_client::{
     GraphClient, GuardError, GuardKind, GuardScope, GuardStore, GuardedEffect, OperationId,
@@ -638,6 +638,69 @@ impl EventLedger for DgraphEventLedger {
     /// the stream has no events. The head is the guard revision.
     async fn position(&self, stream_id: &str) -> Result<Option<u64>, LedgerError> {
         self.head(stream_id).await
+    }
+
+    /// Finds a recorded event by its delivery key, in one stream-scoped
+    /// query: `hodei.ledger.stream_id` is exact-indexed, the key and
+    /// the type are matched on the returned nodes, and the tenant's
+    /// stream digest scopes the position key, so another tenant
+    /// namespace naming the same stream never matches. When a stream
+    /// somehow holds the delivery twice (written before this lookup
+    /// existed), the earliest position is the recorded one.
+    async fn find_by_idempotency_key(
+        &self,
+        stream_id: &str,
+        key: &IdempotencyKey,
+        event_type: &EventType,
+    ) -> Result<Option<EventId>, LedgerError> {
+        let query = format!(
+            "{{ q(func: eq(hodei.ledger.stream_id, {})) \
+               {{ hodei.ledger.key hodei.ledger.position hodei.ledger.event_id \
+                  hodei.ledger.event_type hodei.ledger.idempotency_key }} }}",
+            dql_string(stream_id),
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(|error| LedgerError::Unavailable(error.to_string()))?;
+        let nodes = response
+            .json
+            .get("q")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let serialized_key = serde_json::to_string(key).unwrap_or_default();
+        let prefix = format!("{}#", Self::stream_digest(self.tenant.as_str(), stream_id));
+        let mut found: Option<(u64, EventId)> = None;
+        for node in &nodes {
+            let text = |field: &str| {
+                node.get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+            };
+            if !text("hodei.ledger.key").starts_with(&prefix)
+                || text("hodei.ledger.event_type") != event_type.as_str()
+                || text("hodei.ledger.idempotency_key") != serialized_key
+            {
+                continue;
+            }
+            let position_text = text("hodei.ledger.position");
+            let position: u64 = position_text.parse().map_err(|_| {
+                LedgerError::InvalidEvent(format!(
+                    "the stored position '{position_text}' is not a number"
+                ))
+            })?;
+            let event_id = text("hodei.ledger.event_id");
+            if event_id.is_empty() {
+                continue;
+            }
+            let candidate = (position, EventId::new(event_id.to_string()));
+            if found.as_ref().is_none_or(|(held, _)| candidate.0 < *held) {
+                found = Some(candidate);
+            }
+        }
+        Ok(found.map(|(_, id)| id))
     }
 }
 
