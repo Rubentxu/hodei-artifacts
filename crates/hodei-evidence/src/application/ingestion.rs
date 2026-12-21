@@ -15,6 +15,12 @@
 //! - **Content precedes acceptance.** Raw and normalized blobs are preserved
 //!   before the record and event. The ports do not provide a cross-store
 //!   transaction: a later failure can leave orphan blobs.
+//! - **The event precedes the record, and success needs the event.** The
+//!   acceptance event is appended -- or found by its stable idempotency
+//!   key -- before the record is stored, so a success is never reported
+//!   for an acceptance the ledger does not hold. A delivery whose event
+//!   cannot be confirmed is `IngestionError::Pending`, never a success,
+//!   and the same delivery retried reconciles by the same key.
 //! - **The history is not overwritten.** The same delivery twice returns
 //!   the result that already exists; the same external identity with
 //!   different content is a new revision that keeps the previous one.
@@ -28,7 +34,7 @@ use crate::domain::standards::sbom::Sbom;
 #[allow(unused_imports)]
 use crate::ports::EventLedger as _;
 use crate::ports::{
-    ContentStore, EnvelopeAuthenticator, EventLedger, EvidenceStore, ExpectedVersion,
+    ContentStore, EnvelopeAuthenticator, EventLedger, EvidenceStore, ExpectedVersion, StoreError,
 };
 use crate::standards::read_cyclonedx_17;
 use chrono::Utc;
@@ -144,6 +150,18 @@ impl EvidenceIngestion {
                 )));
             }
 
+            // A record without its event is a pending acceptance: an
+            // interruption between the two writes under the old order
+            // left exactly that. Success is only reported once the event
+            // is confirmed -- appended now, or found by its stable key.
+            // The supersedes link of such a pre-existing orphan is not
+            // recoverable from the record, so the healed event names
+            // none and the confirmation does not compare supersedes;
+            // records accepted by this order always have their event
+            // before the record exists.
+            self.append_event(&envelope, &key, EventType::EvidenceAccepted, None, false)
+                .await?;
+
             return Ok(IngestionOutcome::AlreadyAccepted {
                 evidence_id: previous.id().clone(),
             });
@@ -178,17 +196,31 @@ impl EvidenceIngestion {
             envelope.normalization.result_digest = Some(expected);
         }
 
-        // 7. The record of the evidence.
+        // 7. The record of the evidence, and the event that records its
+        //    acceptance. The event comes first: it is the durable intent
+        //    a retry reconciles by the stable key, so an interruption
+        //    after it is healed by the next delivery instead of leaving
+        //    a record the ledger never heard of. The previous record is
+        //    kept: the history is not overwritten.
         let record = record_from(&envelope);
         let evidence_id = record.id().clone();
-        self.evidence_store
-            .put(record)
-            .await
-            .map_err(|error| IngestionError::Store(error.to_string()))?;
 
-        // 8. The event that records the acceptance, and the revision when
-        //    this delivery revises something that was accepted before. The
-        //    previous record is kept: the history is not overwritten.
+        // A record identity that already holds different metadata can
+        // never be stored (records are immutable), so refuse before
+        // recording an acceptance the store would only reject.
+        if let Some(existing) = self
+            .evidence_store
+            .get(&evidence_id)
+            .await
+            .map_err(|error| IngestionError::Store(error.to_string()))?
+            && existing != record
+        {
+            return Err(IngestionError::Contract(format!(
+                "evidence identity '{}' already has different immutable metadata",
+                evidence_id
+            )));
+        }
+
         let supersedes = previous.as_ref().map(|previous| previous.id().clone());
         let event_id = self
             .append_event(
@@ -196,8 +228,19 @@ impl EvidenceIngestion {
                 &key,
                 EventType::EvidenceAccepted,
                 supersedes.clone(),
+                true,
             )
             .await?;
+
+        // The event is confirmed; storing the record may still fail. That
+        // is a pending acceptance, not a lost one: the retry finds the
+        // event by its key and stores the record, without a second event.
+        self.evidence_store.put(record).await.map_err(|error| match error {
+            StoreError::Unavailable(message) => IngestionError::Pending(format!(
+                "the event {event_id} is recorded but the evidence record is not confirmed: {message}"
+            )),
+            other => IngestionError::Store(other.to_string()),
+        })?;
 
         Ok(match supersedes {
             Some(supersedes) => IngestionOutcome::Revised {
@@ -249,6 +292,7 @@ impl EvidenceIngestion {
             &key,
             EventType::EvidenceSuperseded,
             Some(supersedes_record_id.clone()),
+            true,
         )
         .await
     }
@@ -318,7 +362,10 @@ impl EvidenceIngestion {
     ///
     /// A refusal is history: it is written down, so that the next producer
     /// that sends the same thing knows it was refused before. It does not
-    /// touch the store of evidence, and it does not move the graph.
+    /// touch the store of evidence, and it does not move the graph. A
+    /// refusal whose event cannot be confirmed is an explicit error,
+    /// never a reported rejection: the caller must not be told the
+    /// refusal is history when the ledger does not hold it.
     async fn reject(
         &self,
         envelope: &IngestionEnvelope,
@@ -330,86 +377,273 @@ impl EvidenceIngestion {
             &envelope.content_digest,
             envelope.normalization.major_version(),
         );
-        let _ = self
-            .append_event(envelope, &key, EventType::EvidenceRejected, None)
-            .await;
+        let event_id = self
+            .append_event(envelope, &key, EventType::EvidenceRejected, None, true)
+            .await?;
         tracing::info!(
             producer = %envelope.producer.id,
             reason = %reason,
+            event_id = %event_id,
             "evidence rejected"
         );
         Ok(IngestionOutcome::Rejected { reason })
     }
 
     /// Appends the event that records what happened.
+    ///
+    /// The delivery is reconciled by its stable idempotency key before
+    /// anything is written, and again inside every retry iteration,
+    /// after the position is read and before the append: a delivery
+    /// that already recorded its event -- first attempt, a write whose
+    /// response was lost, or a concurrent twin that won the same head
+    /// -- returns that event's identity and writes nothing, wherever
+    /// the stream has moved since. The key alone is never trusted: the
+    /// recorded event is verified against the payload this delivery
+    /// intends to record (type, tenant, evidence, supersedes, claim),
+    /// and a mismatch is an explicit contract error -- the recorded
+    /// event is not this delivery, so neither success nor silent
+    /// suppression is honest. Three outcomes are kept apart: confirmed
+    /// (the verified event is there), not written (the ledger refused
+    /// and a fresh lookup confirms the absence: an explicit ledger
+    /// error), and unconfirmed (the ledger cannot be asked:
+    /// `IngestionError::Pending`, retried with the same envelope).
+    /// Success is never reported for an event whose presence was not
+    /// confirmed.
     async fn append_event(
         &self,
         envelope: &IngestionEnvelope,
         key: &IdempotencyKey,
         event_type: EventType,
         supersedes: Option<EvidenceId>,
+        supersedes_known: bool,
     ) -> Result<EventId, IngestionError> {
-        // The writer asks where the stream is and writes at the position
-        // that follows. That is the optimistic check: if another writer got
-        // there first, the ledger says so.
         let stream = stream_of(&envelope.tenant_hrn);
-        let current = self
-            .ledger
-            .position(&stream)
-            .await
-            .map_err(|error| IngestionError::Ledger(error.to_string()))?;
-        let mut expected = match current {
-            Some(position) => ExpectedVersion::At(position),
-            None => ExpectedVersion::Absent,
+        // The record this event is about, for the types that accept or
+        // supersede one: the projection holds the event until that
+        // record exists. A rejection records no record.
+        let record_id = match event_type {
+            EventType::EvidenceAccepted | EventType::EvidenceSuperseded => {
+                Some(EvidenceId::new(evidence_identity(envelope)))
+            }
+            _ => None,
         };
-        let position = expected.next_position();
-
-        let payload = EvidencePayload {
+        let intended = EvidencePayload {
             evidence_id: EvidenceId::new(envelope.content_digest.to_string()),
             tenant_hrn: envelope.tenant_hrn.clone(),
             content_digest: envelope.content_digest.to_string(),
+            record_id,
             supersedes,
             relation_claim: envelope.relation_claim.clone(),
         };
 
-        let mut event = EventEnvelope::builder(
-            EventId::new(format!("evt-{}", envelope.content_digest)),
-            envelope.tenant_hrn.clone(),
-            event_type,
-        )
-        .stream(stream.clone(), position)
-        .occurred_at(envelope.observed_at)
-        .recorded_at(Utc::now())
-        .producer(envelope.producer.clone())
-        .idempotency_key(key.clone())
-        .typed_payload(payload)
-        .map_err(|error| IngestionError::Contract(error.to_string()))?
-        .build();
+        // Already recorded? The stable key is the identity of this
+        // delivery, so a retry -- after an interruption, a restart, or
+        // a lost response -- finds the event instead of duplicating it.
+        if let Some(event_id) = self
+            .confirmed_event(
+                &stream,
+                key,
+                &event_type,
+                envelope,
+                &intended,
+                supersedes_known,
+            )
+            .await?
+        {
+            return Ok(event_id);
+        }
 
         // Another writer may have taken the position between the read and
         // the write. That is not a failure of the delivery: the event is
         // still valid, and it goes at the position that is free now. So
-        // the write is tried again, a few times, and each time the position
-        // is read again.
+        // the write is tried again, a few times, and each iteration
+        // reconciles by key after reading the position and before
+        // appending -- a twin that committed meanwhile, or a write that
+        // landed but reported a conflict, must not be appended twice.
         let mut attempts = 0;
         loop {
-            match self.ledger.append(expected, event.clone()).await {
+            let current = self
+                .ledger
+                .position(&stream)
+                .await
+                .map_err(|error| Self::unconfirmed(&stream, error))?;
+            let expected = match current {
+                Some(position) => ExpectedVersion::At(position),
+                None => ExpectedVersion::Absent,
+            };
+
+            if let Some(event_id) = self
+                .confirmed_event(
+                    &stream,
+                    key,
+                    &event_type,
+                    envelope,
+                    &intended,
+                    supersedes_known,
+                )
+                .await?
+            {
+                return Ok(event_id);
+            }
+
+            let position = expected.next_position();
+            let event = EventEnvelope::builder(
+                EventId::new(format!("evt-{}", envelope.content_digest)),
+                envelope.tenant_hrn.clone(),
+                event_type.clone(),
+            )
+            .stream(stream.clone(), position)
+            .occurred_at(envelope.observed_at)
+            .recorded_at(Utc::now())
+            .producer(envelope.producer.clone())
+            .idempotency_key(key.clone())
+            .typed_payload(intended.clone())
+            .map_err(|error| IngestionError::Contract(error.to_string()))?
+            .build();
+
+            match self.ledger.append(expected, event).await {
                 Ok(id) => return Ok(id),
                 Err(crate::ports::LedgerError::VersionConflict { .. }) if attempts < RETRIES => {
                     attempts += 1;
-                    let current = self
+                }
+                Err(crate::ports::LedgerError::Unavailable(message)) => {
+                    // The response was lost, or the write never landed:
+                    // only the ledger can say which. Found and verified:
+                    // confirmed. Absent on a fresh lookup: the write did
+                    // not happen, an explicit error. Not answerable:
+                    // pending.
+                    return match self
                         .ledger
-                        .position(&stream)
+                        .find_by_idempotency_key(&stream, key, &event_type)
                         .await
-                        .map_err(|error| IngestionError::Ledger(error.to_string()))?;
-                    expected = match current {
-                        Some(position) => ExpectedVersion::At(position),
-                        None => ExpectedVersion::Absent,
+                    {
+                        Ok(Some(stored)) => Self::verify_recorded(
+                            &stored,
+                            &event_type,
+                            envelope,
+                            &intended,
+                            supersedes_known,
+                        ),
+                        Ok(None) => Err(IngestionError::Ledger(message)),
+                        Err(error) => Err(Self::unconfirmed(&stream, error)),
                     };
-                    event = event.with_position(expected.next_position());
+                }
+                Err(crate::ports::LedgerError::Duplicate) => {
+                    if let Some(event_id) = self
+                        .confirmed_event(
+                            &stream,
+                            key,
+                            &event_type,
+                            envelope,
+                            &intended,
+                            supersedes_known,
+                        )
+                        .await?
+                    {
+                        return Ok(event_id);
+                    }
+                    return Err(IngestionError::Ledger(
+                        "the event was already recorded but cannot be found".into(),
+                    ));
                 }
                 Err(error) => return Err(IngestionError::Ledger(error.to_string())),
             }
+        }
+    }
+
+    /// The event this delivery already recorded and verified, when the
+    /// lookup can answer.
+    ///
+    /// An unavailable ledger is `Pending`: presence is unconfirmed, and
+    /// neither a blind write nor a success is honest.
+    async fn confirmed_event(
+        &self,
+        stream: &str,
+        key: &IdempotencyKey,
+        event_type: &EventType,
+        envelope: &IngestionEnvelope,
+        intended: &EvidencePayload,
+        supersedes_known: bool,
+    ) -> Result<Option<EventId>, IngestionError> {
+        match self
+            .ledger
+            .find_by_idempotency_key(stream, key, event_type)
+            .await
+        {
+            Ok(Some(stored)) => {
+                Self::verify_recorded(&stored, event_type, envelope, intended, supersedes_known)
+                    .map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(Self::unconfirmed(stream, error)),
+        }
+    }
+
+    /// Verifies that a recorded event is this delivery's event.
+    ///
+    /// The idempotency key does not carry the payload, so the same key
+    /// can hide a corrected claim, a different supersedes, another
+    /// tenant or another type behind an identical delivery identity --
+    /// and a foreign event can share the deterministic event id. Any
+    /// difference is a contract error naming the field: the recorded
+    /// event is not taken as good, and this delivery is not silently
+    /// suppressed behind it. The record identity is compared only
+    /// when both sides carry one: events stored before the field
+    /// existed read `None` and still confirm their delivery. The
+    /// supersedes link is compared only when the caller knows it: the
+    /// healing of a pre-existing orphan cannot recover it, while every
+    /// other field still verifies.
+    fn verify_recorded(
+        stored: &EventEnvelope,
+        event_type: &EventType,
+        envelope: &IngestionEnvelope,
+        intended: &EvidencePayload,
+        supersedes_known: bool,
+    ) -> Result<EventId, IngestionError> {
+        let differs = |field: &str| {
+            IngestionError::Contract(format!(
+                "the event recorded for this delivery differs in {field}"
+            ))
+        };
+        if stored.event_type() != event_type {
+            return Err(differs("event type"));
+        }
+        if stored.tenant_hrn() != &envelope.tenant_hrn {
+            return Err(differs("tenant"));
+        }
+        let payload = stored.payload_as::<EvidencePayload>().map_err(|_| {
+            IngestionError::Contract(
+                "the event recorded for this delivery has a payload of an unexpected shape".into(),
+            )
+        })?;
+        if payload.evidence_id != intended.evidence_id {
+            return Err(differs("evidence identity"));
+        }
+        if payload.content_digest != intended.content_digest {
+            return Err(differs("content digest"));
+        }
+        if supersedes_known && payload.supersedes != intended.supersedes {
+            return Err(differs("supersedes"));
+        }
+        if payload.relation_claim != intended.relation_claim {
+            return Err(differs("relation claim"));
+        }
+        if let (Some(recorded), Some(wanted)) = (&payload.record_id, &intended.record_id)
+            && recorded != wanted
+        {
+            return Err(differs("record identity"));
+        }
+        Ok(stored.id().clone())
+    }
+
+    /// Maps a ledger failure that leaves presence unknown to `Pending`,
+    /// and any other ledger failure to the explicit ledger error.
+    fn unconfirmed(stream: &str, error: crate::ports::LedgerError) -> IngestionError {
+        match error {
+            crate::ports::LedgerError::Unavailable(message) => IngestionError::Pending(format!(
+                "whether the event was recorded in stream {stream} cannot be confirmed: {message}"
+            )),
+            other => IngestionError::Ledger(other.to_string()),
         }
     }
 }
@@ -441,6 +675,15 @@ pub enum IngestionError {
     /// The ledger refused the event.
     #[error("the ledger refused the event: {0}")]
     Ledger(String),
+    /// The acceptance cannot be confirmed yet.
+    ///
+    /// Distinct from a refusal: the event may already be recorded (or
+    /// the record may be missing behind a recorded event), but the
+    /// store that could confirm it did not answer. The delivery is
+    /// retried with the same envelope, which reconciles by its stable
+    /// key. No success is reported in this state.
+    #[error("the acceptance is pending confirmation: {0}")]
+    Pending(String),
     /// A contract could not be built.
     #[error("a contract could not be built: {0}")]
     Contract(String),

@@ -52,6 +52,7 @@ fn accepted_event() -> EventEnvelope {
         evidence_id: EvidenceId::new("evd-1"),
         tenant_hrn: account(),
         content_digest: "sha256:aa".to_string(),
+        record_id: None,
         supersedes: None,
         relation_claim: Some(claim),
     };
@@ -175,6 +176,7 @@ fn superseded_event() -> EventEnvelope {
         evidence_id: EvidenceId::new("evd-2"),
         tenant_hrn: account(),
         content_digest: "sha256:bb".to_string(),
+        record_id: None,
         supersedes: Some(EvidenceId::new("evd-1")),
         relation_claim: Some(claim),
     };
@@ -239,6 +241,7 @@ fn p6_a_superseded_event_without_a_claim_projects_nothing() {
         evidence_id: EvidenceId::new("evd-2"),
         tenant_hrn: account(),
         content_digest: "sha256:bb".to_string(),
+        record_id: None,
         supersedes: Some(EvidenceId::new("evd-1")),
         relation_claim: None,
     };
@@ -261,6 +264,7 @@ fn p6_a_superseded_event_without_a_claim_projects_nothing() {
         evidence_id: EvidenceId::new("evd-2"),
         tenant_hrn: account(),
         content_digest: "sha256:bb".to_string(),
+        record_id: None,
         supersedes: None,
         relation_claim: Some(RelationClaim {
             relation: RelationType::Produced,
@@ -325,6 +329,7 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
             evidence_id: EvidenceId::new(support),
             tenant_hrn: account(),
             content_digest: support.to_string(),
+            record_id: None,
             supersedes,
             relation_claim: Some(claim.clone()),
         };
@@ -371,6 +376,7 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
         evidence_id: EvidenceId::new(&withdrawn_digest),
         tenant_hrn: account(),
         content_digest: withdrawn_digest.clone(),
+        record_id: None,
         supersedes: Some(withdrawn_record),
         relation_claim: Some(claim.clone()),
     };
@@ -436,6 +442,7 @@ fn revision_event() -> EventEnvelope {
         tenant_hrn: account(),
         content_digest: "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .to_string(),
+        record_id: None,
         supersedes: Some(EvidenceId::new(
             "evd-provenance-pipelinek-acme/run-01/sha256:old-sha256:aa99999999999999999999999999999999999999999999999999999999999999",
         )),
@@ -524,6 +531,7 @@ fn p7_a_revision_leaves_every_other_support_where_it_was() {
         evidence_id: EvidenceId::new("sha256:aa"),
         tenant_hrn: account(),
         content_digest: "sha256:aa".to_string(),
+        record_id: None,
         supersedes: None,
         relation_claim: Some(used_source_claim),
     })
@@ -577,6 +585,7 @@ fn p7_a_superseded_identity_without_a_digest_is_withdrawn_verbatim() {
         evidence_id: EvidenceId::new("sha256:cc"),
         tenant_hrn: account(),
         content_digest: "sha256:cc".to_string(),
+        record_id: None,
         supersedes: Some(EvidenceId::new("evd-1")),
         relation_claim: Some(claim),
     })

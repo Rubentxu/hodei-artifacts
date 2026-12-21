@@ -25,7 +25,8 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 
-use crate::domain::event::{EventEnvelope, EventId};
+use crate::domain::event::{EventEnvelope, EventId, EventType};
+use crate::domain::idempotency::IdempotencyKey;
 use crate::ports::{EventLedger, EventPage, ExpectedVersion, LedgerCursor, LedgerError};
 
 /// Counters of the ledger. Atomic and unlabeled.
@@ -153,5 +154,16 @@ impl<L: EventLedger> EventLedger for MeteredLedger<L> {
 
     async fn position(&self, stream_id: &str) -> Result<Option<u64>, LedgerError> {
         self.inner.position(stream_id).await
+    }
+
+    async fn find_by_idempotency_key(
+        &self,
+        stream_id: &str,
+        key: &IdempotencyKey,
+        event_type: &EventType,
+    ) -> Result<Option<EventEnvelope>, LedgerError> {
+        self.inner
+            .find_by_idempotency_key(stream_id, key, event_type)
+            .await
     }
 }

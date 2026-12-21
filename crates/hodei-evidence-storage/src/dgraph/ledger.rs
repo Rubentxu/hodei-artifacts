@@ -49,8 +49,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hodei_evidence::{
-    EventEnvelope, EventId, EventLedger, EventPage, ExpectedVersion, IdempotencyKey, LedgerCursor,
-    LedgerError, MeteredLedger, Producer, SchemaVersion,
+    EventEnvelope, EventId, EventLedger, EventPage, EventType, ExpectedVersion, IdempotencyKey,
+    LedgerCursor, LedgerError, MeteredLedger, Producer, SchemaVersion,
 };
 use hodei_graph_client::{
     GraphClient, GuardError, GuardKind, GuardScope, GuardStore, GuardedEffect, OperationId,
@@ -638,6 +638,71 @@ impl EventLedger for DgraphEventLedger {
     /// the stream has no events. The head is the guard revision.
     async fn position(&self, stream_id: &str) -> Result<Option<u64>, LedgerError> {
         self.head(stream_id).await
+    }
+
+    /// Finds a recorded event by its delivery key by paging the whole
+    /// stream by position -- the same bounded walk `read` makes, so
+    /// the scan is complete by construction: the head accounts for
+    /// every position, each page is fetched by its position keys, and
+    /// a page that answers fewer nodes than positions is an
+    /// incomplete response, reported unavailable -- never read as the
+    /// key's absence, which would duplicate the event on retry. Only
+    /// a matching node is parsed into an envelope, and a malformed
+    /// match is unavailable too. Pages ascend, so the earliest match
+    /// wins when a stream somehow holds the delivery twice.
+    async fn find_by_idempotency_key(
+        &self,
+        stream_id: &str,
+        key: &IdempotencyKey,
+        event_type: &EventType,
+    ) -> Result<Option<EventEnvelope>, LedgerError> {
+        let Some(last) = self.head(stream_id).await? else {
+            return Ok(None);
+        };
+        let serialized_key = serde_json::to_string(key).unwrap_or_default();
+        let prefix = format!("{}#", Self::stream_digest(self.tenant.as_str(), stream_id));
+        let mut first = 0u64;
+        loop {
+            let end = last.min(first + MAX_PAGE as u64 - 1);
+            let keys: Vec<String> = (first..=end)
+                .map(|position| Self::position_key(self.tenant.as_str(), stream_id, position))
+                .collect();
+            let nodes = self.fetch_by_keys(&keys).await?;
+            if nodes.len() != keys.len() {
+                return Err(LedgerError::Unavailable(format!(
+                    "the stream '{stream_id}' accounts for {} positions in this page \
+                     but {} nodes answered: the lookup is incomplete",
+                    keys.len(),
+                    nodes.len()
+                )));
+            }
+            for node in &nodes {
+                let text = |field: &str| {
+                    node.get(field)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                };
+                if !text("hodei.ledger.key").starts_with(&prefix)
+                    || text("hodei.ledger.event_type") != event_type.as_str()
+                    || text("hodei.ledger.idempotency_key") != serialized_key
+                {
+                    continue;
+                }
+                let record = LedgerEventRecord::from_node(node).map_err(|error| {
+                    LedgerError::Unavailable(format!(
+                        "the recorded event node is malformed: {error}"
+                    ))
+                })?;
+                let event = record.to_envelope().map_err(|error| {
+                    LedgerError::Unavailable(format!("the recorded event is malformed: {error}"))
+                })?;
+                return Ok(Some(event));
+            }
+            if end == last {
+                return Ok(None);
+            }
+            first = end + 1;
+        }
     }
 }
 

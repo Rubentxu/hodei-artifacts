@@ -218,8 +218,11 @@ pub enum IngestionOutcome {
     },
     /// The evidence was already accepted: this delivery is a repetition.
     ///
-    /// The record that was accepted the first time is returned, and nothing
-    /// was written.
+    /// The record that was accepted the first time is returned. The
+    /// acceptance event is confirmed -- found by its stable key, or
+    /// appended if an interruption left the record pending -- before
+    /// this outcome is reported, so a repetition never reports success
+    /// for an acceptance the ledger does not hold.
     AlreadyAccepted {
         /// The identity of the record that already existed.
         evidence_id: EvidenceId,

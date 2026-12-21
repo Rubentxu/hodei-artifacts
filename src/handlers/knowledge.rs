@@ -185,6 +185,9 @@ pub enum KnowledgeApiError {
     Corrupted,
     /// The result the cursor pins is not the result of this answer.
     Moved,
+    /// The acceptance is recorded but not yet confirmed: the same
+    /// delivery retried reconciles it. Never a success, never a refusal.
+    Pending,
 }
 
 impl IntoResponse for KnowledgeApiError {
@@ -226,6 +229,13 @@ impl IntoResponse for KnowledgeApiError {
                 error_body(
                     "conflict",
                     "the paged result moved since the page the cursor continues; query again",
+                ),
+            ),
+            Self::Pending => (
+                StatusCode::ACCEPTED,
+                error_body(
+                    "pending",
+                    "the acceptance is not yet confirmed; retry the same delivery",
                 ),
             ),
         };
@@ -1093,7 +1103,10 @@ pub(crate) async fn run_admission(
             content: bytes,
         })
         .await
-        .map_err(|_| KnowledgeApiError::Unavailable)?;
+        .map_err(|error| match error {
+            hodei_evidence::IngestionError::Pending(_) => KnowledgeApiError::Pending,
+            _ => KnowledgeApiError::Unavailable,
+        })?;
     use hodei_evidence::IngestionOutcome;
     let (result, evidence_id) = match outcome {
         IngestionOutcome::Accepted { evidence_id, .. } => ("created", evidence_id.to_string()),

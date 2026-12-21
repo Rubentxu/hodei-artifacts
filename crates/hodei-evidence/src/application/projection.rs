@@ -11,8 +11,11 @@
 //! the same consumer and never skipped.
 
 use crate::GraphChangeSet;
+use crate::domain::event::{EventEnvelope, EventType, EvidencePayload};
+use crate::domain::evidence::EvidenceId;
+use crate::domain::graph::RelationClaim;
 use crate::ports::graph::{GraphError, GraphProjector, GraphWriter};
-use crate::ports::{EventLedger, LedgerCursor, LedgerError};
+use crate::ports::{EventLedger, EvidenceStore, LedgerCursor, LedgerError};
 use std::sync::Arc;
 
 /// How many events are read at a time.
@@ -116,12 +119,76 @@ pub trait ProjectionFrontier: Send + Sync {
     async fn checkpoint(&self, consumer: &str, stream_id: &str) -> Result<Option<u64>, GraphError>;
 }
 
+/// Whether an event's evidence record has not landed yet.
+///
+/// The acceptance event precedes its record by design, so the ledger
+/// can hold the event while the record is still in flight -- an
+/// interruption between the two writes leaves exactly that. Projecting
+/// such an event would credit graph support to a record that does not
+/// exist, and advancing the checkpoint past it would make the phantom
+/// permanent. The runners therefore stop before the event and leave
+/// the checkpoint where it is; a later run, once the record has
+/// landed, resumes and projects it once, in order. An event that names
+/// no record (the shape stored before the payload carried one, without
+/// a claim to reconstruct it from) is not gated: under the order that
+/// wrote those events the record always preceded the event.
+async fn record_missing(
+    evidence: &dyn EvidenceStore,
+    event: &EventEnvelope,
+) -> Result<bool, ProjectionError> {
+    if !matches!(
+        event.event_type(),
+        EventType::EvidenceAccepted | EventType::EvidenceSuperseded
+    ) {
+        return Ok(false);
+    }
+    let Ok(payload) = event.payload_as::<EvidencePayload>() else {
+        return Ok(false);
+    };
+    let Some(record_id) = payload
+        .record_id
+        .clone()
+        .or_else(|| payload.relation_claim.as_ref().and_then(record_id_of_claim))
+    else {
+        return Ok(false);
+    };
+    match evidence.get(&record_id).await {
+        Ok(Some(_)) => Ok(false),
+        Ok(None) => Ok(true),
+        Err(error) => Err(ProjectionError::Graph(error.to_string())),
+    }
+}
+
+/// The record a relation claim names, when the claim's evidence end
+/// carries a derived record identity.
+///
+/// The claim ends at the evidence node named by the record identity,
+/// with the digest's colon flattened by the HRN. Only the exact
+/// `-sha256-<64 hex>` tail at the very end reconstructs unambiguously;
+/// anything else names no record this way.
+fn record_id_of_claim(claim: &RelationClaim) -> Option<EvidenceId> {
+    let text = claim.to.to_string();
+    let resource = text.rsplit('/').next()?;
+    let start = resource.rfind("-sha256-")?;
+    let hex = &resource[start + "-sha256-".len()..];
+    let is_digest = hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    is_digest.then(|| EvidenceId::new(format!("{}-sha256:{hex}", &resource[..start])))
+}
+
 /// Projects a stream into the graph, from where the checkpoint left it.
+///
+/// An accepted or superseded event whose evidence record has not
+/// landed yet stops the projection before it, with the checkpoint
+/// unmoved past it, so a later run resumes once the record exists.
 pub async fn project_stream<L, W, C>(
     ledger: &L,
     projector: &dyn GraphProjector,
     writer: &W,
     checkpoints: &C,
+    evidence: &dyn EvidenceStore,
     consumer: &str,
     stream_id: &str,
 ) -> Result<ProjectionReport, ProjectionError>
@@ -152,6 +219,13 @@ where
 
         for event in &page.events {
             report.events_read += 1;
+
+            // The record has not landed yet: stop before this event,
+            // checkpoint unmoved, so no support is credited to a record
+            // that does not exist and a later run resumes here.
+            if record_missing(evidence, event).await? {
+                return Ok(report);
+            }
 
             // A projector that fails leaves the event where it is: the
             // event is durable, and the checkpoint does not move, so the
@@ -207,21 +281,24 @@ pub struct GraphProjection {
     projector: Arc<dyn GraphProjector>,
     writer: Arc<dyn GraphWriter>,
     checkpoints: Arc<dyn ProjectionCheckpoints>,
+    evidence: Arc<dyn EvidenceStore>,
 }
 
 impl GraphProjection {
-    /// The projection, over the four things it needs.
+    /// The projection, over the five things it needs.
     pub fn new(
         ledger: Arc<dyn crate::ports::EventLedger>,
         projector: Arc<dyn GraphProjector>,
         writer: Arc<dyn GraphWriter>,
         checkpoints: Arc<dyn ProjectionCheckpoints>,
+        evidence: Arc<dyn EvidenceStore>,
     ) -> Self {
         Self {
             ledger,
             projector,
             writer,
             checkpoints,
+            evidence,
         }
     }
 
@@ -236,6 +313,7 @@ impl GraphProjection {
             self.projector.as_ref(),
             self.writer.as_ref(),
             self.checkpoints.as_ref(),
+            self.evidence.as_ref(),
             consumer,
             stream_id,
         )
@@ -257,6 +335,7 @@ pub async fn project_stream_via_frontier<L, P, F>(
     ledger: &L,
     projector: &dyn GraphProjector,
     frontier: &F,
+    evidence: &dyn EvidenceStore,
     consumer: &str,
     stream_id: &str,
 ) -> Result<ProjectionReport, ProjectionError>
@@ -287,6 +366,11 @@ where
 
         for event in &page.events {
             report.events_read += 1;
+            // The record has not landed yet: stop before this event,
+            // checkpoint unmoved, as in `project_stream`.
+            if record_missing(evidence, event).await? {
+                return Ok(report);
+            }
             let changes = projector.project(event).map_err(projector_error)?;
             let delivery = ProjectionDelivery {
                 consumer: consumer.to_string(),
