@@ -18,11 +18,18 @@
 //!    HSP-199): the guard of the current claim goes in the `@filter` of the
 //!    upsert query and the mark is written conditioned on that guard,
 //!    in the SAME transaction. The deletion intent ALSO carries the
-//!    reference guard in that same transaction: three variables
-//!    per data-plane family count the rows that name the
-//!    digest and, if any shows up between revalidation and commit,
-//!    the intent is not written. What gets swept is what the
-//!    authority returned when read after the commit.
+//!    reference guard in that same transaction, derived from the single
+//!    reference descriptor (`REFERENCE_FAMILIES` plus the retentions by
+//!    digest still in force): if any of them shows up between
+//!    revalidation and commit, the intent is not written. What gets
+//!    swept is what the authority returned when read after the commit.
+//!    Retention and withdrawal share that durable condition: placing a
+//!    retention by digest is refused while a withdrawal intent for the
+//!    same digest is already recorded, so both can never be confirmed.
+//!    The two writes also advance ONE common guard node per digest
+//!    (`GuardKind::GcHold` over the digest), so a concurrent pair
+//!    cannot both commit on disjoint snapshots either: the server
+//!    aborts one, and the loser's retry revalidates.
 //! 3. **The fence is the current token, not the stamp.** Every pass
 //!    operation (mark, reconfirm, confirm, quarantine, renew,
 //!    close) checks the claim before writing: if it is not its own,
@@ -48,10 +55,13 @@ use hodei_catalog::{
     GcRun, HoldScope, Quarantined, RootKind, RootPage, RunCandidate, RunState,
 };
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
+use hodei_graph_client::guard::{GuardScope, GuardedEffect};
 use hodei_graph_client::{
-    GraphClientError, GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction, dql_string,
+    GraphClientError, GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction, GuardKind,
+    OperationId, RevisionDemand, dql_string,
 };
 use kernel::Hrn;
+use sha2::{Digest as _, Sha256};
 
 use super::{
     DgraphCatalogStore, key_part, node_digest, node_option_text, node_text, node_u64, single_row,
@@ -212,6 +222,100 @@ fn gc_candidate_key(digest: &ContentDigest, run_id: &str) -> String {
     format!("{}|{}", digest_key(digest), key_part(run_id))
 }
 
+/// The common guard scope of a digest: the ONE conflict key every
+/// writer that can withdraw or retain this content advances — the
+/// fenced deletion trace and the retention by digest. Snapshot
+/// isolation alone lets two concurrent transactions on disjoint keys
+/// both commit (each snapshot misses the other's row), so mutual
+/// exclusion between a retention and a withdrawal intent is forced
+/// here instead: both writers advance this scope's guard node in
+/// their own transaction, the `@upsert` index aborts one of them at
+/// the server, and the loser's retry revalidates against the winner's
+/// committed row. The key derives from the digest alone (a retention
+/// by digest carries no account), under the fixed `gc` tenant.
+fn gc_digest_guard_scope(digest: &ContentDigest) -> Result<GuardScope, CatalogError> {
+    super::scope_of(
+        GuardKind::GcHold,
+        "gc",
+        &format!("{}-{}", digest.algorithm, digest.value),
+    )
+}
+
+/// The operation id of a deletion trace write. The hash names the
+/// fact; the per-attempt discriminator is load-bearing: when the
+/// guard conjunct skips the effect blocks (a retention in force, a
+/// live reference), the guarded executor still commits the operation
+/// marker and the guard advance. With a purely deterministic id, a
+/// legitimate retry after the condition changes would REPLAY that
+/// marker and never re-apply the effect — the intent would be refused
+/// forever and the resumed run would loop. Each call is therefore a
+/// new operation; re-applying the same trace is harmless because the
+/// write itself is a keyed upsert whose post-commit verdict decides.
+fn intent_operation_id(deletion: &GcDeletion, attempt: &str) -> OperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"gc-deletion");
+    for part in [
+        deletion.run_id.as_str(),
+        deletion.account.as_str(),
+        &digest_key(&deletion.digest),
+        deletion.state.as_str(),
+        &deletion.length.to_string(),
+        deletion.marker.as_deref().unwrap_or(""),
+        &deletion.actor,
+        attempt,
+    ] {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    OperationId::new(&format!("{:x}", hasher.finalize()))
+        .expect("a sha256 hex is a valid operation id")
+}
+
+/// The operation id of a dead-intent discard, with the same
+/// per-attempt discriminator: a discard skipped because the trace
+/// changed under it must be retryable once the trace is dead again.
+fn resolve_operation_id(digest: &ContentDigest, dead_run: &str, attempt: &str) -> OperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"gc-resolve-dead-intent");
+    let key = digest_key(digest);
+    for part in [key.as_str(), dead_run, attempt] {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    OperationId::new(&format!("{:x}", hasher.finalize()))
+        .expect("a sha256 hex is a valid operation id")
+}
+
+/// The operation id of a retention placement, with the same
+/// per-attempt discriminator as `intent_operation_id`: a placement
+/// skipped by the guard (a recorded withdrawal intent) must be
+/// retryable once that intent resolves, not replayed forever.
+fn hold_operation_id(hold: &ContentHold, attempt: &str) -> OperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"gc-hold");
+    let scope_text = match &hold.scope {
+        HoldScope::Digest { digest } => format!("digest:{}", digest_key(digest)),
+        HoldScope::Repository {
+            account,
+            repository,
+        } => format!("repository:{account}/{repository}"),
+        HoldScope::Account { account } => format!("account:{account}"),
+    };
+    for part in [
+        hold.id.clone(),
+        scope_text,
+        hold.reason.clone(),
+        hold.actor.clone(),
+        hold.expires_at.map(stamp).unwrap_or_default(),
+        attempt.to_owned(),
+    ] {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    OperationId::new(&format!("{:x}", hasher.finalize()))
+        .expect("a sha256 hex is a valid operation id")
+}
+
 /// Unpacks a digests key: `algorithm|value`.
 fn split_digest_key(digest_of: &str) -> Option<ContentDigest> {
     let (algorithm, value) = digest_of.split_once('|')?;
@@ -297,6 +401,20 @@ fn scope_owner(scope: &str) -> String {
         .map(|hrn| hrn.account_id().to_owned())
         .unwrap_or_else(|| scope.to_owned())
 }
+
+/// The single reference descriptor: every data-plane family whose row
+/// keeps a digest alive, PLUS the active retentions by digest. The guard
+/// lines, the guard condition, `live_reference_count_here` and the mark
+/// pre-check all derive from this one list, so a retention by digest
+/// protects exactly like a catalog row in every place a withdrawal is
+/// decided — there is no second, divergent definition of "referenced".
+const REFERENCE_FAMILIES: [Family; 5] = [
+    Family::Asset,
+    Family::Version,
+    Family::Reference,
+    Family::AptSnapshot,
+    Family::RpmSnapshot,
+];
 
 /// The data-plane families that keep a digest alive.
 #[derive(Clone, Copy)]
@@ -903,53 +1021,79 @@ impl DgraphCatalogStore {
 
     /// The fenced trace of a deletion. The fence first; the write
     /// is guarded by the token and by the reference guard in the
-    /// SAME upsert (frontier pattern, HSP-199): three variables bound
-    /// by digest equality over the three data-plane
-    /// families, counted in the transaction snapshot. A concurrent
-    /// publisher that named the blob between the caller's
-    /// revalidation and this commit leaves the intent unwritten — the
-    /// verdict comes from the post-commit re-read (HSP-205). A
-    /// zombie with an expired lease cannot even note that it deleted.
+    /// SAME upsert (frontier pattern, HSP-199): one variable per
+    /// family of the single reference descriptor, plus the retentions
+    /// by this digest still in force, all counted in the transaction
+    /// snapshot. A concurrent publisher that named the blob — or a
+    /// retention placed by digest — between the caller's revalidation
+    /// and this commit leaves the intent unwritten: the verdict comes
+    /// from the post-commit re-read (HSP-205). A zombie with an
+    /// expired lease cannot even note that it deleted.
     pub async fn record_deletion_fenced_here(
         &self,
         scope: &str,
         lease: &GcLease,
         deletion: &GcDeletion,
     ) -> Result<(), CatalogError> {
-        self.the_fence(scope, lease, Utc::now()).await?;
+        let now = Utc::now();
+        self.the_fence(scope, lease, now).await?;
         let tkey = format!("tomb|{}", digest_key(&deletion.digest));
         let create = tombstone_nquads("_:td", &tkey, deletion, true);
         let update = tombstone_nquads("uid(td)", &tkey, deletion, false);
-        let transaction = GraphUpsertTransaction {
-            query: format!(
-                "{{ gl as var(func: eq(hodei.gc.lease.key, {})) \
-                 @filter(eq(hodei.gc.lease.token, {})) \n\
-                 td as var(func: eq(hodei.gc.tombstone.key, {})) \n\
-                 {} }}",
+        // The write advances the digest's common guard scope (see
+        // `gc_digest_guard_scope`): a retention by digest placed
+        // concurrently commits against the same guard node, the server
+        // aborts one of the two, and the loser's retry revalidates
+        // against the winner's row — its blocks below then stay empty
+        // and the post-commit verdict refuses the trace.
+        let guard = gc_digest_guard_scope(&deletion.digest)?;
+        let operation = intent_operation_id(deletion, &self.identity.new_id());
+        let mut query_lines = vec![
+            format!(
+                "gl as var(func: eq(hodei.gc.lease.key, {})) \
+                 @filter(eq(hodei.gc.lease.token, {}))",
                 dql_string(&gc_lease_key(scope)),
                 dql_string(&lease.token),
-                dql_string(&tkey),
-                reference_guard_lines(&deletion.digest),
             ),
-            blocks: vec![
-                GraphMutationBlock::set_if(
-                    format!(
-                        "eq(len(gl), 1) AND {} AND eq(len(td), 0)",
-                        no_live_reference()
-                    ),
-                    create,
-                ),
-                GraphMutationBlock::set_if(
-                    format!(
-                        "eq(len(gl), 1) AND {} AND eq(len(td), 1)",
-                        no_live_reference()
-                    ),
-                    update,
-                ),
-            ],
-            commit_now: true,
+            format!(
+                "td as var(func: eq(hodei.gc.tombstone.key, {}))",
+                dql_string(&tkey)
+            ),
+        ];
+        query_lines.extend(reference_guard_lines(&deletion.digest, now));
+        let effect = GuardedEffect {
+            query_lines,
+            set_nquads: String::new(),
+            recorded_result: "gc-deletion".to_owned(),
         };
-        self.client.upsert(transaction).await.map_err(graph_error)?;
+        self.guards
+            .execute_guarded_composite(
+                &guard,
+                &operation,
+                RevisionDemand::Advance,
+                effect,
+                &|current| {
+                    let parent = super::parent_gate(current);
+                    vec![
+                        GraphMutationBlock::set_if(
+                            format!(
+                                "{parent} AND eq(len(gl), 1) AND {} AND eq(len(td), 0)",
+                                no_live_reference()
+                            ),
+                            create.clone(),
+                        ),
+                        GraphMutationBlock::set_if(
+                            format!(
+                                "{parent} AND eq(len(gl), 1) AND {} AND eq(len(td), 1)",
+                                no_live_reference()
+                            ),
+                            update.clone(),
+                        ),
+                    ]
+                },
+            )
+            .await
+            .map_err(super::the_guard_error)?;
         self.verdict_tombstone(deletion).await
     }
 
@@ -1012,9 +1156,25 @@ impl DgraphCatalogStore {
                 deletion.digest.to_string(),
                 "the trace did not land under the presented token",
             )),
-            None => Err(CatalogError::unavailable(
-                "the trace is not readable after commit",
-            )),
+            None => {
+                // Nothing landed. Say why when the authority can: an
+                // active retention by this digest is a refusal, not an
+                // unreadable trace.
+                if self
+                    .active_digest_hold_count_here(&deletion.digest, Utc::now())
+                    .await?
+                    > 0
+                {
+                    return Err(CatalogError::precondition_failed(
+                        "gc tombstone",
+                        deletion.digest.to_string(),
+                        "an active retention by digest covers this content",
+                    ));
+                }
+                Err(CatalogError::unavailable(
+                    "the trace is not readable after commit",
+                ))
+            }
         }
     }
 
@@ -1129,13 +1289,7 @@ impl DgraphCatalogStore {
         let account = scope_owner(scope);
         let cursor = after.map(cursor_of_digest).transpose()?;
         let mut fetched: Vec<CensusRow> = Vec::new();
-        for family in [
-            Family::Asset,
-            Family::Version,
-            Family::Reference,
-            Family::AptSnapshot,
-            Family::RpmSnapshot,
-        ] {
+        for family in REFERENCE_FAMILIES {
             fetched.extend(
                 self.census_window(&account, family, cursor.as_ref(), limit + 1)
                     .await?,
@@ -1162,13 +1316,7 @@ impl DgraphCatalogStore {
         // `has_more` would promise a page that always returns the
         // same digests. They are read from the authority by exact equality,
         // not from the truncated window.
-        for family in [
-            Family::Asset,
-            Family::Version,
-            Family::Reference,
-            Family::AptSnapshot,
-            Family::RpmSnapshot,
-        ] {
+        for family in REFERENCE_FAMILIES {
             for row in self.census_equal(&account, family, &boundary).await? {
                 if !fetched.iter().any(|seen| seen.row_key == row.row_key) {
                     fetched.push(row);
@@ -1184,13 +1332,7 @@ impl DgraphCatalogStore {
         // There is more if anything, in any family, remains strictly
         // after the limit digests.
         let mut has_more = false;
-        for family in [
-            Family::Asset,
-            Family::Version,
-            Family::Reference,
-            Family::AptSnapshot,
-            Family::RpmSnapshot,
-        ] {
+        for family in REFERENCE_FAMILIES {
             if self.census_any_gt(&account, family, &boundary).await? {
                 has_more = true;
                 break;
@@ -1297,23 +1439,19 @@ impl DgraphCatalogStore {
             .is_some_and(|array| !array.is_empty()))
     }
 
-    /// How many data-plane rows name this digests, read
-    /// fresh by membership — never by global scan (post-census
-    /// revalidation, reference guard). The `exact` index of
-    /// `{family}.digest` resolves the query by key; nothing is
-    /// materialized: only the response is counted.
+    /// How many live references name this digest, read fresh by
+    /// membership — never by global scan (post-census revalidation,
+    /// reference guard). The descriptor is the single one: the
+    /// data-plane families of `REFERENCE_FAMILIES` plus the retentions
+    /// by digest that are still in force. The `exact` indexes resolve
+    /// the queries by key; nothing is materialized: only the response
+    /// is counted.
     pub async fn live_reference_count_here(
         &self,
         digest: &ContentDigest,
     ) -> Result<u64, CatalogError> {
         let mut total = 0u64;
-        for family in [
-            Family::Asset,
-            Family::Version,
-            Family::Reference,
-            Family::AptSnapshot,
-            Family::RpmSnapshot,
-        ] {
+        for family in REFERENCE_FAMILIES {
             total += self
                 .all_nodes(
                     &format!(
@@ -1329,7 +1467,129 @@ impl DgraphCatalogStore {
                 .await?
                 .len() as u64;
         }
+        total += self
+            .active_digest_hold_count_here(digest, Utc::now())
+            .await?;
         Ok(total)
+    }
+
+    /// How many retentions by this exact digest are still in force at
+    /// `now`, read fresh by the `digest_of` key. A retention without an
+    /// expiry date is in force until released; one whose date has
+    /// passed is not — the same rule `ContentHold::is_active` applies
+    /// in the pure plan, so census and guard cannot disagree.
+    pub async fn active_digest_hold_count_here(
+        &self,
+        digest: &ContentDigest,
+        now: DateTime<Utc>,
+    ) -> Result<u64, CatalogError> {
+        let nodes = self
+            .all_nodes(
+                &format!(
+                    "eq(hodei.gc.hold.digest_of, {})",
+                    dql_string(&digest_key(digest))
+                ),
+                "",
+                "hodei.gc.hold.expires_at",
+                HOLDS_PAGE,
+                MAX_GC_ROWS_READ,
+            )
+            .await?;
+        let mut total = 0u64;
+        for node in &nodes {
+            let active = match node_option_text(node, "hodei.gc.hold.expires_at") {
+                Some(text) => parse_stamp("hodei.gc.hold.expires_at", &text)? > now,
+                None => true,
+            };
+            if active {
+                total += 1;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Resolves a dead withdrawal intent for this digest, if one is
+    /// recorded. An intent whose run is already closed (`Swept`) will
+    /// never be confirmed or resumed by anyone — a `NotApplied` cut
+    /// leaves exactly that behind — so it must not block a later
+    /// retention forever: the trace is discarded here, explicitly, and
+    /// the retention proceeds against no intent. An intent of a run
+    /// still `Marked` (resumable) is left untouched and the caller's
+    /// guard refuses the retention; a trace whose run cannot be read
+    /// is also left untouched (unknown provenance blocks, never
+    /// silently clears). A `Confirmed` trace is history, not a block,
+    /// and stays.
+    ///
+    /// The discard is conditional and serialized with the live
+    /// writers: the pre-read below only names a candidate, and the
+    /// delete itself is a guarded write under the digest's common
+    /// guard scope (the same node `place_hold` and
+    /// `record_deletion_fenced` advance) whose block fires only if,
+    /// in that transaction's own snapshot, the trace is still exactly
+    /// that intent — same tombstone, still `intended`, still naming
+    /// the closed run — and the run is still `Swept`. A live intent
+    /// that overwrote the trace in between changes the snapshot (and
+    /// conflicts on the guard node), so the block stays empty and the
+    /// live trace survives: never a blind delete of whatever the uid
+    /// holds now.
+    pub async fn resolve_dead_intent_here(
+        &self,
+        digest: &ContentDigest,
+    ) -> Result<(), CatalogError> {
+        // Candidate only: a hint for which trace to try to discard.
+        // The transaction revalidates everything it decides from.
+        let Some(trace) = self.deletion_of_here(digest).await? else {
+            return Ok(());
+        };
+        if trace.state != DeletionState::Intended {
+            return Ok(());
+        }
+        let Some(run) = self.the_run_row(&trace.run_id).await? else {
+            return Ok(());
+        };
+        if run.state != RunState::Swept {
+            return Ok(());
+        }
+        let dead_run = trace.run_id.clone();
+        let tkey = format!("tomb|{}", digest_key(digest));
+        let guard = gc_digest_guard_scope(digest)?;
+        let operation = resolve_operation_id(digest, &dead_run, &self.identity.new_id());
+        let effect = GuardedEffect {
+            query_lines: vec![
+                format!(
+                    "td as var(func: eq(hodei.gc.tombstone.key, {})) \
+                     @filter(eq(hodei.gc.tombstone.state, \"intended\") AND \
+                     eq(hodei.gc.tombstone.run_id, {}))",
+                    dql_string(&tkey),
+                    dql_string(&dead_run),
+                ),
+                format!(
+                    "ru as var(func: eq(hodei.gc.run.run_id, {})) \
+                     @filter(eq(hodei.gc.run.state, \"swept\"))",
+                    dql_string(&dead_run),
+                ),
+            ],
+            set_nquads: String::new(),
+            recorded_result: "gc-resolve-dead-intent".to_owned(),
+        };
+        self.guards
+            .execute_guarded_composite(
+                &guard,
+                &operation,
+                RevisionDemand::Advance,
+                effect,
+                &|current| {
+                    let parent = super::parent_gate(current);
+                    vec![GraphMutationBlock {
+                        cond: Some(format!("{parent} AND eq(len(td), 1) AND eq(len(ru), 1)")),
+                        set_nquads: String::new(),
+                        delete_nquads: "uid(td) * * .\n".to_owned(),
+                    }]
+                },
+            )
+            .await
+            .map_err(super::the_guard_error)?;
+        Ok(())
     }
 
     /// The `(account, repository)` pairs whose data-plane rows name this
@@ -1340,13 +1600,7 @@ impl DgraphCatalogStore {
         digest: &ContentDigest,
     ) -> Result<Vec<(String, String)>, CatalogError> {
         let mut owners = std::collections::BTreeSet::new();
-        for family in [
-            Family::Asset,
-            Family::Version,
-            Family::Reference,
-            Family::AptSnapshot,
-            Family::RpmSnapshot,
-        ] {
+        for family in REFERENCE_FAMILIES {
             let prefix = family.prefix();
             let nodes = self
                 .all_nodes(
@@ -1438,35 +1692,44 @@ impl DgraphCatalogStore {
     }
 }
 
-/// The query lines of a digest's reference guard: one
-/// variable per data-plane family, bound by exact digest equality.
-/// They count in the transaction snapshot; the block names them
-/// in its condition so DQL does not discard them as dead.
-fn reference_guard_lines(digest: &ContentDigest) -> String {
-    [
-        Family::Asset,
-        Family::Version,
-        Family::Reference,
-        Family::AptSnapshot,
-        Family::RpmSnapshot,
-    ]
-    .iter()
-    .enumerate()
-    .map(|(index, family)| {
-        format!(
-            "rv{} as var(func: eq({}.digest, {}))",
-            index,
-            family.prefix(),
-            dql_string(&digest.value)
-        )
-    })
-    .collect::<Vec<_>>()
-    .join(" \n")
+/// The query lines of a digest's reference guard, derived from the
+/// single reference descriptor: one variable per data-plane family of
+/// `REFERENCE_FAMILIES`, bound by exact digest equality, plus `rh` —
+/// the retentions by this digest that are still in force at `now`
+/// (no expiry date, or a date strictly after `now`: the same rule as
+/// `ContentHold::is_active`). They count in the transaction snapshot;
+/// the block names them in its condition so DQL does not discard them
+/// as dead.
+fn reference_guard_lines(digest: &ContentDigest, now: DateTime<Utc>) -> Vec<String> {
+    let mut lines: Vec<String> = REFERENCE_FAMILIES
+        .iter()
+        .enumerate()
+        .map(|(index, family)| {
+            format!(
+                "rv{} as var(func: eq({}.digest, {}))",
+                index,
+                family.prefix(),
+                dql_string(&digest.value)
+            )
+        })
+        .collect();
+    lines.push(format!(
+        "rh as var(func: eq(hodei.gc.hold.digest_of, {})) \
+         @filter(gt(hodei.gc.hold.expires_at, \"{}\") OR NOT has(hodei.gc.hold.expires_at))",
+        dql_string(&digest_key(digest)),
+        stamp(now),
+    ));
+    lines
 }
 
-/// The guard condition: no row names the digest.
+/// The guard condition: no live reference names the digest — no row of
+/// any descriptor family and no retention by digest in force.
 fn no_live_reference() -> String {
-    "eq(len(rv0), 0) AND eq(len(rv1), 0) AND eq(len(rv2), 0) AND eq(len(rv3), 0) AND eq(len(rv4), 0)".to_owned()
+    let mut terms: Vec<String> = (0..REFERENCE_FAMILIES.len())
+        .map(|index| format!("eq(len(rv{index}), 0)"))
+        .collect();
+    terms.push("eq(len(rh), 0)".to_owned());
+    terms.join(" AND ")
 }
 
 /// The n-quads of a pass's mark: the run, its candidates and the
@@ -1828,22 +2091,124 @@ impl ContentLedger for DgraphCatalogStore {
             body("_:hl"),
             key_q = dql_string(&key),
         );
-        let transaction = GraphUpsertTransaction {
-            query: format!(
-                "{{ hl as var(func: eq(hodei.gc.hold.key, {})) }}",
-                dql_string(&key),
-            ),
-            blocks: vec![
-                GraphMutationBlock::set_if("eq(len(hl), 0)", create),
-                GraphMutationBlock {
-                    cond: Some("eq(len(hl), 1)".to_owned()),
-                    set_nquads: body("uid(hl)"),
-                    delete_nquads: delete.to_owned(),
-                },
-            ],
-            commit_now: true,
+        // Retention and withdrawal share one durable condition. A
+        // retention by digest refuses to land while a withdrawal intent
+        // for that digest is already recorded: whichever decision the
+        // authority recorded first wins, and the late one is refused
+        // explicitly instead of both being confirmed. A confirmed
+        // trace does not block: the content may be published again
+        // under the same digest, and the new retention then protects
+        // the new version through the same guard.
+        let intent_key = match &hold.scope {
+            HoldScope::Digest { digest } => Some(format!("tomb|{}", digest_key(digest))),
+            HoldScope::Repository { .. } | HoldScope::Account { .. } => None,
         };
-        self.client.upsert(transaction).await.map_err(graph_error)?;
+        match &intent_key {
+            Some(tkey) => {
+                // A dead intent (its run already closed) is resolved
+                // first, so it cannot block this retention forever.
+                if let HoldScope::Digest { digest } = &hold.scope {
+                    self.resolve_dead_intent_here(digest).await?;
+                }
+                // Guarded by the digest's common scope, the same node
+                // the deletion trace advances: a concurrent intent and
+                // this retention cannot both commit — the server aborts
+                // one, and the loser's retry finds the winner's row and
+                // writes nothing (the post-commit verdict below then
+                // refuses the retention explicitly).
+                let digest = match &hold.scope {
+                    HoldScope::Digest { digest } => digest,
+                    _ => unreachable!("the intent key exists only for digest holds"),
+                };
+                let guard = gc_digest_guard_scope(digest)?;
+                let operation = hold_operation_id(hold, &self.identity.new_id());
+                let effect = GuardedEffect {
+                    query_lines: vec![
+                        format!(
+                            "hl as var(func: eq(hodei.gc.hold.key, {}))",
+                            dql_string(&key)
+                        ),
+                        format!(
+                            "ti as var(func: eq(hodei.gc.tombstone.key, {})) \
+                             @filter(eq(hodei.gc.tombstone.state, \"intended\"))",
+                            dql_string(tkey)
+                        ),
+                    ],
+                    set_nquads: String::new(),
+                    recorded_result: "gc-hold".to_owned(),
+                };
+                let update_body = body("uid(hl)");
+                self.guards
+                    .execute_guarded_composite(
+                        &guard,
+                        &operation,
+                        RevisionDemand::Advance,
+                        effect,
+                        &|current| {
+                            let parent = super::parent_gate(current);
+                            vec![
+                                GraphMutationBlock::set_if(
+                                    format!("{parent} AND eq(len(hl), 0) AND eq(len(ti), 0)"),
+                                    create.clone(),
+                                ),
+                                GraphMutationBlock {
+                                    cond: Some(format!(
+                                        "{parent} AND eq(len(hl), 1) AND eq(len(ti), 0)"
+                                    )),
+                                    set_nquads: update_body.clone(),
+                                    delete_nquads: delete.to_owned(),
+                                },
+                            ]
+                        },
+                    )
+                    .await
+                    .map_err(super::the_guard_error)?;
+            }
+            None => {
+                let transaction = GraphUpsertTransaction {
+                    query: format!(
+                        "{{ hl as var(func: eq(hodei.gc.hold.key, {})) }}",
+                        dql_string(&key),
+                    ),
+                    blocks: vec![
+                        GraphMutationBlock::set_if("eq(len(hl), 0)", create),
+                        GraphMutationBlock {
+                            cond: Some("eq(len(hl), 1)".to_owned()),
+                            set_nquads: body("uid(hl)"),
+                            delete_nquads: delete.to_owned(),
+                        },
+                    ],
+                    commit_now: true,
+                };
+                self.client.upsert(transaction).await.map_err(graph_error)?;
+            }
+        }
+        if intent_key.is_some() {
+            // Post-commit verdict: the retention must be readable back
+            // as placed — scope AND expiry included: an extension of
+            // the expiry refused by the guard would otherwise read
+            // back as a success with the old expiry still in force.
+            // The instants are compared at millisecond precision, the
+            // precision they round-trip at, so a landed write is not
+            // refused over sub-millisecond truncation.
+            let back = self.hold(&hold.id).await?;
+            let landed = back.as_ref().is_some_and(|seen| {
+                seen.id == hold.id
+                    && seen.scope == hold.scope
+                    && seen.reason == hold.reason
+                    && seen.actor == hold.actor
+                    && seen.expires_at.map(|at| at.timestamp_millis())
+                        == hold.expires_at.map(|at| at.timestamp_millis())
+            });
+            if !landed {
+                return Err(CatalogError::precondition_failed(
+                    "gc hold",
+                    &hold.id,
+                    "a withdrawal intent for this digest is already recorded: \
+                     the retention arrived too late",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -2148,6 +2513,8 @@ impl ContentLedger for DgraphCatalogStore {
 
 #[cfg(test)]
 mod reference_guard_tests {
+    use chrono::Utc;
+
     use super::{no_live_reference, reference_guard_lines};
     use hodei_evidence::{ContentDigest, DigestAlgorithm};
 
@@ -2157,7 +2524,7 @@ mod reference_guard_tests {
             algorithm: DigestAlgorithm::Sha256,
             value: "a".repeat(64),
         };
-        let guards = reference_guard_lines(&digest);
+        let guards = reference_guard_lines(&digest, Utc::now()).join("\n");
         let condition = no_live_reference();
 
         for index in 0..5 {
@@ -2166,5 +2533,24 @@ mod reference_guard_tests {
         }
         assert!(guards.contains("hodei.catalog.apt_snapshot_root.digest"));
         assert!(guards.contains("hodei.catalog.rpm_snapshot_root.digest"));
+    }
+
+    #[test]
+    fn deletion_guard_also_checks_the_active_digest_retentions() {
+        let digest = ContentDigest {
+            algorithm: DigestAlgorithm::Sha256,
+            value: "b".repeat(64),
+        };
+        let guards = reference_guard_lines(&digest, Utc::now()).join("\n");
+        let condition = no_live_reference();
+
+        assert!(guards.contains("rh as var(func: eq(hodei.gc.hold.digest_of,"));
+        assert!(guards.contains("sha256|"));
+        // In force means: no expiry date, or a date still ahead. An
+        // expired retention must not count, or it would wedge the
+        // deletion intent forever.
+        assert!(guards.contains("gt(hodei.gc.hold.expires_at,"));
+        assert!(guards.contains("OR NOT has(hodei.gc.hold.expires_at)"));
+        assert!(condition.contains("eq(len(rh), 0)"));
     }
 }

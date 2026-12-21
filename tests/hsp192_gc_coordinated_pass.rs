@@ -311,6 +311,9 @@ struct Inner {
     renew_calls: usize,
     /// Sabotage: an action triggered when an intent is recorded.
     on_record: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Interleave point: runs between the dead-intent candidate read
+    /// and the conditional discard, with no lock held.
+    on_resolve: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -358,6 +361,10 @@ impl MockLedger {
         self.inner.lock().unwrap().on_record = Some(Box::new(hook));
     }
 
+    fn on_dead_intent_check(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.inner.lock().unwrap().on_resolve = Some(Arc::new(hook));
+    }
+
     fn tombstone(&self, digest: &ContentDigest) -> Option<GcDeletion> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -385,6 +392,15 @@ impl MockLedger {
             .copied()
             .max()
             .unwrap_or(0)
+    }
+
+    /// Whether a retention by this digest is in force right now.
+    fn active_digest_hold(inner: &Inner, digest: &ContentDigest) -> bool {
+        let now = Utc::now();
+        inner.holds.iter().any(|hold| {
+            hold.is_active(now)
+                && matches!(&hold.scope, hodei_catalog::HoldScope::Digest { digest: held } if held == digest)
+        })
     }
 
     /// The authority's fence: whoever presents a token that is not the
@@ -429,7 +445,62 @@ impl ContentLedger for MockLedger {
         Ok(self.inner.lock().unwrap().holds.clone())
     }
     async fn place_hold(&self, hold: &ContentHold) -> Result<(), CatalogError> {
+        // Resolve a dead intent first, in two phases mirroring the
+        // authority: the candidate read is only a hint; the discard
+        // below revalidates, under the lock, that the trace is still
+        // exactly the dead intent that was read (same run, still
+        // intended, its run still swept). A live intent that
+        // overwrote the trace in between is never discarded.
+        if let hodei_catalog::HoldScope::Digest { digest } = &hold.scope {
+            let (candidate, hook) = {
+                let inner = self.inner.lock().unwrap();
+                (
+                    inner
+                        .tombstones
+                        .iter()
+                        .find(|trace| {
+                            &trace.digest == digest && trace.state == DeletionState::Intended
+                        })
+                        .cloned(),
+                    inner.on_resolve.clone(),
+                )
+            };
+            if let Some(trace) = candidate {
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let mut inner = self.inner.lock().unwrap();
+                let still_dead = inner.tombstones.iter().any(|current| {
+                    current.digest == trace.digest
+                        && current.run_id == trace.run_id
+                        && current.state == DeletionState::Intended
+                }) && inner
+                    .runs
+                    .iter()
+                    .any(|run| run.id == trace.run_id && run.state == RunState::Swept);
+                if still_dead {
+                    inner.tombstones.retain(|current| {
+                        !(current.digest == trace.digest && current.run_id == trace.run_id)
+                    });
+                }
+            }
+        }
         let mut inner = self.inner.lock().unwrap();
+        // The shared durable condition: a retention by digest does not
+        // land over a recorded withdrawal intent for the same digest.
+        if let hodei_catalog::HoldScope::Digest { digest } = &hold.scope
+            && inner
+                .tombstones
+                .iter()
+                .any(|trace| &trace.digest == digest && trace.state == DeletionState::Intended)
+        {
+            return Err(CatalogError::precondition_failed(
+                "gc hold",
+                &hold.id,
+                "a withdrawal intent for this digest is already recorded: \
+                 the retention arrived too late",
+            ));
+        }
         inner.holds.retain(|existing| existing.id != hold.id);
         inner.holds.push(hold.clone());
         Ok(())
@@ -612,11 +683,12 @@ impl ContentLedger for MockLedger {
         let mut inner = self.inner.lock().unwrap();
         Self::fence(&inner, scope, lease, Utc::now())?;
         // The references guard, inside the same "transaction":
-        // a candidate with a live name aborts the whole mark.
-        if let Some(hit) = candidate_digests
-            .iter()
-            .find(|digest| inner.roots.iter().any(|root| &root.digest == *digest))
-        {
+        // a candidate with a live name (a root, or a retention by digest
+        // still in force) aborts the whole mark.
+        if let Some(hit) = candidate_digests.iter().find(|digest| {
+            inner.roots.iter().any(|root| &root.digest == *digest)
+                || Self::active_digest_hold(&inner, digest)
+        }) {
             return Err(CatalogError::precondition_failed(
                 "gc mark",
                 hit.to_string(),
@@ -657,6 +729,15 @@ impl ContentLedger for MockLedger {
     ) -> Result<(), CatalogError> {
         let mut inner = self.inner.lock().unwrap();
         Self::fence(&inner, scope, lease, Utc::now())?;
+        // The same durable condition as the authority: no trace over
+        // content an active retention by digest covers.
+        if Self::active_digest_hold(&inner, &deletion.digest) {
+            return Err(CatalogError::precondition_failed(
+                "gc tombstone",
+                deletion.digest.to_string(),
+                "an active retention by digest covers this content",
+            ));
+        }
         if deletion.state == DeletionState::Intended
             && let Some(hook) = &inner.on_record
         {
@@ -783,11 +864,21 @@ impl ContentLedger for MockLedger {
 
     async fn live_reference_count(&self, digest: &ContentDigest) -> Result<u64, CatalogError> {
         let inner = self.inner.lock().unwrap();
-        Ok(inner
+        let roots = inner
             .roots
             .iter()
             .filter(|root| &root.digest == digest)
-            .count() as u64)
+            .count() as u64;
+        let now = Utc::now();
+        let holds = inner
+            .holds
+            .iter()
+            .filter(|hold| {
+                hold.is_active(now)
+                    && matches!(&hold.scope, hodei_catalog::HoldScope::Digest { digest: held } if held == digest)
+            })
+            .count() as u64;
+        Ok(roots + holds)
     }
 
     async fn complete_scoped_run(
@@ -1209,4 +1300,443 @@ async fn a_restarted_worker_resumes_from_the_durable_mark() {
     assert_eq!(report.run_id, "gc-restart");
     assert_eq!(report.deleted, 1);
     assert!(!w.store.has_key(&orphan));
+}
+
+// ---------------------------------------------------------------------------
+// A digest retention placed after the mark (HSP-583).
+// ---------------------------------------------------------------------------
+
+fn digest_hold(id: &str, digest: &ContentDigest, expires_at: Option<DateTime<Utc>>) -> ContentHold {
+    ContentHold {
+        id: id.to_string(),
+        scope: hodei_catalog::HoldScope::Digest {
+            digest: digest.clone(),
+        },
+        reason: "retention race".to_string(),
+        actor: "ops".to_string(),
+        created_at: Utc::now(),
+        expires_at,
+    }
+}
+
+/// AC1: generation 1 marks durably and dies; a direct retention by digest
+/// is placed from the other replica; generation 2 resumes the mark. The
+/// content must stay readable and no withdrawal intent may be recorded.
+#[tokio::test]
+async fn a_digest_hold_placed_after_the_mark_survives_the_resume() {
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"held-after-mark").await.expect("put");
+
+    let lease1 = w
+        .ledger
+        .claim_gc_pass(SCOPE, "worker-a", Duration::from_secs(30), Utc::now())
+        .await
+        .expect("claim 1");
+    let run = GcRun {
+        id: "gc-hold-race".to_string(),
+        state: RunState::Marked,
+        grace_secs: GRACE.as_secs(),
+        actor: "worker-a".to_string(),
+        candidates: vec![RunCandidate {
+            digest: orphan.clone(),
+            length: 15,
+        }],
+        marked_at: Utc::now(),
+        deleted: 0,
+        bytes_freed: 0,
+        swept_at: None,
+        scope: Some(SCOPE.to_string()),
+        generation: Some(1),
+    };
+    w.ledger
+        .mark_run_fenced(SCOPE, &lease1, &run, std::slice::from_ref(&orphan))
+        .await
+        .expect("durable mark");
+    w.ledger.force_expire();
+
+    // The other replica places a direct retention on the digest while the
+    // mark is paused, then resumes it under generation 2.
+    w.ledger
+        .place_hold(&digest_hold(
+            "hold-after-mark",
+            &orphan,
+            Some(Utc::now() + Duration::from_secs(3600)),
+        ))
+        .await
+        .expect("the retention lands");
+    let report = pass(&w, "worker-b").run().await.expect("resume pass");
+    assert!(report.resumed, "the paused mark is resumed: {report:?}");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_eq!(report.held, 1, "{report:?}");
+    assert_eq!(
+        report.actions.get(&orphan.to_string()),
+        Some(&PassAction::Held),
+        "{report:?}"
+    );
+    let bytes = w
+        .store
+        .get(&orphan)
+        .await
+        .expect("the retained content stays readable");
+    assert_eq!(bytes, b"held-after-mark");
+    assert!(
+        w.ledger.tombstone(&orphan).is_none(),
+        "no withdrawal intent over retained content"
+    );
+}
+
+/// AC2, inverse order: a retention placed BEFORE any mark retains from the
+/// census; a retention that has already expired (controlled clock via
+/// `expires_at` in the past) does not retain, and the orphan is swept.
+#[tokio::test]
+async fn a_digest_hold_before_the_mark_retains_and_an_expired_one_does_not() {
+    let w = world(StoreMode::Conditional);
+    let held = w.store.put(b"held-before").await.expect("put held");
+    let expired = w.store.put(b"expired-hold").await.expect("put expired");
+    let now = Utc::now();
+    w.ledger
+        .place_hold(&digest_hold(
+            "hold-active",
+            &held,
+            Some(now + Duration::from_secs(3600)),
+        ))
+        .await
+        .expect("active hold");
+    w.ledger
+        .place_hold(&digest_hold(
+            "hold-expired",
+            &expired,
+            Some(now - Duration::from_secs(3600)),
+        ))
+        .await
+        .expect("expired hold");
+
+    let report = pass(&w, "worker-a").run().await.expect("pass");
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert!(w.store.has_key(&held), "the active retention retains");
+    assert!(
+        !w.store.has_key(&expired),
+        "an expired retention does not retain"
+    );
+    assert!(w.ledger.tombstone(&held).is_none());
+    assert!(matches!(
+        w.ledger.tombstone(&expired).map(|t| t.state),
+        Some(DeletionState::Confirmed)
+    ));
+}
+
+/// AC2, release: a retention placed after the mark and released before the
+/// resume no longer protects; the resumed mark sweeps the orphan.
+#[tokio::test]
+async fn releasing_the_digest_hold_after_the_mark_lets_the_resume_delete() {
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"released-hold").await.expect("put");
+    let lease1 = w
+        .ledger
+        .claim_gc_pass(SCOPE, "worker-a", Duration::from_secs(30), Utc::now())
+        .await
+        .expect("claim 1");
+    let run = GcRun {
+        id: "gc-hold-release".to_string(),
+        state: RunState::Marked,
+        grace_secs: GRACE.as_secs(),
+        actor: "worker-a".to_string(),
+        candidates: vec![RunCandidate {
+            digest: orphan.clone(),
+            length: 13,
+        }],
+        marked_at: Utc::now(),
+        deleted: 0,
+        bytes_freed: 0,
+        swept_at: None,
+        scope: Some(SCOPE.to_string()),
+        generation: Some(1),
+    };
+    w.ledger
+        .mark_run_fenced(SCOPE, &lease1, &run, std::slice::from_ref(&orphan))
+        .await
+        .expect("durable mark");
+    w.ledger.force_expire();
+    w.ledger
+        .place_hold(&digest_hold("hold-release", &orphan, None))
+        .await
+        .expect("hold placed");
+    assert!(
+        w.ledger
+            .release_hold("hold-release")
+            .await
+            .expect("release")
+    );
+
+    let report = pass(&w, "worker-b").run().await.expect("resume pass");
+    assert!(report.resumed);
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert!(!w.store.has_key(&orphan));
+}
+
+/// AC3: retention and withdrawal intent are mutually exclusive at the
+/// ledger, in both orders. Whichever lands first wins; the other is
+/// refused by the same durable condition.
+#[tokio::test]
+async fn a_hold_and_a_withdrawal_intent_never_both_land() {
+    // Hold first: the intent over retained content is refused.
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"race-hold-first").await.expect("put");
+    let lease = w
+        .ledger
+        .claim_gc_pass(SCOPE, "worker-a", Duration::from_secs(30), Utc::now())
+        .await
+        .expect("claim");
+    w.ledger
+        .place_hold(&digest_hold("hold-first", &orphan, None))
+        .await
+        .expect("hold");
+    let intent = GcDeletion {
+        digest: orphan.clone(),
+        length: 15,
+        run_id: "gc-race".to_string(),
+        actor: "worker-a".to_string(),
+        account: SCOPE.to_string(),
+        state: DeletionState::Intended,
+        at: Utc::now(),
+        marker: Some("v1".to_string()),
+    };
+    let wrote = w
+        .ledger
+        .record_deletion_fenced(SCOPE, &lease, &intent)
+        .await;
+    assert!(
+        matches!(wrote, Err(CatalogError::PreconditionFailed { .. })),
+        "the intent over retained content is refused: {wrote:?}"
+    );
+    assert!(w.ledger.tombstone(&orphan).is_none());
+    assert!(w.store.has_key(&orphan));
+
+    // Intent first: the retention arrives too late and is refused.
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"race-intent-first").await.expect("put");
+    let lease = w
+        .ledger
+        .claim_gc_pass(SCOPE, "worker-a", Duration::from_secs(30), Utc::now())
+        .await
+        .expect("claim");
+    let intent = GcDeletion {
+        digest: orphan.clone(),
+        length: 17,
+        run_id: "gc-race".to_string(),
+        actor: "worker-a".to_string(),
+        account: SCOPE.to_string(),
+        state: DeletionState::Intended,
+        at: Utc::now(),
+        marker: Some("v1".to_string()),
+    };
+    w.ledger
+        .record_deletion_fenced(SCOPE, &lease, &intent)
+        .await
+        .expect("the intent lands");
+    let placed = w
+        .ledger
+        .place_hold(&digest_hold("hold-late", &orphan, None))
+        .await;
+    assert!(
+        matches!(placed, Err(CatalogError::PreconditionFailed { .. })),
+        "a retention after the withdrawal intent is refused: {placed:?}"
+    );
+    assert!(
+        w.ledger
+            .holds()
+            .await
+            .expect("holds")
+            .iter()
+            .all(|hold| hold.id != "hold-late")
+    );
+}
+
+/// A `NotApplied` cut leaves an intended trace of a run that then
+/// closes. That dead intent must not block a later retention (a
+/// freeze) forever: placing the retention resolves it explicitly.
+#[tokio::test]
+async fn a_closed_runs_dead_intent_does_not_block_a_later_retention() {
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"old-bytes").await.expect("put");
+    let store = Arc::clone(&w.store);
+    let digest = orphan.clone();
+    w.ledger.on_record_intention(move || {
+        store.republish(&digest, b"new-bytes-rewritten");
+    });
+
+    let report = pass(&w, "worker-a").run().await.expect("pass");
+    assert_eq!(
+        report.actions.get(&orphan.to_string()),
+        Some(&PassAction::NotApplied),
+        "{report:?}"
+    );
+    assert!(matches!(
+        w.ledger.tombstone(&orphan).map(|t| t.state),
+        Some(DeletionState::Intended)
+    ));
+
+    // The run is closed (swept): the retention lands and the dead
+    // trace is resolved, never a silent eternal refusal.
+    w.ledger
+        .place_hold(&digest_hold("hold-after-notapplied", &orphan, None))
+        .await
+        .expect("the retention lands over the resolved dead intent");
+    assert!(
+        w.ledger.tombstone(&orphan).is_none(),
+        "the dead intent was resolved, not left intended"
+    );
+    assert!(
+        w.ledger
+            .holds()
+            .await
+            .expect("holds")
+            .iter()
+            .any(|hold| hold.id == "hold-after-notapplied")
+    );
+}
+
+/// A live manifest published after the mark that names the orphan
+/// protects it at sweep time, even though the child has no catalog
+/// row of its own: the exact-digest guard cannot see the edge, the
+/// fresh manifest walk can.
+#[tokio::test]
+async fn a_manifest_published_after_the_mark_protects_its_child_at_resume() {
+    let w = world(StoreMode::Conditional);
+    let child = w.store.put(b"manifest-child").await.expect("put child");
+
+    let lease1 = w
+        .ledger
+        .claim_gc_pass(SCOPE, "worker-a", Duration::from_secs(30), Utc::now())
+        .await
+        .expect("claim 1");
+    let run = GcRun {
+        id: "gc-edge-race".to_string(),
+        state: RunState::Marked,
+        grace_secs: GRACE.as_secs(),
+        actor: "worker-a".to_string(),
+        candidates: vec![RunCandidate {
+            digest: child.clone(),
+            length: 14,
+        }],
+        marked_at: Utc::now(),
+        deleted: 0,
+        bytes_freed: 0,
+        swept_at: None,
+        scope: Some(SCOPE.to_string()),
+        generation: Some(1),
+    };
+    w.ledger
+        .mark_run_fenced(SCOPE, &lease1, &run, std::slice::from_ref(&child))
+        .await
+        .expect("durable mark");
+    w.ledger.force_expire();
+
+    // While the mark is paused, a manifest naming the child is
+    // published: the child gains no row of its own, only the edge.
+    let manifest_bytes = format!(r#"{{"layers":[{{"digest":"sha256:{}"}}]}}"#, child.value);
+    let manifest = w
+        .store
+        .put(manifest_bytes.as_bytes())
+        .await
+        .expect("put manifest");
+    w.ledger.inner.lock().unwrap().roots.push(ContentRoot {
+        kind: RootKind::Asset,
+        account: "acme".to_string(),
+        repository: "repo".to_string(),
+        subject: format!("manifests/{}", manifest.value),
+        digest: manifest,
+    });
+
+    let report = pass(&w, "worker-b").run().await.expect("resume pass");
+    assert!(report.resumed, "{report:?}");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_eq!(
+        report.actions.get(&child.to_string()),
+        Some(&PassAction::Republished),
+        "{report:?}"
+    );
+    assert!(w.store.has_key(&child), "the named child survives");
+    assert!(w.ledger.tombstone(&child).is_none());
+}
+
+/// The TOCTOU interleave, injected deterministically: between the
+/// dead-intent candidate read and the discard, a live writer
+/// overwrites the trace with its own intended intent. The discard
+/// must not delete the live trace, and the retention must be refused
+/// explicitly — never land over a live intent.
+#[tokio::test]
+async fn a_live_intent_overwriting_between_read_and_discard_survives() {
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"old-bytes").await.expect("put");
+    let store = Arc::clone(&w.store);
+    let digest = orphan.clone();
+    w.ledger.on_record_intention(move || {
+        store.republish(&digest, b"new-bytes-rewritten");
+    });
+    let report = pass(&w, "worker-a").run().await.expect("pass");
+    assert_eq!(
+        report.actions.get(&orphan.to_string()),
+        Some(&PassAction::NotApplied),
+        "{report:?}"
+    );
+    // A dead intent now stands: intended, its run swept.
+
+    // The interleave: after the candidate read, a live run overwrites
+    // the trace with its own intended intent.
+    let ledger = Arc::clone(&w.ledger);
+    let live_digest = orphan.clone();
+    w.ledger.on_dead_intent_check(move || {
+        let mut inner = ledger.inner.lock().unwrap();
+        inner.tombstones.retain(|trace| trace.digest != live_digest);
+        inner.tombstones.push(GcDeletion {
+            digest: live_digest.clone(),
+            length: 17,
+            run_id: "gc-live".to_string(),
+            actor: "worker-b".to_string(),
+            account: SCOPE.to_string(),
+            state: DeletionState::Intended,
+            at: Utc::now(),
+            marker: Some("v2".to_string()),
+        });
+        inner.runs.push(GcRun {
+            id: "gc-live".to_string(),
+            state: RunState::Marked,
+            grace_secs: GRACE.as_secs(),
+            actor: "worker-b".to_string(),
+            candidates: vec![RunCandidate {
+                digest: live_digest.clone(),
+                length: 17,
+            }],
+            marked_at: Utc::now(),
+            deleted: 0,
+            bytes_freed: 0,
+            swept_at: None,
+            scope: Some(SCOPE.to_string()),
+            generation: Some(2),
+        });
+    });
+
+    let placed = w
+        .ledger
+        .place_hold(&digest_hold("hold-interleaved", &orphan, None))
+        .await;
+    assert!(
+        matches!(placed, Err(CatalogError::PreconditionFailed { .. })),
+        "the retention is refused over the live intent: {placed:?}"
+    );
+    let trace = w
+        .ledger
+        .tombstone(&orphan)
+        .expect("the live trace survives");
+    assert_eq!(trace.run_id, "gc-live", "the discard never fired on it");
+    assert_eq!(trace.state, DeletionState::Intended);
+    assert!(
+        w.ledger
+            .holds()
+            .await
+            .expect("holds")
+            .iter()
+            .all(|hold| hold.id != "hold-interleaved")
+    );
 }
