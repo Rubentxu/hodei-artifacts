@@ -413,7 +413,10 @@ fn project_runtime_observations(
             let extended;
             let observation = match presence {
                 Some(presence) => {
-                    extended = presence.extend_observation(&entry.observation);
+                    extended = presence.extend_observation(
+                        &entry.observation,
+                        entry.record.id().as_str(),
+                    );
                     &extended
                 }
                 None => &entry.observation,
