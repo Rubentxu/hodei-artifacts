@@ -533,18 +533,33 @@ pub trait ContentLedger: Send + Sync {
 
     /// The post-commit reference probe (HSP-192: verify AFTER commit).
     ///
-    /// Counts the catalog references to `digest` read FRESH from the
-    /// authority, after the mark committed. A nonzero count means a
-    /// publisher named the blob while the pass was marking: the
-    /// candidate is dropped from the sweep, never deleted. This is the
-    /// HSP-205 rule — the verdict comes from the state after the
-    /// commit, not from the transaction merely having committed.
+    /// Counts the live references to `digest` read FRESH from the
+    /// authority, after the mark committed: the catalog rows that name
+    /// it and the retentions by digest still in force. A nonzero count
+    /// means a publisher named the blob — or someone retained it
+    /// directly — while the pass was marking: the candidate is dropped
+    /// from the sweep, never deleted. This is the HSP-205 rule — the
+    /// verdict comes from the state after the commit, not from the
+    /// transaction merely having committed. Retention and withdrawal
+    /// share this one definition of "referenced", so a retention
+    /// placed between the mark and the resumption protects the content
+    /// exactly like a catalog row does.
     async fn live_reference_count(&self, digest: &ContentDigest) -> Result<u64, CatalogError> {
-        // The legacy ledgers can only see the direct roots from here.
+        // The legacy ledgers can only see the direct roots and the
+        // retentions from here.
         // Implementations that hold the graph MUST override and see the
         // whole picture, including manifest edges.
         let roots = self.content_roots().await?;
-        Ok(roots.iter().filter(|root| &root.digest == digest).count() as u64)
+        let mut total = roots.iter().filter(|root| &root.digest == digest).count() as u64;
+        let now = Utc::now();
+        for hold in self.holds().await? {
+            if hold.is_active(now)
+                && matches!(&hold.scope, HoldScope::Digest { digest: held } if held == digest)
+            {
+                total += 1;
+            }
+        }
+        Ok(total)
     }
 
     /// Close a coordinated run as swept for its generation.
