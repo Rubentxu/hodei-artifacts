@@ -138,7 +138,15 @@ pertenecer al build que el manifiesto declara, un informe de otro build no es
 la evidencia de este artefacto, un caso observado dos veces no verifica nada
 y un manifiesto que cuente observaciones que el informe no lleva se rechaza.
 El informe lleva solo las observaciones de **este** build: un recibo de otro
-commit se queda fuera y el log del empaquetado lo dice. Si el árbol no grabó
+commit se queda fuera y el log del empaquetado lo dice. Desde HSP-593 el
+empaquetado escanea todos los directorios `target/uat/*-receipts/` que las
+suites escriben —no solo el de npm— y atribuye cada observación contra el
+manifiesto de casos declarados que la prueba de matriz (`hsp142`) rinde
+desde el mismo registro Rust: solo viajan las observaciones de un caso
+declarado, con el cliente nativo y la ruta que ese caso declara. Un recibo
+de otro cliente, de otra ruta o de un caso no declarado se queda fuera y el
+log lo dice por observación; sin manifiesto de declarados no se atribuye
+nada y la release viaja sin informe, declarándolo. Si el árbol no grabó
 recibos de este build, el manifiesto lo declara (`"report": null`) y la
 verificación lo imprime como `NOT_RUN`: una release sin informe es una
 release explícitamente no verificada, nunca una rota. Lo que queda **fuera**
@@ -531,7 +539,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### RPM / Yum (`rpm`)
 
-- **Estado:** `VERIFIED` con el cliente DNF5 real de un contenedor Fedora: en `hosted` por `hsp122_yum_client`, en `proxy` por `hsp235_rpm_proxy` (instalación, reinstalación offline desde el snapshot comprometido y rechazos con el cliente real) y en `group` por `hsp236_rpm_group`; la celda proxy se declara `protocol_only` en la matriz porque el caso declarado de la celda es de protocolo (`http`), no de cliente nativo (ver [matriz de capacidades](../../crates/hodei-catalog/src/conformance.rs)).
+- **Estado:** `VERIFIED` con el cliente DNF5 real de un contenedor Fedora: en `hosted` por `hsp122_yum_client`, en `proxy` por `hsp235_rpm_proxy` (instalación, reinstalación offline desde el snapshot comprometido y rechazos con el cliente real) y en `group` por `hsp236_rpm_group`; la celda proxy se declara `native_client` en la matriz porque declara el caso del DNF real por el proxy directo junto al caso de protocolo del snapshot, contado cada uno por su cliente (HSP-593; ver [matriz de capacidades](../../crates/hodei-catalog/src/conformance.rs)).
 - **Versión de cliente:** DNF5 de la imagen `quay.io/fedora/fedora` (la suite graba la versión que corre); sin versión mínima garantizada más allá de la acreditada.
 - **Garantías de firma (REV-05, cada una con su estado):**
   1. **Firma de los metadatos (`repomd.xml.asc`):** acreditada. El cliente real la verifica con `repo_gpgcheck=1` contra la clave que el propio repositorio sirve (`/key.asc`); en `proxy`, además, el servidor verifica la firma del upstream contra la clave fijada en `gpg_key_armor` antes de comprometer el snapshot.

@@ -73,11 +73,12 @@ pub mod trust;
 pub mod yum;
 
 pub use conformance::{
-    Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell,
-    EvidenceMismatch, ObservationReport, Outcome, PROFILE_VERSION, ReportError, Verification,
-    accredits, audit, cell as conformance_cell, client_version_is_compatible, envelope_mismatch,
-    matrix as conformance_matrix, parse_observation_report, refuses, route_is_of_format,
-    route_prefix_of, served_pairs, verify_case, verify_cell, verify_observation,
+    Accreditation, AuditFailure, CaseCounts, CaseObservation, ConformanceCase, ConformanceCell,
+    CountFailure, EvidenceMismatch, ObservationReport, Outcome, PROFILE_VERSION, ReportError,
+    Verification, accredits, audit, cell as conformance_cell, client_version_is_compatible,
+    count_cases, envelope_mismatch, matrix as conformance_matrix, parse_observation_report,
+    refuses, route_is_of_format, route_prefix_of, served_pairs, verify_case, verify_cell,
+    verify_observation,
 };
 pub use error::CatalogError;
 pub use gc::{

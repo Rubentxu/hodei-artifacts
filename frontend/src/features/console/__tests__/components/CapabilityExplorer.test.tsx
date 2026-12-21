@@ -82,16 +82,7 @@ const UNSUPPORTED_NOTES: Record<string, string> = {
  * format is accredited by a native client, and a cell whose cases only
  * exercise the wire is accredited by the protocol alone.
  */
-const PROTOCOL_ONLY = new Set([
-  'apt:group',
-  'apt:proxy',
-  'go:proxy',
-  'maven2:proxy',
-  'npm:proxy',
-  'nuget:proxy',
-  'pypi:proxy',
-  'rpm:proxy',
-]);
+const PROTOCOL_ONLY = new Set(['maven2:proxy']);
 
 /**
  * The dialect every served cell speaks.

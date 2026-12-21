@@ -2327,12 +2327,18 @@ mod tests {
         assert!(tf_proxy.served);
         assert!(tf_proxy.unavailable_reason.is_none());
 
-        // Protocol-only cells are never reported as native-client accredited.
+        // HSP-593 AC2: PyPI, NuGet, Go, RPM and npm against their
+        // direct proxies are accredited with their standalone native
+        // clients (pip, dotnet, go, dnf, npm) by cases that already
+        // existed in their suites; the wire says native_client
+        // because the registry derives it from those cases, not by
+        // hand.
         for (format, mode) in [
             ("pypi", "proxy"),
             ("nuget", "proxy"),
             ("go", "proxy"),
             ("rpm", "proxy"),
+            ("npm", "proxy"),
         ] {
             let entry = caps
                 .formats
@@ -2344,9 +2350,26 @@ mod tests {
                 .iter()
                 .find(|op| op.mode == mode)
                 .expect("served mode");
-            assert_eq!(op.accreditation, "protocol_only");
-            assert!(!op.accredited_with_native_client);
+            assert_eq!(op.accreditation, "native_client", "{format}/{mode}");
+            assert!(op.accredited_with_native_client, "{format}/{mode}");
         }
+
+        // Maven against its direct proxy has no standalone native
+        // case — the real `mvn` resolves through the group — so it
+        // stays protocol-only and is never reported as native
+        // accredited.
+        let maven = caps
+            .formats
+            .iter()
+            .find(|f| f.name == "maven2")
+            .expect("served format");
+        let maven_proxy = maven
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("served mode");
+        assert_eq!(maven_proxy.accreditation, "protocol_only");
+        assert!(!maven_proxy.accredited_with_native_client);
 
         // RPM proxy declares its rpm_snapshots requirement alongside proxy.
         assert!(caps.deployment.rpm_snapshots.available);
