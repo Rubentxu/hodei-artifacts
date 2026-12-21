@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hodei_evidence::{
-    ContentDigest, ContentStore, EventEnvelope, EventId, EventLedger, EventPage, EventType,
+    ContentDigest, ContentRef, ContentStore, EventEnvelope, EventId, EventLedger, EventPage,
+    EventType,
     EvidenceId, EvidenceIngestion, EvidencePayload, EvidenceRecord, EvidenceStore, EvidenceType,
     EvidenceVerification, ExpectedVersion, IdempotencyKey, IngestionEnvelope, IngestionOutcome,
     IngestionRequest, LedgerCursor, LedgerError, Normalization, Producer, SourceRef, StoreError,
@@ -276,6 +277,46 @@ impl Fixture {
             verification: EvidenceVerification::verified("hmac-sha256"),
             normalization: Normalization::new("contract-normalizer", "1.0.0"),
             correlation_id: Some("hsp588".into()),
+            signature: String::new(),
+        };
+        envelope.signature = self.auth.sign(&envelope).unwrap();
+        IngestionRequest {
+            envelope,
+            content: content.to_vec(),
+        }
+    }
+
+    /// A delivery under a shared account tenant, speaking about one
+    /// subject, with explicit schema and validity: the shape under
+    /// which a legacy-key collision between two subjects can happen.
+    fn request_claim(
+        &self,
+        tenant: &Hrn,
+        subject: &Hrn,
+        external_id: &str,
+        content: &[u8],
+        evidence_type: EvidenceType,
+        schema_uri: Option<&str>,
+        schema_version: Option<&str>,
+        valid_from: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> IngestionRequest {
+        let content_digest = ContentDigest::of_bytes(content);
+        let mut envelope = IngestionEnvelope {
+            producer: Producer::new("connector", "contract-producer"),
+            tenant_hrn: tenant.clone(),
+            subject_refs: vec![subject.clone()],
+            evidence_type,
+            schema_uri: schema_uri.map(str::to_string),
+            schema_version: schema_version.map(str::to_string),
+            source: SourceRef::by_external_id(external_id.to_string()),
+            content_digest,
+            relation_claim: None,
+            observed_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            valid_from,
+            valid_to: None,
+            verification: EvidenceVerification::verified("hmac-sha256"),
+            normalization: Normalization::new("contract-normalizer", "1.0.0"),
+            correlation_id: Some("hsp598".into()),
             signature: String::new(),
         };
         envelope.signature = self.auth.sign(&envelope).unwrap();
@@ -579,4 +620,486 @@ async fn a_recorded_event_for_other_subjects_does_not_confirm_this_delivery() {
         "a different recorded subject set must refuse confirmation, got {result:?}"
     );
     assert_eq!(fixture.evidence.0.lock().unwrap().len(), 0);
+}
+
+fn account_tenant() -> Hrn {
+    Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:Account/acme").unwrap()
+}
+
+fn claim_subject(repository: &str) -> Hrn {
+    Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{repository}/subject-1"
+    ))
+    .unwrap()
+}
+
+/// The identity derivation in force before HSP-588: tenant, subjects,
+/// kind, producer id, external identity and digest joined with "-".
+fn legacy_identity(
+    tenant: &Hrn,
+    subjects: &[Hrn],
+    evidence_type: &EvidenceType,
+    producer_id: &str,
+    external_id: &str,
+    digest: &ContentDigest,
+) -> String {
+    let subjects = if subjects.is_empty() {
+        "none".to_string()
+    } else {
+        subjects
+            .iter()
+            .map(|subject| subject.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("evd-{tenant}-{subjects}-{evidence_type}-{producer_id}-{external_id}-{digest}")
+}
+
+/// Seeds a genuine legacy acceptance under the shared account tenant:
+/// the record landed under the legacy identity (unless `with_record`
+/// is false, an interrupted first delivery) and its event carries the
+/// legacy key, empty subjects -- the payload shape of that era -- and
+/// the legacy record identity.
+async fn seed_legacy_acceptance(
+    fixture: &Fixture,
+    tenant: &Hrn,
+    subject: &Hrn,
+    evidence_type: EvidenceType,
+    with_record: bool,
+) -> String {
+    let digest = ContentDigest::of_bytes(BYTES);
+    let producer = Producer::new("connector", "contract-producer");
+    let moment = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let legacy_id = legacy_identity(
+        tenant,
+        &[subject.clone()],
+        &evidence_type,
+        &producer.id,
+        "immutable-run",
+        &digest,
+    );
+    if with_record {
+        let record = EvidenceRecord::builder(EvidenceId::new(&legacy_id), tenant.clone())
+            .subjects(vec![subject.clone()])
+            .evidence_type(evidence_type.clone())
+            .producer(producer.clone())
+            .source(SourceRef::by_external_id("immutable-run"))
+            .content(ContentRef::by_digest(digest.clone()))
+            .observed_at(moment)
+            .verification(EvidenceVerification::verified("hmac-sha256"))
+            .normalization(Normalization::new("contract-normalizer", "1.0.0"))
+            .build();
+        fixture
+            .evidence
+            .put(record)
+            .await
+            .expect("the legacy record lands");
+    }
+    let key = IdempotencyKey::derive(
+        &producer,
+        &SourceRef::by_external_id("immutable-run"),
+        &digest,
+        "1",
+    );
+    let event = EventEnvelope::builder(
+        EventId::new("evt-legacy-foreign"),
+        tenant.clone(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 0)
+    .occurred_at(moment)
+    .recorded_at(moment)
+    .producer(producer)
+    .idempotency_key(key)
+    .typed_payload(EvidencePayload {
+        subjects: vec![],
+        evidence_id: EvidenceId::new(digest.to_string()),
+        tenant_hrn: tenant.clone(),
+        content_digest: digest.to_string(),
+        record_id: Some(EvidenceId::new(&legacy_id)),
+        supersedes: None,
+        relation_claim: None,
+    })
+    .expect("the payload serializes")
+    .build();
+    fixture
+        .ledger
+        .append(ExpectedVersion::Absent, event)
+        .await
+        .expect("the legacy event lands");
+    legacy_id
+}
+
+/// Seeds a record in the historical shape: stored before schema and
+/// validity were copied from the envelope, so both read absent.
+async fn seed_historical_record(fixture: &Fixture, request: &IngestionRequest) -> EvidenceId {
+    let envelope = &request.envelope;
+    let id = EvidenceId::new(hodei_evidence::application::ingestion::evidence_identity(
+        envelope,
+    ));
+    let record = EvidenceRecord::builder(id.clone(), envelope.tenant_hrn.clone())
+        .subjects(envelope.subject_refs.clone())
+        .evidence_type(envelope.evidence_type.clone())
+        .producer(envelope.producer.clone())
+        .source(envelope.source.clone())
+        .content(ContentRef::by_digest(envelope.content_digest.clone()))
+        .observed_at(envelope.observed_at)
+        .verification(envelope.verification.clone())
+        .normalization(envelope.normalization.clone())
+        .build();
+    fixture
+        .evidence
+        .put(record)
+        .await
+        .expect("the historical record lands");
+    id
+}
+
+/// HSP-598 (1): a genuine legacy event of another subject, under the
+/// same tenant, producer, external identity, digest and normalizer,
+/// must not confirm this delivery: the delivery writes its own record
+/// and its own event instead of reusing the foreign acceptance.
+#[tokio::test]
+async fn legacy_event_of_another_subject_does_not_confirm_this_delivery() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    seed_legacy_acceptance(
+        &fixture,
+        &tenant,
+        &claim_subject("repo-b"),
+        EvidenceType::BuildMetadata,
+        true,
+    )
+    .await;
+
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::BuildMetadata,
+        None,
+        None,
+        None,
+    );
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("this delivery lands on its own");
+    let IngestionOutcome::Accepted { event_id, .. } = &outcome else {
+        panic!("a delivery about another subject is a new acceptance, got {outcome:?}");
+    };
+    assert_ne!(
+        event_id.as_str(),
+        "evt-legacy-foreign",
+        "the foreign legacy event must not confirm this delivery"
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 2);
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 2);
+}
+
+/// HSP-598 (1): the same with another evidence kind. The legacy event
+/// payload carries no kind, so only its persisted record -- which does
+/// -- can tell the deliveries apart.
+#[tokio::test]
+async fn legacy_event_of_another_type_does_not_confirm_this_delivery() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    seed_legacy_acceptance(
+        &fixture,
+        &tenant,
+        &claim_subject("repo-a"),
+        EvidenceType::BuildMetadata,
+        true,
+    )
+    .await;
+
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::Provenance,
+        None,
+        None,
+        None,
+    );
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("this delivery lands on its own");
+    assert!(
+        matches!(outcome, IngestionOutcome::Accepted { .. }),
+        "a delivery of another kind is a new acceptance, got {outcome:?}"
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 2);
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 2);
+}
+
+/// HSP-598 (1): another kind whose first delivery was interrupted
+/// before its record landed: no record resolves the event, so the
+/// recomputed legacy identity -- which names the kind -- must tell
+/// the deliveries apart.
+#[tokio::test]
+async fn legacy_event_of_another_type_without_record_does_not_confirm_this_delivery() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    seed_legacy_acceptance(
+        &fixture,
+        &tenant,
+        &claim_subject("repo-a"),
+        EvidenceType::BuildMetadata,
+        false,
+    )
+    .await;
+
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::Provenance,
+        None,
+        None,
+        None,
+    );
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("this delivery lands on its own");
+    assert!(
+        matches!(outcome, IngestionOutcome::Accepted { .. }),
+        "a delivery of another kind is a new acceptance, got {outcome:?}"
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 2);
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+}
+
+/// HSP-598 (1) control: a genuine legacy event of this very claim --
+/// record landed under the legacy identity -- still reconciles on
+/// retry, without a second event.
+#[tokio::test]
+async fn legacy_event_of_the_same_claim_still_confirms_on_retry() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    let legacy_id = seed_legacy_acceptance(
+        &fixture,
+        &tenant,
+        &claim_subject("repo-a"),
+        EvidenceType::BuildMetadata,
+        true,
+    )
+    .await;
+
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::BuildMetadata,
+        None,
+        None,
+        None,
+    );
+    let outcome = fixture.service.ingest(request).await.expect("the retry reconciles");
+    assert_eq!(
+        outcome,
+        IngestionOutcome::AlreadyAccepted {
+            evidence_id: EvidenceId::new(&legacy_id)
+        }
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+}
+
+/// HSP-598 (2): the schema and the start of validity the envelope
+/// declares are the record's, not dropped on the way in.
+#[tokio::test]
+async fn the_envelope_schema_and_validity_reach_the_record() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    let valid_from = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::BuildMetadata,
+        Some("https://example.test/bom.json"),
+        Some("1.0"),
+        Some(valid_from),
+    );
+    let outcome = fixture.service.ingest(request).await.expect("accepted");
+    let evidence_id = outcome.evidence_id().expect("accepted").clone();
+    let record = fixture
+        .evidence
+        .get(&evidence_id)
+        .await
+        .unwrap()
+        .expect("the record");
+    assert_eq!(record.schema_uri(), Some("https://example.test/bom.json"));
+    assert_eq!(record.schema_version(), Some("1.0"));
+    assert_eq!(record.valid_from(), Some(valid_from));
+}
+
+/// HSP-598 (2): the same delivery under another schema is not a
+/// repetition of the first one: the immutable identity already holds
+/// another schema, so the delivery is refused explicitly instead of
+/// being silently answered with the first record.
+#[tokio::test]
+async fn a_different_schema_does_not_reuse_the_record_silently() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    let subject = claim_subject("repo-a");
+    fixture
+        .service
+        .ingest(fixture.request_claim(
+            &tenant,
+            &subject,
+            "immutable-run",
+            BYTES,
+            EvidenceType::BuildMetadata,
+            Some("https://example.test/a.json"),
+            Some("1"),
+            None,
+        ))
+        .await
+        .expect("the first delivery lands");
+
+    let result = fixture
+        .service
+        .ingest(fixture.request_claim(
+            &tenant,
+            &subject,
+            "immutable-run",
+            BYTES,
+            EvidenceType::BuildMetadata,
+            Some("https://example.test/b.json"),
+            Some("1"),
+            None,
+        ))
+        .await;
+    assert!(
+        matches!(&result, Err(hodei_evidence::IngestionError::Contract(message)) if message.contains("immutable")),
+        "another schema under the same identity must refuse explicitly, got {result:?}"
+    );
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+}
+
+/// HSP-598 (2): the start of validity is claim too. The same delivery
+/// declaring another start is not a repetition of the stored record.
+#[tokio::test]
+async fn a_different_valid_from_does_not_reuse_the_record_silently() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    let subject = claim_subject("repo-a");
+    let first_start = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let later_start = chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap();
+    fixture
+        .service
+        .ingest(fixture.request_claim(
+            &tenant,
+            &subject,
+            "immutable-run",
+            BYTES,
+            EvidenceType::BuildMetadata,
+            None,
+            None,
+            Some(first_start),
+        ))
+        .await
+        .expect("the first delivery lands");
+
+    let result = fixture
+        .service
+        .ingest(fixture.request_claim(
+            &tenant,
+            &subject,
+            "immutable-run",
+            BYTES,
+            EvidenceType::BuildMetadata,
+            None,
+            None,
+            Some(later_start),
+        ))
+        .await;
+    assert!(
+        matches!(&result, Err(hodei_evidence::IngestionError::Contract(message)) if message.contains("immutable")),
+        "another validity start under the same identity must refuse explicitly, got {result:?}"
+    );
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+}
+
+/// HSP-598 (2) compatibility: a historical record, stored when schema
+/// and validity were not copied and therefore absent, still reuses
+/// for a delivery that also declares neither.
+#[tokio::test]
+async fn a_historical_record_without_schema_reuses_for_a_schemaless_delivery() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::BuildMetadata,
+        None,
+        None,
+        None,
+    );
+    let historical_id = seed_historical_record(&fixture, &request).await;
+    let outcome = fixture.service.ingest(request).await.expect("the retry reconciles");
+    assert_eq!(
+        outcome,
+        IngestionOutcome::AlreadyAccepted {
+            evidence_id: historical_id
+        }
+    );
+}
+
+/// HSP-598 (2) compatibility, documented: absent in the historical
+/// record is comparable only against absent. A delivery declaring a
+/// schema against a historical record that carries none is a real
+/// mismatch: explicit refusal, never silent reuse of a record that
+/// does not state the schema this delivery claims.
+#[tokio::test]
+async fn a_historical_record_without_schema_does_not_reuse_a_schema_delivery() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    let subject = claim_subject("repo-a");
+    let historical = fixture.request_claim(
+        &tenant,
+        &subject,
+        "immutable-run",
+        BYTES,
+        EvidenceType::BuildMetadata,
+        None,
+        None,
+        None,
+    );
+    seed_historical_record(&fixture, &historical).await;
+
+    let result = fixture
+        .service
+        .ingest(fixture.request_claim(
+            &tenant,
+            &subject,
+            "immutable-run",
+            BYTES,
+            EvidenceType::BuildMetadata,
+            Some("https://example.test/bom.json"),
+            Some("1.0"),
+            None,
+        ))
+        .await;
+    assert!(
+        matches!(&result, Err(hodei_evidence::IngestionError::Contract(message)) if message.contains("immutable")),
+        "a schema against a historical absent schema must refuse explicitly, got {result:?}"
+    );
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
 }
