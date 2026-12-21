@@ -322,10 +322,15 @@ pub trait TrustLedger: Send + Sync {
     ) -> Result<Vec<ContentDigest>, CatalogError> {
         let mut active = Vec::new();
         for digest in digests {
+            // The same rule as `active_grant`'s callers apply: a grant that
+            // is returned but not in force at `at` (revoked between the
+            // read and the judgement, expired, or unproven) is not active.
+            // Answering with the raw `is_some()` would let the batch read
+            // admit what the per-digest read denies.
             if self
                 .active_grant(account, repository, digest, at)
                 .await?
-                .is_some()
+                .is_some_and(|grant| grant.is_active_at(at))
             {
                 active.push(digest.clone());
             }

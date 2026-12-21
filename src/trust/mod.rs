@@ -130,6 +130,44 @@ pub async fn servable(
     ))
 }
 
+/// The servable digests among `digests`, to filter a bounded page.
+///
+/// This is [`servable`] restricted to the digests the caller already chose,
+/// with the same semantics: on the open channel there is nothing to filter
+/// (`Ok(None)`, the ledger is not touched); on the trusted channel the
+/// answer is the set of those digests, in hexadecimal, that have an active
+/// grant **now** -- revoked, expired and unproven grants are not active, and
+/// a digest with no grant is simply absent from the set. A missing or
+/// failing ledger is [`Admission::Unavailable`], never an empty permit.
+///
+/// The difference is the cost, not the answer: one bounded
+/// [`TrustLedger::active_digests`] read over the digests asked for, instead
+/// of every grant the repository has ever accumulated. The caching wrapper
+/// forwards that read to its inner ledger, so a revocation already
+/// committed is answered by the next comparison, exactly as the
+/// full-history read answered it.
+///
+/// [`TrustLedger::active_digests`]: hodei_catalog::TrustLedger::active_digests
+pub async fn servable_of(
+    state: &AppState,
+    account: &str,
+    repository: &RepositoryDescriptor,
+    digests: &[ContentDigest],
+) -> Result<Option<HashSet<String>>, Admission> {
+    if ServeChannel::of(&repository.config) == ServeChannel::Open {
+        return Ok(None);
+    }
+    let ledger = state.trust_ledger.as_ref().ok_or(Admission::Unavailable)?;
+    let now = Utc::now();
+    let active = ledger
+        .active_digests(account, &repository.repo_key, digests, now)
+        .await
+        .map_err(|_| Admission::Unavailable)?;
+    Ok(Some(
+        active.into_iter().map(|digest| digest.value).collect(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
