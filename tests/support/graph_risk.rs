@@ -123,12 +123,12 @@ impl RiskWorld {
             .with_node(Self::node(tenant, subject.clone(), NodeKind::Artifact))
             .with_node(Self::node(
                 tenant,
-                hrn_in(tenant, "Evidence", first.as_str()),
+                hrn_in(tenant, "evidence", first.as_str()),
                 NodeKind::Evidence,
             ))
             .with_node(Self::node(
                 tenant,
-                hrn_in(tenant, "Evidence", second.as_str()),
+                hrn_in(tenant, "evidence", second.as_str()),
                 NodeKind::Evidence,
             ))
             .with_relation(GraphRelation::new(
@@ -169,7 +169,7 @@ impl RiskWorld {
             .with_node(Self::node(tenant, to.clone(), NodeKind::Component))
             .with_node(Self::node(
                 tenant,
-                hrn_in(tenant, "Evidence", evidence.as_str()),
+                hrn_in(tenant, "evidence", evidence.as_str()),
                 NodeKind::Evidence,
             ))
             .with_relation(GraphRelation::new(

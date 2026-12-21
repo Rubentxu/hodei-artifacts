@@ -502,10 +502,10 @@ fn the_contains(stack: &Stack, cause: &str, index: usize) -> GraphChangeSet {
         .with_node(a_node(
             tenant,
             NodeKind::Evidence,
-            "Evidence",
+            "evidence",
             &format!("ev-{index}"),
         ))
-        .with_node(a_node(tenant, NodeKind::Evidence, "Evidence", "ev-shared"))
+        .with_node(a_node(tenant, NodeKind::Evidence, "evidence", "ev-shared"))
         .with_relation(GraphRelation::new(
             RelationType::Contains,
             hrn_of(tenant, "Artifact", &format!("app-{index}")),
@@ -1451,7 +1451,7 @@ async fn reconciliation_reaches_deltas_after_the_first_page() {
             "Component",
             "unrelated",
         ))
-        .with_node(a_node(tenant, NodeKind::Evidence, "Evidence", "filler"));
+        .with_node(a_node(tenant, NodeKind::Evidence, "evidence", "filler"));
     for index in 0..513 {
         let name = format!("filler-{index}");
         filler = filler
@@ -2353,13 +2353,13 @@ fn contains_change(tenant: &Hrn, advisory: &Hrn, cause: &str, index: usize) -> G
         .with_node(a_node(
             tenant,
             NodeKind::Evidence,
-            "Evidence",
+            "evidence",
             &format!("ev-{cause}-{index}"),
         ))
         .with_node(a_node(
             tenant,
             NodeKind::Evidence,
-            "Evidence",
+            "evidence",
             &format!("ev-shared-{cause}-{index}"),
         ))
         .with_relation(GraphRelation::new(

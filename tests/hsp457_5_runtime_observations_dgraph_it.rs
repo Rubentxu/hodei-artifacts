@@ -57,7 +57,9 @@ use hodei_evidence::domain::standards::deployment_observation::{
 };
 use hodei_evidence::ports::EvidenceStore;
 use hodei_evidence::{ContentDigest, GraphWriter, evidence_hrn};
-use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore};
+use hodei_evidence_storage::{
+    DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
+};
 use hodei_hub::blob::{BlobStore, FileBlobStore};
 use kernel::Hrn;
 use serde_json::{Value, json};
@@ -306,6 +308,11 @@ async fn mount() -> Option<Mount> {
     );
     let graph = Arc::new(DgraphGraphStore::new(client.clone()));
     let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
+    let projection_frontier = Arc::new(
+        DgraphProjectionFrontier::open(client.clone(), &tenant.namespace.to_string())
+            .await
+            .expect("the projection frontier opens"),
+    );
     let stores = |scope: Option<DeploymentInventoryScope>| {
         Arc::new(KnowledgeStores {
             evidence: evidence.clone(),
@@ -314,6 +321,10 @@ async fn mount() -> Option<Mount> {
             blob: cas.clone(),
             profiles: AdmissionProfileRegistry::new(vec![]),
             deployment_inventory: scope,
+            projection_streams: Arc::new(
+                hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new(),
+            ),
+            projection_frontier: projection_frontier.clone(),
         })
     };
     let scope = DeploymentInventoryScope {

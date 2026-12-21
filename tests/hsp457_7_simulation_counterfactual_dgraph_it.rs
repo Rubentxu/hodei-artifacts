@@ -221,6 +221,10 @@ async fn mount() -> Option<SimulationWorld> {
         profiles: hodei_evidence::application::admission_profile::AdmissionProfileRegistry::default(
         ),
         deployment_inventory: None,
+        projection_streams: Arc::new(
+            hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new(),
+        ),
+        projection_frontier: frontier.clone(),
     });
     let state = state
         .with_knowledge(knowledge)

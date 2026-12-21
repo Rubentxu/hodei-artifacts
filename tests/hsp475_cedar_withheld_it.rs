@@ -56,7 +56,9 @@ use hodei_evidence::domain::standards::deployment_observation::{
 };
 use hodei_evidence::ports::{EventLedger, LedgerCursor};
 use hodei_evidence::{ContentDigest, EvidenceGraphProjector, GraphProjector, GraphWriter};
-use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore};
+use hodei_evidence_storage::{
+    DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
+};
 use hodei_graph_client::GraphClient;
 use hodei_hub::blob::FileBlobStore;
 use kernel::Hrn;
@@ -213,6 +215,11 @@ async fn mount() -> Option<Vertical> {
         principal: format!("hrn:hodei:iam::{ACCOUNT}:User/alice"),
         allowances: vec![AdmissionAllowance::observed_deployment()],
     }]);
+    let projection_frontier = Arc::new(
+        DgraphProjectionFrontier::open(client.clone(), &tenant.namespace.to_string())
+            .await
+            .expect("the projection frontier opens"),
+    );
     let knowledge = Arc::new(KnowledgeStores {
         evidence: evidence.clone(),
         graph: Arc::new(DgraphGraphStore::new(client.clone())),
@@ -224,6 +231,10 @@ async fn mount() -> Option<Vertical> {
             namespaces: vec![NAMESPACE.to_string()],
             ttl_secs: 300,
         }),
+        projection_streams: Arc::new(
+            hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new(),
+        ),
+        projection_frontier,
     });
     let app = build_router(state.with_knowledge(knowledge), &config);
     Some(Vertical {

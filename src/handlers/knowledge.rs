@@ -79,8 +79,8 @@ use hodei_evidence::domain::ingestion::IngestionEnvelope;
 use hodei_evidence::ports::graph::{BoundedGraphQuery, GraphQuery, GraphReadLimits};
 use hodei_evidence::ports::{ContentStore, EvidenceStore, StoreError};
 use hodei_evidence_storage::{
-    DgraphEventLedger, DgraphEvidenceStore, DgraphGraphStore, HmacEnvelopeAuthenticator,
-    ProducerCredentials,
+    DgraphEventLedger, DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
+    HmacEnvelopeAuthenticator, ProducerCredentials,
 };
 use hodei_graph_client::GraphClient;
 use hodei_hub::blob::{BlobError, BlobStore};
@@ -148,6 +148,16 @@ pub struct KnowledgeStores {
     /// is allowed to mean. Absent: no collector is configured, and
     /// the query says so instead of reading absence as not-deployed.
     pub deployment_inventory: Option<DeploymentInventoryScope>,
+    /// The streams the evidence projector (HSP-589) projects. An
+    /// admission and a query register their verified account here;
+    /// the projector loop, spawned by the graph composition, carries
+    /// each named stream from its ledger into the graph.
+    pub projection_streams: Arc<crate::evidence_dgraph::ProjectionStreams>,
+    /// The projection frontier: the durable checkpoint the query
+    /// reads back to declare its lag against the ledger head
+    /// (HSP-589 AC2). The same frontier the projector commits
+    /// through, so the position it reports is the committed one.
+    pub projection_frontier: Arc<DgraphProjectionFrontier>,
 }
 
 /// The scope of the configured deployment inventory (HSP-475): the
@@ -586,6 +596,20 @@ pub struct KnowledgeQueryResponse {
     /// The continuation of the answer, when edges are left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Where the evidence projector (HSP-589) stands for this
+    /// account: the next ledger position it has yet to project, or
+    /// absent when it has not started. `null` is not zero.
+    pub projection_checkpoint: Option<u64>,
+    /// The head of the account's ledger: the last delivered
+    /// position, or absent when nothing was delivered or the head
+    /// could not be read.
+    pub projection_head: Option<u64>,
+    /// How many delivered events the graph has not absorbed yet:
+    /// the delivered end (head + 1) minus the checkpoint. Zero says
+    /// the graph holds every delivery; a positive lag says the
+    /// answer may miss the latest relations and the coverage says so.
+    /// Absent when the position could not be read.
+    pub projection_lag: Option<u64>,
 }
 
 /// `POST /api/v1/knowledge/query`
@@ -689,6 +713,24 @@ fn digest_holders_of(records: &[EvidenceRecord], digest: &ContentDigest) -> usiz
 fn support_names_record(support: &str, record: &EvidenceRecord, digest_holders: usize) -> bool {
     support == record.id().as_str()
         || (digest_holders == 1 && support == record.content().digest.to_string())
+}
+
+/// How far the evidence projection trails the ledger (HSP-589 AC2),
+/// from the two positions a query managed to read: the projector's
+/// checkpoint -- the next position it has yet to project, absent when
+/// it never started -- and the ledger head -- the last delivered
+/// position, absent when the stream is empty.
+///
+/// The lag is the delivered end (`head + 1`) minus the checkpoint.
+/// A checkpoint past the delivered end claims events that were never
+/// delivered: the two stores disagree, and saturating that to zero
+/// would answer "caught up" on contradictory evidence -- the answer
+/// degrades to unread (`None`, partial coverage) exactly like a read
+/// that failed, never to a clean zero.
+fn projection_lag_of(checkpoint: Option<u64>, head: Option<u64>) -> Option<u64> {
+    let delivered_end = head.map(|head| head + 1).unwrap_or(0);
+    let done = checkpoint.unwrap_or(0);
+    (done <= delivered_end).then(|| delivered_end - done)
 }
 
 /// The bounded query, over the stores, after the gates.
@@ -897,6 +939,78 @@ pub(crate) async fn run_query(
         }
     }
 
+    // The projection position (HSP-589 AC2): an empty answer may be a
+    // projector that has not caught up, not an absence in the ledger.
+    // The checkpoint is where the projector stands -- the next
+    // position it has yet to project -- and the head is where the
+    // deliveries reached. While the checkpoint trails the delivered
+    // end, the coverage declares the lag in the same words the answer
+    // carries, so no reader has to choose between "not admitted" and
+    // "not yet projected" on faith. A position that cannot be read
+    // declares itself unread instead of answering zero.
+    stores.projection_streams.register(account);
+    let stream_id = format!("tenant-{account}");
+    let checkpoint_read = stores
+        .projection_frontier
+        .checkpoint_position(crate::evidence_dgraph::EVIDENCE_PROJECTOR_CONSUMER, &stream_id)
+        .await;
+    let head_read = match DgraphEventLedger::open(stores.client.clone(), account).await {
+        Ok(ledger) => {
+            use hodei_evidence::ports::EventLedger as _;
+            ledger.position(&stream_id).await.map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    let projection_checkpoint = checkpoint_read.as_ref().ok().copied().flatten();
+    let projection_head = head_read.as_ref().ok().copied().flatten();
+    // An empty stream is caught up, not unread: only a failed read --
+    // or a checkpoint that claims more than was ever delivered --
+    // leaves the lag unknown (see `projection_lag_of`).
+    let projection_lag = if checkpoint_read.is_err() || head_read.is_err() {
+        None
+    } else {
+        projection_lag_of(projection_checkpoint, projection_head)
+    };
+    match projection_lag {
+        Some(lag) if lag > 0 => {
+            let done = projection_checkpoint.unwrap_or(0);
+            let delivered = projection_head.map(|head| head + 1).unwrap_or(done);
+            let reason = format!(
+                "evidence projection behind the ledger: checkpoint {done} of {delivered} \
+                 delivered events projected for this account; relations from the latest \
+                 admissions may be missing until the projector catches up"
+            );
+            match &mut report.coverage.coverage {
+                KnowledgeCoverage::Partial { missing: reasons } => reasons.push(reason),
+                KnowledgeCoverage::Complete => {
+                    report.coverage.coverage = KnowledgeCoverage::Partial { missing: vec![reason] };
+                }
+                KnowledgeCoverage::Unmeasured => {}
+            }
+            if matches!(report.coverage.coverage, KnowledgeCoverage::Partial { .. }) {
+                report.coverage.state = DimensionState::Partial;
+            }
+        }
+        None => {
+            let reason = "evidence projection position unreadable: the checkpoint and the \
+                          ledger head could not be reconciled (a read failed, or the \
+                          checkpoint claims more than was delivered); this answer cannot \
+                          say whether the graph holds every delivery"
+                .to_string();
+            match &mut report.coverage.coverage {
+                KnowledgeCoverage::Partial { missing: reasons } => reasons.push(reason),
+                KnowledgeCoverage::Complete => {
+                    report.coverage.coverage = KnowledgeCoverage::Partial { missing: vec![reason] };
+                }
+                KnowledgeCoverage::Unmeasured => {}
+            }
+            if matches!(report.coverage.coverage, KnowledgeCoverage::Partial { .. }) {
+                report.coverage.state = DimensionState::Partial;
+            }
+        }
+        _ => {}
+    }
+
     // The page: the same ordered answer, continued coherently. A page
     // of a moved result refuses instead of skipping or repeating.
     let page_size = request
@@ -918,6 +1032,9 @@ pub(crate) async fn run_query(
         withheld_edges: withheld,
         total_edges: edges.len(),
         next_cursor,
+        projection_checkpoint,
+        projection_head,
+        projection_lag,
     })
 }
 
@@ -1183,6 +1300,14 @@ pub(crate) async fn run_admission(
             return Err(KnowledgeApiError::Unavailable);
         }
     };
+    // The delivery is durable in the ledger; naming the account's
+    // stream is what lets the projector (HSP-589) carry it into the
+    // graph. The admission answers the acceptance, not the
+    // projection: the query declares the lag until the projector
+    // catches up, and a repetition registers the same stream again
+    // without projecting twice -- the frontier deduplicates by
+    // delivery.
+    stores.projection_streams.register(account);
     audit_admission(state, context, &action, &subject.to_string(), AuditResult::Allowed, correlation);
     // The answer is built from the confirmed record, never from the
     // incoming payload or the profile grant: a repetition answers with
@@ -1490,6 +1615,26 @@ fn audit_admission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The projection lag is the delivered end minus the checkpoint,
+    /// and a checkpoint past the delivered end is unread, never a
+    /// saturated zero: contradictory positions degrade like a failed
+    /// read (HSP-589 AC2 honesty).
+    #[test]
+    fn a_checkpoint_beyond_the_delivered_head_is_unread_not_zero() {
+        // Nothing delivered, nothing projected: caught up.
+        assert_eq!(projection_lag_of(None, None), Some(0));
+        assert_eq!(projection_lag_of(Some(0), None), Some(0));
+        // Caught up exactly: checkpoint is the next position to project.
+        assert_eq!(projection_lag_of(Some(3), Some(2)), Some(0));
+        // Behind: delivered end minus checkpoint.
+        assert_eq!(projection_lag_of(Some(1), Some(2)), Some(2));
+        assert_eq!(projection_lag_of(None, Some(2)), Some(3));
+        // The checkpoint claims more than was ever delivered: the
+        // stores disagree, so the lag is unknown -- never zero.
+        assert_eq!(projection_lag_of(Some(5), Some(2)), None);
+        assert_eq!(projection_lag_of(Some(1), None), None);
+    }
 
     fn record(id: &str, content: &str) -> EvidenceRecord {
         let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")

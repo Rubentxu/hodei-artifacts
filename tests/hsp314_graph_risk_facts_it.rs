@@ -131,8 +131,8 @@ fn contains(tenant: &Hrn, subject: &Hrn) -> GraphChangeSet {
             NodeKind::Artifact,
             Utc::now(),
         ))
-        .with_node(node(tenant, NodeKind::Evidence, "Evidence", "ev-f3a-1"))
-        .with_node(node(tenant, NodeKind::Evidence, "Evidence", "ev-f3a-2"))
+        .with_node(node(tenant, NodeKind::Evidence, "evidence", "ev-f3a-1"))
+        .with_node(node(tenant, NodeKind::Evidence, "evidence", "ev-f3a-2"))
         .with_relation(GraphRelation::new(
             RelationType::Contains,
             subject.clone(),
