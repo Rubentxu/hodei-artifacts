@@ -25,6 +25,7 @@
 
 pub mod freshness;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -166,6 +167,53 @@ pub struct InvestigationRetriever<G: GraphSource> {
     tenant: Hrn,
 }
 
+/// A fact still travelling through the cut, with the seal that proves
+/// it was read.
+///
+/// The seal travels WITH the fact: dropping the fact drops its seal,
+/// and formatting its text never touches it. A relation keeps its
+/// typed form until presentation, so the read-set is a function of
+/// the relations that were read, never of how their text came out.
+struct PendingFact {
+    fact: ScopedFact,
+    stamp: Option<ReadStamp>,
+    relation: Option<GraphRelation>,
+}
+
+/// The presentation of a relation: the one line a reader sees.
+///
+/// This is the ONLY place a typed relation becomes text, and it runs
+/// after the cut, over the relations that survived it. Nothing
+/// downstream reads a fact's identity back out of this line.
+fn present_relation(relation: &GraphRelation) -> String {
+    format!(
+        "{} {} {}",
+        relation.from,
+        relation.relation.as_str(),
+        relation.to
+    )
+}
+
+/// The seals of the visible facts, in visible order, said once each.
+///
+/// One pass over the facts and one hash probe per seal: the work is
+/// linear in what was delivered, and the probe count says so without
+/// a clock. The returned count is that number of key probes.
+fn collect_visible_stamps(visible: &[PendingFact]) -> (Vec<ReadStamp>, usize) {
+    let mut seen: HashSet<ReadStamp> = HashSet::new();
+    let mut stamps = Vec::new();
+    let mut probes = 0usize;
+    for pending in visible {
+        if let Some(stamp) = &pending.stamp {
+            probes += 1;
+            if seen.insert(stamp.clone()) {
+                stamps.push(stamp.clone());
+            }
+        }
+    }
+    (stamps, probes)
+}
+
 impl<G: GraphSource> InvestigationRetriever<G> {
     /// The core over a graph source and the shared Authorizer.
     pub fn new(
@@ -209,8 +257,7 @@ impl<G: GraphSource> InvestigationRetriever<G> {
         scope: &RetrievalScope,
         used_bytes: &mut u64,
         omitted: &mut usize,
-        read_set: &mut ReadSet,
-    ) -> Result<Vec<ScopedFact>, String> {
+    ) -> Result<Vec<PendingFact>, String> {
         let account = scope.subject.account_id();
         let subject = &scope.subject;
         let budget = scope.budget.max_objects;
@@ -229,13 +276,17 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 // The object budget is spent: the evidence is
                 // DECLARED as omitted, and its content is NOT downloaded.
                 *omitted += 1;
-                facts.push(ScopedFact {
-                    evidence_id: String::new(),
-                    text: String::new(),
-                    path: vec![subject.clone()],
-                    kind: NodeKind::Evidence,
-                    trust: TrustLevel::Untrusted,
-                    status: FactStatus::OmittedByBudget,
+                facts.push(PendingFact {
+                    fact: ScopedFact {
+                        evidence_id: String::new(),
+                        text: String::new(),
+                        path: vec![subject.clone()],
+                        kind: NodeKind::Evidence,
+                        trust: TrustLevel::Untrusted,
+                        status: FactStatus::OmittedByBudget,
+                    },
+                    stamp: None,
+                    relation: None,
                 });
                 continue;
             }
@@ -254,65 +305,85 @@ impl<G: GraphSource> InvestigationRetriever<G> {
                 // and the content is not downloaded, because a whole
                 // blob is not downloaded to be truncated afterwards.
                 *omitted += 1;
-                facts.push(ScopedFact {
-                    evidence_id: String::new(),
-                    text: String::new(),
-                    path: vec![subject.clone()],
-                    kind: NodeKind::Evidence,
-                    trust: TrustLevel::Untrusted,
-                    status: FactStatus::OmittedByBudget,
+                facts.push(PendingFact {
+                    fact: ScopedFact {
+                        evidence_id: String::new(),
+                        text: String::new(),
+                        path: vec![subject.clone()],
+                        kind: NodeKind::Evidence,
+                        trust: TrustLevel::Untrusted,
+                        status: FactStatus::OmittedByBudget,
+                    },
+                    stamp: None,
+                    relation: None,
                 });
                 continue;
             }
 
             let bytes = self.content.get(&record.content().digest).await;
-            let fact = match bytes {
-                Err(_) => ScopedFact {
-                    evidence_id: record.id().to_string(),
-                    text: String::new(),
-                    path: vec![subject.clone()],
-                    kind: NodeKind::Evidence,
-                    trust: TrustLevel::Untrusted,
-                    status: FactStatus::Unavailable,
-                },
-                Ok(None) => ScopedFact {
-                    evidence_id: record.id().to_string(),
-                    text: String::new(),
-                    path: vec![subject.clone()],
-                    kind: NodeKind::Evidence,
-                    trust: TrustLevel::Untrusted,
-                    status: FactStatus::Missing,
-                },
-                Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                    Err(_) => ScopedFact {
+            let (fact, stamp) = match bytes {
+                Err(_) => (
+                    ScopedFact {
                         evidence_id: record.id().to_string(),
                         text: String::new(),
                         path: vec![subject.clone()],
                         kind: NodeKind::Evidence,
                         trust: TrustLevel::Untrusted,
-                        status: FactStatus::Undecodable,
+                        status: FactStatus::Unavailable,
                     },
+                    None,
+                ),
+                Ok(None) => (
+                    ScopedFact {
+                        evidence_id: record.id().to_string(),
+                        text: String::new(),
+                        path: vec![subject.clone()],
+                        kind: NodeKind::Evidence,
+                        trust: TrustLevel::Untrusted,
+                        status: FactStatus::Missing,
+                    },
+                    None,
+                ),
+                Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                    Err(_) => (
+                        ScopedFact {
+                            evidence_id: record.id().to_string(),
+                            text: String::new(),
+                            path: vec![subject.clone()],
+                            kind: NodeKind::Evidence,
+                            trust: TrustLevel::Untrusted,
+                            status: FactStatus::Undecodable,
+                        },
+                        None,
+                    ),
                     Ok(text) => {
-                        read_set.read(ReadStamp::evidence(
+                        let stamp = ReadStamp::evidence(
                             record.id().to_string(),
                             record.content().digest.to_string(),
-                        ));
+                        );
                         loaded += 1;
                         if let Some(size) = size {
                             *used_bytes += size;
                         }
-                        ScopedFact {
-                            evidence_id: record.id().to_string(),
-                            text: hodei_investigator::redact::redact(&text),
-                            path: vec![subject.clone()],
-                            kind: NodeKind::Evidence,
-                            trust: TrustLevel::Untrusted,
-                            status: FactStatus::Loaded,
-                        }
+                        (
+                            ScopedFact {
+                                evidence_id: record.id().to_string(),
+                                text: hodei_investigator::redact::redact(&text),
+                                path: vec![subject.clone()],
+                                kind: NodeKind::Evidence,
+                                trust: TrustLevel::Untrusted,
+                                status: FactStatus::Loaded,
+                            },
+                            Some(stamp),
+                        )
                     }
                 },
             };
-            facts.push(fact);
+            facts.push(PendingFact {
+                fact,
+                stamp,
+                relation: None,
+            });
         }
         Ok(facts)
     }
@@ -328,8 +399,7 @@ impl<G: GraphSource> InvestigationRetriever<G> {
         budget: usize,
         omitted: &mut usize,
         hidden: &mut bool,
-        read_set: &mut ReadSet,
-    ) -> Result<Vec<ScopedFact>, String> {
+    ) -> Result<Vec<PendingFact>, String> {
         let subject = &scope.subject;
         let mut facts = Vec::new();
         if scope.max_depth == 0 {
@@ -373,33 +443,36 @@ impl<G: GraphSource> InvestigationRetriever<G> {
             }
             if kept >= budget {
                 *omitted += 1;
-                facts.push(ScopedFact {
-                    evidence_id: String::new(),
-                    text: String::new(),
-                    path: vec![subject.clone()],
-                    kind: NodeKind::Artifact,
-                    trust: TrustLevel::Untrusted,
-                    status: FactStatus::OmittedByBudget,
+                facts.push(PendingFact {
+                    fact: ScopedFact {
+                        evidence_id: String::new(),
+                        text: String::new(),
+                        path: vec![subject.clone()],
+                        kind: NodeKind::Artifact,
+                        trust: TrustLevel::Untrusted,
+                        status: FactStatus::OmittedByBudget,
+                    },
+                    stamp: None,
+                    relation: None,
                 });
                 continue;
             }
             kept += 1;
-            read_set.read(ReadStamp::relation(
-                relation.identity(),
-                relation.evidence_id.to_string(),
-            ));
-            facts.push(ScopedFact {
-                evidence_id: relation.evidence_id.to_string(),
-                text: format!(
-                    "{} {} {}",
-                    relation.from,
-                    relation.relation.as_str(),
-                    relation.to
-                ),
-                path,
-                kind: NodeKind::Artifact,
-                trust: TrustLevel::Untrusted,
-                status: FactStatus::Loaded,
+            // The typed pair travels together: the seal is computed
+            // from the relation itself, and the text is formatted only
+            // when the surviving fact is presented.
+            let stamp = ReadStamp::relation(relation.identity(), relation.evidence_id.to_string());
+            facts.push(PendingFact {
+                fact: ScopedFact {
+                    evidence_id: relation.evidence_id.to_string(),
+                    text: String::new(),
+                    path,
+                    kind: NodeKind::Artifact,
+                    trust: TrustLevel::Untrusted,
+                    status: FactStatus::Loaded,
+                },
+                stamp: Some(stamp),
+                relation: Some(relation),
             });
         }
         Ok(facts)
@@ -438,45 +511,46 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
             .generation(&self.tenant)
             .await
             .map_err(RetrievalError::Unavailable)?;
-        let mut read_set = ReadSet::empty();
-        read_set.generation("graph", generation_before);
 
         let mut omitted = 0usize;
         let mut hidden = false;
         let mut used_bytes = 0u64;
-        let mut facts = self
-            .the_evidence(scope, &mut used_bytes, &mut omitted, &mut read_set)
+        let mut pending = self
+            .the_evidence(scope, &mut used_bytes, &mut omitted)
             .await
             .map_err(RetrievalError::Unavailable)?;
-        facts.extend(
-            self.the_relations(
-                scope,
-                scope.budget.max_relations,
-                &mut omitted,
-                &mut hidden,
-                &mut read_set,
-            )
-            .await
-            .map_err(RetrievalError::Unavailable)?,
+        pending.extend(
+            self.the_relations(scope, scope.budget.max_relations, &mut omitted, &mut hidden)
+                .await
+                .map_err(RetrievalError::Unavailable)?,
         );
         if let Some(reachability) = &self.reachability {
-            facts.extend(
+            pending.extend(
                 reachability
                     .facts_of(&scope.subject)
                     .await
-                    .map_err(RetrievalError::Unavailable)?,
+                    .map_err(RetrievalError::Unavailable)?
+                    .into_iter()
+                    .map(|fact| PendingFact {
+                        fact,
+                        stamp: None,
+                        relation: None,
+                    }),
             );
         }
 
         // Check every path before it affects the output or omission count.
+        // The seal travels with its fact through this cut: a fact that
+        // does not survive takes its seal with it, with no search and
+        // no reading of its text.
         let mut visible = Vec::new();
-        for fact in facts {
+        for fact in pending {
             // Out-of-scope paths must not influence coverage or authorization.
-            if fact.path.len() > scope.max_depth.saturating_add(1) {
+            if fact.fact.path.len() > scope.max_depth.saturating_add(1) {
                 continue;
             }
-            let mut allowed = fact.path.first() == Some(&scope.subject);
-            for node in &fact.path {
+            let mut allowed = fact.fact.path.first() == Some(&scope.subject);
+            for node in &fact.fact.path {
                 if node.account_id() != scope.subject.account_id()
                     || self.authorizer.can_read(&scope.actor, node).await.is_err()
                 {
@@ -493,47 +567,43 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
         if visible.len() > scope.max_nodes {
             omitted += visible[scope.max_nodes..]
                 .iter()
-                .filter(|fact| fact.status != FactStatus::OmittedByBudget)
+                .filter(|fact| fact.fact.status != FactStatus::OmittedByBudget)
                 .count();
             visible.truncate(scope.max_nodes);
         }
-        let facts = visible;
 
-        // The freshness manifest must contain only facts actually returned. A
-        // relation is matched by its complete identity, not its evidence id:
-        // distinct relations may share the same supporting evidence.
-        read_set.stamps.retain(|stamp| match stamp.kind {
-            hodei_investigator::read_set::ReadKind::Evidence => facts.iter().any(|fact| {
-                fact.kind == NodeKind::Evidence
-                    && fact.status == FactStatus::Loaded
-                    && !fact.evidence_id.is_empty()
-                    && fact.evidence_id == stamp.resource
-            }),
-            hodei_investigator::read_set::ReadKind::Relation => facts.iter().any(|fact| {
-                if fact.status != FactStatus::Loaded || fact.evidence_id != stamp.verified_by {
-                    return false;
-                }
-                let mut words = fact.text.split_whitespace();
-                match (words.next(), words.next(), words.next(), words.next()) {
-                    (Some(from), Some(relation), Some(to), None) => {
-                        stamp.resource == format!("{relation}|{from}|{to}")
-                    }
-                    _ => false,
-                }
-            }),
-            hodei_investigator::read_set::ReadKind::Policy => false,
-        });
-        if facts.iter().any(|fact| {
+        // Presentation happens here, after the cut: only now does a
+        // surviving typed relation become its text line.
+        for fact in &mut visible {
+            if let Some(relation) = &fact.relation {
+                fact.fact.text = present_relation(relation);
+            }
+        }
+
+        // The freshness manifest contains only facts actually returned,
+        // each sealed by the identity it was read with: a relation by
+        // its complete identity, not its evidence id, so distinct
+        // relations that share one support stay distinct seals.
+        let (stamps, _key_probes) = collect_visible_stamps(&visible);
+        let mut generations = vec![("graph".to_string(), generation_before)];
+        if visible.iter().any(|fact| {
             matches!(
-                fact.status,
+                fact.fact.status,
                 FactStatus::Unavailable | FactStatus::Missing | FactStatus::Undecodable
             )
         }) {
             hidden = true;
             // No unavailable content identifier is needed to prevent a false
             // Current; the reserved marker preserves this uncertainty.
-            read_set.generation(hodei_investigator::freshness::INCOMPLETE_CONTENT_SOURCE, 0);
+            generations.push((
+                hodei_investigator::freshness::INCOMPLETE_CONTENT_SOURCE.to_string(),
+                0,
+            ));
         }
+        let read_set = ReadSet {
+            generations,
+            stamps,
+        };
 
         // Consistency is checked AGAINST THE WORLD: if the graph
         // generation changed while being read, there is no coherent snapshot
@@ -560,7 +630,7 @@ impl<G: GraphSource> EvidenceRetriever for InvestigationRetriever<G> {
             Coverage::Partial { omitted }
         };
         Ok(RetrievedContext {
-            facts,
+            facts: visible.into_iter().map(|pending| pending.fact).collect(),
             coverage,
             read_set,
         })
@@ -601,5 +671,122 @@ impl<E: IamPolicyEvaluator> EvidenceReadAuthorizer for EvaluatorReadAuthorizer<E
         } else {
             Err(decision.reason)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use hodei_evidence::domain::evidence::EvidenceId;
+    use hodei_evidence::domain::graph::RelationType;
+
+    fn hrn(name: &str) -> Hrn {
+        Hrn::from_string(&format!(
+            "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{name}"
+        ))
+        .unwrap()
+    }
+
+    fn relation_pending(relation: GraphRelation) -> PendingFact {
+        let stamp = ReadStamp::relation(relation.identity(), relation.evidence_id.to_string());
+        PendingFact {
+            fact: ScopedFact {
+                evidence_id: relation.evidence_id.to_string(),
+                text: String::new(),
+                path: vec![relation.from.clone(), relation.to.clone()],
+                kind: NodeKind::Artifact,
+                trust: TrustLevel::Untrusted,
+                status: FactStatus::Loaded,
+            },
+            stamp: Some(stamp),
+            relation: Some(relation),
+        }
+    }
+
+    fn edge_to(subject: &Hrn, target: &Hrn, evidence: &str) -> GraphRelation {
+        GraphRelation::new(
+            RelationType::Contains,
+            subject.clone(),
+            target.clone(),
+            subject.clone(),
+            EvidenceId::new(evidence),
+            Utc::now(),
+        )
+    }
+
+    #[test]
+    fn wording_language_and_spaces_do_not_change_the_stamps_or_the_fingerprint() {
+        let subject = hrn("app");
+        let target = hrn("lib");
+        let relation = edge_to(&subject, &target, "shared");
+
+        let mut canonical = relation_pending(relation.clone());
+        canonical.fact.text = present_relation(&relation);
+
+        let mut translated = relation_pending(relation.clone());
+        translated.fact.text = format!("{} contiene {}", relation.from, relation.to);
+
+        let mut spaced = relation_pending(relation);
+        spaced.fact.text = format!(
+            "  {}   contains   {}  con soporte ",
+            spaced.fact.path[0], spaced.fact.path[1]
+        );
+
+        let (expected_stamps, _) = collect_visible_stamps(std::slice::from_ref(&canonical));
+        for variant in [&translated, &spaced] {
+            let (stamps, _) = collect_visible_stamps(std::slice::from_ref(variant));
+            assert_eq!(stamps, expected_stamps);
+            let fingerprints = [&canonical, variant].map(|pending| {
+                let (stamps, _) = collect_visible_stamps(std::slice::from_ref(pending));
+                ReadSet {
+                    generations: vec![("graph".to_string(), 42)],
+                    stamps,
+                }
+                .fingerprint()
+            });
+            assert_eq!(fingerprints[0], fingerprints[1]);
+        }
+    }
+
+    #[test]
+    fn stamp_collection_probes_grow_linearly_with_the_relations() {
+        let subject = hrn("app");
+        let count_probes = |count: usize| {
+            let pending: Vec<PendingFact> = (0..count)
+                .map(|index| {
+                    relation_pending(edge_to(
+                        &subject,
+                        &hrn(&format!("lib-{index}")),
+                        &format!("ev-{index}"),
+                    ))
+                })
+                .collect();
+            let (stamps, probes) = collect_visible_stamps(&pending);
+            assert_eq!(stamps.len(), count);
+            probes
+        };
+
+        let probes_ten = count_probes(10);
+        let probes_thousand = count_probes(1000);
+        assert_eq!(probes_ten, 10, "one key probe per seal");
+        assert_eq!(
+            probes_thousand,
+            probes_ten * 100,
+            "a hundred times the relations cost a hundred times the probes, not ten thousand"
+        );
+    }
+
+    #[test]
+    fn a_seal_said_twice_is_collected_once() {
+        let subject = hrn("app");
+        let relation = edge_to(&subject, &hrn("lib"), "shared");
+        let pending = vec![
+            relation_pending(relation.clone()),
+            relation_pending(relation),
+        ];
+        let (stamps, probes) = collect_visible_stamps(&pending);
+        assert_eq!(stamps.len(), 1);
+        assert_eq!(probes, 2, "each fact probes its key once");
     }
 }
