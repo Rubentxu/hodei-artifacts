@@ -171,7 +171,7 @@ impl EventLedger for FlakyLedger {
         stream_id: &str,
         key: &IdempotencyKey,
         event_type: &EventType,
-    ) -> Result<Option<EventId>, LedgerError> {
+    ) -> Result<Option<hodei_evidence::EventEnvelope>, LedgerError> {
         // The lookup before the write delegates (the flag is not set
         // yet); the confirming lookup after the lost response is the
         // one hidden, leaving presence unconfirmable exactly once.
@@ -346,7 +346,10 @@ async fn the_acceptance_event_precedes_the_record_on_dgraph() {
         )
         .await
         .expect("the lookup answers");
-    assert_eq!(found, Some(events[0].id().clone()));
+    assert_eq!(
+        found.map(|event| event.id().clone()),
+        Some(events[0].id().clone())
+    );
 
     let evidence_id = EvidenceId::new(evidence_identity(&request.envelope));
     assert!(
@@ -519,5 +522,91 @@ async fn an_unconfirmable_acceptance_on_dgraph_is_pending_never_success() {
         rig.accepted_events().await.len(),
         1,
         "reconciliation never duplicates the event"
+    );
+}
+
+/// Q4 over real Dgraph: the stable-key lookup pages the whole stream
+/// instead of trusting one unbounded answer. A delivery recorded
+/// beyond the first page (1000 positions) is found by the paged scan,
+/// and its retry appends nothing.
+#[tokio::test]
+async fn a_key_beyond_the_first_page_is_found_without_duplicate() {
+    let _serial = SERIAL.lock().await;
+    let Some(client) = connect().await else {
+        return;
+    };
+    let rig = Rig::new(client).await;
+
+    // One full page of filler events plus a few more, so the stream
+    // spans more than one lookup page.
+    let fillers = 1_005u64;
+    for position in 0..fillers {
+        let digest = ContentDigest::of_bytes(format!("filler-{position}").as_bytes()).to_string();
+        let event = hodei_evidence::EventEnvelope::builder(
+            EventId::new(format!("evt-filler-{position}")),
+            rig.subject.clone(),
+            EventType::EvidenceAccepted,
+        )
+        .stream(rig.stream(), position)
+        .occurred_at(chrono::Utc::now())
+        .recorded_at(chrono::Utc::now())
+        .producer(Producer::new("connector", "pipelinek"))
+        .typed_payload(hodei_evidence::EvidencePayload {
+            evidence_id: EvidenceId::new(digest.clone()),
+            tenant_hrn: rig.subject.clone(),
+            content_digest: digest,
+            record_id: None,
+            supersedes: None,
+            relation_claim: None,
+        })
+        .expect("the filler payload serializes")
+        .build();
+        let expected = if position == 0 {
+            ExpectedVersion::Absent
+        } else {
+            ExpectedVersion::At(position - 1)
+        };
+        rig.ledger.append(expected, event).await.unwrap();
+    }
+    assert_eq!(
+        rig.ledger.position(&rig.stream()).await.unwrap(),
+        Some(fillers - 1)
+    );
+
+    let external_id = format!("hsp587-tail-{}", nonce());
+    let request = rig.request(&external_id, b"tail bytes beyond one page");
+    let first = rig.service.ingest(request.clone()).await.unwrap();
+    let first_event_id = match &first {
+        IngestionOutcome::Accepted { event_id, .. } => event_id.clone(),
+        other => panic!("expected the first acceptance, got {other:?}"),
+    };
+    assert_eq!(
+        rig.ledger.position(&rig.stream()).await.unwrap(),
+        Some(fillers),
+        "the acceptance lands after the fillers"
+    );
+
+    // The paged lookup finds the delivery on the second page.
+    let found = rig
+        .ledger
+        .find_by_idempotency_key(
+            &rig.stream(),
+            &rig.key_of(&request),
+            &EventType::EvidenceAccepted,
+        )
+        .await
+        .expect("the paged lookup answers")
+        .expect("the key beyond the first page is found");
+    assert_eq!(found.id(), &first_event_id);
+
+    let retried = rig.service.ingest(request).await.unwrap();
+    assert!(
+        matches!(retried, IngestionOutcome::AlreadyAccepted { .. }),
+        "{retried:?}"
+    );
+    assert_eq!(
+        rig.ledger.position(&rig.stream()).await.unwrap(),
+        Some(fillers),
+        "the retry appends nothing beyond the tail"
     );
 }

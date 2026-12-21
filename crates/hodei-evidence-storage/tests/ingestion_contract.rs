@@ -965,10 +965,8 @@ async fn valid_to_of_the_envelope_lands_in_the_accepted_record() {
 async fn an_envelope_that_expires_before_it_starts_is_refused() {
     let fixture = Fixture::new();
     let mut request = fixture.request("1.0.0");
-    request.envelope.valid_from =
-        Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
-    request.envelope.valid_to =
-        Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
+    request.envelope.valid_from = Some(chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap());
+    request.envelope.valid_to = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap());
     request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
     let outcome = fixture.service.ingest(request).await.unwrap();
     assert!(
@@ -1221,4 +1219,403 @@ fn outcome_event_id(outcome: &IngestionOutcome) -> &EventId {
         IngestionOutcome::Revised { event_id, .. } => event_id,
         other => panic!("outcome has no event id: {other:?}"),
     }
+}
+
+// --- HSP-587 amendment: phantom support, payload-blind reconciliation,
+// concurrent twins, and the swallowed rejection event. ---
+
+use hodei_evidence::application::projection::{ProjectionCheckpoints, project_stream};
+use hodei_evidence::ports::graph::{GraphError, GraphWriter};
+use hodei_evidence::{
+    EvidenceGraphProjector, GraphChangeSet, IdempotencyKey, NodeKind, RelationClaim, RelationType,
+};
+
+fn subject_hrn() -> Hrn {
+    Hrn::from_string("hrn:hodei:artifacts:eu-west-1:acme:Artifact/ingestion-contract").unwrap()
+}
+
+fn claim_to(to_suffix: &str) -> RelationClaim {
+    RelationClaim {
+        relation: RelationType::Produced,
+        from: subject_hrn(),
+        to: Hrn::from_string(&format!(
+            "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{to_suffix}"
+        ))
+        .unwrap(),
+        from_kind: NodeKind::Artifact,
+        to_kind: NodeKind::Artifact,
+    }
+}
+
+fn request_with_claim(
+    fixture: &Fixture,
+    content: &[u8],
+    external_id: &str,
+    claim: RelationClaim,
+) -> IngestionRequest {
+    let mut request = request_with(fixture, content, external_id);
+    request.envelope.relation_claim = Some(claim);
+    request.envelope.signature = fixture.auth.sign(&request.envelope).unwrap();
+    request
+}
+
+/// Q2: the same idempotency key with a corrected claim must not be
+/// reconciled against the stored event blindly: the legitimate write
+/// is suppressed today and the old claim is projected.
+#[tokio::test]
+async fn same_key_with_a_different_claim_is_an_explicit_contract_error() {
+    let fixture = Fixture::new();
+    let first = request_with_claim(&fixture, b"claimed bytes", "claim-run", claim_to("one"));
+    fixture.service.ingest(first).await.unwrap();
+
+    let corrected = request_with_claim(&fixture, b"claimed bytes", "claim-run", claim_to("two"));
+    let result = fixture.service.ingest(corrected).await;
+    assert!(
+        matches!(result, Err(IngestionError::Contract(_))),
+        "a different claim under the same key is a contract error, got {result:?}"
+    );
+    assert_eq!(
+        accepted_events(&fixture.ledger).len(),
+        1,
+        "nothing duplicated"
+    );
+    assert_eq!(
+        fixture.evidence.0.lock().unwrap().len(),
+        1,
+        "nothing suppressed or rewritten"
+    );
+}
+
+/// Q2 (foreign event): an event already in the ledger under the same
+/// event id and the same key but a different payload is not this
+/// delivery's event and must not be taken as good.
+#[tokio::test]
+async fn a_foreign_event_with_the_same_id_is_not_taken_as_good() {
+    let fixture = Fixture::new();
+    let content = b"foreign bytes".to_vec();
+    let digest = ContentDigest::of_bytes(&content);
+    let key = IdempotencyKey::derive(
+        &Producer::new("connector", "contract-producer"),
+        &SourceRef::by_external_id("foreign-run".to_string()),
+        &digest,
+        "1",
+    );
+    let moment = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let foreign = EventEnvelope::builder(
+        EventId::new(format!("evt-{digest}")),
+        subject_hrn(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 0)
+    .occurred_at(moment)
+    .recorded_at(moment)
+    .producer(Producer::new("connector", "contract-producer"))
+    .idempotency_key(key)
+    .typed_payload(hodei_evidence::EvidencePayload {
+        evidence_id: EvidenceId::new(digest.to_string()),
+        tenant_hrn: subject_hrn(),
+        content_digest: digest.to_string(),
+        record_id: None,
+        supersedes: Some(EvidenceId::new("evd-foreign")),
+        relation_claim: None,
+    })
+    .unwrap()
+    .build();
+    fixture
+        .ledger
+        .append(ExpectedVersion::Absent, foreign)
+        .await
+        .unwrap();
+
+    let request = request_with(&fixture, &content, "foreign-run");
+    let result = fixture.service.ingest(request).await;
+    assert!(
+        matches!(result, Err(IngestionError::Contract(_))),
+        "a foreign payload under the same key is a contract error, got {result:?}"
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1, "no second event");
+    assert!(
+        fixture.evidence.0.lock().unwrap().is_empty(),
+        "no record accepted behind the foreign event"
+    );
+}
+
+/// A ledger that releases both writers at the position read, so the
+/// concurrent twins really race over the same head.
+struct BarrierLedger {
+    inner: Arc<RamLedger>,
+    barrier: Arc<tokio::sync::Barrier>,
+    positions: Mutex<usize>,
+}
+
+#[async_trait]
+impl EventLedger for BarrierLedger {
+    async fn append(
+        &self,
+        expected: ExpectedVersion,
+        event: EventEnvelope,
+    ) -> Result<EventId, LedgerError> {
+        self.inner.append(expected, event).await
+    }
+
+    async fn read(&self, cursor: LedgerCursor, limit: usize) -> Result<EventPage, LedgerError> {
+        self.inner.read(cursor, limit).await
+    }
+
+    async fn position(&self, stream_id: &str) -> Result<Option<u64>, LedgerError> {
+        let call = {
+            let mut positions = self.positions.lock().unwrap();
+            *positions += 1;
+            *positions
+        };
+        if call <= 2 {
+            self.barrier.wait().await;
+        }
+        self.inner.position(stream_id).await
+    }
+}
+
+/// Concurrent twins: two deliveries of the same key racing over one
+/// head leave exactly one event (and therefore one projection).
+#[tokio::test]
+async fn concurrent_twins_leave_exactly_one_event() {
+    let fixture = Fixture::new();
+    let barrier_ledger = Arc::new(BarrierLedger {
+        inner: fixture.ledger.clone(),
+        barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        positions: Mutex::new(0),
+    });
+    let make = || {
+        EvidenceIngestion::new(
+            fixture.content.clone(),
+            fixture.evidence.clone(),
+            barrier_ledger.clone(),
+            fixture.auth.clone(),
+        )
+    };
+    let (left, right) = (make(), make());
+    let request = fixture.request("1.0.0");
+    let (left_outcome, right_outcome) =
+        tokio::join!(left.ingest(request.clone()), right.ingest(request),);
+    assert_eq!(
+        accepted_events(&fixture.ledger).len(),
+        1,
+        "concurrent twins write one event"
+    );
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+    // One twin reports the acceptance. The other either reconciles to
+    // the same event or fails explicitly against the immutable record
+    // (each build stamps its own recorded_at) -- never a second event.
+    let outcomes = [left_outcome, right_outcome];
+    assert!(
+        outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Ok(outcome) if outcome.is_accepted())),
+        "one twin completes the acceptance: {outcomes:?}"
+    );
+}
+
+/// Q3: a rejection whose event cannot be written is an explicit
+/// error, not an `Ok(Rejected)` that pretends the refusal is recorded.
+#[tokio::test]
+async fn a_rejection_whose_event_fails_is_an_explicit_error() {
+    let fixture = Fixture::new();
+    let flaky = Arc::new(FlakyLedger::new(fixture.ledger.clone()));
+    flaky.arm(LedgerFault::FailBeforeWrite);
+    let service = flaky_service(&fixture, flaky);
+
+    let mut request = fixture.request("1.0.0");
+    request.envelope.signature = "00".repeat(32);
+    let result = service.ingest(request).await;
+    assert!(
+        matches!(result, Err(IngestionError::Ledger(_))),
+        "the swallowed rejection event must surface, got {result:?}"
+    );
+    assert!(fixture.evidence.0.lock().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct RecordingWriter {
+    applied: Mutex<Vec<GraphChangeSet>>,
+}
+
+#[async_trait]
+impl GraphWriter for RecordingWriter {
+    async fn apply(&self, changes: GraphChangeSet) -> Result<(), GraphError> {
+        self.applied.lock().unwrap().push(changes);
+        Ok(())
+    }
+
+    async fn clear(&self) -> Result<(), GraphError> {
+        self.applied.lock().unwrap().clear();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MemoryCheckpoints {
+    points: Mutex<BTreeMap<(String, String), u64>>,
+}
+
+#[async_trait]
+impl ProjectionCheckpoints for MemoryCheckpoints {
+    async fn checkpoint(&self, consumer: &str, stream_id: &str) -> Result<Option<u64>, GraphError> {
+        Ok(self
+            .points
+            .lock()
+            .unwrap()
+            .get(&(consumer.to_string(), stream_id.to_string()))
+            .copied())
+    }
+
+    async fn set_checkpoint(
+        &self,
+        consumer: &str,
+        stream_id: &str,
+        position: u64,
+    ) -> Result<(), GraphError> {
+        self.points
+            .lock()
+            .unwrap()
+            .insert((consumer.to_string(), stream_id.to_string()), position);
+        Ok(())
+    }
+}
+
+async fn seed_accepted(
+    ledger: &RamLedger,
+    position: u64,
+    record_id: &str,
+    digest: &str,
+    claim: RelationClaim,
+) {
+    let moment = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let event = EventEnvelope::builder(
+        EventId::new(format!("evt-seed-{position}")),
+        subject_hrn(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", position)
+    .occurred_at(moment)
+    .recorded_at(moment)
+    .producer(Producer::new("connector", "contract-producer"))
+    .typed_payload(hodei_evidence::EvidencePayload {
+        evidence_id: EvidenceId::new(digest.to_string()),
+        tenant_hrn: subject_hrn(),
+        content_digest: digest.to_string(),
+        record_id: Some(EvidenceId::new(record_id.to_string())),
+        supersedes: None,
+        relation_claim: Some(claim),
+    })
+    .unwrap()
+    .build();
+    let expected = if position == 0 {
+        ExpectedVersion::Absent
+    } else {
+        ExpectedVersion::At(position - 1)
+    };
+    ledger.append(expected, event).await.unwrap();
+}
+
+fn seed_record(id: &str) -> EvidenceRecord {
+    EvidenceRecord::builder(EvidenceId::new(id.to_string()), subject_hrn()).build()
+}
+
+/// Q1: an accepted event whose record has not landed yet must not
+/// project phantom support, and the checkpoint stays before it. When
+/// the record lands, the projection applies each event once, in order.
+#[tokio::test]
+async fn projection_halts_before_an_event_whose_record_has_not_landed() {
+    let fixture = Fixture::new();
+    seed_accepted(
+        &fixture.ledger,
+        0,
+        "evd-missing-record",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        claim_to("one"),
+    )
+    .await;
+    seed_accepted(
+        &fixture.ledger,
+        1,
+        "evd-present-record",
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        claim_to("two"),
+    )
+    .await;
+    // Only the second event's record exists.
+    fixture
+        .evidence
+        .0
+        .lock()
+        .unwrap()
+        .push(seed_record("evd-present-record"));
+
+    let writer = Arc::new(RecordingWriter::default());
+    let checkpoints = Arc::new(MemoryCheckpoints::default());
+    let projector = EvidenceGraphProjector::new();
+
+    let report = project_stream(
+        fixture.ledger.as_ref(),
+        &projector,
+        writer.as_ref(),
+        checkpoints.as_ref(),
+        fixture.evidence.as_ref(),
+        "consumer",
+        "tenant-acme",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.events_applied, 0,
+        "no phantom support while the record is missing"
+    );
+    assert_eq!(
+        report.checkpoint, 0,
+        "the checkpoint stops before the event"
+    );
+    assert!(
+        writer.applied.lock().unwrap().is_empty(),
+        "the writer saw nothing"
+    );
+
+    // The record lands; the projection resumes and applies in order.
+    fixture
+        .evidence
+        .0
+        .lock()
+        .unwrap()
+        .push(seed_record("evd-missing-record"));
+    let report = project_stream(
+        fixture.ledger.as_ref(),
+        &projector,
+        writer.as_ref(),
+        checkpoints.as_ref(),
+        fixture.evidence.as_ref(),
+        "consumer",
+        "tenant-acme",
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.events_applied, 2);
+    assert_eq!(report.checkpoint, 2);
+    assert_eq!(
+        writer.applied.lock().unwrap().len(),
+        2,
+        "each event projects exactly once"
+    );
+
+    let report = project_stream(
+        fixture.ledger.as_ref(),
+        &projector,
+        writer.as_ref(),
+        checkpoints.as_ref(),
+        fixture.evidence.as_ref(),
+        "consumer",
+        "tenant-acme",
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.events_applied, 0, "a rerun applies nothing again");
+    assert_eq!(writer.applied.lock().unwrap().len(), 2);
 }

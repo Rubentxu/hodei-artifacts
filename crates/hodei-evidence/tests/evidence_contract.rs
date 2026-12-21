@@ -160,6 +160,7 @@ fn the_event_carries_the_history_and_its_payload() {
         evidence_id: EvidenceId::new("evd-1"),
         tenant_hrn: account(),
         content_digest: digest("a").to_string(),
+        record_id: None,
         supersedes: None,
         relation_claim: None,
     };
