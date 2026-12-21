@@ -955,7 +955,7 @@ export interface paths {
          * Reads process-local data-plane observations.
          * @description Disabled by default. Requires the administrative API opt-in, a configured
          *     authenticator and authorizer, a verified Bearer JWT, and a Cedar
-         *     `AccessAdminApi` permit for the account's `AdminApi/get-metrics` resource.
+         *     `AccessAdminApi` permit for the account's `adminapi/get-metrics` resource.
          *     This is a process-wide observation, not a tenant-isolated view.
          *
          *     The process instance UUID is initialized on the first authorized snapshot
@@ -2179,7 +2179,7 @@ export interface components {
              * @description What the Cedar decision is made on, when a decision is asked. The
              *     administrative surface is decided on the HRN the gate derives from
              *     the method and the route -- in full,
-             *     `hrn:hodei:admin:global:{cuenta verificada}:AdminApi/{metodo}-{ruta}`,
+             *     `hrn:hodei:admin:global:{cuenta verificada}:adminapi/{metodo}-{ruta}`,
              *     of which this field carries the resource fragment. Everything else
              *     is decided on the HRN the handler resolves from the request (the
              *     repository, the artifact, the subjects), named by its shape here.
@@ -4868,15 +4868,13 @@ export interface components {
          */
         KnowledgeEdge: {
             /**
-             * @description The evidence that supports the relation: the identity a
-             *     citation resolves to. The guarantee is exact: the citation
-             *     resolves to a REAL record of the same subject holding the
-             *     same content the support names, as the query answers NOW.
-             *     It does not promise more: when several records hold the same
-             *     content, the answer does not distinguish which delivery
-             *     asserted the edge, and a later admission of the same content
-             *     can name another record — an answer continued across pages
-             *     refuses to mix the two worlds and asks to be read again.
+             * @description The evidence that supports the relation. A support recorded
+             *     under a record identity travels as that identity and resolves
+             *     to that record. A historical support recorded under the content
+             *     digest travels as the digest: it resolves only when exactly one
+             *     record of the subject holds that content, and stays
+             *     indeterminate -- unattributed, accredited by no record -- when
+             *     several do. The authenticity dimension and its coverage say so.
              */
             evidence_id: string;
             /** @description The node the relation starts at. */
@@ -4935,6 +4933,29 @@ export interface components {
             next_cursor?: string | null;
             /** @description The nodes the walk reached, the subject not included. */
             nodes: components["schemas"]["NodeView"][];
+            /**
+             * Format: int64
+             * @description Where the evidence projector (HSP-589) stands for this
+             *     account: the next ledger position it has yet to project, or
+             *     absent when it has not started. `null` is not zero.
+             */
+            projection_checkpoint?: number | null;
+            /**
+             * Format: int64
+             * @description The head of the account's ledger: the last delivered
+             *     position, or absent when nothing was delivered or the head
+             *     could not be read.
+             */
+            projection_head?: number | null;
+            /**
+             * Format: int64
+             * @description How many delivered events the graph has not absorbed yet:
+             *     the delivered end (head + 1) minus the checkpoint. Zero says
+             *     the graph holds every delivery; a positive lag says the
+             *     answer may miss the latest relations and the coverage says so.
+             *     Absent when the position could not be read.
+             */
+            projection_lag?: number | null;
             /** @description The manifest of what the query read. */
             read_set: components["schemas"]["ReadSetDimension"];
             /** @description The subject the query was about. */

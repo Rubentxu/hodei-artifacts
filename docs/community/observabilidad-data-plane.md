@@ -225,7 +225,7 @@ La ruta está cerrada por defecto. Se abre con el opt-in existente
 `HODEI_SECURITY__ADMIN_API_ENABLED=true`, pero sigue requiriendo un Bearer
 JWT verificado y un permiso Cedar para
 `Admin::Action::"AccessAdminApi"` sobre el recurso concreto
-`Admin::AdminApi::"hrn:hodei:admin:global:<cuenta-verificada>:AdminApi/get-metrics"`.
+`Admin::Adminapi::"hrn:hodei:admin:global:<cuenta-verificada>:adminapi/get-metrics"`.
 La cuenta del HRN delimita el permiso administrativo, **no los datos**:
 concederlo permite observar fuentes compartidas del proceso, incluidas las
 operaciones de otras cuentas. No debe concederse como si fuera un permiso
