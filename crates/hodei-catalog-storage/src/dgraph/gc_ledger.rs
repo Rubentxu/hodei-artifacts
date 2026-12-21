@@ -271,6 +271,21 @@ fn intent_operation_id(deletion: &GcDeletion, attempt: &str) -> OperationId {
         .expect("a sha256 hex is a valid operation id")
 }
 
+/// The operation id of a dead-intent discard, with the same
+/// per-attempt discriminator: a discard skipped because the trace
+/// changed under it must be retryable once the trace is dead again.
+fn resolve_operation_id(digest: &ContentDigest, dead_run: &str, attempt: &str) -> OperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"gc-resolve-dead-intent");
+    let key = digest_key(digest);
+    for part in [key.as_str(), dead_run, attempt] {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    OperationId::new(&format!("{:x}", hasher.finalize()))
+        .expect("a sha256 hex is a valid operation id")
+}
+
 /// The operation id of a retention placement, with the same
 /// per-attempt discriminator as `intent_operation_id`: a placement
 /// skipped by the guard (a recorded withdrawal intent) must be
@@ -1504,10 +1519,25 @@ impl DgraphCatalogStore {
     /// is also left untouched (unknown provenance blocks, never
     /// silently clears). A `Confirmed` trace is history, not a block,
     /// and stays.
+    ///
+    /// The discard is conditional and serialized with the live
+    /// writers: the pre-read below only names a candidate, and the
+    /// delete itself is a guarded write under the digest's common
+    /// guard scope (the same node `place_hold` and
+    /// `record_deletion_fenced` advance) whose block fires only if,
+    /// in that transaction's own snapshot, the trace is still exactly
+    /// that intent — same tombstone, still `intended`, still naming
+    /// the closed run — and the run is still `Swept`. A live intent
+    /// that overwrote the trace in between changes the snapshot (and
+    /// conflicts on the guard node), so the block stays empty and the
+    /// live trace survives: never a blind delete of whatever the uid
+    /// holds now.
     pub async fn resolve_dead_intent_here(
         &self,
         digest: &ContentDigest,
     ) -> Result<(), CatalogError> {
+        // Candidate only: a hint for which trace to try to discard.
+        // The transaction revalidates everything it decides from.
         let Some(trace) = self.deletion_of_here(digest).await? else {
             return Ok(());
         };
@@ -1520,20 +1550,45 @@ impl DgraphCatalogStore {
         if run.state != RunState::Swept {
             return Ok(());
         }
+        let dead_run = trace.run_id.clone();
         let tkey = format!("tomb|{}", digest_key(digest));
-        let transaction = GraphUpsertTransaction {
-            query: format!(
-                "{{ td as var(func: eq(hodei.gc.tombstone.key, {})) }}",
-                dql_string(&tkey),
-            ),
-            blocks: vec![GraphMutationBlock {
-                cond: Some("eq(len(td), 1)".to_owned()),
-                set_nquads: String::new(),
-                delete_nquads: "uid(td) * * .\n".to_owned(),
-            }],
-            commit_now: true,
+        let guard = gc_digest_guard_scope(digest)?;
+        let operation = resolve_operation_id(digest, &dead_run, &self.identity.new_id());
+        let effect = GuardedEffect {
+            query_lines: vec![
+                format!(
+                    "td as var(func: eq(hodei.gc.tombstone.key, {})) \
+                     @filter(eq(hodei.gc.tombstone.state, \"intended\") AND \
+                     eq(hodei.gc.tombstone.run_id, {}))",
+                    dql_string(&tkey),
+                    dql_string(&dead_run),
+                ),
+                format!(
+                    "ru as var(func: eq(hodei.gc.run.run_id, {})) \
+                     @filter(eq(hodei.gc.run.state, \"swept\"))",
+                    dql_string(&dead_run),
+                ),
+            ],
+            set_nquads: String::new(),
+            recorded_result: "gc-resolve-dead-intent".to_owned(),
         };
-        self.client.upsert(transaction).await.map_err(graph_error)?;
+        self.guards
+            .execute_guarded_composite(
+                &guard,
+                &operation,
+                RevisionDemand::Advance,
+                effect,
+                &|current| {
+                    let parent = super::parent_gate(current);
+                    vec![GraphMutationBlock {
+                        cond: Some(format!("{parent} AND eq(len(td), 1) AND eq(len(ru), 1)")),
+                        set_nquads: String::new(),
+                        delete_nquads: "uid(td) * * .\n".to_owned(),
+                    }]
+                },
+            )
+            .await
+            .map_err(super::the_guard_error)?;
         Ok(())
     }
 

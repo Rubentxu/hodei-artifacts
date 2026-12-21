@@ -820,3 +820,96 @@ async fn a_manifest_published_after_the_mark_protects_its_child_on_the_real_stor
             .is_none()
     );
 }
+
+/// The discard is conditional on the trace it read: a live intent
+/// that overwrote the dead trace is never discarded, and the
+/// retention over it is refused explicitly. (The deterministic
+/// between-read-and-delete interleave itself is injected in the
+/// coordinated double; here the overwrite is sequential and the
+/// conditional discard plus the retention guard decide.)
+#[tokio::test]
+async fn a_live_intent_overwriting_a_dead_trace_is_never_discarded() {
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let store = open_store(client).await;
+    let scope = account("live");
+    let lease = ledger(&store)
+        .claim_gc_pass(&scope, "worker-a", Duration::from_secs(300), Utc::now())
+        .await
+        .expect("claim");
+    let digest = ContentDigest::of_bytes(format!("live-overwrite-{}", nonce()).as_bytes());
+
+    // A dead intent: recorded under a run that then closes.
+    let dead_run = format!("gc-dead-{}", &nonce()[8..]);
+    ledger(&store)
+        .mark_run_fenced(
+            &scope,
+            &lease,
+            &a_run(
+                &scope,
+                &dead_run,
+                lease.generation,
+                vec![RunCandidate {
+                    digest: digest.clone(),
+                    length: 12,
+                }],
+            ),
+            std::slice::from_ref(&digest),
+        )
+        .await
+        .expect("dead mark lands");
+    ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &an_intent(&digest, &scope, &dead_run))
+        .await
+        .expect("dead intent lands");
+    ledger(&store)
+        .complete_scoped_run(&scope, &lease, &dead_run, 0, 0, 0, Utc::now())
+        .await
+        .expect("the dead run closes");
+
+    // A live run overwrites the same trace with its own intent.
+    let live_run = format!("gc-live-{}", &nonce()[8..]);
+    ledger(&store)
+        .mark_run_fenced(
+            &scope,
+            &lease,
+            &a_run(
+                &scope,
+                &live_run,
+                lease.generation,
+                vec![RunCandidate {
+                    digest: digest.clone(),
+                    length: 12,
+                }],
+            ),
+            std::slice::from_ref(&digest),
+        )
+        .await
+        .expect("live mark lands");
+    ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &an_intent(&digest, &scope, &live_run))
+        .await
+        .expect("live intent overwrites the trace");
+
+    // The retention is refused over the live intent, and the live
+    // trace stands exactly as recorded.
+    let placed = ledger(&store)
+        .place_hold(&digest_hold(
+            &format!("hold-live-{}", &nonce()[8..]),
+            &digest,
+            None,
+        ))
+        .await;
+    assert!(
+        matches!(placed, Err(CatalogError::PreconditionFailed { .. })),
+        "the retention over a live intent is refused: {placed:?}"
+    );
+    let trace = ledger(&store)
+        .deletion_of(&digest)
+        .await
+        .expect("read")
+        .expect("the live trace was not discarded");
+    assert_eq!(trace.run_id, live_run);
+    assert_eq!(trace.state, DeletionState::Intended);
+}

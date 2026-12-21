@@ -311,6 +311,9 @@ struct Inner {
     renew_calls: usize,
     /// Sabotage: an action triggered when an intent is recorded.
     on_record: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Interleave point: runs between the dead-intent candidate read
+    /// and the conditional discard, with no lock held.
+    on_resolve: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -356,6 +359,10 @@ impl MockLedger {
 
     fn on_record_intention(&self, hook: impl Fn() + Send + Sync + 'static) {
         self.inner.lock().unwrap().on_record = Some(Box::new(hook));
+    }
+
+    fn on_dead_intent_check(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.inner.lock().unwrap().on_resolve = Some(Arc::new(hook));
     }
 
     fn tombstone(&self, digest: &ContentDigest) -> Option<GcDeletion> {
@@ -438,22 +445,47 @@ impl ContentLedger for MockLedger {
         Ok(self.inner.lock().unwrap().holds.clone())
     }
     async fn place_hold(&self, hold: &ContentHold) -> Result<(), CatalogError> {
-        let mut inner = self.inner.lock().unwrap();
-        // A dead intent (its run already closed) is resolved first, so
-        // it cannot block a later retention forever.
+        // Resolve a dead intent first, in two phases mirroring the
+        // authority: the candidate read is only a hint; the discard
+        // below revalidates, under the lock, that the trace is still
+        // exactly the dead intent that was read (same run, still
+        // intended, its run still swept). A live intent that
+        // overwrote the trace in between is never discarded.
         if let hodei_catalog::HoldScope::Digest { digest } = &hold.scope {
-            let dead = inner.tombstones.iter().any(|trace| {
-                &trace.digest == digest
-                    && trace.state == DeletionState::Intended
-                    && inner
-                        .runs
+            let (candidate, hook) = {
+                let inner = self.inner.lock().unwrap();
+                (
+                    inner
+                        .tombstones
                         .iter()
-                        .any(|run| run.id == trace.run_id && run.state == RunState::Swept)
-            });
-            if dead {
-                inner.tombstones.retain(|trace| &trace.digest != digest);
+                        .find(|trace| {
+                            &trace.digest == digest && trace.state == DeletionState::Intended
+                        })
+                        .cloned(),
+                    inner.on_resolve.clone(),
+                )
+            };
+            if let Some(trace) = candidate {
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let mut inner = self.inner.lock().unwrap();
+                let still_dead = inner.tombstones.iter().any(|current| {
+                    current.digest == trace.digest
+                        && current.run_id == trace.run_id
+                        && current.state == DeletionState::Intended
+                }) && inner
+                    .runs
+                    .iter()
+                    .any(|run| run.id == trace.run_id && run.state == RunState::Swept);
+                if still_dead {
+                    inner.tombstones.retain(|current| {
+                        !(current.digest == trace.digest && current.run_id == trace.run_id)
+                    });
+                }
             }
         }
+        let mut inner = self.inner.lock().unwrap();
         // The shared durable condition: a retention by digest does not
         // land over a recorded withdrawal intent for the same digest.
         if let hodei_catalog::HoldScope::Digest { digest } = &hold.scope
@@ -1626,4 +1658,85 @@ async fn a_manifest_published_after_the_mark_protects_its_child_at_resume() {
     );
     assert!(w.store.has_key(&child), "the named child survives");
     assert!(w.ledger.tombstone(&child).is_none());
+}
+
+/// The TOCTOU interleave, injected deterministically: between the
+/// dead-intent candidate read and the discard, a live writer
+/// overwrites the trace with its own intended intent. The discard
+/// must not delete the live trace, and the retention must be refused
+/// explicitly — never land over a live intent.
+#[tokio::test]
+async fn a_live_intent_overwriting_between_read_and_discard_survives() {
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"old-bytes").await.expect("put");
+    let store = Arc::clone(&w.store);
+    let digest = orphan.clone();
+    w.ledger.on_record_intention(move || {
+        store.republish(&digest, b"new-bytes-rewritten");
+    });
+    let report = pass(&w, "worker-a").run().await.expect("pass");
+    assert_eq!(
+        report.actions.get(&orphan.to_string()),
+        Some(&PassAction::NotApplied),
+        "{report:?}"
+    );
+    // A dead intent now stands: intended, its run swept.
+
+    // The interleave: after the candidate read, a live run overwrites
+    // the trace with its own intended intent.
+    let ledger = Arc::clone(&w.ledger);
+    let live_digest = orphan.clone();
+    w.ledger.on_dead_intent_check(move || {
+        let mut inner = ledger.inner.lock().unwrap();
+        inner.tombstones.retain(|trace| trace.digest != live_digest);
+        inner.tombstones.push(GcDeletion {
+            digest: live_digest.clone(),
+            length: 17,
+            run_id: "gc-live".to_string(),
+            actor: "worker-b".to_string(),
+            account: SCOPE.to_string(),
+            state: DeletionState::Intended,
+            at: Utc::now(),
+            marker: Some("v2".to_string()),
+        });
+        inner.runs.push(GcRun {
+            id: "gc-live".to_string(),
+            state: RunState::Marked,
+            grace_secs: GRACE.as_secs(),
+            actor: "worker-b".to_string(),
+            candidates: vec![RunCandidate {
+                digest: live_digest.clone(),
+                length: 17,
+            }],
+            marked_at: Utc::now(),
+            deleted: 0,
+            bytes_freed: 0,
+            swept_at: None,
+            scope: Some(SCOPE.to_string()),
+            generation: Some(2),
+        });
+    });
+
+    let placed = w
+        .ledger
+        .place_hold(&digest_hold("hold-interleaved", &orphan, None))
+        .await;
+    assert!(
+        matches!(placed, Err(CatalogError::PreconditionFailed { .. })),
+        "the retention is refused over the live intent: {placed:?}"
+    );
+    let trace = w
+        .ledger
+        .tombstone(&orphan)
+        .expect("the live trace survives");
+    assert_eq!(trace.run_id, "gc-live", "the discard never fired on it");
+    assert_eq!(trace.state, DeletionState::Intended);
+    assert!(
+        w.ledger
+            .holds()
+            .await
+            .expect("holds")
+            .iter()
+            .all(|hold| hold.id != "hold-interleaved")
+    );
 }
