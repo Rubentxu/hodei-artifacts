@@ -1,17 +1,39 @@
-# VALID fixture: complete browser human-login declaration (HSP-570).
-# Renders the oidc login contract (issuer, client, redirect, remote
-# JWKS with reload rotation, client secret by reference). The shipped
-# binary validates the same declaration at startup and refuses to boot
-# while the hodei-authn repin is pending; this fixture proves the
-# chart contract, not a runnable login deployment.
+# VALID fixture: complete interactive human-login profile.
+# The in-process IAM authority (security.iamAdmin) resolves every
+# (issuer, subject) link and creates the first administrator from
+# the bootstrap trio at boot; oidc login mounts /auth/login,
+# /auth/callback, /me and /auth/logout. Links, sessions and login
+# transactions are process-local, so this example runs one replica
+# with a Recreate rollout: the render refuses an HPA, replicaCount
+# above 1 or RollingUpdate under this profile. A restart loses
+# every session and every link beyond the bootstrap administrator,
+# who is re-created from the trio at boot. No secret value lives
+# here: the JWT secret and the OIDC client secret arrive only by
+# Secret reference, and the trio values are identifiers (local HRN,
+# IdP issuer, the administrator's subject at that issuer — replace
+# bootstrap-admin-sub with the real IdP subject of the operator
+# who must log in first). The policy/schema files at the declared
+# paths are mounted by the operator (extraVolumes) and must declare
+# the Iam actions; the binary refuses to boot without them.
 profile: graph
+replicaCount: 1
+deployment:
+  strategy: Recreate
+autoscaling:
+  enabled: false
 graph:
   endpoint: alpha.example.invalid:9080
   credentials:
     existingSecret: hodei-dgraph-credentials
   tls:
     caConfigMap: hodei-internal-ca
+secrets:
+  existingSecret: hodei-auth-jwt
 security:
+  authIssuer: https://idp.example.test
+  authAudience: hodei-artifacts-api
+  authorizationPolicyPath: /etc/hodei/policies.cedar
+  authorizationSchemaPath: /etc/hodei/schema.json
   authentication:
     provider: oidc
     issuer: https://idp.example.test
@@ -23,3 +45,9 @@ security:
     clientSecret:
       existingSecret: hodei-oidc-client
       key: oidc-client-secret
+  iamAdmin:
+    enabled: true
+    bootstrapAdmin:
+      subject: hrn:hodei:iam::acme:User/root
+      issuer: https://idp.example.test
+      externalSubject: bootstrap-admin-sub

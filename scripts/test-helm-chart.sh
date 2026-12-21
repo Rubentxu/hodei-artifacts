@@ -649,7 +649,7 @@ for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   if err=$(helm template t "$chart" -f "$f" --set graph.tls.caConfigMap=hodei-dgraph-ca 2>&1 >/dev/null); then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool\|security.authentication\|security.authorization" <<<"$err" && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool\|security.authentication\|security.authorization\|security.iamAdmin" <<<"$err" && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 
@@ -669,6 +669,42 @@ check "authentication: the client secret arrives by Secret reference, never inli
 check "authentication: undeclared renders no authentication env" "$([ -z "$(envval "$base" HODEI_SECURITY__AUTHENTICATION_PROVIDER)" ] && [ -z "$(envval "$base" HODEI_SECURITY__AUTHENTICATION_JWKS_URL)" ] && echo ok || echo no)"
 authnhs=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set security.authentication.provider=oidc --set security.authentication.issuer=https://idp.example.test --set security.authentication.clientId=hodei-web --set security.authentication.redirectUri=https://app.example.test/auth/callback --set security.authentication.keySource=hs256 --set security.authentication.rotation=restart --set security.authentication.signingSecret.existingSecret=hodei-oidc-signing)
 check "authentication: hs256 renders the signing secret by reference and no JWKS url" "$([ "$(q "$authnhs" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__AUTHENTICATION_HS256_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-oidc-signing ] && [ -z "$(envval "$authnhs" HODEI_SECURITY__AUTHENTICATION_JWKS_URL)" ] && [ -z "$(envval "$authnhs" HODEI_SECURITY__AUTHENTICATION_CLIENT_SECRET)" ] && echo ok || echo no)"
+# --- Interactive local profile (oidc + IAM authority): the published
+# example declares who resolves links (iamAdmin) and how the first
+# administrator is created (bootstrap trio), runs one replica with a
+# Recreate rollout, and fails the render under HPA, more replicas or
+# an overlapping rollout. Provider-only stays a labelled diagnostic;
+# without the profile the scaling declarations are untouched. ---
+helm lint "$chart" -f "$chart/fixtures/profile-authentication.yaml" >/dev/null 2>&1 && helm lint "$chart" -f "$chart/fixtures/profile-authentication-diagnostic.yaml" >/dev/null 2>&1 && check "iamAdmin: both authentication fixtures lint" ok || check "iamAdmin: both authentication fixtures lint" no
+check "iamAdmin: the interactive example renders one replica, Recreate, no HPA and the interactive-local annotation" "$([ "$(q "$authn" "$dep | .spec.replicas")" = 1 ] && [ "$(q "$authn" "$dep | .spec.strategy.type")" = Recreate ] && [ -z "$(q "$authn" 'select(.kind=="HorizontalPodAutoscaler") | .kind')" ] && [ "$(q "$authn" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\"")" = interactive-local ] && echo ok || echo no)"
+check "iamAdmin: the interactive example renders the authority and the bootstrap trio (identifiers, not secrets)" "$([ "$(envval "$authn" HODEI_SECURITY__IAM_ADMIN_ENABLED)" = true ] && [ "$(envval "$authn" HODEI_SECURITY__IAM_BOOTSTRAP_ADMIN_SUBJECT)" = hrn:hodei:iam::acme:User/root ] && [ "$(envval "$authn" HODEI_SECURITY__IAM_BOOTSTRAP_ADMIN_ISSUER)" = https://idp.example.test ] && [ "$(envval "$authn" HODEI_SECURITY__IAM_BOOTSTRAP_ADMIN_EXTERNAL_SUBJECT)" = bootstrap-admin-sub ] && echo ok || echo no)"
+check "iamAdmin: the bundle JWT secret arrives by Secret reference, never inline" "$([ "$(q "$authn" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__AUTH_JWT_SECRET\") | .valueFrom.secretKeyRef.name")" = hodei-auth-jwt ] && [ -z "$(q "$authn" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"HODEI_SECURITY__AUTH_JWT_SECRET\") | .value // \"\"")" ] && echo ok || echo no)"
+check "iamAdmin: HPA under the interactive profile fails naming autoscaling" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml" --set autoscaling.enabled=true)" = no ] && echo ok || echo no)"
+check "iamAdmin: replicaCount above 1 under the interactive profile fails naming replicaCount" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml" --set replicaCount=2)" = no ] && echo ok || echo no)"
+check "iamAdmin: an overlapping rollout under the interactive profile fails naming the strategy" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml" --set deployment.strategy=RollingUpdate)" = no ] && echo ok || echo no)"
+check "iamAdmin: an incomplete bootstrap trio fails naming the missing value" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml" --set security.iamAdmin.bootstrapAdmin.subject=)" = no ] && echo ok || echo no)"
+check "iamAdmin: a bootstrap trio without enabled fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml" --set security.iamAdmin.enabled=false)" = no ] && echo ok || echo no)"
+check "iamAdmin: enabled without the production-auth bundle fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication.yaml" --set security.authIssuer= --set security.authAudience= --set security.authorizationPolicyPath= --set security.authorizationSchemaPath=)" = no ] && echo ok || echo no)"
+diag=$(helm template t "$chart" -f "$chart/fixtures/profile-authentication-diagnostic.yaml")
+check "iamAdmin: provider-only renders the diagnostic annotation, no IAM env and the default scaling" "$([ "$(q "$diag" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\"")" = diagnostic-provider-only ] && [ -z "$(envval "$diag" HODEI_SECURITY__IAM_ADMIN_ENABLED)" ] && [ "$(q "$diag" "$dep | .spec.strategy.type")" = RollingUpdate ] && echo ok || echo no)"
+check "iamAdmin: without the profile the HPA still renders (scaling compatible preserved)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication-diagnostic.yaml" --set autoscaling.enabled=true --set autoscaling.minReplicas=2 --set autoscaling.maxReplicas=5)" = ok ] && echo ok || echo no)"
+# The local-state restriction follows the IAM authority, not the
+# login: iamAdmin without oidc keeps the same process-local state
+# (links, memberships, suspensions, audit trail), so HPA, several
+# replicas and an overlapping rollout fail there too. The defaults
+# path is pinned as well: activating the interactive profile while
+# omitting replicaCount/strategy hits the chart defaults (2,
+# resolved RollingUpdate) and must fail, not silently scale.
+iamsets=(--set security.iamAdmin.enabled=true --set security.iamAdmin.bootstrapAdmin.subject=hrn:hodei:iam::acme:User/root --set security.iamAdmin.bootstrapAdmin.issuer=https://idp.example.test --set security.iamAdmin.bootstrapAdmin.externalSubject=bootstrap-admin-sub --set security.authIssuer=https://idp.example.test --set security.authAudience=hodei-artifacts-api --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json --set secrets.existingSecret=hodei-auth-jwt)
+oidcsets=(--set security.authentication.provider=oidc --set security.authentication.issuer=https://idp.example.test --set security.authentication.clientId=hodei-web --set security.authentication.redirectUri=https://app.example.test/auth/callback --set security.authentication.keySource=remote-jwks --set security.authentication.jwksUrl=https://idp.example.test/jwks --set security.authentication.rotation=reload)
+check "iamAdmin: without oidc an HPA fails (local IAM state, no login profile involved)" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=1 --set deployment.strategy=Recreate --set autoscaling.enabled=true)" = no ] && echo ok || echo no)"
+check "iamAdmin: without oidc replicaCount above 1 fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=2 --set deployment.strategy=Recreate)" = no ] && echo ok || echo no)"
+check "iamAdmin: without oidc an overlapping rollout fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=1 --set deployment.strategy=RollingUpdate)" = no ] && echo ok || echo no)"
+check "iamAdmin: activating the interactive profile on chart defaults (replicaCount omitted) fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" "${oidcsets[@]}")" = no ] && echo ok || echo no)"
+check "iamAdmin: activating the interactive profile without strategy (resolved RollingUpdate) fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" "${oidcsets[@]}" --set replicaCount=1)" = no ] && echo ok || echo no)"
+iamnooidc=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=1 --set deployment.strategy=Recreate)
+check "iamAdmin: valid without oidc (1 replica, Recreate) renders the IAM env and no human-login annotation" "$([ "$(envval "$iamnooidc" HODEI_SECURITY__IAM_ADMIN_ENABLED)" = true ] && [ -z "$(q "$iamnooidc" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\" // \"\"")" ] && echo ok || echo no)"
+check "iamAdmin: the default render carries no human-login annotation and no IAM env" "$([ -z "$(q "$base" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\" // \"\"")" ] && [ -z "$(envval "$base" HODEI_SECURITY__IAM_ADMIN_ENABLED)" ] && echo ok || echo no)"
 
 # --- signing keys of the Terraform mirror (HSP-313) ---
 sig=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set signing.existingSecret=hodei-signing)

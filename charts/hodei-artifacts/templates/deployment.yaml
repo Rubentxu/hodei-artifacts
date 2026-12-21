@@ -228,8 +228,8 @@ one key source: remote-jwks (jwksUrl, rotation=reload), local-jwks-file
 (jwksPath, rotation=restart) or hs256 (signingSecret reference,
 rotation=restart); a second source or a disagreeing rotation fails
 here, before rollout, and again at binary startup. Secrets are
-references only. While the hodei-authn repin is pending the binary
-refuses to boot with this declared; the chart contract is the proof. */}}
+references only. The binary repeats the validation at startup and
+verifies discovery before mounting the login routes. */}}
 {{- $authn := $sec.authentication | default dict -}}
 {{- $authnClientSecret := $authn.clientSecret | default dict -}}
 {{- $authnSigningSecret := $authn.signingSecret | default dict -}}
@@ -296,6 +296,65 @@ refuses to boot with this declared; the chart contract is the proof. */}}
 {{- fail "security.authentication.clientSecret.key is required when clientSecret.existingSecret is declared: name the key holding the OIDC client secret (by reference, never inline), or clear existingSecret for a public PKCE client" -}}
 {{- end -}}
 {{- end -}}
+{{- /* IAM administration and the first administrator: the in-process
+IAM authority resolves (issuer, subject) links for browser login
+and re-validates them per session request; the bootstrap trio
+creates the first administrator from configuration at every boot
+(audited one-shot, never an endpoint). Mirrors the binary
+validator: the trio is all-or-none, requires enabled, and enabled
+requires the trio plus the complete production-auth bundle (the
+Iam actions are checked against its schema at startup). The trio
+values are identifiers, not secrets. */}}
+{{- $iamAdmin := $sec.iamAdmin | default dict -}}
+{{- $iamBootstrap := $iamAdmin.bootstrapAdmin | default dict -}}
+{{- $iamEnabled := eq (toString ($iamAdmin.enabled | default false)) "true" -}}
+{{- $iamSubject := trim (toString ($iamBootstrap.subject | default "")) -}}
+{{- $iamIssuer := trim (toString ($iamBootstrap.issuer | default "")) -}}
+{{- $iamExternalSubject := trim (toString ($iamBootstrap.externalSubject | default "")) -}}
+{{- $iamMissing := list -}}
+{{- if not $iamSubject }}{{- $iamMissing = append $iamMissing "security.iamAdmin.bootstrapAdmin.subject" }}{{- end -}}
+{{- if not $iamIssuer }}{{- $iamMissing = append $iamMissing "security.iamAdmin.bootstrapAdmin.issuer" }}{{- end -}}
+{{- if not $iamExternalSubject }}{{- $iamMissing = append $iamMissing "security.iamAdmin.bootstrapAdmin.externalSubject" }}{{- end -}}
+{{- if and $iamMissing $iamEnabled -}}
+{{- fail (printf "security.iamAdmin.enabled is true but the bootstrap administrator is not declared (missing: %s): declare subject, issuer and externalSubject together (the first administrator is created from configuration at boot, never by an endpoint), or set security.iamAdmin.enabled=false" (join ", " $iamMissing)) -}}
+{{- end -}}
+{{- if and (not $iamEnabled) (or $iamSubject $iamIssuer $iamExternalSubject) -}}
+{{- fail "security.iamAdmin.bootstrapAdmin is declared but security.iamAdmin.enabled is false: set security.iamAdmin.enabled=true to create the first administrator from configuration, or remove the bootstrapAdmin trio" -}}
+{{- end -}}
+{{- if and $iamEnabled (lt $effectiveBundleDeclared 4) -}}
+{{- fail "security.iamAdmin.enabled is true but the production-auth bundle is incomplete: the Iam actions cannot be declared or checked without a bundle schema, so the binary refuses to boot. Declare the full bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath, security.authorizationSchemaPath, plus secrets.existingSecret), or set security.iamAdmin.enabled=false" -}}
+{{- end -}}
+{{- /* Local-state IAM profile: whenever iamAdmin is enabled, the
+IAM authority runs in process (identities, links, memberships,
+suspensions and its audit trail; plus login transactions and
+sessions when oidc login is also declared), so the deployment
+must run as exactly one replica with a non-overlapping rollout.
+An HPA, replicaCount above 1 or a RollingUpdate would split or
+overlap that state — replicas would resolve different links and
+suspensions, and a callback or session landing on another
+replica finds nothing and fails closed — so the render refuses
+them instead of announcing a profile whose state cannot stay
+consistent. This applies with or without oidc login. Without
+iamAdmin the scaling declarations are untouched. A provider-only
+declaration (oidc without iamAdmin) stays renderable as a
+diagnostic: it is annotated diagnostic-provider-only below and
+warned in NOTES. */}}
+{{- $interactiveLocal := and $iamEnabled (eq $authnProvider "oidc") -}}
+{{- if $iamEnabled -}}
+{{- if $hpaOn -}}
+{{- fail "security.iamAdmin.enabled declares the local-state IAM profile (process-local IAM state), but autoscaling.enabled=true would scale it past one replica: set autoscaling.enabled=false, or set security.iamAdmin.enabled=false to keep HPA scaling without the IAM authority" -}}
+{{- end -}}
+{{- if gt (int .Values.replicaCount) 1 -}}
+{{- fail (printf "security.iamAdmin.enabled declares the local-state IAM profile (process-local IAM state), but replicaCount=%d would split that state across replicas: set replicaCount=1 (single replica, deployment.strategy=Recreate), or set security.iamAdmin.enabled=false to scale without the IAM authority" (int .Values.replicaCount)) -}}
+{{- end -}}
+{{- if eq $binding.strategy "RollingUpdate" -}}
+{{- fail "security.iamAdmin.enabled declares the local-state IAM profile (process-local IAM state), but the resolved deployment strategy is RollingUpdate (overlapping rollout): set deployment.strategy=Recreate so the old pod ends before the new one starts, or set security.iamAdmin.enabled=false to keep the overlapping rollout without the IAM authority" -}}
+{{- end -}}
+{{- end -}}
+{{- $humanLoginProfile := "" -}}
+{{- if eq $authnProvider "oidc" -}}
+{{- $humanLoginProfile = ternary "interactive-local" "diagnostic-provider-only" $interactiveLocal -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -305,6 +364,10 @@ metadata:
     app.kubernetes.io/component: api
     hodei.io/profile: {{ $profile }}
     hodei.io/storage-provider: {{ $binding.provider }}
+  {{- if $humanLoginProfile }}
+  annotations:
+    hodei.io/human-login-profile: {{ $humanLoginProfile }}
+  {{- end }}
 spec:
   {{- if not $hpaOn }}
   replicas: {{ include "hodei.replicas" . }}
@@ -627,8 +690,7 @@ spec:
             oidc declaration validated above; secrets arrive by Secret
             reference (client secret optional for public PKCE clients,
             HS256 signing secret only for the hs256 source). The binary
-            repeats the validation at startup and refuses to boot while
-            the hodei-authn repin is pending. */}}
+            repeats the validation at startup. */}}
             {{- if eq $authnProvider "oidc" }}
             - name: HODEI_SECURITY__AUTHENTICATION_PROVIDER
               value: "oidc"
@@ -664,6 +726,21 @@ spec:
                   key: {{ $authnClientSecret.key }}
                   optional: true
             {{- end }}
+            {{- end }}
+            {{- /* IAM administration (validated above): renders only
+            when enabled. The trio values are identifiers (local HRN,
+            issuer, external subject), never secrets; every secret in
+            this profile still arrives by Secret reference above and
+            in the production-auth bundle. */}}
+            {{- if $iamEnabled }}
+            - name: HODEI_SECURITY__IAM_ADMIN_ENABLED
+              value: "true"
+            - name: HODEI_SECURITY__IAM_BOOTSTRAP_ADMIN_SUBJECT
+              value: {{ $iamSubject | quote }}
+            - name: HODEI_SECURITY__IAM_BOOTSTRAP_ADMIN_ISSUER
+              value: {{ $iamIssuer | quote }}
+            - name: HODEI_SECURITY__IAM_BOOTSTRAP_ADMIN_EXTERNAL_SUBJECT
+              value: {{ $iamExternalSubject | quote }}
             {{- end }}
             {{- /* Trusted publishers (HSP-534): opt-in by reference,
             absent from the environment when undeclared — the product

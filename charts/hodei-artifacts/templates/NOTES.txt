@@ -90,6 +90,17 @@ install is headless by design. A profile that wants this as a hard render error 
 security.requireBundleForConsole: true.
 {{- end }}
 
+{{- $iamNotes := .Values.security.iamAdmin | default dict -}}
+{{- $iamOn := eq (toString ($iamNotes.enabled | default false)) "true" -}}
+{{- $authnNotes := .Values.security.authentication | default dict -}}
+{{- if and (eq (toString ($authnNotes.provider | default "")) "oidc") (not $iamOn) }}
+
+DIAGNOSTIC human login (provider only): security.authentication.provider=oidc is declared without security.iamAdmin.enabled, so no authority resolves (issuer, subject) links: every callback fails closed as unlinked and no session is minted. The Deployment is annotated hodei.io/human-login-profile: diagnostic-provider-only; treat this install as a login-flow diagnostic, not a login-capable deployment. To complete interactive login, declare the interactive profile: security.iamAdmin.enabled=true with the bootstrapAdmin trio (first administrator, created from configuration at boot), the complete production-auth bundle, replicaCount=1 and deployment.strategy=Recreate (see fixtures/profile-authentication.yaml).
+{{- end }}
+{{- if and (eq (toString ($authnNotes.provider | default "")) "oidc") $iamOn }}
+
+INTERACTIVE LOCAL human login: the in-process IAM authority resolves (issuer, subject) links and re-validates them on each session request; the first administrator comes from security.iamAdmin.bootstrapAdmin at boot. Links, memberships, login transactions, sessions and the IAM audit history are process-local (the bootstrap is audited inside the process, not in a durable record): a restart loses every session, the audit history and every link beyond the bootstrap administrator (re-created at boot; other identities must be re-linked, and an old cookie then answers 401 on /me until the next login). This profile runs one replica with a Recreate rollout by render construction; do not scale it until a durable session/link backend exists.
+{{- end }}
 The API is stateless{{ if eq $binding.backend "s3" }}: the bytes live in S3 and there is no RocksDB or filesystem
 fallback{{ else }}: the bytes live on the filesystem claim {{ $binding.existingClaim }} with exactly one writer
 (replicaCount 1){{ end }}. It fails closed (not ready) while the Alpha or the object store are
