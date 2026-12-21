@@ -11,6 +11,15 @@
 //! the evidence detail read, to the very record the admission left at
 //! the beginning.
 //!
+//! The projection is NOT invoked from this test (HSP-589): the
+//! application boots through the real `bootstrap` composition, which
+//! spawns the evidence projector with checkpointed frontier commits,
+//! and the test only polls the query surface until the admitted
+//! relation becomes visible. The mount below reuses the projector
+//! registry and frontier the composition wired -- it swaps in the
+//! test's producer profiles and identity doubles, never the
+//! projection path.
+//!
 //! What each case proves:
 //!
 //! - `the_vertical_admits_projects_queries_and_resolves_the_citation`:
@@ -35,6 +44,15 @@
 //!   `403`; a kind of evidence the profile does not admit is `403`; a
 //!   foreign account's subject is the same `404` as a missing one.
 //! - `a_read_without_a_credential_is_401_with_the_bearer_challenge`.
+//! - `the_query_declares_projection_lag_until_the_projector_catches_up`
+//!   (HSP-589 AC2): with the projector's registry disconnected, an
+//!   admitted relation stays invisible and the query says why --
+//!   checkpoint, ledger head and a positive lag, with the coverage
+//!   declaring the projection behind instead of reading absence.
+//! - `after_a_restart_the_projection_resumes_without_duplicating_facts`
+//!   (HSP-589 AC3): a second boot on the same tenant and content
+//!   resumes from the durable checkpoint -- the relation is still
+//!   there exactly once, and a new admission projects exactly once.
 //!
 //! Gated on `HODEI_GRAPH_IT_ENDPOINT` (with `HODEI_REQUIRE_IT=1` a
 //! missing harness fails instead of skipping); serialize with
@@ -67,13 +85,10 @@ use hodei_authz::{
 use hodei_catalog::{CatalogReader, CatalogWriter, DigestScope, RepositoryConfig,
     RepositoryDescriptor, RepositoryFormat, RepositoryMode, repository_hrn};
 use hodei_evidence::application::projector::evidence_hrn as evidence_node_hrn;
-use hodei_evidence::ports::{EventLedger, LedgerCursor};
-use hodei_evidence::{
-    EvidenceGraphProjector, GraphProjector, GraphWriter,
-};
 use hodei_evidence::ContentDigest;
-use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore};
-use hodei_graph_client::GraphClient;
+use hodei_evidence_storage::{
+    DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier,
+};
 use hodei_hub::blob::FileBlobStore;
 use kernel::Hrn;
 use serde_json::{Value, json};
@@ -165,8 +180,6 @@ permit(principal == Iam::User::"hrn:hodei:iam::other:User/mallory",
 
 struct Vertical {
     app: Router,
-    graph: Arc<DgraphGraphStore>,
-    client: Arc<GraphClient>,
     #[allow(dead_code)]
     cas: Arc<FileBlobStore>,
     #[allow(dead_code)]
@@ -178,6 +191,22 @@ struct Vertical {
 }
 
 async fn mount() -> Option<Vertical> {
+    mount_connected(true).await
+}
+
+/// Boots the application the way the product does for this tenant:
+/// through the real `bootstrap` graph profile, which wires the
+/// evidence stores AND spawns the evidence projector (HSP-589). The
+/// mount then swaps only the test doubles -- catalog read/write over
+/// the tenant, the CAS the raw surface writes, the token
+/// authenticator and Cedar bundle, and alice's producer profiles --
+/// reusing the projector registry and frontier the composition
+/// spawned, so the projection path under test is the product's.
+///
+/// With `connected` false the knowledge stores get a fresh registry
+/// nobody drains: admissions land in the ledger and stay unprojected,
+/// which is the state the AC2 lag case needs deterministically.
+async fn mount_connected(connected: bool) -> Option<Vertical> {
     if graph_profile::endpoint().is_none() {
         assert!(
             std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
@@ -188,6 +217,18 @@ async fn mount() -> Option<Vertical> {
     }
     let tenant = GraphTenant::create();
     let tmp = tempfile::tempdir().expect("temp dir");
+    let cas_dir = tmp.path().join("cas");
+    Some(mount_on(tenant, tmp, cas_dir, connected).await)
+}
+
+/// One boot of the vertical on an existing tenant and CAS directory:
+/// the restart case boots a second time here (HSP-589 AC3).
+async fn mount_on(
+    tenant: GraphTenant,
+    tmp: TempDir,
+    cas_dir: std::path::PathBuf,
+    connected: bool,
+) -> Vertical {
     let mut config = AppConfig::default();
     config.security.raw_api_enabled = true;
     config.security.admin_api_enabled = true;
@@ -204,10 +245,29 @@ async fn mount() -> Option<Vertical> {
     .await
     .expect("bootstrap must succeed");
 
+    // The projector the composition spawned: same registry, same
+    // frontier. Disconnected mounts leave both behind and wire their
+    // own undrained pair instead.
+    let wired = state.knowledge().expect("bootstrap wires the knowledge surface");
+    let (projection_streams, projection_frontier) = if connected {
+        (wired.projection_streams.clone(), wired.projection_frontier.clone())
+    } else {
+        let client = tenant.client().await;
+        let frontier = Arc::new(
+            DgraphProjectionFrontier::open(client, &tenant.namespace.to_string())
+                .await
+                .expect("the projection frontier opens"),
+        );
+        (
+            Arc::new(hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new()),
+            frontier,
+        )
+    };
+
     let store = Arc::new(tenant.catalog_store().await);
     let reader: Arc<dyn CatalogReader> = store.clone();
     let writer: Arc<dyn CatalogWriter> = store.clone();
-    let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
+    let cas = Arc::new(FileBlobStore::new(&cas_dir).expect("the CAS"));
     let audit = Arc::new(InMemoryAuditSink::new());
     let content: Arc<dyn hodei_hub::blob::BlobStore> = cas.clone();
     let state = state
@@ -240,17 +300,17 @@ async fn mount() -> Option<Vertical> {
         blob: cas.clone(),
         profiles,
         deployment_inventory: None,
+        projection_streams,
+        projection_frontier,
     });
     let app = build_router(state.with_knowledge(knowledge), &config);
-    Some(Vertical {
+    Vertical {
         app,
-        graph: Arc::new(DgraphGraphStore::new(client.clone())),
-        client,
         cas,
         audit,
         tmp,
         tenant,
-    })
+    }
 }
 
 /// Seeds a hosted raw repository, the way every graph IT of the
@@ -312,36 +372,32 @@ async fn admit(
     .await
 }
 
-/// Projects every event of the account's ledger through the projector
-/// and applies the change sets to the graph, the way a projection pass
-/// does.
-async fn project(v: &Vertical) -> usize {
-    let projector = EvidenceGraphProjector::new();
-    let ledger =
-        hodei_evidence_storage::DgraphEventLedger::open(v.client.clone(), ACCOUNT)
-            .await
-            .expect("the ledger opens");
-    let mut applied = 0;
-    let mut cursor = LedgerCursor::from_position(format!("tenant-{ACCOUNT}"), 0);
+/// Waits until the projector the composition spawned has carried the
+/// admitted relations into the graph, observed only through the query
+/// surface (HSP-589 AC1): the test never projects by hand. Between
+/// passes the answer may still declare its projection lag; the wait
+/// ends on the relation itself, with the lag settled at zero.
+async fn wait_visible(v: &Vertical, subject: &Hrn, expected_total: usize) -> Value {
+    let token = format!("alice@{ACCOUNT}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let page = ledger
-            .read(cursor.clone(), 256)
-            .await
-            .expect("the ledger answers");
-        let done = page.next_cursor.is_none();
-        for event in &page.events {
-            let changes = projector.project(event).expect("the event projects");
-            if !changes.is_empty() {
-                v.graph.apply(changes).await.expect("the change set applies");
-                applied += 1;
-            }
+        let (status, answer) = query(
+            v,
+            Some(&token),
+            json!({ "subject": subject.to_string(), "page_size": 500 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let total = answer["total_edges"].as_u64().unwrap_or(0) as usize;
+        if total >= expected_total && answer["projection_lag"] == json!(0) {
+            return answer;
         }
-        if done {
-            break;
-        }
-        cursor = page.next_cursor.expect("a cursor to resume from");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the projector never made {expected_total} edge(s) visible for {subject}: {answer}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    applied
 }
 
 async fn query(
@@ -480,10 +536,10 @@ async fn the_vertical_admits_projects_queries_and_resolves_the_citation() {
     assert_eq!(again["result"], "already_accepted");
     assert_eq!(again["evidence_id"], json!(evidence_id));
 
-    // PROYECTA: the accepted claim carries the accredited relation
-    // into the graph.
-    let applied = project(&v).await;
-    assert!(applied > 0, "the accepted evidence projects");
+    // PROYECTA (HSP-589): the projector the composition spawned
+    // carries the accepted claim into the graph on its own; this test
+    // never invokes a projection pass, it only observes the query.
+    wait_visible(&v, &the_subject(), 1).await;
 
     // CONSULTA: the bounded walk returns the edge, and the five
     // dimensions are named and measured.
@@ -495,6 +551,11 @@ async fn the_vertical_admits_projects_queries_and_resolves_the_citation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
+    // The projector has caught up in full: the answer carries its
+    // position and the lag is settled (HSP-589 AC2).
+    assert_eq!(answer["projection_lag"], json!(0), "{answer}");
+    assert!(answer["projection_checkpoint"].is_number(), "{answer}");
+    assert!(answer["projection_head"].is_number(), "{answer}");
     assert!(
         answer["coverage"].is_object()
             && answer["authenticity"].is_object()
@@ -588,7 +649,12 @@ async fn the_query_paged_in_two_covers_exactly_what_the_whole_query_covers() {
         first["evidence_id"], second["evidence_id"],
         "two kinds are two claims about the same content"
     );
-    project(&v).await;
+    wait_visible(
+        &v,
+        &artifact_hrn(REGION, ACCOUNT, repo, &ContentDigest::of_bytes(CONTENT)),
+        2,
+    )
+    .await;
 
     let subject = artifact_hrn(REGION, ACCOUNT, repo, &ContentDigest::of_bytes(CONTENT));
     let token = format!("alice@{ACCOUNT}");
@@ -648,7 +714,7 @@ async fn every_returned_edge_is_authorized_and_the_question_is_not_the_answer() 
     assert_eq!(store_content(&v, REPOSITORY, "app.bin").await, StatusCode::CREATED);
     let (status, admitted) = admit(&v, REPOSITORY, "app.bin", "sbom", &format!("alice@{ACCOUNT}")).await;
     assert_eq!(status, StatusCode::CREATED, "{admitted}");
-    project(&v).await;
+    wait_visible(&v, &the_subject(), 1).await;
 
     let subject = the_subject();
     let (status, answer) = query(
@@ -753,6 +819,111 @@ async fn a_read_without_a_credential_is_401_with_the_bearer_challenge() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// HSP-589 AC2: while the projector has not caught up, the query
+/// declares the lag instead of reading an empty graph as an absence.
+/// The mount wires a registry nobody drains, so the admission is
+/// durable in the ledger and deterministically unprojected.
+#[tokio::test]
+async fn the_query_declares_projection_lag_until_the_projector_catches_up() {
+    let Some(v) = mount_connected(false).await else { return };
+    seed_repository(&v, REPOSITORY).await;
+    assert_eq!(store_content(&v, REPOSITORY, "app.bin").await, StatusCode::CREATED);
+    let (status, admitted) = admit(&v, REPOSITORY, "app.bin", "sbom", &format!("alice@{ACCOUNT}")).await;
+    assert_eq!(status, StatusCode::CREATED, "{admitted}");
+
+    let subject = the_subject();
+    let (status, answer) = query(
+        &v,
+        Some(&format!("alice@{ACCOUNT}")),
+        json!({ "subject": subject.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(
+        edges_of(&answer).is_empty(),
+        "nothing was projected: {answer}"
+    );
+    let lag = answer["projection_lag"].as_u64().expect("the lag is declared");
+    assert!(lag > 0, "the delivery is ahead of the projection: {answer}");
+    assert!(
+        answer["projection_head"].is_number(),
+        "the delivered head is named: {answer}"
+    );
+    let missing = answer["coverage"]["coverage"]["partial"]["missing"]
+        .as_array()
+        .expect("the coverage names what it did not cover");
+    assert!(
+        missing
+            .iter()
+            .any(|reason| reason.as_str().unwrap_or_default().contains("projection behind")),
+        "the coverage declares the lag in words: {answer}"
+    );
+}
+
+/// HSP-589 AC3: a restart resumes from the durable checkpoint. The
+/// relation admitted before the restart is still there exactly once
+/// -- no duplicated fact, no replay -- its citation still resolves,
+/// and a new admission after the restart projects exactly once.
+#[tokio::test]
+async fn after_a_restart_the_projection_resumes_without_duplicating_facts() {
+    let Some(first) = mount().await else { return };
+    seed_repository(&first, REPOSITORY).await;
+    assert_eq!(
+        store_content(&first, REPOSITORY, "app.bin").await,
+        StatusCode::CREATED
+    );
+    let (status, admitted) = admit(&first, REPOSITORY, "app.bin", "sbom", &format!("alice@{ACCOUNT}")).await;
+    assert_eq!(status, StatusCode::CREATED, "{admitted}");
+    let subject = the_subject();
+    let before = wait_visible(&first, &subject, 1).await;
+    assert_eq!(edges_of(&before).len(), 1, "{before}");
+    let cited_before = before["edges"][0]["evidence_id"].as_str().unwrap().to_string();
+
+    // The restart: a fresh boot on the same tenant namespace and the
+    // same content store. The first boot's projector loop may still
+    // be alive in this process; the frontier serializes both on the
+    // same checkpoint, which is part of what is being proven.
+    let locator = first.tenant.locator();
+    let tenant = GraphTenant::from_locator(&locator).expect("the tenant locator resolves");
+    let cas_dir = first.tmp.path().join("cas");
+    let second = mount_on(tenant, tempfile::tempdir().expect("temp dir"), cas_dir, true).await;
+
+    let (status, after) = query(
+        &second,
+        Some(&format!("alice@{ACCOUNT}")),
+        json!({ "subject": subject.to_string(), "page_size": 500 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(
+        edges_of(&after),
+        edges_of(&before),
+        "the restart neither lost nor duplicated the projected relation: {after}"
+    );
+    assert_eq!(after["total_edges"], json!(1), "{after}");
+    assert_eq!(after["projection_lag"], json!(0), "{after}");
+
+    let (status, detail) = evidence_detail(&second, Some(&format!("alice@{ACCOUNT}")), &cited_before).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["evidence_id"], json!(cited_before));
+
+    // A new admission after the restart projects exactly once more:
+    // two edges, distinct, no replay of the first.
+    let (status, second_admission) = admit(&second, REPOSITORY, "app.bin", "scan_result", &format!("alice@{ACCOUNT}")).await;
+    assert_eq!(status, StatusCode::CREATED, "{second_admission}");
+    let settled = wait_visible(&second, &subject, 2).await;
+    let edges = edges_of(&settled);
+    assert_eq!(edges.len(), 2, "{settled}");
+    let mut distinct = edges.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 2, "no fact was projected twice: {settled}");
+    assert!(
+        edges.iter().any(|edge| edge.contains(&cited_before)),
+        "the pre-restart citation still sustains its edge: {settled}"
+    );
 }
 
 async fn send_with_headers(
