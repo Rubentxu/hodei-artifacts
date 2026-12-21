@@ -163,19 +163,23 @@ async fn record_missing(
 /// carries a derived record identity.
 ///
 /// The claim ends at the evidence node named by the record identity,
-/// with the digest's colon flattened by the HRN. Only the exact
-/// `-sha256-<64 hex>` tail at the very end reconstructs unambiguously;
-/// anything else names no record this way.
+/// with the digest's colon flattened by the HRN. The identity itself
+/// may contain `/` (subjects, external identities), so the resource is
+/// everything after the evidence type marker, and only the exact
+/// `-sha256-<64 hex>` tail at the very end reconstructs
+/// unambiguously: the digest is the last field of every derivation.
+/// Anything else names no record this way.
 fn record_id_of_claim(claim: &RelationClaim) -> Option<EvidenceId> {
     let text = claim.to.to_string();
-    let resource = text.rsplit('/').next()?;
-    let start = resource.rfind("-sha256-")?;
-    let hex = &resource[start + "-sha256-".len()..];
-    let is_digest = hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    is_digest.then(|| EvidenceId::new(format!("{}-sha256:{hex}", &resource[..start])))
+    let resource = text.splitn(2, ":Evidence/").nth(1)?;
+    let tail = "-sha256-";
+    let hex_start = resource.len().checked_sub(tail.len() + 64)?;
+    let (prefix, tail_and_hex) = resource.split_at(hex_start);
+    let hex = tail_and_hex.strip_prefix(tail)?;
+    let is_digest = hex
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    is_digest.then(|| EvidenceId::new(format!("{prefix}-sha256:{hex}")))
 }
 
 /// Projects a stream into the graph, from where the checkpoint left it.
@@ -397,4 +401,46 @@ where
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::projector::evidence_hrn;
+    use crate::domain::graph::{NodeKind, RelationType};
+
+    fn claim_to(identity: &str) -> RelationClaim {
+        let tenant = kernel::Hrn::from_string("hrn:hodei:artifacts:eu:acme:Artifact/repo-a/x")
+            .expect("an hrn");
+        RelationClaim {
+            relation: RelationType::Produced,
+            from: tenant.clone(),
+            to: evidence_hrn(&tenant, &EvidenceId::new(identity)),
+            from_kind: NodeKind::Artifact,
+            to_kind: NodeKind::Evidence,
+        }
+    }
+
+    /// The claim reconstruction reads the record back from the evidence
+    /// node even when the identity itself carries `/` separators, in
+    /// either derivation era: the digest tail is anchored at the end.
+    #[test]
+    fn a_claim_names_its_record_back_through_the_evidence_node() {
+        let hex = "a".repeat(64);
+        for identity in [
+            format!("evd2-71-x/y/z-sbom71-sha256:{hex}"),
+            format!("evd-sbom-p1-acme/path/file.bin-sha256:{hex}"),
+        ] {
+            let recovered =
+                record_id_of_claim(&claim_to(&identity)).expect("the claim names a record");
+            assert_eq!(recovered.as_str(), identity);
+        }
+    }
+
+    /// A claim whose evidence end does not end in a digest names no
+    /// record this way.
+    #[test]
+    fn a_claim_without_a_digest_tail_names_no_record() {
+        assert!(record_id_of_claim(&claim_to("evd2-not-a-digest")).is_none());
+    }
 }

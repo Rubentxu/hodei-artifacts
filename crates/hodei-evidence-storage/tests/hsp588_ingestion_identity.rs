@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hodei_evidence::{
-    ContentDigest, ContentStore, EventEnvelope, EventId, EventLedger, EventPage, EvidenceId,
-    EvidenceIngestion, EvidenceRecord, EvidenceStore, EvidenceType, EvidenceVerification,
-    ExpectedVersion, IngestionEnvelope, IngestionOutcome, IngestionRequest, LedgerCursor,
-    LedgerError, Normalization, Producer, SourceRef, StoreError,
+    ContentDigest, ContentStore, EventEnvelope, EventId, EventLedger, EventPage, EventType,
+    EvidenceId, EvidenceIngestion, EvidencePayload, EvidenceRecord, EvidenceStore, EvidenceType,
+    EvidenceVerification, ExpectedVersion, IdempotencyKey, IngestionEnvelope, IngestionOutcome,
+    IngestionRequest, LedgerCursor, LedgerError, Normalization, Producer, SourceRef, StoreError,
 };
 use hodei_evidence_storage::{HmacEnvelopeAuthenticator, ProducerCredentials};
 use kernel::Hrn;
@@ -174,6 +174,7 @@ impl EventLedger for RamLedger {
 struct Fixture {
     service: EvidenceIngestion,
     evidence: Arc<RamEvidence>,
+    ledger: Arc<RamLedger>,
     auth: Arc<HmacEnvelopeAuthenticator>,
 }
 
@@ -188,14 +189,16 @@ impl Fixture {
                 accounts: vec!["acme".into()],
             },
         );
+        let ledger = Arc::new(RamLedger::default());
         Self {
             service: EvidenceIngestion::new(
                 Arc::new(RamContent::default()),
                 evidence.clone(),
-                Arc::new(RamLedger::default()),
+                ledger.clone(),
                 auth.clone(),
             ),
             evidence,
+            ledger,
             auth,
         }
     }
@@ -346,6 +349,68 @@ async fn the_same_external_identity_and_bytes_for_another_subject_is_refused() {
     assert!(
         result.is_err(),
         "the colliding delivery must be refused, not misattributed: {result:?}"
+    );
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+}
+
+/// A delivery whose acceptance event was recorded under the legacy
+/// identity derivation, and whose record had not landed when the
+/// derivation changed, reconciles on retry: the event is confirmed by
+/// its stable key (every field but the record identity's format
+/// matches) and the record lands under the current identity.
+#[tokio::test]
+async fn a_retry_straddling_the_identity_change_reconciles_with_its_legacy_event() {
+    let fixture = Fixture::new();
+    let request = fixture.request("repo-a");
+    let envelope = &request.envelope;
+    let key = IdempotencyKey::derive(
+        &envelope.producer,
+        &envelope.source,
+        &envelope.content_digest,
+        envelope.normalization.major_version(),
+    );
+    let legacy_id = format!(
+        "evd-{}-{}-{}-{}",
+        envelope.evidence_type,
+        envelope.producer.id,
+        envelope.source.external_id.as_deref().unwrap_or("none"),
+        envelope.content_digest
+    );
+    let event = EventEnvelope::builder(
+        EventId::new("evt-legacy"),
+        envelope.tenant_hrn.clone(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 0)
+    .occurred_at(envelope.observed_at)
+    .recorded_at(envelope.observed_at)
+    .producer(envelope.producer.clone())
+    .idempotency_key(key)
+    .typed_payload(EvidencePayload {
+        evidence_id: EvidenceId::new(envelope.content_digest.to_string()),
+        tenant_hrn: envelope.tenant_hrn.clone(),
+        content_digest: envelope.content_digest.to_string(),
+        record_id: Some(EvidenceId::new(legacy_id)),
+        supersedes: None,
+        relation_claim: None,
+    })
+    .expect("the payload serializes")
+    .build();
+    fixture
+        .ledger
+        .append(ExpectedVersion::Absent, event)
+        .await
+        .expect("the legacy event lands");
+
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("the retry reconciles");
+    let accepted_id = outcome.evidence_id().expect("accepted").clone();
+    assert!(
+        accepted_id.as_str().starts_with("evd2-"),
+        "the record lands under the current identity: {accepted_id}"
     );
     assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
 }

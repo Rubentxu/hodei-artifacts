@@ -79,18 +79,14 @@ impl GraphProjector for EvidenceGraphProjector {
             else {
                 return Ok(changes);
             };
-            let mut changes = changes;
-            for support in withdrawal_supports(&superseded) {
-                changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
-                    claim.relation.clone(),
-                    claim.from.clone(),
-                    claim.to.clone(),
-                    payload.tenant_hrn.clone(),
-                    support,
-                    event.occurred_at(),
-                ));
-            }
-            return Ok(changes);
+            return Ok(changes.with_withdrawal(GraphRelationWithdrawal::new(
+                claim.relation.clone(),
+                claim.from.clone(),
+                claim.to.clone(),
+                payload.tenant_hrn.clone(),
+                withdrawal_support(&superseded),
+                event.occurred_at(),
+            )));
         }
 
         if !matches!(event.event_type(), EventType::EvidenceAccepted) {
@@ -105,10 +101,12 @@ impl GraphProjector for EvidenceGraphProjector {
         };
 
         // The support a relation carries is the concrete evidence
-        // record when the event names one, and the content digest for
-        // historical events that carry none. The digest alone cannot
-        // tell two producers, or two repositories, apart: the same
-        // bytes are the same object, not the same evidence.
+        // record when the event names one under the current derivation,
+        // and the content digest for historical events: the projector
+        // that wrote those named the support by digest alone. The
+        // digest alone cannot tell two producers, or two repositories,
+        // apart -- the same bytes are the same object, not the same
+        // evidence -- which is why current events name their record.
         let support = support_of(&payload);
 
         // The piece of evidence itself is a node.
@@ -152,51 +150,56 @@ impl GraphProjector for EvidenceGraphProjector {
         // the relation the new support claims and the evidence it replaces;
         // nothing that other evidence holds up is touched.
         if let Some(previous) = payload.supersedes.clone() {
-            for withdrawn in withdrawal_supports(&previous) {
-                changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
-                    claim.relation.clone(),
-                    claim.from.clone(),
-                    claim.to.clone(),
-                    payload.tenant_hrn.clone(),
-                    withdrawn,
-                    event.occurred_at(),
-                ));
-            }
+            changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
+                claim.relation.clone(),
+                claim.from.clone(),
+                claim.to.clone(),
+                payload.tenant_hrn.clone(),
+                withdrawal_support(&previous),
+                event.occurred_at(),
+            ));
         }
 
         Ok(changes)
     }
 }
 
-/// The support an acceptance records: the identity of the concrete
-/// evidence record when the event names one, and the content digest --
-/// the identity of the object -- for historical events stored before
-/// the payload carried `record_id`.
+/// The support an acceptance records.
+///
+/// An event that names its record under the current derivation records
+/// the support under that record identity: two producers, or two
+/// repositories, over the same bytes keep two supports. Every earlier
+/// event -- no `record_id`, or one derived by the legacy encoding --
+/// records the support under the content digest, the identity of the
+/// object, exactly as the projector that first read it did: a rebuild
+/// replays the same graph the ledger always produced.
 fn support_of(payload: &EvidencePayload) -> EvidenceId {
-    payload
-        .record_id
-        .clone()
-        .unwrap_or_else(|| payload.evidence_id.clone())
+    match &payload.record_id {
+        Some(record_id) if crate::application::ingestion::is_current_identity(record_id) => {
+            record_id.clone()
+        }
+        _ => payload.evidence_id.clone(),
+    }
 }
 
-/// The supports a revision withdraws for the evidence it replaces.
+/// The one support a revision withdraws for the evidence it replaces,
+/// named the way its acceptance recorded it.
 ///
-/// The replaced record is named by its derived identity, whose last
-/// segment is its content digest. Acceptances recorded the support
-/// under that identity, and historical acceptances recorded it under
-/// the digest alone, so the withdrawal names both forms when they
-/// differ. Deleting a support that is not there is a no-op at the
-/// store, which keeps a replay idempotent and leaves every other
-/// support -- another producer's, another repository's -- untouched.
-fn withdrawal_supports(supersedes: &EvidenceId) -> Vec<EvidenceId> {
-    let mut supports = vec![supersedes.clone()];
-    if let Some((_, suffix)) = supersedes.as_str().rsplit_once('-')
-        && is_sha256_digest(suffix)
-        && suffix != supersedes.as_str()
-    {
-        supports.push(EvidenceId::new(suffix));
+/// The superseded identity says which era recorded it. A current
+/// identity was recorded verbatim. A legacy identity ends in its
+/// content digest, and the historical projector recorded the support
+/// under that digest. Exactly one name is withdrawn: the digest is
+/// shared by every record over the same bytes, so withdrawing it for a
+/// current record could delete another producer's or another
+/// repository's support of the same relation.
+fn withdrawal_support(supersedes: &EvidenceId) -> EvidenceId {
+    if crate::application::ingestion::is_current_identity(supersedes) {
+        return supersedes.clone();
     }
-    supports
+    match supersedes.as_str().rsplit_once('-') {
+        Some((_, suffix)) if is_sha256_digest(suffix) => EvidenceId::new(suffix),
+        _ => supersedes.clone(),
+    }
 }
 
 /// Whether the text is the way a sha256 content digest is written.

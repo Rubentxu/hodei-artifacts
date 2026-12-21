@@ -661,6 +661,13 @@ impl EvidenceIngestion {
         }
         if let (Some(recorded), Some(wanted)) = (&payload.record_id, &intended.record_id)
             && recorded != wanted
+            // One direction only: the recorded event was written under a
+            // legacy identity derivation and this delivery derives the
+            // current one -- a retry straddling the derivation change,
+            // with every other field already verified identical above.
+            // The reverse, or two current identities that differ, is a
+            // foreign event behind this key.
+            && !(is_current_identity(wanted) && !is_current_identity(recorded))
         {
             return Err(differs("record identity"));
         }
@@ -761,6 +768,45 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
     Ok(())
 }
 
+/// The prefix of the current evidence identity derivation.
+///
+/// Identities derived before this prefix existed concatenated free-text
+/// fields with `-` separators, so two different tuples could derive the
+/// same identity by shifting a boundary. The current derivation
+/// length-prefixes every field. The prefix keeps the eras apart: a
+/// recorded support, a withdrawal or a reconciled event can tell which
+/// derivation named a record from the identity alone.
+pub const CURRENT_IDENTITY_PREFIX: &str = "evd2-";
+
+/// Whether an evidence identity was derived by the current encoding.
+pub fn is_current_identity(identity: &EvidenceId) -> bool {
+    identity.as_str().starts_with(CURRENT_IDENTITY_PREFIX)
+}
+
+/// Writes one field as `<byte-length>-<bytes>`.
+///
+/// A reader parses the length, then takes exactly that many bytes: no
+/// value can forge a boundary inside another field, whatever it
+/// contains -- hyphens, separators, text that looks like a length.
+fn enc_field(out: &mut String, value: &str) {
+    out.push_str(&value.len().to_string());
+    out.push('-');
+    out.push_str(value);
+}
+
+/// Writes an optional field with a tag a reader cannot confuse: `n`
+/// for absent, `s` followed by the length-prefixed value for present.
+/// Absent is not any present value, including the empty string.
+fn enc_optional(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            out.push('s');
+            enc_field(out, value);
+        }
+        None => out.push('n'),
+    }
+}
+
 /// The identity of a piece of evidence, derived from what makes it
 /// different from another one.
 ///
@@ -770,34 +816,35 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
 /// relation will end at.
 ///
 /// Three identities stay apart here. The **object** is the content
-/// digest, the last segment: two repositories can hold the same bytes.
+/// digest, the last field: two repositories can hold the same bytes.
 /// The **evidence** is this derivation: the scope (tenant), the subject
-/// it speaks about, the kind, the producer, the producer's external
-/// identity and the object. The same bytes from the same producer under
-/// the same external identity spoken about another subject are another
-/// evidence, because the subject is part of what makes it different.
-/// Repeating the same delivery derives the same identity, so the
-/// repetition stays idempotent.
+/// list it speaks about, the kind, the producer (kind and id), the
+/// producer's external identity and the object. The same bytes from the
+/// same producer under the same external identity spoken about another
+/// subject are another evidence, because the subject is part of what
+/// makes it different. Repeating the same delivery derives the same
+/// identity, so the repetition stays idempotent.
+///
+/// Every field is length-prefixed, so the tuple cannot be
+/// repartitioned: `("p1-x", "e")` and `("p1", "x-e")` derive different
+/// identities, and an absent external identity derives a different one
+/// from every present value. The digest stays the last field so the
+/// reconstructions that read it back from an evidence node -- the
+/// record a claim names, the digest a legacy withdrawal withdraws --
+/// keep their `-sha256-<hex>` tail.
 pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
-    let subjects = if envelope.subject_refs.is_empty() {
-        "none".to_string()
-    } else {
-        envelope
-            .subject_refs
-            .iter()
-            .map(|subject| subject.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    format!(
-        "evd-{}-{}-{}-{}-{}-{}",
-        envelope.tenant_hrn,
-        subjects,
-        envelope.evidence_type,
-        envelope.producer.id,
-        envelope.source.external_id.as_deref().unwrap_or("none"),
-        envelope.content_digest
-    )
+    let mut identity = String::from(CURRENT_IDENTITY_PREFIX);
+    enc_field(&mut identity, &envelope.tenant_hrn.to_string());
+    enc_field(&mut identity, &envelope.subject_refs.len().to_string());
+    for subject in &envelope.subject_refs {
+        enc_field(&mut identity, &subject.to_string());
+    }
+    enc_field(&mut identity, &envelope.evidence_type.to_string());
+    enc_field(&mut identity, &envelope.producer.kind);
+    enc_field(&mut identity, &envelope.producer.id);
+    enc_optional(&mut identity, envelope.source.external_id.as_deref());
+    enc_field(&mut identity, &envelope.content_digest.to_string());
+    identity
 }
 
 /// The record of the evidence of an envelope.

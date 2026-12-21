@@ -154,16 +154,16 @@ fn accepted_event(id: &str, repository: &str, record_id: &str) -> EventEnvelope 
 fn two_producers_on_the_same_bytes_keep_two_supports() {
     let projector = EvidenceGraphProjector::new();
     let first = projector
-        .project(&accepted_event("evt-1", "repo-a", "evd-record-one"))
+        .project(&accepted_event("evt-1", "repo-a", "evd2-record-one"))
         .expect("projects");
     let second = projector
-        .project(&accepted_event("evt-2", "repo-a", "evd-record-two"))
+        .project(&accepted_event("evt-2", "repo-a", "evd2-record-two"))
         .expect("projects");
     let support_of = |changes: &hodei_evidence::GraphChangeSet| {
         changes.relations[0].evidence_id.as_str().to_string()
     };
-    assert_eq!(support_of(&first), "evd-record-one");
-    assert_eq!(support_of(&second), "evd-record-two");
+    assert_eq!(support_of(&first), "evd2-record-one");
+    assert_eq!(support_of(&second), "evd2-record-two");
     assert_ne!(support_of(&first), support_of(&second));
 }
 
@@ -176,12 +176,12 @@ fn withdrawing_one_support_names_that_record_only() {
         evidence_id: EvidenceId::new(digest().to_string()),
         tenant_hrn: artifact("repo-a"),
         content_digest: digest().to_string(),
-        record_id: Some(EvidenceId::new("evd-record-one-withdrawn")),
-        supersedes: Some(EvidenceId::new("evd-record-one")),
+        record_id: Some(EvidenceId::new("evd2-record-one-withdrawn")),
+        supersedes: Some(EvidenceId::new("evd2-record-one")),
         relation_claim: Some(RelationClaim {
             relation: RelationType::Produced,
             from: artifact("repo-a"),
-            to: evidence_node("repo-a", "evd-record-one"),
+            to: evidence_node("repo-a", "evd2-record-one"),
             from_kind: NodeKind::Artifact,
             to_kind: NodeKind::Evidence,
         }),
@@ -203,13 +203,10 @@ fn withdrawing_one_support_names_that_record_only() {
         .iter()
         .map(|w| w.evidence_id.as_str())
         .collect();
-    assert!(
-        withdrawn.contains(&"evd-record-one"),
-        "the withdrawal names the withdrawn record: {withdrawn:?}"
-    );
-    assert!(
-        !withdrawn.contains(&"evd-record-two"),
-        "the other producer's support stays: {withdrawn:?}"
+    assert_eq!(
+        withdrawn,
+        vec!["evd2-record-one"],
+        "exactly one support is withdrawn: the record named verbatim, never the shared digest"
     );
 }
 
@@ -231,4 +228,128 @@ fn a_historical_event_without_record_id_still_projects() {
     let payload: EvidencePayload =
         serde_json::from_value(value).expect("the historical payload reads");
     assert_eq!(payload.record_id, None);
+}
+
+/// Q1: free-text fields share no separator that a value can forge. The
+/// producer/external boundary cannot shift: ("p1-x", "e") and ("p1",
+/// "x-e") are different tuples and must derive different identities.
+#[test]
+fn the_producer_external_boundary_cannot_shift() {
+    let mut left = envelope_in("repo-a");
+    left.producer.id = "p1-x".into();
+    left.source = SourceRef::by_external_id("e");
+    let mut right = envelope_in("repo-a");
+    right.producer.id = "p1".into();
+    right.source = SourceRef::by_external_id("x-e");
+    assert_ne!(
+        evidence_identity(&left),
+        evidence_identity(&right),
+        "adjacent free-text fields must not be repartitionable"
+    );
+}
+
+/// Q1: an absent external identity is not the external identity "none".
+#[test]
+fn an_absent_external_identity_is_not_some_none() {
+    let mut absent = envelope_in("repo-a");
+    absent.source = SourceRef {
+        external_id: None,
+        uri: None,
+    };
+    let mut some_none = envelope_in("repo-a");
+    some_none.source = SourceRef::by_external_id("none");
+    assert_ne!(
+        evidence_identity(&absent),
+        evidence_identity(&some_none),
+        "None and Some(\"none\") are different deliveries"
+    );
+}
+
+/// Q1: a free `Other` evidence type carrying hyphens cannot shift its
+/// boundary against the producer.
+#[test]
+fn a_free_evidence_type_cannot_shift_into_the_producer() {
+    let mut left = envelope_in("repo-a");
+    left.evidence_type = EvidenceType::Other("x-p1".into());
+    left.producer.id = "e".into();
+    let mut right = envelope_in("repo-a");
+    right.evidence_type = EvidenceType::Other("x".into());
+    right.producer.id = "p1-e".into();
+    assert_ne!(
+        evidence_identity(&left),
+        evidence_identity(&right),
+        "a free-form type must not be repartitionable against the producer"
+    );
+}
+
+/// Q1: the producer kind is part of who produced: the same id under
+/// another kind is another producer.
+#[test]
+fn the_producer_kind_distinguishes_the_identity() {
+    let mut left = envelope_in("repo-a");
+    left.producer.kind = "connector".into();
+    let mut right = envelope_in("repo-a");
+    right.producer.kind = "service".into();
+    assert_ne!(evidence_identity(&left), evidence_identity(&right));
+}
+
+/// Withdrawal, legacy era: a superseded record named by the legacy
+/// derivation was recorded under its content digest, so exactly that
+/// digest is withdrawn -- one withdrawal, the digest form.
+#[test]
+fn withdrawing_a_legacy_support_names_its_digest_only() {
+    let projector = EvidenceGraphProjector::new();
+    let legacy = format!("evd-sbom-p1-ext-{}", digest());
+    let payload = EvidencePayload {
+        evidence_id: EvidenceId::new(digest().to_string()),
+        tenant_hrn: artifact("repo-a"),
+        content_digest: digest().to_string(),
+        record_id: None,
+        supersedes: Some(EvidenceId::new(&legacy)),
+        relation_claim: Some(RelationClaim {
+            relation: RelationType::Produced,
+            from: artifact("repo-a"),
+            to: evidence_node("repo-a", &legacy),
+            from_kind: NodeKind::Artifact,
+            to_kind: NodeKind::Evidence,
+        }),
+    };
+    let event = EventEnvelope::builder(
+        EventId::new("evt-legacy-3"),
+        artifact("repo-a"),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 2)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(payload)
+    .expect("the payload serializes")
+    .build();
+    let changes = projector.project(&event).expect("projects");
+    let withdrawn: Vec<&str> = changes
+        .withdrawals
+        .iter()
+        .map(|w| w.evidence_id.as_str())
+        .collect();
+    assert_eq!(
+        withdrawn,
+        vec![digest().to_string().as_str()],
+        "the legacy era withdraws the digest form alone: {withdrawn:?}"
+    );
+}
+
+/// Q1 control: the exact same tuple derives the exact same identity,
+/// and a different subject list (one subject repeated) differs.
+#[test]
+fn the_same_tuple_derives_the_same_identity() {
+    assert_eq!(
+        evidence_identity(&envelope_in("repo-a")),
+        evidence_identity(&envelope_in("repo-a"))
+    );
+    let mut doubled = envelope_in("repo-a");
+    doubled.subject_refs.push(doubled.subject_refs[0].clone());
+    assert_ne!(
+        evidence_identity(&envelope_in("repo-a")),
+        evidence_identity(&doubled)
+    );
 }
