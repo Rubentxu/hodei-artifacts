@@ -715,6 +715,24 @@ fn support_names_record(support: &str, record: &EvidenceRecord, digest_holders: 
         || (digest_holders == 1 && support == record.content().digest.to_string())
 }
 
+/// How far the evidence projection trails the ledger (HSP-589 AC2),
+/// from the two positions a query managed to read: the projector's
+/// checkpoint -- the next position it has yet to project, absent when
+/// it never started -- and the ledger head -- the last delivered
+/// position, absent when the stream is empty.
+///
+/// The lag is the delivered end (`head + 1`) minus the checkpoint.
+/// A checkpoint past the delivered end claims events that were never
+/// delivered: the two stores disagree, and saturating that to zero
+/// would answer "caught up" on contradictory evidence -- the answer
+/// degrades to unread (`None`, partial coverage) exactly like a read
+/// that failed, never to a clean zero.
+fn projection_lag_of(checkpoint: Option<u64>, head: Option<u64>) -> Option<u64> {
+    let delivered_end = head.map(|head| head + 1).unwrap_or(0);
+    let done = checkpoint.unwrap_or(0);
+    (done <= delivered_end).then(|| delivered_end - done)
+}
+
 /// The bounded query, over the stores, after the gates.
 pub(crate) async fn run_query(
     stores: &KnowledgeStores,
@@ -945,15 +963,13 @@ pub(crate) async fn run_query(
     };
     let projection_checkpoint = checkpoint_read.as_ref().ok().copied().flatten();
     let projection_head = head_read.as_ref().ok().copied().flatten();
-    // An empty stream is caught up, not unread: only a failed read
-    // leaves the lag unknown.
+    // An empty stream is caught up, not unread: only a failed read --
+    // or a checkpoint that claims more than was ever delivered --
+    // leaves the lag unknown (see `projection_lag_of`).
     let projection_lag = if checkpoint_read.is_err() || head_read.is_err() {
         None
     } else {
-        Some(match projection_head {
-            None => 0,
-            Some(head) => (head + 1).saturating_sub(projection_checkpoint.unwrap_or(0)),
-        })
+        projection_lag_of(projection_checkpoint, projection_head)
     };
     match projection_lag {
         Some(lag) if lag > 0 => {
@@ -976,9 +992,10 @@ pub(crate) async fn run_query(
             }
         }
         None => {
-            let reason = "evidence projection position unreadable: the checkpoint or the \
-                          ledger head could not be read; this answer cannot say whether the \
-                          graph holds every delivery"
+            let reason = "evidence projection position unreadable: the checkpoint and the \
+                          ledger head could not be reconciled (a read failed, or the \
+                          checkpoint claims more than was delivered); this answer cannot \
+                          say whether the graph holds every delivery"
                 .to_string();
             match &mut report.coverage.coverage {
                 KnowledgeCoverage::Partial { missing: reasons } => reasons.push(reason),
@@ -1598,6 +1615,26 @@ fn audit_admission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The projection lag is the delivered end minus the checkpoint,
+    /// and a checkpoint past the delivered end is unread, never a
+    /// saturated zero: contradictory positions degrade like a failed
+    /// read (HSP-589 AC2 honesty).
+    #[test]
+    fn a_checkpoint_beyond_the_delivered_head_is_unread_not_zero() {
+        // Nothing delivered, nothing projected: caught up.
+        assert_eq!(projection_lag_of(None, None), Some(0));
+        assert_eq!(projection_lag_of(Some(0), None), Some(0));
+        // Caught up exactly: checkpoint is the next position to project.
+        assert_eq!(projection_lag_of(Some(3), Some(2)), Some(0));
+        // Behind: delivered end minus checkpoint.
+        assert_eq!(projection_lag_of(Some(1), Some(2)), Some(2));
+        assert_eq!(projection_lag_of(None, Some(2)), Some(3));
+        // The checkpoint claims more than was ever delivered: the
+        // stores disagree, so the lag is unknown -- never zero.
+        assert_eq!(projection_lag_of(Some(5), Some(2)), None);
+        assert_eq!(projection_lag_of(Some(1), None), None);
+    }
 
     fn record(id: &str, content: &str) -> EvidenceRecord {
         let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")

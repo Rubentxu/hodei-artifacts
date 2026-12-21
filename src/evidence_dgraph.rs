@@ -94,56 +94,98 @@ pub fn spawn_evidence_projector(
     evidence: Arc<dyn EvidenceStore>,
     streams: Arc<ProjectionStreams>,
 ) {
+    // The supervisor (HSP-589): the projector loop runs as a worker
+    // under watch. An unsupervised spawn that panics -- or simply
+    // ends -- would stop the projection silently until the process
+    // restarts, with the query declaring a growing lag nobody
+    // attends. Here the end of the worker, panic or clean exit, is
+    // logged and the loop is relaunched; the durable checkpoint
+    // guarantees the relaunch resumes without duplicating a fact
+    // (the frontier deduplicates by delivery).
     tokio::spawn(async move {
-        let projector = hodei_evidence::EvidenceGraphProjector::new();
-        let mut tick = tokio::time::interval(PROJECTOR_INTERVAL);
         loop {
-            tick.tick().await;
-            for stream in streams.snapshot() {
-                let Some(account) = stream.strip_prefix("tenant-") else {
+            let worker = tokio::spawn(projector_loop(
+                client.clone(),
+                frontier.clone(),
+                evidence.clone(),
+                streams.clone(),
+            ));
+            match worker.await {
+                Ok(()) => {
+                    tracing::warn!("the evidence projector loop ended; restarting it");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the evidence projector loop panicked or was cancelled; restarting it"
+                    );
+                }
+            }
+            // A breath before relaunching: a worker that dies
+            // instantly and deterministically must stay visible in
+            // the log without spinning on it.
+            tokio::time::sleep(PROJECTOR_INTERVAL).await;
+        }
+    });
+}
+
+/// The projector loop itself: one catch-up pass per registered stream
+/// per interval. Run under the supervisor in
+/// [`spawn_evidence_projector`], never bare.
+async fn projector_loop(
+    client: Arc<GraphClient>,
+    frontier: Arc<DgraphProjectionFrontier>,
+    evidence: Arc<dyn EvidenceStore>,
+    streams: Arc<ProjectionStreams>,
+) {
+    let projector = hodei_evidence::EvidenceGraphProjector::new();
+    let mut tick = tokio::time::interval(PROJECTOR_INTERVAL);
+    loop {
+        tick.tick().await;
+        for stream in streams.snapshot() {
+            let Some(account) = stream.strip_prefix("tenant-") else {
+                continue;
+            };
+            let ledger = match DgraphEventLedger::open(client.clone(), account).await {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    tracing::warn!(%stream, %error, "the evidence projector could not open the ledger");
                     continue;
-                };
-                let ledger = match DgraphEventLedger::open(client.clone(), account).await {
-                    Ok(ledger) => ledger,
-                    Err(error) => {
-                        tracing::warn!(%stream, %error, "the evidence projector could not open the ledger");
-                        continue;
-                    }
-                };
-                match project_stream_via_frontier::<
-                    DgraphEventLedger,
-                    hodei_evidence::EvidenceGraphProjector,
-                    DgraphProjectionFrontier,
-                >(
-                    &ledger,
-                    &projector,
-                    frontier.as_ref(),
-                    evidence.as_ref(),
-                    EVIDENCE_PROJECTOR_CONSUMER,
-                    &stream,
-                )
-                .await
-                {
-                    Ok(report) if report.events_read > 0 => {
-                        tracing::debug!(
-                            %stream,
-                            events_read = report.events_read,
-                            events_applied = report.events_applied,
-                            checkpoint = report.checkpoint,
-                            "the evidence projector caught a stream up"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        // The checkpoint did not move: the lag stays
-                        // visible to the query and the next pass tries
-                        // the same event again.
-                        tracing::warn!(%stream, %error, "the evidence projector could not project");
-                    }
+                }
+            };
+            match project_stream_via_frontier::<
+                DgraphEventLedger,
+                hodei_evidence::EvidenceGraphProjector,
+                DgraphProjectionFrontier,
+            >(
+                &ledger,
+                &projector,
+                frontier.as_ref(),
+                evidence.as_ref(),
+                EVIDENCE_PROJECTOR_CONSUMER,
+                &stream,
+            )
+            .await
+            {
+                Ok(report) if report.events_read > 0 => {
+                    tracing::debug!(
+                        %stream,
+                        events_read = report.events_read,
+                        events_applied = report.events_applied,
+                        checkpoint = report.checkpoint,
+                        "the evidence projector caught a stream up"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    // The checkpoint did not move: the lag stays
+                    // visible to the query and the next pass tries
+                    // the same event again.
+                    tracing::warn!(%stream, %error, "the evidence projector could not project");
                 }
             }
         }
-    });
+    }
 }
 
 /// The reader of the accepted evidence, over Dgraph.
