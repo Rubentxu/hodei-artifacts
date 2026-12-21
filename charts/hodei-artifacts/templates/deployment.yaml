@@ -324,27 +324,31 @@ values are identifiers, not secrets. */}}
 {{- if and $iamEnabled (lt $effectiveBundleDeclared 4) -}}
 {{- fail "security.iamAdmin.enabled is true but the production-auth bundle is incomplete: the Iam actions cannot be declared or checked without a bundle schema, so the binary refuses to boot. Declare the full bundle (security.authIssuer, security.authAudience, security.authorizationPolicyPath, security.authorizationSchemaPath, plus secrets.existingSecret), or set security.iamAdmin.enabled=false" -}}
 {{- end -}}
-{{- /* Interactive local profile: oidc login with the IAM authority
-resolves links, sessions and transactions from process-local
-state, so the deployment must run as exactly one replica with a
-non-overlapping rollout. An HPA, replicaCount above 1 or a
-RollingUpdate would split or overlap that state (a callback or a
-session landing on another replica finds nothing and fails
-closed), so the render refuses them instead of announcing a
-login profile that cannot complete. Without iamAdmin the
-scaling declarations are untouched. A provider-only declaration
-(oidc without iamAdmin) stays renderable as a diagnostic: it is
-annotated diagnostic-provider-only below and warned in NOTES. */}}
+{{- /* Local-state IAM profile: whenever iamAdmin is enabled, the
+IAM authority runs in process (identities, links, memberships,
+suspensions and its audit trail; plus login transactions and
+sessions when oidc login is also declared), so the deployment
+must run as exactly one replica with a non-overlapping rollout.
+An HPA, replicaCount above 1 or a RollingUpdate would split or
+overlap that state — replicas would resolve different links and
+suspensions, and a callback or session landing on another
+replica finds nothing and fails closed — so the render refuses
+them instead of announcing a profile whose state cannot stay
+consistent. This applies with or without oidc login. Without
+iamAdmin the scaling declarations are untouched. A provider-only
+declaration (oidc without iamAdmin) stays renderable as a
+diagnostic: it is annotated diagnostic-provider-only below and
+warned in NOTES. */}}
 {{- $interactiveLocal := and $iamEnabled (eq $authnProvider "oidc") -}}
-{{- if $interactiveLocal -}}
+{{- if $iamEnabled -}}
 {{- if $hpaOn -}}
-{{- fail "security.iamAdmin.enabled with security.authentication.provider=oidc is the interactive local profile (process-local links and sessions), but autoscaling.enabled=true would scale it past one replica: set autoscaling.enabled=false, or remove the interactive profile (security.iamAdmin.enabled=false) to keep HPA scaling without human login" -}}
+{{- fail "security.iamAdmin.enabled declares the local-state IAM profile (process-local IAM state), but autoscaling.enabled=true would scale it past one replica: set autoscaling.enabled=false, or set security.iamAdmin.enabled=false to keep HPA scaling without the IAM authority" -}}
 {{- end -}}
 {{- if gt (int .Values.replicaCount) 1 -}}
-{{- fail (printf "security.iamAdmin.enabled with security.authentication.provider=oidc is the interactive local profile (process-local links and sessions), but replicaCount=%d would split that state across replicas: set replicaCount=1 (single replica, deployment.strategy=Recreate), or remove the interactive profile (security.iamAdmin.enabled=false) to scale without human login" (int .Values.replicaCount)) -}}
+{{- fail (printf "security.iamAdmin.enabled declares the local-state IAM profile (process-local IAM state), but replicaCount=%d would split that state across replicas: set replicaCount=1 (single replica, deployment.strategy=Recreate), or set security.iamAdmin.enabled=false to scale without the IAM authority" (int .Values.replicaCount)) -}}
 {{- end -}}
 {{- if eq $binding.strategy "RollingUpdate" -}}
-{{- fail "security.iamAdmin.enabled with security.authentication.provider=oidc is the interactive local profile (process-local links and sessions), but the resolved deployment strategy is RollingUpdate (overlapping rollout): set deployment.strategy=Recreate so the old pod ends before the new one starts, or remove the interactive profile (security.iamAdmin.enabled=false) to keep the overlapping rollout without human login" -}}
+{{- fail "security.iamAdmin.enabled declares the local-state IAM profile (process-local IAM state), but the resolved deployment strategy is RollingUpdate (overlapping rollout): set deployment.strategy=Recreate so the old pod ends before the new one starts, or set security.iamAdmin.enabled=false to keep the overlapping rollout without the IAM authority" -}}
 {{- end -}}
 {{- end -}}
 {{- $humanLoginProfile := "" -}}

@@ -688,6 +688,22 @@ check "iamAdmin: enabled without the production-auth bundle fails" "$([ "$(yes h
 diag=$(helm template t "$chart" -f "$chart/fixtures/profile-authentication-diagnostic.yaml")
 check "iamAdmin: provider-only renders the diagnostic annotation, no IAM env and the default scaling" "$([ "$(q "$diag" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\"")" = diagnostic-provider-only ] && [ -z "$(envval "$diag" HODEI_SECURITY__IAM_ADMIN_ENABLED)" ] && [ "$(q "$diag" "$dep | .spec.strategy.type")" = RollingUpdate ] && echo ok || echo no)"
 check "iamAdmin: without the profile the HPA still renders (scaling compatible preserved)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-authentication-diagnostic.yaml" --set autoscaling.enabled=true --set autoscaling.minReplicas=2 --set autoscaling.maxReplicas=5)" = ok ] && echo ok || echo no)"
+# The local-state restriction follows the IAM authority, not the
+# login: iamAdmin without oidc keeps the same process-local state
+# (links, memberships, suspensions, audit trail), so HPA, several
+# replicas and an overlapping rollout fail there too. The defaults
+# path is pinned as well: activating the interactive profile while
+# omitting replicaCount/strategy hits the chart defaults (2,
+# resolved RollingUpdate) and must fail, not silently scale.
+iamsets=(--set security.iamAdmin.enabled=true --set security.iamAdmin.bootstrapAdmin.subject=hrn:hodei:iam::acme:User/root --set security.iamAdmin.bootstrapAdmin.issuer=https://idp.example.test --set security.iamAdmin.bootstrapAdmin.externalSubject=bootstrap-admin-sub --set security.authIssuer=https://idp.example.test --set security.authAudience=hodei-artifacts-api --set security.authorizationPolicyPath=/etc/hodei/policies.cedar --set security.authorizationSchemaPath=/etc/hodei/schema.json --set secrets.existingSecret=hodei-auth-jwt)
+oidcsets=(--set security.authentication.provider=oidc --set security.authentication.issuer=https://idp.example.test --set security.authentication.clientId=hodei-web --set security.authentication.redirectUri=https://app.example.test/auth/callback --set security.authentication.keySource=remote-jwks --set security.authentication.jwksUrl=https://idp.example.test/jwks --set security.authentication.rotation=reload)
+check "iamAdmin: without oidc an HPA fails (local IAM state, no login profile involved)" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=1 --set deployment.strategy=Recreate --set autoscaling.enabled=true)" = no ] && echo ok || echo no)"
+check "iamAdmin: without oidc replicaCount above 1 fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=2 --set deployment.strategy=Recreate)" = no ] && echo ok || echo no)"
+check "iamAdmin: without oidc an overlapping rollout fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=1 --set deployment.strategy=RollingUpdate)" = no ] && echo ok || echo no)"
+check "iamAdmin: activating the interactive profile on chart defaults (replicaCount omitted) fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" "${oidcsets[@]}")" = no ] && echo ok || echo no)"
+check "iamAdmin: activating the interactive profile without strategy (resolved RollingUpdate) fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" "${oidcsets[@]}" --set replicaCount=1)" = no ] && echo ok || echo no)"
+iamnooidc=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 "${iamsets[@]}" --set replicaCount=1 --set deployment.strategy=Recreate)
+check "iamAdmin: valid without oidc (1 replica, Recreate) renders the IAM env and no human-login annotation" "$([ "$(envval "$iamnooidc" HODEI_SECURITY__IAM_ADMIN_ENABLED)" = true ] && [ -z "$(q "$iamnooidc" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\" // \"\"")" ] && echo ok || echo no)"
 check "iamAdmin: the default render carries no human-login annotation and no IAM env" "$([ -z "$(q "$base" "$dep | .metadata.annotations.\"hodei.io/human-login-profile\" // \"\"")" ] && [ -z "$(envval "$base" HODEI_SECURITY__IAM_ADMIN_ENABLED)" ] && echo ok || echo no)"
 
 # --- signing keys of the Terraform mirror (HSP-313) ---

@@ -443,16 +443,19 @@ security:
   # is the local HRN, issuer the IdP issuer, externalSubject the
   # administrator's subject at that issuer.
   #
-  # Local-state profile: the IAM store, the login transactions and
-  # the sessions are process-local/in-memory. A restart loses every
-  # session and every link/membership beyond the bootstrap
-  # administrator, who is re-created from this declaration at boot;
-  # other identities must be re-linked after a restart, and an old
+  # Local-state profile: the IAM store, its audit trail, the
+  # login transactions and the sessions are process-local/in-memory.
+  # The bootstrap is audited inside the process, not in a durable
+  # record. A restart loses every session, the IAM audit history
+  # and every link/membership beyond the bootstrap administrator,
+  # who is re-created from this declaration at boot; other
+  # identities must be re-linked after a restart, and an old
   # session cookie then finds nothing (401 on /me) until the user
-  # logs in again. While this profile is declared together with
-  # oidc login, the render refuses autoscaling, replicaCount above
-  # 1 and an overlapping RollingUpdate: serve it from exactly one
-  # replica with deployment.strategy=Recreate. Without this profile
+  # logs in again. Whenever iamAdmin is enabled — with or without
+  # oidc login, the IAM state is local either way — the render
+  # refuses autoscaling, replicaCount above 1 and an overlapping
+  # RollingUpdate: serve it from exactly one replica with
+  # deployment.strategy=Recreate. Without this profile
   # (iamAdmin disabled) the scaling declarations above are unchanged.
   iamAdmin:
     enabled: false
