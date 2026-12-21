@@ -13,11 +13,14 @@
 # gate of a release blocker. Run it before packaging a release or touching
 # the merge, from a COMMITTED tree (the packager refuses a dirty one). It
 # reports EVERY failing check before exiting 1, so a red run says all the
-# ways the contract is broken. The receipts directory of the tree is saved
-# and restored around the run (a kill without unwind — SIGKILL, OOM — skips
-# the restore and leaves the synthetic receipts behind; delete
-# `target/uat/hsp111-npm-receipts/` in that case: the next real suite run
-# recreates the receipts).
+# ways the contract is broken. The receipts directories of the tree are
+# saved and restored around the run (a kill without unwind — SIGKILL,
+# OOM — skips the restore and leaves the synthetic receipts behind;
+# delete `target/uat/hsp111-npm-receipts/` and
+# `target/uat/hsp112-pypi-receipts/` in that case: the next real suite
+# run recreates the receipts). HSP-593: the fixtures speak of declared
+# cases and the suite renders the declared-cases manifest with the
+# hsp142 selection test before packaging, as a release tree must.
 #
 # Usage: scripts/test-release-conformance.sh
 
@@ -37,6 +40,7 @@ COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 TARGET_DIR="$(cd "$ROOT" && CARGO_TARGET_DIR="$PWD/target" cargo metadata --no-deps --format-version 1 \
   | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -n 1)"
 RECEIPTS_DIR="$TARGET_DIR/uat/hsp111-npm-receipts"
+PIP_RECEIPTS_DIR="$TARGET_DIR/uat/hsp112-pypi-receipts"
 WORK="$(mktemp -d)"
 restore_receipts() {
   if [ -d "$WORK/receipts.saved" ]; then
@@ -45,6 +49,12 @@ restore_receipts() {
   else
     rm -rf "$RECEIPTS_DIR"
   fi
+  if [ -d "$WORK/pip-receipts.saved" ]; then
+    rm -rf "$PIP_RECEIPTS_DIR"
+    mv "$WORK/pip-receipts.saved" "$PIP_RECEIPTS_DIR"
+  else
+    rm -rf "$PIP_RECEIPTS_DIR"
+  fi
   rm -rf "$WORK"
 }
 trap restore_receipts EXIT
@@ -52,17 +62,41 @@ trap restore_receipts EXIT
 echo "== suite of the conformance report of the release cycle"
 echo "   tree: $COMMIT"
 
+# --- The declared-cases manifest of this run ---------------------------------
+#
+# HSP-593 AC3: the packager attributes receipts against the manifest
+# the matrix test renders from the Rust registry. Run the selection
+# test that writes it, against the same target directory the packager
+# reads, so the fixtures below speak of cases the registry declares.
+echo "==> rendering the declared-cases manifest (hsp142 selection test)"
+(cd "$ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" cargo test --test hsp142_capability_matrix \
+  the_matrix_selects_the_suites_that_accredit_each_cell > "$WORK/hsp142.log" 2>&1) \
+  || fail "the hsp142 selection test failed: $(tail -5 "$WORK/hsp142.log")"
+[ -f "$TARGET_DIR/uat/hsp142-declared-cases.json" ] \
+  || fail "the selection test wrote no declared-cases manifest"
+
 # --- The poisoned receipts of this run ---------------------------------------
 #
 # saved: whatever the tree had recorded (the suite restores it at the end).
-# good.json: an honest receipt of THIS build (the report keeps it).
+# good.json: an honest receipt of THIS build for a declared native
+#   case (the report keeps it).
 # poisoned.json: an envelope of THIS build carrying an observation of
 #   ANOTHER build — the case the filter of the producer has to refuse,
 #   because the verifier kills any bundle that carries it.
+# zz-pip.json (in hsp112-pypi-receipts): a declared native pip case in
+#   ANOTHER suite's receipts directory — the packager scans every
+#   *-receipts directory since HSP-593, so it is no longer invisible.
+# zz-foreign.json: a declared native cargo case stamped with another
+#   client's version — a foreign receipt the merge must exclude.
 mkdir -p "$RECEIPTS_DIR"
 if compgen -G "$RECEIPTS_DIR/*.json" > /dev/null; then
   mv "$RECEIPTS_DIR" "$WORK/receipts.saved"
   mkdir -p "$RECEIPTS_DIR"
+fi
+mkdir -p "$PIP_RECEIPTS_DIR"
+if compgen -G "$PIP_RECEIPTS_DIR/*.json" > /dev/null; then
+  mv "$PIP_RECEIPTS_DIR" "$WORK/pip-receipts.saved"
+  mkdir -p "$PIP_RECEIPTS_DIR"
 fi
 cat > "$RECEIPTS_DIR/zz-good.json" <<EOF
 {
@@ -70,11 +104,41 @@ cat > "$RECEIPTS_DIR/zz-good.json" <<EOF
   "observations": [
     {
       "suite": "hsp111_npm_cli",
-      "case": "good_case_of_this_build",
+      "case": "npm_installs_through_a_group_and_again_offline_from_the_cache",
       "outcome": "pass",
       "commit": "$COMMIT",
       "client_version": "npm 11.12.1",
       "route": "/npm/npm-all/left-pad"
+    }
+  ]
+}
+EOF
+cat > "$PIP_RECEIPTS_DIR/zz-pip.json" <<EOF
+{
+  "commit": "$COMMIT",
+  "observations": [
+    {
+      "suite": "hsp112_pypi_e2e",
+      "case": "pip_downloads_a_wheel_through_the_proxy_and_its_cache_serves_when_the_upstream_dies",
+      "outcome": "pass",
+      "commit": "$COMMIT",
+      "client_version": "pip 24.0",
+      "route": "/pypi/pypi-proxy/labpkg"
+    }
+  ]
+}
+EOF
+cat > "$RECEIPTS_DIR/zz-foreign.json" <<EOF
+{
+  "commit": "$COMMIT",
+  "observations": [
+    {
+      "suite": "hsp119_cargo_cli",
+      "case": "cargo_publishes_adds_and_builds_against_the_registry",
+      "outcome": "pass",
+      "commit": "$COMMIT",
+      "client_version": "pnpm 9.1.0",
+      "route": "/cargo/cargo-hosted/reg"
     }
   ]
 }
@@ -120,11 +184,27 @@ $(grep -B2 -A4 poisoned_case_of_another_build "$REPORT" | sed 's/^/    /')"
   else
     ok "the report carries no observation of another build"
   fi
-  if grep -q "good_case_of_this_build" "$REPORT"; then
+  if grep -q "npm_installs_through_a_group_and_again_offline_from_the_cache" "$REPORT"; then
     ok "the report carries the honest observation of this build"
   else
     bad "the report lost the honest observation of this build:
 $(sed 's/^/    /' "$REPORT")"
+  fi
+  # HSP-593: the pip receipt lived in another suite's directory and
+  # the foreign cargo receipt named another client. The first must
+  # travel (no longer invisible); the second must not (a receipt of
+  # another client never shows as this case's own).
+  if grep -q "pip_downloads_a_wheel_through_the_proxy_and_its_cache_serves_when_the_upstream_dies" "$REPORT"; then
+    ok "the report carries the pip observation from the other receipts directory"
+  else
+    bad "the report lost the pip observation of the other receipts directory:
+$(sed 's/^/    /' "$REPORT")"
+  fi
+  if grep -q "cargo_publishes_adds_and_builds_against_the_registry" "$REPORT"; then
+    bad "the report carries the foreign-client observation as its own:
+$(grep -B2 -A4 cargo_publishes_adds_and_builds_against_the_registry "$REPORT" | sed 's/^/    /')"
+  else
+    ok "the report carries no observation of another client"
   fi
 fi
 

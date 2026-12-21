@@ -346,102 +346,48 @@ PROVENANCE_SHA256="$(sha256sum "$PROVENANCE_FILE" | cut -d' ' -f1)"
 # execution. The root is not a whim: the verifier refuses any SHA256SUMS
 # path that carries a `/`, so sidecar files in a subdirectory could never
 # survive their own verifier (HSP-396 F07). The report carries only the
-# observations of THIS build: a receipt stamped with another commit stays
-# out of the report, and the build log says so. No receipts of this build
-# is NOT an error and NOT a silent lie: the manifest records the absence
-# explicitly (`"report": null`), the verifier says the release ships
-# without a report, and the absence is never turned into a blocker. Two
-# receipts that observe the same case contradict each other: the merge
-# refuses, and a contradictory report packages nothing.
-RECEIPTS_SOURCE="$TARGET_DIR/uat/hsp111-npm-receipts"
+# observations attributable to THIS build, THIS client and THIS modality
+# (HSP-593 AC3): a receipt stamped with another commit, a case no cell
+# declares, or a native pass whose recorded client version or route is
+# not the declared case's stays out of the report, and the build log
+# says so per observation. The declared cases the merge attributes
+# against are rendered by the matrix test (hsp142) from the Rust
+# registry into target/uat/hsp142-declared-cases.json; without that
+# manifest nothing is attributable and the release ships without a
+# report, saying so. Receipts are scanned in every
+# target/uat/*-receipts/ directory a suite writes (HSP-593): scanning
+# only the npm directory made every other suite's receipt invisible at
+# packaging time. No attributable observation is NOT an error and NOT
+# a silent lie: the manifest records the absence explicitly
+# (`"report": null`), the verifier says the release ships without a
+# report, and the absence is never turned into a blocker or into a
+# verification. Two receipts that observe the same declared case
+# contradict each other: the merge refuses, and a contradictory report
+# packages nothing. The merge itself lives in
+# scripts/merge-conformance-receipts.py so it is fixture-tested without
+# packaging (scripts/test_merge_conformance_receipts.py).
 CONFORMANCE_REPORT_NAME="${PREFIX}.conformance.json"
 CONFORMANCE_REPORT_FILE="$OUT_DIR/$CONFORMANCE_REPORT_NAME"
 rm -f "$CONFORMANCE_REPORT_FILE"
 CONFORMANCE_REPORT_SHA256=""
 CONFORMANCE_REPORT_COUNT=0
-if compgen -G "$RECEIPTS_SOURCE/*.json" > /dev/null; then
-  echo "==> merging the conformance receipts of this build into $CONFORMANCE_REPORT_NAME"
+RECEIPT_FILES=()
+while IFS= read -r receipt_file; do
+  RECEIPT_FILES+=("$receipt_file")
+done < <(compgen -G "$TARGET_DIR/uat/*-receipts/*.json" | sort -u)
+if [ "${#RECEIPT_FILES[@]}" -gt 0 ]; then
+  echo "==> merging the attributable conformance receipts of this build into $CONFORMANCE_REPORT_NAME"
   MERGE_STATUS=0
-  python3 -I - "$CONFORMANCE_REPORT_FILE" "$COMMIT" "$RECEIPTS_SOURCE"/*.json <<'PY' || MERGE_STATUS=$?
-import json
-import sys
-
-out_path, release_commit, *receipt_paths = sys.argv[1:]
-observations = []
-seen = set()
-for path in sorted(receipt_paths):
-    with open(path, encoding="utf-8") as handle:
-        try:
-            report = json.load(handle)
-        except json.JSONDecodeError as error:
-            print(f"error: receipt {path} does not parse: {error}", file=sys.stderr)
-            raise SystemExit(1)
-    commit = report.get("commit")
-    if not isinstance(commit, str) or not commit.strip():
-        print(
-            f"error: receipt {path} carries no build commit: it says nothing "
-            "about whose run it is",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    if commit != release_commit:
-        print(f"receipt excluded (other build): {path} claims build {commit}")
-        continue
-    for observation in report.get("observations", []):
-        suite = observation.get("suite")
-        case = observation.get("case")
-        outcome = observation.get("outcome")
-        if not suite or not case or outcome not in ("pass", "fail", "not_run"):
-            print(
-                f"error: receipt {path} carries an observation the grammar "
-                f"cannot read: {observation}",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        reference = f"{suite}::{case}"
-        # The rule is per OBSERVATION, not per envelope: a receipt whose
-        # envelope names this build can still carry an observation of
-        # another build (a stale or tampered receipt in a directory that
-        # is not cleaned between builds), and the verifier refuses any
-        # observation whose commit is not the release commit. Filtering
-        # the envelope alone would package a bundle its own verifier
-        # kills, so the same rule is applied here, observation by
-        # observation (P2 of the goldfish review of HSP-396).
-        observation_commit = observation.get("commit")
-        if observation_commit != release_commit:
-            print(
-                f"observation excluded (other build): `{reference}` of "
-                f"{path} claims build {observation_commit}"
-            )
-            continue
-        if reference in seen:
-            print(
-                f"error: two receipts observe `{reference}`: one case, one "
-                "run; a contradictory report packages nothing",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        seen.add(reference)
-        observations.append(observation)
-
-if not observations:
-    raise SystemExit(3)
-
-with open(out_path, "w", encoding="utf-8") as handle:
-    json.dump(
-        {"commit": release_commit, "observations": observations},
-        handle,
-        indent=2,
-        sort_keys=True,
-    )
-    handle.write("\n")
-PY
+  python3 -I "$ROOT/scripts/merge-conformance-receipts.py" \
+    "$CONFORMANCE_REPORT_FILE" "$COMMIT" \
+    "$TARGET_DIR/uat/hsp142-declared-cases.json" \
+    "${RECEIPT_FILES[@]}" || MERGE_STATUS=$?
   if [ "$MERGE_STATUS" -eq 0 ]; then
     CONFORMANCE_REPORT_SHA256="$(sha256sum "$CONFORMANCE_REPORT_FILE" | cut -d' ' -f1)"
     CONFORMANCE_REPORT_COUNT="$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["observations"]))' "$CONFORMANCE_REPORT_FILE")"
     echo "conformance report: $CONFORMANCE_REPORT_FILE ($CONFORMANCE_REPORT_COUNT observation(s) of build ${COMMIT:0:12})"
   elif [ "$MERGE_STATUS" -eq 3 ]; then
-    echo "==> every receipt belongs to another build: the release ships without a report, and says so"
+    echo "==> no receipt is attributable to this build (see exclusions above): the release ships without a report, and says so"
   else
     exit 1
   fi
