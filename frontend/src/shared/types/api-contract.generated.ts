@@ -424,6 +424,286 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/iam-admin/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asignar una política a un principal o grupo
+         * @description Adjunta el documento de política `policy_id` a un principal o a un grupo (`target_kind` `principal` o `group`); el documento vive con las políticas, aquí solo se escribe la adjunción. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["assign_policy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/assignments/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Desasignar una política de un principal o grupo
+         * @description Desadjunta el documento de política `policy_id` de un principal o de un grupo (`target_kind` `principal` o `group`); el documento vive con las políticas, aquí solo se retira la adjunción. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["unassign_policy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Consultar el rastro de auditoría IAM
+         * @description Devuelve el rastro de auditoría IAM y la revisión actual de la cuenta del llamador verificado, desde un mismo corte estable. Es de solo lectura: no exige las cabeceras de mutación. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y del permiso específico `iam/QueryAudit` que el servicio comprueba sobre el recurso de auditoría de la cuenta; una decisión denegada o indeterminada no entrega nada.
+         */
+        get: operations["audit_trail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Crear un grupo IAM
+         * @description Crea un grupo en la cuenta del administrador verificado. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["create_group"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/identities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Crear una identidad IAM
+         * @description Crea (o invita) una identidad en la cuenta del administrador verificado; `status` admite `invited`, `active` o `suspended` (por defecto, `active`) y una identidad invitada no resuelve nada hasta ser vinculada. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409. No hay endpoint de bootstrap por HTTP, deliberadamente ausente.
+         */
+        post: operations["create_identity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/identities/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Vincular una identidad externa
+         * @description Vincula un par verificado `(issuer, external_subject)` con una identidad IAM existente, de modo que quien se autentica con ese par resuelve a esa identidad. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["link_identity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/identities/reinstate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reinstaurar una identidad
+         * @description Reinstaura una identidad IAM suspendida: vuelve a resolver. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["reinstate_identity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/identities/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Suspender una identidad
+         * @description Suspende una identidad IAM: deja de resolver hasta ser reinstaurada. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["suspend_identity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/memberships": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Añadir una membresía
+         * @description Añade una identidad a un grupo de la cuenta del administrador verificado. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["add_membership"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/memberships/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retirar una membresía
+         * @description Retira una identidad de un grupo de la cuenta del administrador verificado. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["remove_membership"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Definir un rol temporal
+         * @description Define un rol: quién puede asumirlo (principales y grupos de confianza, desde qué orígenes verificados), el techo de autoridad que una sesión nunca puede exceder (acciones `namespace/Name` y prefijos HRN de recurso) y la duración máxima de sesión. Definir, asignar y asumir son tres acciones de puerta distintas en el servicio. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["define_role"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/roles/assign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asignar un rol a un principal
+         * @description Asigna un rol a un principal: lo añade al conjunto de confianza del rol bajo su propia acción de puerta; no emite ninguna sesión a nadie. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["assign_role"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/roles/deactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Desactivar un rol
+         * @description Desactiva un rol: no admite nuevas asunciones y las sesiones ya emitidas deniegan en su siguiente validación debida bajo el compromiso de frescura declarado (inmediatamente bajo el perfil autoritativo). Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["deactivate_role"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam-admin/roles/unassign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retirar la asignación de un rol
+         * @description Retira la asignación de un rol a un principal: lo retira del conjunto de confianza del rol bajo su propia acción de puerta. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.
+         */
+        post: operations["unassign_role"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/evaluate": {
         parameters: {
             query?: never;
@@ -2332,6 +2612,16 @@ export interface components {
              */
             window_start: number;
         };
+        /**
+         * @description Attach or detach a policy document id to/from a principal or
+         *     group. The document stays with policies; only the attachment is
+         *     written here.
+         */
+        AssignmentRequest: {
+            policy_id: string;
+            target: string;
+            target_kind: string;
+        };
         /** @description Attribute value DTO for context */
         AttributeValueDto: {
             /** @enum {string} */
@@ -2368,6 +2658,16 @@ export interface components {
             value: {
                 [key: string]: string;
             };
+        };
+        AuditEventResponse: {
+            account?: string | null;
+            actor?: string | null;
+            event: string;
+            outcome: string;
+            /** Format: int64 */
+            result_revision: number;
+            /** Format: int64 */
+            sequence: number;
         };
         /** @description One stated event, with the state the outbox holds for it. */
         AuditEventView: {
@@ -2479,6 +2779,20 @@ export interface components {
              *     its declared unknowns.
              */
             sources: components["schemas"]["AuditSourceView"][];
+        };
+        /**
+         * @description The IAM audit trail and current revision for the verified
+         *     caller. Read-only. The router's administrative gate is the
+         *     first control; the service then checks the specific
+         *     `iam/QueryAudit` permission on the caller's account audit
+         *     resource and returns only that account's events, so a denied
+         *     or indeterminate decision delivers nothing. The raw in-process
+         *     trail stays behind the service, never in this adapter.
+         */
+        AuditTrailResponse: {
+            events: components["schemas"]["AuditEventResponse"][];
+            /** Format: int64 */
+            revision: number;
         };
         /**
          * @description The authenticity dimension: of every edge the answer returns, does
@@ -3121,6 +3435,21 @@ export interface components {
              */
             ttl_secs?: number | null;
         };
+        /** @description Create a group in the administrator's account. */
+        CreateGroupRequest: {
+            group: string;
+        };
+        /**
+         * @description Create (or invite) an identity. `status` is `invited` or
+         *     `active`; an invited identity resolves to nothing until linked.
+         */
+        CreateIdentityRequest: {
+            attributes?: {
+                [key: string]: string;
+            };
+            status?: string;
+            subject: string;
+        };
         /** @description Request to create a new IAM policy */
         CreatePolicyRequest: {
             /**
@@ -3201,6 +3530,14 @@ export interface components {
             /** @description How many distinct contents it pins. */
             pinned_digests: number;
         };
+        /**
+         * @description Deactivate a role: no new assumptions, and issued sessions deny
+         *     at their next due validation under the declared freshness
+         *     commitment (immediately under the authoritative profile).
+         */
+        DeactivateRoleRequest: {
+            role: string;
+        };
         /** @description A decision that changes. */
         DecisionChange: {
             /**
@@ -3269,6 +3606,25 @@ export interface components {
         } | {
             /** @enum {string} */
             status: "not_measured";
+        };
+        /**
+         * @description Define a temporary role grant (HSP-579, PROP-I-09): who may
+         *     assume it (trust principals/groups, from which verified
+         *     origins), the authority ceiling a session can never exceed,
+         *     and the maximum session duration. Ceiling actions use the
+         *     `namespace/Name` spelling (`artifacts/UploadAsset`); resource
+         *     prefixes are HRN prefixes. Defining, assigning and assuming
+         *     stay three distinct gate actions in the service.
+         */
+        DefineRoleRequest: {
+            ceiling_actions?: string[];
+            ceiling_resource_prefixes?: string[];
+            /** Format: int64 */
+            max_duration_secs: number;
+            role: string;
+            trust_groups?: string[];
+            trust_origins?: string[];
+            trust_principals?: string[];
         };
         /** @description Request to delete a policy */
         DeletePolicyRequest: {
@@ -3792,6 +4148,11 @@ export interface components {
         ExchangeRequest: {
             account: string;
             repository: string;
+            /**
+             * @description IAM role to assume through the publisher→role adapter
+             *     (HSP-574). Absent: the legacy binding-only exchange, unchanged.
+             */
+            role?: string | null;
         };
         /**
          * @description The credential an accepted exchange hands back: it uploads into one
@@ -3818,6 +4179,11 @@ export interface components {
             actions: string[];
             /** @description The repository the credential uploads into. */
             repository: string;
+            /**
+             * @description The IAM role the credential is bound to, on the role-adapter
+             *     path (HSP-574); absent on a legacy exchange.
+             */
+            role?: string | null;
         };
         /** @description The answer of a sweep that did delete. */
         ExecutedResponse: {
@@ -4607,6 +4973,12 @@ export interface components {
             referrers: components["schemas"]["ReferrerView"][];
             subject?: null | components["schemas"]["ContentDigest"];
         };
+        /** @description Link a verified `(issuer, subject)` pair to an identity. */
+        LinkIdentityRequest: {
+            external_subject: string;
+            issuer: string;
+            subject: string;
+        };
         /** @description Query parameters for listing policies */
         ListPoliciesQueryParams: {
             limit?: number;
@@ -4666,6 +5038,11 @@ export interface components {
          * @enum {string}
          */
         LoadSchemaStatus: "active" | "no_active_schema";
+        /** @description Add or remove one membership. */
+        MembershipRequest: {
+            group: string;
+            subject: string;
+        };
         /** @description The body of `POST /api/v1/storage/migrate`. */
         MigrateBody: {
             /** @description The contents, each `sha256:<hex>`. */
@@ -4807,6 +5184,12 @@ export interface components {
         } | {
             /** @enum {string} */
             outcome: "destination_failed";
+        };
+        /** @description Response of one applied administration mutation. */
+        MutationResponse: {
+            result: string;
+            /** Format: int64 */
+            revision: number;
         };
         /** @description One node of a knowledge answer. */
         NodeView: {
@@ -5501,6 +5884,12 @@ export interface components {
             };
             issuer: string;
             jwks_url: string;
+            /**
+             * @description Optional canonical HRN of the repository; when present it must
+             *     name this repository in the caller's account. The role adapter
+             *     (HSP-574) requires it; the legacy exchange does not read it.
+             */
+            resource_hrn?: string;
             subject: string;
         };
         /**
@@ -6172,6 +6561,15 @@ export interface components {
             dimension: string;
         };
         /**
+         * @description Assign a role to one principal, or withdraw the assignment.
+         *     Assignment adds the principal to the role's trust set under its
+         *     own gate action; it issues no session to anyone.
+         */
+        RoleAssignmentRequest: {
+            role: string;
+            target: string;
+        };
+        /**
          * @description The rollback of the head to an older revision. Like every activation
          *     it is a CAS over the head the caller saw.
          */
@@ -6667,6 +7065,10 @@ export interface components {
              */
             total?: number | null;
         };
+        /** @description Suspend or reinstate one identity. */
+        SetIdentityStatusRequest: {
+            subject: string;
+        };
         /** @description What a manifest says about itself. */
         Side: {
             /**
@@ -7045,6 +7447,14 @@ export interface components {
             /** @description Where the issuer's keys are fetched from (through the egress). */
             jwks_url: string;
             repository: string;
+            /**
+             * @description The canonical HRN of the bound repository (HSP-574), when the
+             *     administrator pinned one at registration. The legacy exchange
+             *     ignores it; the publisher→role adapter scopes the role boundary
+             *     to exactly this resource and refuses bindings without it.
+             *     `#[serde(default)]` keeps pre-HSP-574 stored records readable.
+             */
+            resource_hrn?: string;
             /** @description The exact `sub` the token must carry. */
             subject: string;
         };
@@ -9066,6 +9476,1394 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GcErrorBody"];
+                };
+            };
+        };
+    };
+    assign_policy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignmentRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o `target_kind` está fuera del vocabulario `principal`/`group`; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el destino no existe; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como AssignmentRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    unassign_policy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignmentRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o `target_kind` está fuera del vocabulario `principal`/`group`; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el destino o la adjunción no existen; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como AssignmentRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    audit_trail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description La revisión actual y los eventos de auditoría de la cuenta del llamador desde el mismo corte: secuencia, evento, resultado, actor, cuenta y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditTrailResponse"];
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega el permiso `iam/QueryAudit` sobre la cuenta del llamador (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap); texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    create_group: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap); texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada, reutilización de la clave con otro contenido, o el grupo ya existe; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como CreateGroupRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    create_identity: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateIdentityRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el destino no existe; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada, reutilización de la clave con otro contenido, o la identidad ya existe; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como CreateIdentityRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    link_identity: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkIdentityRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o la identidad destino no existe; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como LinkIdentityRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    reinstate_identity: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetIdentityStatusRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o la identidad no existe; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada, reutilización de la clave con otro contenido, o la identidad no está suspendida; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como SetIdentityStatusRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    suspend_identity: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetIdentityStatusRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o la identidad no existe; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada, reutilización de la clave con otro contenido, o la identidad no está en estado de ser suspendida; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como SetIdentityStatusRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    add_membership: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MembershipRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el grupo o la identidad no existen; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como MembershipRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    remove_membership: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MembershipRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el grupo, la identidad o la membresía no existen; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como MembershipRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    define_role: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DefineRoleRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado, una acción de techo no tiene la forma `namespace/Name`, o un principal, grupo o rol no es válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap); texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada, reutilización de la clave con otro contenido, o el rol ya existe; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como DefineRoleRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    assign_role: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleAssignmentRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un principal o rol no es válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el rol o el principal no existen; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como RoleAssignmentRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    deactivate_role: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeactivateRoleRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o el rol no es válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el rol no existe; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como DeactivateRoleRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+        };
+    };
+    unassign_role: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409. */
+                "Idempotency-Key": string;
+                /** @description Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe. */
+                "X-Expected-Revision": number;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleAssignmentRequest"];
+            };
+        };
+        responses: {
+            /** @description La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MutationResponse"];
+                };
+            };
+            /** @description Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un principal o rol no es válido; texto plano de la superficie compartida. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano. */
+            401: {
+                headers: {
+                    /** @description Bearer */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el rol, el principal o la asignación no existen; texto plano. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
+                };
+            };
+            /** @description El cuerpo JSON no deserializa como RoleAssignmentRequest; se rechaza antes de entrar al handler. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": string;
                 };
             };
         };

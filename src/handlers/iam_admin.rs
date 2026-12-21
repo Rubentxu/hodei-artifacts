@@ -174,7 +174,7 @@ fn audit_outcome_word(outcome: AuditOutcome) -> &'static str {
 }
 
 /// Response of one applied administration mutation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MutationResponse {
     pub result: String,
     pub revision: u64,
@@ -189,7 +189,7 @@ fn mutation_response(stored: StoredMutation) -> Json<MutationResponse> {
 
 /// Create (or invite) an identity. `status` is `invited` or
 /// `active`; an invited identity resolves to nothing until linked.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct CreateIdentityRequest {
     pub subject: String,
     #[serde(default = "default_active")]
@@ -202,6 +202,30 @@ fn default_active() -> String {
     "active".to_string()
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/identities",
+    tag = "iam-admin",
+    summary = "Crear una identidad IAM",
+    description = "Crea (o invita) una identidad en la cuenta del administrador verificado; `status` admite `invited`, `active` o `suspended` (por defecto, `active`) y una identidad invitada no resuelve nada hasta ser vinculada. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409. No hay endpoint de bootstrap por HTTP, deliberadamente ausente.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = CreateIdentityRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el destino no existe; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada, reutilización de la clave con otro contenido, o la identidad ya existe; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como CreateIdentityRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn create_identity(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -228,13 +252,37 @@ pub async fn create_identity(
 }
 
 /// Link a verified `(issuer, subject)` pair to an identity.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct LinkIdentityRequest {
     pub issuer: String,
     pub external_subject: String,
     pub subject: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/identities/link",
+    tag = "iam-admin",
+    summary = "Vincular una identidad externa",
+    description = "Vincula un par verificado `(issuer, external_subject)` con una identidad IAM existente, de modo que quien se autentica con ese par resuelve a esa identidad. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = LinkIdentityRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o la identidad destino no existe; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como LinkIdentityRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn link_identity(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -256,11 +304,35 @@ pub async fn link_identity(
 }
 
 /// Suspend or reinstate one identity.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct SetIdentityStatusRequest {
     pub subject: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/identities/suspend",
+    tag = "iam-admin",
+    summary = "Suspender una identidad",
+    description = "Suspende una identidad IAM: deja de resolver hasta ser reinstaurada. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = SetIdentityStatusRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o la identidad no existe; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada, reutilización de la clave con otro contenido, o la identidad no está en estado de ser suspendida; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como SetIdentityStatusRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn suspend_identity(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -274,6 +346,30 @@ pub async fn suspend_identity(
     Ok(mutation_response(stored))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/identities/reinstate",
+    tag = "iam-admin",
+    summary = "Reinstaurar una identidad",
+    description = "Reinstaura una identidad IAM suspendida: vuelve a resolver. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = SetIdentityStatusRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o la identidad no existe; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada, reutilización de la clave con otro contenido, o la identidad no está suspendida; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como SetIdentityStatusRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn reinstate_identity(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -288,11 +384,35 @@ pub async fn reinstate_identity(
 }
 
 /// Create a group in the administrator's account.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct CreateGroupRequest {
     pub group: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/groups",
+    tag = "iam-admin",
+    summary = "Crear un grupo IAM",
+    description = "Crea un grupo en la cuenta del administrador verificado. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = CreateGroupRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada, reutilización de la clave con otro contenido, o el grupo ya existe; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como CreateGroupRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn create_group(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -307,12 +427,36 @@ pub async fn create_group(
 }
 
 /// Add or remove one membership.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct MembershipRequest {
     pub group: String,
     pub subject: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/memberships",
+    tag = "iam-admin",
+    summary = "Añadir una membresía",
+    description = "Añade una identidad a un grupo de la cuenta del administrador verificado. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = MembershipRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el grupo o la identidad no existen; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como MembershipRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn add_membership(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -332,6 +476,30 @@ pub async fn add_membership(
     Ok(mutation_response(stored))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/memberships/remove",
+    tag = "iam-admin",
+    summary = "Retirar una membresía",
+    description = "Retira una identidad de un grupo de la cuenta del administrador verificado. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = MembershipRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un campo está fuera del vocabulario declarado; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el grupo, la identidad o la membresía no existen; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como MembershipRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn remove_membership(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -354,13 +522,37 @@ pub async fn remove_membership(
 /// Attach or detach a policy document id to/from a principal or
 /// group. The document stays with policies; only the attachment is
 /// written here.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct AssignmentRequest {
     pub target_kind: String,
     pub target: String,
     pub policy_id: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/assignments",
+    tag = "iam-admin",
+    summary = "Asignar una política a un principal o grupo",
+    description = "Adjunta el documento de política `policy_id` a un principal o a un grupo (`target_kind` `principal` o `group`); el documento vive con las políticas, aquí solo se escribe la adjunción. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = AssignmentRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o `target_kind` está fuera del vocabulario `principal`/`group`; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el destino no existe; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como AssignmentRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn assign_policy(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -375,6 +567,30 @@ pub async fn assign_policy(
     Ok(mutation_response(stored))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/assignments/remove",
+    tag = "iam-admin",
+    summary = "Desasignar una política de un principal o grupo",
+    description = "Desadjunta el documento de política `policy_id` de un principal o de un grupo (`target_kind` `principal` o `group`); el documento vive con las políticas, aquí solo se retira la adjunción. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = AssignmentRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o `target_kind` está fuera del vocabulario `principal`/`group`; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el destino o la adjunción no existen; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como AssignmentRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn unassign_policy(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -396,7 +612,7 @@ pub async fn unassign_policy(
 /// `namespace/Name` spelling (`artifacts/UploadAsset`); resource
 /// prefixes are HRN prefixes. Defining, assigning and assuming
 /// stay three distinct gate actions in the service.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct DefineRoleRequest {
     pub role: String,
     #[serde(default)]
@@ -438,6 +654,30 @@ fn ceiling(
         .map_err(|error| IamAdminApiError::BadRequest(format!("invalid input: ceiling: {error}")))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/roles",
+    tag = "iam-admin",
+    summary = "Definir un rol temporal",
+    description = "Define un rol: quién puede asumirlo (principales y grupos de confianza, desde qué orígenes verificados), el techo de autoridad que una sesión nunca puede exceder (acciones `namespace/Name` y prefijos HRN de recurso) y la duración máxima de sesión. Definir, asignar y asumir son tres acciones de puerta distintas en el servicio. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = DefineRoleRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado, una acción de techo no tiene la forma `namespace/Name`, o un principal, grupo o rol no es válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada, reutilización de la clave con otro contenido, o el rol ya existe; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como DefineRoleRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn define_role(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -470,12 +710,36 @@ pub async fn define_role(
 /// Assign a role to one principal, or withdraw the assignment.
 /// Assignment adds the principal to the role's trust set under its
 /// own gate action; it issues no session to anyone.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct RoleAssignmentRequest {
     pub role: String,
     pub target: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/roles/assign",
+    tag = "iam-admin",
+    summary = "Asignar un rol a un principal",
+    description = "Asigna un rol a un principal: lo añade al conjunto de confianza del rol bajo su propia acción de puerta; no emite ninguna sesión a nadie. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = RoleAssignmentRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un principal o rol no es válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el rol o el principal no existen; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como RoleAssignmentRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn assign_role(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -495,6 +759,30 @@ pub async fn assign_role(
     Ok(mutation_response(stored))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/roles/unassign",
+    tag = "iam-admin",
+    summary = "Retirar la asignación de un rol",
+    description = "Retira la asignación de un rol a un principal: lo retira del conjunto de confianza del rol bajo su propia acción de puerta. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = RoleAssignmentRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o un principal o rol no es válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap), o el rol, el principal o la asignación no existen; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como RoleAssignmentRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn unassign_role(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -517,11 +805,35 @@ pub async fn unassign_role(
 /// Deactivate a role: no new assumptions, and issued sessions deny
 /// at their next due validation under the declared freshness
 /// commitment (immediately under the authoritative profile).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct DeactivateRoleRequest {
     pub role: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/iam-admin/roles/deactivate",
+    tag = "iam-admin",
+    summary = "Desactivar un rol",
+    description = "Desactiva un rol: no admite nuevas asunciones y las sesiones ya emitidas deniegan en su siguiente validación debida bajo el compromiso de frescura declarado (inmediatamente bajo el perfil autoritativo). Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y de la acción `iam` específica que el servicio comprueba sobre el destino. Mutación: exige las cabeceras `Idempotency-Key` y `X-Expected-Revision`; la misma clave con el mismo contenido devuelve el resultado almacenado, con otro contenido es 409.",
+    security(("bearer_auth" = [])),
+    params(
+        ("Idempotency-Key" = String, Header, description = "Clave de idempotencia del llamador, ligada a llamador, cuenta y contenido: retransmitir la misma clave con el mismo contenido devuelve la mutación almacenada; con otro contenido es 409."),
+        ("X-Expected-Revision" = u64, Header, description = "Revisión esperada de la autoridad IAM que el llamador leyó: un entero no negativo; si no coincide con la actual, es 409 y nada se escribe.")
+    ),
+    request_body(content = DeactivateRoleRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "La mutación se aplicó (o se devuelve la almacenada para la misma clave y contenido): resultado y revisión resultante.", body = MutationResponse, content_type = "application/json"),
+        (status = 400, description = "Faltan las cabeceras de mutación, alguna es inválida, el cuerpo está malformado o el rol no es válido; texto plano de la superficie compartida.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega la acción `iam` específica sobre el destino (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap) o el rol no existe; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 409, description = "Conflicto de revisión esperada o reutilización de la clave con otro contenido; nada se escribió; texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 413, description = "El cuerpo JSON supera el límite por defecto de 2 MiB; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 415, description = "Falta el content-type JSON o no está soportado; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 422, description = "El cuerpo JSON no deserializa como DeactivateRoleRequest; se rechaza antes de entrar al handler.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn deactivate_role(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -542,13 +854,13 @@ pub async fn deactivate_role(
 /// resource and returns only that account's events, so a denied
 /// or indeterminate decision delivers nothing. The raw in-process
 /// trail stays behind the service, never in this adapter.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AuditTrailResponse {
     pub revision: u64,
     pub events: Vec<AuditEventResponse>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AuditEventResponse {
     pub sequence: u64,
     pub event: String,
@@ -563,6 +875,20 @@ pub struct AuditEventResponse {
 /// a writer cannot starve the read indefinitely.
 const AUDIT_CUT_ATTEMPTS: usize = 8;
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/iam-admin/audit",
+    tag = "iam-admin",
+    summary = "Consultar el rastro de auditoría IAM",
+    description = "Devuelve el rastro de auditoría IAM y la revisión actual de la cuenta del llamador verificado, desde un mismo corte estable. Es de solo lectura: no exige las cabeceras de mutación. Superficie condicional: el router solo la monta cuando la autoridad IAM está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear no existe (404). Detrás de la puerta administrativa (`admin_api_enabled` con autenticador y autorizador inyectados, Bearer verificado y permiso `access_admin_api`) y del permiso específico `iam/QueryAudit` que el servicio comprueba sobre el recurso de auditoría de la cuenta; una decisión denegada o indeterminada no entrega nada.",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "La revisión actual y los eventos de auditoría de la cuenta del llamador desde el mismo corte: secuencia, evento, resultado, actor, cuenta y revisión resultante.", body = AuditTrailResponse, content_type = "application/json"),
+        (status = 401, description = "Credencial ausente o inválida; la rechaza la puerta administrativa antes del handler; texto plano.", body = String, content_type = "text/plain; charset=utf-8", headers(("WWW-Authenticate" = String, description = "Bearer"))),
+        (status = 403, description = "La puerta administrativa está cerrada en este despliegue, o el servicio deniega el permiso `iam/QueryAudit` sobre la cuenta del llamador (incluido un contexto delegado); texto plano.", body = String, content_type = "text/plain; charset=utf-8"),
+        (status = 404, description = "La autoridad IAM no está cableada en este despliegue (la superficie solo se monta con `security.iam_admin_enabled` y bootstrap); texto plano.", body = String, content_type = "text/plain; charset=utf-8")
+    )
+)]
 pub async fn audit_trail(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,

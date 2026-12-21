@@ -34,6 +34,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 const ROUTER_SOURCE: &str = include_str!("../src/router.rs");
+const LOGIN_SOURCE: &str = include_str!("../src/login.rs");
+const BOOTSTRAP_SOURCE: &str = include_str!("../src/bootstrap.rs");
 const OPENAPI_SOURCE: &str = include_str!("../src/openapi/mod.rs");
 const OCI_TOKEN_SOURCE: &str = include_str!("../src/oci/token.rs");
 const SERVED_CONTRACT_SOURCE: &str = include_str!("../docs/openapi/served.json");
@@ -65,6 +67,16 @@ const ROUTE_BUILDERS: &[(&str, &str, usize)] = &[
     ("investigation_route", ADMIN_PREFIX, 3),
     ("knowledge_route", ADMIN_PREFIX, 3),
     ("simulation_route", ADMIN_PREFIX, 2),
+    // The conditional IAM administration surface: extracted whole like
+    // every other conditional surface, so the comparison does not
+    // depend on whether this deployment wires the authority.
+    ("iam_admin_routes", ADMIN_PREFIX, 14),
+    // The browser login mount: it declares no `.route` call of its
+    // own (the routes belong to the pinned `hodei-authn` crate,
+    // handed over as an opaque router), so its count is zero and the
+    // extractor pins the mount and declares the crate's four routes
+    // in the plan, exactly as it pins the Swagger UI mount.
+    ("browser_login_routes", "", 0),
 ];
 
 /// The mounts each builder performs, as the extractor reads the argument of
@@ -77,6 +89,7 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
         "build_router",
         &[
             "health",
+            "login",
             "raw",
             "packslip",
             "mcp",
@@ -86,7 +99,10 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
         ],
     ),
     ("documentation_routes", &["SwaggerUi::new("]),
-    ("admin_v1_routes", &["policy_studio_routes("]),
+    (
+        "admin_v1_routes",
+        &["policy_studio_routes(", "iam_admin_routes("],
+    ),
     (
         "repository_v1_routes",
         &[
@@ -102,6 +118,10 @@ const EXPECTED_MERGES: &[(&str, &[&str])] = &[
     ("mcp_routes", &[]),
     ("investigation_route", &[]),
     ("knowledge_route", &[]),
+    // Leaf builders: a merge appearing inside either body is red,
+    // because the extractor does not slice whatever it would mount.
+    ("iam_admin_routes", &[]),
+    ("browser_login_routes", &[]),
 ];
 
 const DATA_PLANE_GRAMMAR: &str = "the data plane of a format dialect: the grammar of the ecosystem travels on catch-all paths and is not an administrative operation of this catalog";
@@ -109,6 +129,7 @@ const OCI_PROTOCOL: &str = "the OCI distribution protocol: container clients spe
 const MCP_DIALECT: &str = "the descriptor registry dialect: the upstream contract of the MCP registry, which a client written for it expects verbatim";
 const WELL_KNOWN_CONTRACT: &str =
     "a well-known document of its own contract, read by clients that never consult this catalog";
+const BROWSER_LOGIN: &str = "the browser OIDC login surface of the pinned hodei-authn crate (LOGIN_PATH, CALLBACK_PATH, ME_PATH and LOGOUT_PATH), mounted only when security.authentication is declared and wired: redirects and session cookies, not JSON operations of this catalog";
 
 /// A route the router serves and the derived document does not announce,
 /// with the written justification for the absence.
@@ -301,6 +322,29 @@ const UNANNOUNCED: &[UnannouncedRoute] = &[
         path: "/api/v1/freezes/{id}/content/{*path}",
         methods: &["get"],
         reason: "the bytes of one frozen path: raw octet-stream content, not a JSON operation with a stable schema",
+    },
+    // The browser login surface of the pinned hodei-authn crate,
+    // mounted through browser_login_routes only when the deployment
+    // declares and wires security.authentication.
+    UnannouncedRoute {
+        path: "/auth/login",
+        methods: &["get"],
+        reason: BROWSER_LOGIN,
+    },
+    UnannouncedRoute {
+        path: "/auth/callback",
+        methods: &["get"],
+        reason: BROWSER_LOGIN,
+    },
+    UnannouncedRoute {
+        path: "/me",
+        methods: &["get"],
+        reason: BROWSER_LOGIN,
+    },
+    UnannouncedRoute {
+        path: "/auth/logout",
+        methods: &["post"],
+        reason: BROWSER_LOGIN,
     },
 ];
 
@@ -596,6 +640,42 @@ fn the_served_plan() -> BTreeMap<String, BTreeSet<String>> {
             plan.entry("/swagger-ui".to_string())
                 .or_default()
                 .insert("get".to_owned());
+        }
+        // The browser login surface is mounted as an opaque router
+        // built by the pinned hodei-authn crate: browser_login_routes
+        // carries no `.route` call of its own, so the extractor pins
+        // the mount expression, the wiring that hands the router over
+        // (login.rs builds it, bootstrap.rs installs it) and declares
+        // the crate's four routes in the plan. A drift in any pin is
+        // red instead of a silently blessed merge: the routes behind
+        // `login` are visible here and justified in UNANNOUNCED.
+        if *builder == "browser_login_routes" {
+            assert!(
+                body.contains("app_state.login_routes.clone().unwrap_or_default()"),
+                "the browser login mount is not the pinned login_routes expression the extractor expects"
+            );
+            assert!(
+                LOGIN_SOURCE.contains(
+                    "oidc_login_router_with_sessions(flow, transactions, sink, sessions.clone(), web)"
+                ),
+                "src/login.rs does not build the pinned with-sessions login router the extractor expects"
+            );
+            assert!(
+                BOOTSTRAP_SOURCE.contains(".with_login_routes(wiring.router)")
+                    && BOOTSTRAP_SOURCE
+                        .contains("crate::login::wire_oidc_login_with_sessions("),
+                "bootstrap does not install the with-sessions login router where the extractor expects it"
+            );
+            for (path, method) in [
+                ("/auth/login", "get"),
+                ("/auth/callback", "get"),
+                ("/me", "get"),
+                ("/auth/logout", "post"),
+            ] {
+                plan.entry(path.to_string())
+                    .or_default()
+                    .insert(method.to_owned());
+            }
         }
     }
     assert!(!plan.is_empty(), "the extracted plan is empty");
@@ -1030,5 +1110,141 @@ fn the_ephemeral_repository_registry_is_retired() {
     assert!(
         announced.contains_key("/api/v1/catalog/repositories"),
         "the catalog repositories surface survives the retirement"
+    );
+}
+
+/// The conditional IAM administration surface is announced as the
+/// contract a wired deployment serves (HSP-582).
+///
+/// The router mounts these 14 operations only when the IAM authority
+/// is wired (`security.iam_admin_enabled` with bootstrap); unwired,
+/// they answer 404. The announcement must therefore carry all of
+/// them — a route the extractor now reads can no longer hide behind
+/// the conditional — with the mutation contract the handlers enforce:
+/// the 13 POST mutations require the `Idempotency-Key` and
+/// `X-Expected-Revision` headers and answer `MutationResponse`, and
+/// the audit read requires neither and answers `AuditTrailResponse`.
+/// No unannounced entry may cover any of them: their absence from the
+/// document was the defect, not a justified exclusion.
+#[test]
+fn the_iam_admin_surface_is_announced_as_a_conditional_contract() {
+    const MUTATIONS: [(&str, &str); 13] = [
+        ("/api/v1/iam-admin/identities", "CreateIdentityRequest"),
+        ("/api/v1/iam-admin/identities/link", "LinkIdentityRequest"),
+        (
+            "/api/v1/iam-admin/identities/suspend",
+            "SetIdentityStatusRequest",
+        ),
+        (
+            "/api/v1/iam-admin/identities/reinstate",
+            "SetIdentityStatusRequest",
+        ),
+        ("/api/v1/iam-admin/groups", "CreateGroupRequest"),
+        ("/api/v1/iam-admin/memberships", "MembershipRequest"),
+        ("/api/v1/iam-admin/memberships/remove", "MembershipRequest"),
+        ("/api/v1/iam-admin/assignments", "AssignmentRequest"),
+        ("/api/v1/iam-admin/assignments/remove", "AssignmentRequest"),
+        ("/api/v1/iam-admin/roles", "DefineRoleRequest"),
+        ("/api/v1/iam-admin/roles/assign", "RoleAssignmentRequest"),
+        ("/api/v1/iam-admin/roles/unassign", "RoleAssignmentRequest"),
+        (
+            "/api/v1/iam-admin/roles/deactivate",
+            "DeactivateRoleRequest",
+        ),
+    ];
+    let document: serde_json::Value = serde_json::from_str(SERVED_CONTRACT_SOURCE)
+        .expect("docs/openapi/served.json is a JSON document");
+    for (path, request_schema) in MUTATIONS {
+        let operation = &document["paths"][path]["post"];
+        assert!(
+            operation.is_object(),
+            "the served contract must announce POST {path}"
+        );
+        assert!(
+            !declared_unannounced(path, "post"),
+            "POST {path} must not be declared unannounced: it is a JSON operation of the administrative plane"
+        );
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{request_schema}"),
+            "POST {path} must announce its {request_schema} body"
+        );
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MutationResponse",
+            "POST {path} must answer the MutationResponse schema"
+        );
+        let parameters = operation["parameters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("POST {path} declares its mutation headers"));
+        for name in ["Idempotency-Key", "X-Expected-Revision"] {
+            let parameter = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == name && parameter["in"] == "header")
+                .unwrap_or_else(|| panic!("POST {path} declares the {name} header"));
+            assert_eq!(
+                parameter["required"], true,
+                "POST {path}: {name} is required by the mutation contract the handler enforces"
+            );
+        }
+    }
+    let audit = &document["paths"]["/api/v1/iam-admin/audit"]["get"];
+    assert!(
+        audit.is_object(),
+        "the served contract must announce GET /api/v1/iam-admin/audit"
+    );
+    assert!(
+        !declared_unannounced("/api/v1/iam-admin/audit", "get"),
+        "GET /api/v1/iam-admin/audit must not be declared unannounced"
+    );
+    assert_eq!(
+        audit["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AuditTrailResponse",
+        "GET /api/v1/iam-admin/audit must answer the AuditTrailResponse schema"
+    );
+    let audit_parameters = audit["parameters"].as_array().cloned().unwrap_or_default();
+    for name in ["Idempotency-Key", "X-Expected-Revision"] {
+        assert!(
+            !audit_parameters
+                .iter()
+                .any(|parameter| { parameter["name"] == name && parameter["required"] == true }),
+            "the audit read must not require the {name} mutation header"
+        );
+    }
+}
+
+/// A fabricated operation that no builder serves and no entry
+/// declares is visible to the comparison: the announced plan carries
+/// it, the served plan does not, and no unannounced entry covers it —
+/// the exact inputs under which `every_announced_operation_is_served`
+/// and `every_served_route_is_announced_or_declared` turn red. This
+/// keeps the helpers honest against a path nobody taught them.
+#[test]
+fn a_fabricated_undeclared_route_is_detected_by_the_comparison_inputs() {
+    const FAKE_PATH: &str = "/api/v1/zz-undeclared-probe";
+    let mut document: serde_json::Value =
+        serde_json::from_str(SERVED_CONTRACT_SOURCE).expect("the served contract parses");
+    document["paths"]
+        .as_object_mut()
+        .expect("the contract paths object")
+        .insert(
+            FAKE_PATH.to_string(),
+            serde_json::json!({ "post": { "operationId": "zz_undeclared_probe" } }),
+        );
+    let announced = the_announced_plan_of(&document);
+    assert!(
+        announced
+            .get(FAKE_PATH)
+            .map_or(false, |operations| operations.contains("post")),
+        "the fabricated operation must be read as announced"
+    );
+    let plan = the_served_plan();
+    assert!(
+        !plan.contains_key(FAKE_PATH),
+        "no builder serves the fabricated path"
+    );
+    assert!(
+        !declared_unannounced(FAKE_PATH, "post"),
+        "no unannounced entry covers the fabricated path"
     );
 }

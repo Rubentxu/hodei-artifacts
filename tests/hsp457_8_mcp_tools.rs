@@ -1519,9 +1519,9 @@ fn the_contract_declares_the_tools_operation() {
                 .count()
         })
         .sum::<usize>();
-    assert_eq!(count, 84, "the served surface is at the pin this cut set");
+    assert_eq!(count, 98, "the served surface is at the pin this cut set");
     let description = document["info"]["description"].as_str().unwrap();
-    assert!(description.contains("the 84 operations"));
+    assert!(description.contains("the 98 operations"));
 }
 
 // ---------------------------------------------------------------------------

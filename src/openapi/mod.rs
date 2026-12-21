@@ -39,6 +39,7 @@ use utoipa::OpenApi;
         (name = "schemas", description = "Cedar schema management"),
         (name = "policies", description = "Policy validation and evaluation"),
         (name = "iam", description = "IAM policy management (CRUD)"),
+        (name = "iam-admin", description = "Administración IAM condicional (14 operaciones): solo montadas cuando la autoridad está cableada (`security.iam_admin_enabled` con bootstrap); sin cablear responden 404 y no existe superficie que autorizar. Las 13 mutaciones exigen `Idempotency-Key` y `X-Expected-Revision`; la consulta de auditoría es de solo lectura"),
         (name = "catalog-repositories", description = "Account-scoped catalog repository discovery and the declared configuration of one of them"),
         (name = "mcp-mirror-review", description = "La cola administrativa de revisión del espejo MCP: los descriptores pendientes y su detalle completo para la inspección previa a la decisión"),
         (name = "mcp-tools", description = "El endpoint JSON-RPC 2.0 de las herramientas MCP: tools/list deriva el catálogo de lectura, investigación y simulación del contrato servido, y tools/call ejecuta la operación delegada con la credencial de quien llama; las anotaciones orientan y la autorización la decide el gate del handler al que se delega"),
@@ -208,6 +209,29 @@ use utoipa::OpenApi;
 
         // Playground endpoints
         crate::handlers::playground::playground_evaluate,
+
+        // IAM administration (HSP-572/HSP-579): the conditional surface
+        // the router mounts only when the IAM authority is wired
+        // (`security.iam_admin_enabled` with bootstrap), behind the
+        // administrative gate. Declared here so the generated client
+        // knows the contract a wired deployment serves; an unwired
+        // deployment answers 404 on every one of them. The 13 mutations
+        // declare their required Idempotency-Key and
+        // X-Expected-Revision headers; the audit read declares none.
+        crate::handlers::iam_admin::create_identity,
+        crate::handlers::iam_admin::link_identity,
+        crate::handlers::iam_admin::suspend_identity,
+        crate::handlers::iam_admin::reinstate_identity,
+        crate::handlers::iam_admin::create_group,
+        crate::handlers::iam_admin::add_membership,
+        crate::handlers::iam_admin::remove_membership,
+        crate::handlers::iam_admin::assign_policy,
+        crate::handlers::iam_admin::unassign_policy,
+        crate::handlers::iam_admin::define_role,
+        crate::handlers::iam_admin::assign_role,
+        crate::handlers::iam_admin::unassign_role,
+        crate::handlers::iam_admin::deactivate_role,
+        crate::handlers::iam_admin::audit_trail,
     ),
     components(
         schemas(
@@ -426,6 +450,21 @@ use utoipa::OpenApi;
             crate::handlers::iam::DeletePolicyResponse,
             crate::handlers::iam::EvaluateIamPoliciesRequest,
             crate::handlers::iam::EvaluateIamPoliciesResponse,
+
+            // IAM administration schemas: the bodies of the conditional
+            // iam-admin surface and its mutation/audit answers
+            crate::handlers::iam_admin::MutationResponse,
+            crate::handlers::iam_admin::CreateIdentityRequest,
+            crate::handlers::iam_admin::LinkIdentityRequest,
+            crate::handlers::iam_admin::SetIdentityStatusRequest,
+            crate::handlers::iam_admin::CreateGroupRequest,
+            crate::handlers::iam_admin::MembershipRequest,
+            crate::handlers::iam_admin::AssignmentRequest,
+            crate::handlers::iam_admin::DefineRoleRequest,
+            crate::handlers::iam_admin::RoleAssignmentRequest,
+            crate::handlers::iam_admin::DeactivateRoleRequest,
+            crate::handlers::iam_admin::AuditTrailResponse,
+            crate::handlers::iam_admin::AuditEventResponse,
 
             // Playground schemas
             crate::handlers::playground::PlaygroundEvaluateRequest,

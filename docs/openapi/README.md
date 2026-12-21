@@ -12,9 +12,12 @@ deterministas. El build incrusta esos bytes y los entrega en
 `x-openapi-sha256`; Swagger consume ese mismo recurso. El gate contrasta
 exportación, snapshot y documento HTTP, byte a byte.
 
-El alcance actual es **83 operaciones anunciadas** (el registro efímero
+El alcance actual es **98 operaciones anunciadas** (el registro efímero
 `GET|POST /api/v1/repositories` se retiró: 84 − 2 = 82; la lectura de
-observaciones runtime de HSP-457.5 sumó una: 82 + 1 = 83; ese path responde
+observaciones runtime de HSP-457.5 sumó una: 82 + 1 = 83; el endpoint de
+herramientas MCP sumó otra: 83 + 1 = 84; las 14 operaciones condicionales
+de administración IAM (`/api/v1/iam-admin/*`, HSP-582) sumaron catorce:
+84 + 14 = 98; ese path responde
 el 404 de una ruta inexistente y `/api/v1/catalog/repositories` queda
 intacto): el catálogo derivado está
 **completo para el plano JSON administrativo**, versión de contrato
@@ -139,7 +142,7 @@ durable.
 ## Las acciones del descubrimiento
 
 La respuesta de `GET /api/v1/capabilities` lleva `actions[]`: una entrada por
-cada una de las 83 operaciones de este contrato, con el `operationId` exacto
+cada una de las 98 operaciones de este contrato, con el `operationId` exacto
 del documento (la lista se deriva del snapshot embebido, no de una tabla a
 mano), el `href` resuelto con el prefijo del runtime —el origen de la
 petición, la base pública declarada, o la ruta a secas cuando no hay nada
@@ -161,7 +164,7 @@ límite declarado que el servidor no aplica es rojo.
 
 ## Honestidad del transporte
 
-Tres garantías del cable acompañan a las 83 operaciones y no añaden
+Tres garantías del cable acompañan a las 98 operaciones y no añaden
 ninguna:
 
 - **`HEAD` no lleva cuerpo, tampoco en error.** Toda superficie de
