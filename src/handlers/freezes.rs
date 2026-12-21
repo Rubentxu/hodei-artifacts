@@ -10,7 +10,9 @@
 //!   **only from the manifest**. A path the manifest does not name is
 //!   `404 E_MISSING_DEPENDENCY`: there is no fallback to the live catalog and
 //!   never to "latest". A digest the trusted channel of the origin no longer
-//!   admits (revoked or withdrawn) is `403` and is not served.
+//!   admits (revoked or withdrawn) is `403` and is not served. The bytes
+//!   travel through the common verified reader (HSP-595): nothing is held
+//!   whole in memory, and there is no second verification policy.
 //! - `POST /api/v1/freezes/unpin`: releases the freeze's holds (and only
 //!   those). `ManageDependencyFreeze` again.
 //!
@@ -39,7 +41,7 @@ use crate::freeze::{
 use crate::handlers::{correlation_id, record_audit};
 use crate::resolution::{
     ResolutionError, authorize_repository, the_catalog, the_content_store, the_context,
-    the_repository_in,
+    the_repository_in, the_verified_body, the_verified_error, the_verified_reader,
 };
 
 /// The formats a freeze can be taken from in this release.
@@ -604,18 +606,30 @@ pub async fn content(
         }
         Err(other) => return Err(crate::resolution::the_admission_error(other).into()),
     }
-    let store = the_content_store(&state)?;
-    let bytes = match store.get(&digest).await {
-        Ok(bytes) if bytes.len() as u64 == entry.size_bytes => bytes,
-        Ok(_) | Err(hodei_hub::blob::BlobError::NotFound) => {
+    // The serving is the common verified reader (HSP-405/HSP-410) over
+    // the freeze's immobile origin: the pinned digest and the pinned
+    // size are what gets verified, and every byte comes from what was
+    // verified -- the verdict's buffer on the small route, bounded
+    // chunks of the private spool on the large one -- so no client
+    // holds memory proportional to the object. There is no second
+    // verification policy: altered content and a wrong count are
+    // answered exactly as Raw answers them, and only absence keeps
+    // this surface's `E_MISSING_DEPENDENCY`.
+    let reader = the_verified_reader(&state)?;
+    let content = match reader.the_whole(&digest, Some(entry.size_bytes)).await {
+        Ok(content) => content,
+        Err(hodei_hub::verified_read::VerifiedReadError::Store(
+            hodei_hub::blob::BlobError::NotFound,
+        )) => {
             return Err(FreezeFailure::Missing(format!(
                 "the content {} of {path} is not in the store with the declared size",
                 entry.digest
             )));
         }
-        Err(error) => return Err(crate::resolution::the_blob_error(&error).into()),
+        Err(error) => return Err(the_verified_error(&error).into()),
     };
-    let mut response = (StatusCode::OK, Body::from(bytes)).into_response();
+    let served = content.the_length();
+    let mut response = (StatusCode::OK, the_verified_body(content)).into_response();
     let map = response.headers_mut();
     map.insert(
         header::CONTENT_TYPE,
@@ -631,6 +645,12 @@ pub async fn content(
     }
     if let Ok(value) = HeaderValue::from_str(&format!("\"{}\"", entry.digest)) {
         map.insert(header::ETAG, value);
+    }
+    // The verified length is known before the first byte is served, so
+    // the response declares it like the Raw serving does instead of
+    // answering chunked.
+    if let Ok(value) = HeaderValue::from_str(&served.to_string()) {
+        map.insert(header::CONTENT_LENGTH, value);
     }
     Ok(response)
 }
