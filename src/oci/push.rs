@@ -374,7 +374,18 @@ async fn the_monolithic(
         .exists(&found)
         .await
         .map_err(|error| the_blob_error(&error))?;
-    if let Err(admission) = ticket.declare_content(&found.value, length).await {
+    if let Err(admission) = ticket
+        .declare_content(
+            &found.value,
+            length,
+            if already_had {
+                crate::quota::ContentTransition::Adopt
+            } else {
+                crate::quota::ContentTransition::Settle
+            },
+        )
+        .await
+    {
         let _ = writer.abort().await;
         return Err(the_quota_admission(admission));
     }
@@ -915,7 +926,15 @@ async fn close_upload(
             .the_writer_and_ticket()
             .expect("a session with an offset has its writer");
         ticket
-            .declare_content(&expectation.value, length)
+            .declare_content(
+                &expectation.value,
+                length,
+                if already_had {
+                    crate::quota::ContentTransition::Adopt
+                } else {
+                    crate::quota::ContentTransition::Settle
+                },
+            )
             .await
             .map_err(the_quota_admission)?;
     }
@@ -1125,7 +1144,15 @@ async fn put_manifest(
         .await
         .map_err(|error| the_blob_error(&error))?;
     ticket
-        .declare_content(&digest.value, body.len() as u64)
+        .declare_content(
+            &digest.value,
+            body.len() as u64,
+            if already_had {
+                crate::quota::ContentTransition::Adopt
+            } else {
+                crate::quota::ContentTransition::Settle
+            },
+        )
         .await
         .map_err(the_quota_admission)?;
     store

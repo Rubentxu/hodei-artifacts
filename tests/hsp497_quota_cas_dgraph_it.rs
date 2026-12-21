@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use hodei_artifacts_api::quota::QuotaLimits;
+use hodei_artifacts_api::quota::{ContentTransition, QuotaLimits};
 use hodei_artifacts_api::quota_dgraph::{DgraphQuotaStore, QuotaObserved};
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::blob::{BlobStore, FileBlobStore};
@@ -453,6 +453,7 @@ async fn a_legacy_charge_is_adopted_once_never_charged_again() {
             "new-writer",
             &digest.value,
             400,
+            ContentTransition::Adopt,
             now + ChronoDuration::seconds(120),
             now,
         )
@@ -535,6 +536,7 @@ async fn an_expired_intent_reconciles_cas_and_ledger_without_a_new_upload() {
             "crashed-writer",
             &digest.value,
             400,
+            ContentTransition::Settle,
             expired_lease,
             t0,
         )
@@ -618,6 +620,7 @@ async fn an_expired_intent_reconciles_cas_and_ledger_without_a_new_upload() {
             "absent-writer",
             &absent.value,
             240,
+            ContentTransition::Settle,
             expired_lease,
             t0,
         )
@@ -692,6 +695,7 @@ async fn an_expired_intent_survives_the_blind_sweep_and_completes_once() {
             "crashed-writer",
             &digest.value,
             400,
+            ContentTransition::Settle,
             expired_lease,
             t0,
         )
@@ -815,6 +819,7 @@ async fn two_live_adopters_of_a_legacy_digest_do_not_recharge_it() {
                 ticket,
                 &digest.value,
                 400,
+                ContentTransition::Adopt,
                 now + ChronoDuration::seconds(120),
                 now,
             )
@@ -895,6 +900,7 @@ async fn a_renewal_between_snapshot_and_release_leaves_the_intent_alive() {
             "renewed-writer",
             &absent.value,
             240,
+            ContentTransition::Settle,
             original_lease,
             t0,
         )

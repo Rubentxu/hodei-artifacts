@@ -1813,7 +1813,18 @@ pub(crate) async fn write_the_stream(
     // The durable intent is declared before the CAS commit, so a
     // crash between commit and settlement reconciles without a new
     // upload instead of stranding the charge.
-    if let Err(admission) = ticket.declare_content(&found.value, length).await {
+    if let Err(admission) = ticket
+        .declare_content(
+            &found.value,
+            length,
+            if already_had {
+                crate::quota::ContentTransition::Adopt
+            } else {
+                crate::quota::ContentTransition::Settle
+            },
+        )
+        .await
+    {
         let _ = session.abort().await;
         return Err(the_quota_admission(admission));
     }

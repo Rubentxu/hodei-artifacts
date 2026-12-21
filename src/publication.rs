@@ -46,7 +46,7 @@ use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
 
 use crate::app_state::AppState;
 use crate::authorization::AuthorizeResourceUseCase;
-use crate::quota::{QuotaAdmission, QuotaGate, QuotaRefusal};
+use crate::quota::{ContentTransition, QuotaAdmission, QuotaGate, QuotaRefusal};
 use crate::resolution::{PolicyDecision, ResolutionError, authorize_repository};
 
 /// Default retry ceiling for optimistic snapshot transitions under contention.
@@ -996,7 +996,18 @@ pub(crate) async fn store_snapshot_bytes(
     // The durable intent stands before the CAS commit (HSP-507): a
     // crash after the commit now leaves an intent the reconciler can
     // complete, instead of bytes nobody can attribute.
-    if let Err(admission) = ticket.declare_content(&digest.value, length).await {
+    if let Err(admission) = ticket
+        .declare_content(
+            &digest.value,
+            length,
+            if already_had {
+                ContentTransition::Adopt
+            } else {
+                ContentTransition::Settle
+            },
+        )
+        .await
+    {
         let _ = session.abort().await;
         return Err(PublicationError::from_admission(admission));
     }

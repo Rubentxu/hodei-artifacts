@@ -199,6 +199,52 @@ impl QuotaAdmission {
     }
 }
 
+/// The transition a declared content intent stands for (HSP-586): the
+/// writer declares, before the CAS commit, whether this attempt
+/// **introduces** the physical bytes (`Settle` -- its settlement, or
+/// the reconciler completing its expired intent, owes the charge) or
+/// **adopts** bytes the CAS already held before this attempt
+/// (`Adopt` -- the charge, if any, belongs to whoever introduced
+/// them, or to a legacy charge the previous protocol landed without
+/// a digest receipt). Persisting the kind on the reservation is what
+/// lets the reconciler answer a crashed adopter at zero instead of
+/// charging the already-imputed bytes a second time. An intent
+/// declared before this kind was persisted carries none; completion
+/// reads that absence as `Settle`, the previous protocol's behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentTransition {
+    /// This attempt introduces the bytes: the charge is owed once.
+    Settle,
+    /// The CAS already held the bytes before this attempt: no charge
+    /// is ever owed by this reservation.
+    Adopt,
+}
+
+impl ContentTransition {
+    /// The persisted form of the transition.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContentTransition::Settle => "settle",
+            ContentTransition::Adopt => "adopt",
+        }
+    }
+
+    /// The transition a persisted value names. **Absent** reads as
+    /// `Settle` (the pre-HSP-586 behaviour, kept for reservations
+    /// declared before the predicate existed -- the accepted
+    /// mixed-deployment window). A **present but unknown** value is
+    /// corruption, never a guess: it returns the offending value so
+    /// the caller fails closed with an explicit quota authority
+    /// error instead of imputing bytes by default (HSP-586 review).
+    pub fn from_persisted(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("settle") => Ok(ContentTransition::Settle),
+            Some("adopt") => Ok(ContentTransition::Adopt),
+            Some(unknown) => Err(unknown.to_owned()),
+        }
+    }
+}
+
 /// The authority that arbitrates the stored bytes of the accounts.
 ///
 /// The in-memory ledger is a rate-shaping device: it decides the
@@ -296,6 +342,13 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
     /// without any new upload. Declaring is idempotent for the same
     /// digest and renews the reservation's lease.
     ///
+    /// `transition` (HSP-586) is persisted with the intent: whether
+    /// this attempt introduces the bytes or adopts content the CAS
+    /// already held decides what completion may charge after a crash
+    /// -- an adopter's expired intent settles at zero (creating the
+    /// digest receipt unless a settler's intent still stands), never
+    /// a second charge for bytes already imputed without a receipt.
+    ///
     /// The default implementation is a no-op for authorities that hold
     /// no intent registry: their settlements keep the exact-once
     /// contract of [`Self::consume_content`], but nothing survives a
@@ -306,6 +359,7 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
         _ticket: &str,
         _content_id: &str,
         _length: u64,
+        _transition: ContentTransition,
     ) -> Result<(), QuotaAuthorityFailure> {
         Ok(())
     }
@@ -360,6 +414,15 @@ pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
     /// already settled by a racer). An intent whose lease is alive
     /// again, or whose ticket no longer carries the declared digest,
     /// is left untouched and answers `false`.
+    ///
+    /// The persisted transition arbitrates the charge (HSP-586): an
+    /// intending **settler's** completion charges as above; an
+    /// intending **adopter's** completion never charges -- it settles
+    /// at zero, creating the digest receipt unless a settler's intent
+    /// for the digest still stands (then it defers without a receipt,
+    /// exactly as a live adoption does), so bytes imputed without a
+    /// receipt are never imputed again when an adopter dies after
+    /// declaring.
     ///
     /// The default implementation resolves nothing, for authorities
     /// that hold no intent registry.
@@ -1217,15 +1280,29 @@ impl QuotaTicket {
     /// the commit and the settlement leaves an intent the reconciler
     /// can complete without a new upload. A refusal here ends the
     /// upload before any byte is committed.
+    ///
+    /// `transition` (HSP-586) says whether this attempt introduces
+    /// the bytes or adopts content the CAS already held -- the same
+    /// fact that later chooses [`Self::settle_content`] over
+    /// [`Self::adopt_content`] -- and is persisted with the intent so
+    /// the reconciler answers a crashed adopter at zero instead of
+    /// re-charging bytes already imputed without a digest receipt.
     pub async fn declare_content(
         &mut self,
         content_id: &str,
         length: u64,
+        transition: ContentTransition,
     ) -> Result<(), QuotaAdmission> {
         if let Some(durable) = self.durable.as_mut() {
             durable
                 .authority
-                .declare_content(&durable.account, &durable.ticket, content_id, length)
+                .declare_content(
+                    &durable.account,
+                    &durable.ticket,
+                    content_id,
+                    length,
+                    transition,
+                )
                 .await?;
         }
         self.shaping.declare_content(content_id);
@@ -1412,6 +1489,37 @@ mod tests {
         assert_eq!(gate.usage("alice").stored_bytes, 140);
     }
 
+    /// HSP-586 review -- a persisted transition value is read fail-closed:
+    /// absent keeps the pre-HSP-586 `Settle` reading (the accepted
+    /// mixed-deployment window), the two known values read as
+    /// themselves, and any other present value is an explicit error
+    /// naming the corruption -- never a default imputation.
+    #[test]
+    fn a_persisted_transition_reads_absent_as_settle_and_unknown_as_error() {
+        assert_eq!(
+            ContentTransition::from_persisted(None),
+            Ok(ContentTransition::Settle),
+            "absent is the pre-HSP-586 ticket: settle, as before"
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("settle")),
+            Ok(ContentTransition::Settle)
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("adopt")),
+            Ok(ContentTransition::Adopt)
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("charge-twice")),
+            Err("charge-twice".to_owned()),
+            "an unknown persisted value fails closed, naming itself"
+        );
+        assert_eq!(
+            ContentTransition::from_persisted(Some("")),
+            Err(String::new())
+        );
+    }
+
     /// HSP-507 (AC2) -- the legacy transition: content charged by the
     /// old protocol (a plain `settle`, which wrote no digest receipt)
     /// is adopted by the new writer at zero, and a later
@@ -1427,7 +1535,7 @@ mod tests {
 
         // The new writer finds the blob already in the CAS and adopts.
         let mut next = gate.begin("alice", Some(100)).await.expect("admitted");
-        next.declare_content("digest-a", 100).await.expect("declares");
+        next.declare_content("digest-a", 100, ContentTransition::Adopt).await.expect("declares");
         next.adopt_content("digest-a", 100).await.expect("adopts");
         assert_eq!(gate.usage("alice").stored_bytes, 100, "adopted, not re-charged");
 
@@ -1451,13 +1559,13 @@ mod tests {
         let gate = QuotaGate::shaping(QuotaLimits::default());
         {
             let mut crashed = gate.begin("alice", Some(100)).await.expect("admitted");
-            crashed.declare_content("digest-a", 100).await.expect("declares");
+            crashed.declare_content("digest-a", 100, ContentTransition::Settle).await.expect("declares");
             // The CAS commit landed; the worker died before settling.
         }
         assert_eq!(gate.usage("alice").stored_bytes, 0, "no charge landed yet");
 
         let mut retry = gate.begin("alice", Some(100)).await.expect("admitted");
-        retry.declare_content("digest-a", 100).await.expect("declares");
+        retry.declare_content("digest-a", 100, ContentTransition::Adopt).await.expect("declares");
         retry.adopt_content("digest-a", 100).await.expect("adopts");
         assert_eq!(
             gate.usage("alice").stored_bytes, 0,
@@ -1489,8 +1597,8 @@ mod tests {
 
         let mut first = gate.begin("alice", Some(100)).await.expect("admitted");
         let mut second = gate.begin("alice", Some(100)).await.expect("admitted");
-        first.declare_content("digest-a", 100).await.expect("declares");
-        second.declare_content("digest-a", 100).await.expect("declares");
+        first.declare_content("digest-a", 100, ContentTransition::Adopt).await.expect("declares");
+        second.declare_content("digest-a", 100, ContentTransition::Adopt).await.expect("declares");
 
         first.adopt_content("digest-a", 100).await.expect("adopts");
         assert_eq!(

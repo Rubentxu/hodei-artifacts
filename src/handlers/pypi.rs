@@ -74,7 +74,7 @@ use crate::publication::{
     SnapshotSpec, SnapshotTransition, TwoPhasePublishError, WriteGateError, authorize_write,
     publish_artifact_and_snapshot_in_state, update_snapshot_in_state,
 };
-use crate::quota::QuotaTicket;
+use crate::quota::{ContentTransition, QuotaTicket};
 use crate::raw::conditional;
 use crate::resolution::{
     ResolutionError as RawApiError, apply_common_headers, the_admission_error, the_blob_error,
@@ -1264,7 +1264,19 @@ impl StagedDistribution {
         // again; a crashed attempt's owed charge lands exactly once).
         // An existence guess settling 0-or-length double-charged two
         // concurrent writers and lost a crash's charge forever.
-        if let Err(admission) = self.ticket.declare_content(&digest.value, length).await {
+        if let Err(admission) = self
+            .ticket
+            .declare_content(
+                &digest.value,
+                length,
+                if already_had {
+                    ContentTransition::Adopt
+                } else {
+                    ContentTransition::Settle
+                },
+            )
+            .await
+        {
             self.abort().await;
             return Err(the_quota_admission(admission).into());
         }
