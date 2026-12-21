@@ -364,11 +364,23 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
         ))
         .expect("the withdrawal projects");
     assert_eq!(second.relations.len(), 1, "the withdrawal carries the old claim");
-    assert_eq!(second.withdrawals.len(), 1);
-    assert_eq!(
-        second.withdrawals[0].evidence_id,
-        EvidenceId::new(&observed_digest),
-        "the revision withdraws the observed support"
+    // Both names of the replaced support are withdrawn: the derived
+    // record identity and the digest it ends with, under which the
+    // historical acceptance recorded it.
+    assert_eq!(second.withdrawals.len(), 2);
+    assert!(
+        second
+            .withdrawals
+            .iter()
+            .any(|w| w.evidence_id == EvidenceId::new(&observed_digest)),
+        "the revision withdraws the observed support: {:?}",
+        second.withdrawals
+    );
+    assert!(
+        second
+            .withdrawals
+            .iter()
+            .any(|w| w.evidence_id == observed_record)
     );
 
     // Step 2: the superseded event withdraws the withdrawal's support.
@@ -377,7 +389,7 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
         tenant_hrn: account(),
         content_digest: withdrawn_digest.clone(),
         record_id: None,
-        supersedes: Some(withdrawn_record),
+        supersedes: Some(withdrawn_record.clone()),
         relation_claim: Some(claim.clone()),
     };
     let third_event = EventEnvelope::builder(
@@ -393,11 +405,22 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
     .build();
     let third = projector.project(&third_event).expect("the superseded projects");
     assert_eq!(third.relations.len(), 0, "nothing is re-asserted");
-    assert_eq!(third.withdrawals.len(), 1);
-    assert_eq!(
-        third.withdrawals[0].evidence_id,
-        EvidenceId::new(&withdrawn_digest),
-        "the withdrawn support is the withdrawal's own"
+    assert_eq!(third.withdrawals.len(), 2);
+    assert!(
+        third
+            .withdrawals
+            .iter()
+            .any(|w| w.evidence_id == EvidenceId::new(&withdrawn_digest)),
+        "the withdrawn support is the withdrawal's own: {:?}",
+        third.withdrawals
+    );
+    assert!(
+        third
+            .withdrawals
+            .iter()
+            .any(|w| w.evidence_id == withdrawn_record),
+        "the withdrawn record is named too: {:?}",
+        third.withdrawals
     );
 
     // Applied in order, no support of the relation remains.
@@ -478,18 +501,31 @@ fn p7_an_accepted_revision_withdraws_the_support_it_replaces() {
         "the revision asserts its own support: {:?}",
         changes.relations
     );
+    // The withdrawal names the replaced support under both names the
+    // acceptance may have recorded it by: the derived record identity
+    // and the digest that identity ends with.
     assert_eq!(
         changes.withdrawals.len(),
-        1,
+        2,
         "the revision withdraws the replaced support: {:?}",
         changes.withdrawals
     );
-    let withdrawal = &changes.withdrawals[0];
-    assert_eq!(
-        withdrawal.evidence_id,
-        EvidenceId::new("sha256:aa99999999999999999999999999999999999999999999999999999999999999"),
-        "the withdrawn support is the digest the superseded identity ends with"
-    );
+    let withdrawal = changes
+        .withdrawals
+        .iter()
+        .find(|w| {
+            w.evidence_id
+                == EvidenceId::new(
+                    "sha256:aa99999999999999999999999999999999999999999999999999999999999999",
+                )
+        })
+        .expect("the withdrawn support is the digest the superseded identity ends with");
+    assert!(changes.withdrawals.iter().any(|w| {
+        w.evidence_id
+            == EvidenceId::new(
+                "evd-provenance-pipelinek-acme/run-01/sha256:old-sha256:aa99999999999999999999999999999999999999999999999999999999999999",
+            )
+    }));
     assert_eq!(withdrawal.relation, RelationType::Produced);
     assert_eq!(withdrawal.from, build());
     assert_eq!(withdrawal.to, artifact());
@@ -554,7 +590,7 @@ fn p7_a_revision_leaves_every_other_support_where_it_was() {
     let revision = projector
         .project(&revision_event())
         .expect("the event projects");
-    assert_eq!(revision.withdrawals.len(), 1);
+    assert_eq!(revision.withdrawals.len(), 2);
     let withdrawal = &revision.withdrawals[0];
     assert_eq!(withdrawal.relation, RelationType::Produced);
     assert_eq!(withdrawal.from, build());

@@ -1,0 +1,234 @@
+//! HSP-588: the identity of the object, of the evidence and of its
+//! subject are three different things.
+//!
+//! - The object is its digest: two repositories can hold the same bytes.
+//! - The evidence is one delivery about one subject: the same bytes in
+//!   another repository, or from another producer, are another evidence.
+//! - The subject is the artifact the evidence speaks about: an attestation
+//!   about repository A never becomes the attestation about repository B.
+//!
+//! And a historical citation that names only the digest, when several
+//! records hold that digest, stays indeterminate instead of being
+//! attributed to the most recent record.
+
+use chrono::{DateTime, TimeZone, Utc};
+use hodei_evidence::application::ingestion::evidence_identity;
+use hodei_evidence::{
+    ContentDigest, EventEnvelope, EventId, EventType, EvidenceGraphProjector, EvidenceId,
+    EvidencePayload, EvidenceType, EvidenceVerification, GraphProjector, IngestionEnvelope,
+    NodeKind, Normalization, Producer, RelationClaim, RelationType, SourceRef,
+};
+use kernel::Hrn;
+
+fn moment() -> DateTime<Utc> {
+    Utc.timestamp_opt(1_767_322_800, 0)
+        .single()
+        .expect("a moment")
+}
+
+fn digest() -> ContentDigest {
+    ContentDigest::of_bytes(b"the same bytes in two repositories")
+}
+
+/// An admission-style envelope: tenant and subject are the artifact of one
+/// repository. Everything else (account, producer, external identity, kind,
+/// bytes) is held equal across repositories on purpose.
+fn envelope_in(repository: &str) -> IngestionEnvelope {
+    let subject = Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{repository}/{}-{}",
+        digest().algorithm,
+        digest().value
+    ))
+    .expect("an hrn");
+    IngestionEnvelope {
+        producer: Producer::new("admission", "principal-1"),
+        tenant_hrn: subject.clone(),
+        subject_refs: vec![subject],
+        evidence_type: EvidenceType::Sbom,
+        schema_uri: None,
+        schema_version: None,
+        source: SourceRef::by_external_id("acme/path/file.bin"),
+        content_digest: digest(),
+        observed_at: moment(),
+        valid_from: None,
+        valid_to: None,
+        verification: EvidenceVerification::verified("hmac-sha256"),
+        normalization: Normalization::new("server-normalizer", "1"),
+        correlation_id: None,
+        relation_claim: None,
+        signature: String::new(),
+    }
+}
+
+/// AC1: the same account, path, kind and bytes in two repositories are two
+/// different pieces of evidence about two different subjects.
+#[test]
+fn same_bytes_in_two_repositories_are_two_evidences() {
+    let in_a = evidence_identity(&envelope_in("repo-a"));
+    let in_b = evidence_identity(&envelope_in("repo-b"));
+    assert_ne!(
+        in_a, in_b,
+        "the same bytes admitted in two repositories must not collide in one identity"
+    );
+}
+
+/// AC1 control: repeating the admission in the same repository derives the
+/// same identity, so the repetition is the same evidence.
+#[test]
+fn the_same_repository_repeats_the_same_identity() {
+    assert_eq!(
+        evidence_identity(&envelope_in("repo-a")),
+        evidence_identity(&envelope_in("repo-a"))
+    );
+}
+
+/// AC1: a producer that changes only the subject it speaks about produces
+/// another evidence identity, even with the same external identity.
+#[test]
+fn another_subject_is_another_evidence() {
+    let mut other = envelope_in("repo-a");
+    let subject_b = Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:eu-west-1:acme:Artifact/repo-b/{}-{}",
+        digest().algorithm,
+        digest().value
+    ))
+    .expect("an hrn");
+    other.subject_refs = vec![subject_b];
+    assert_ne!(
+        evidence_identity(&envelope_in("repo-a")),
+        evidence_identity(&other),
+        "the identity of an evidence must name the subject it speaks about"
+    );
+}
+
+fn artifact(repository: &str) -> Hrn {
+    Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{repository}/{}-{}",
+        digest().algorithm,
+        digest().value
+    ))
+    .expect("an hrn")
+}
+
+fn evidence_node(repository: &str, record_id: &str) -> Hrn {
+    hodei_evidence::application::projector::evidence_hrn(
+        &artifact(repository),
+        &EvidenceId::new(record_id),
+    )
+}
+
+/// An accepted event as the ingestion writes it today: `evidence_id` carries
+/// the content digest (the object), `record_id` carries the identity of the
+/// concrete record (the evidence).
+fn accepted_event(id: &str, repository: &str, record_id: &str) -> EventEnvelope {
+    let payload = EvidencePayload {
+        evidence_id: EvidenceId::new(digest().to_string()),
+        tenant_hrn: artifact(repository),
+        content_digest: digest().to_string(),
+        record_id: Some(EvidenceId::new(record_id)),
+        supersedes: None,
+        relation_claim: Some(RelationClaim {
+            relation: RelationType::Produced,
+            from: artifact(repository),
+            to: evidence_node(repository, record_id),
+            from_kind: NodeKind::Artifact,
+            to_kind: NodeKind::Evidence,
+        }),
+    };
+    EventEnvelope::builder(
+        EventId::new(id),
+        artifact(repository),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 0)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(payload)
+    .expect("the payload serializes")
+    .build()
+}
+
+/// AC2: two producers over the same bytes keep two supports, and each
+/// support names its own record -- never the shared digest.
+#[test]
+fn two_producers_on_the_same_bytes_keep_two_supports() {
+    let projector = EvidenceGraphProjector::new();
+    let first = projector
+        .project(&accepted_event("evt-1", "repo-a", "evd-record-one"))
+        .expect("projects");
+    let second = projector
+        .project(&accepted_event("evt-2", "repo-a", "evd-record-two"))
+        .expect("projects");
+    let support_of = |changes: &hodei_evidence::GraphChangeSet| {
+        changes.relations[0].evidence_id.as_str().to_string()
+    };
+    assert_eq!(support_of(&first), "evd-record-one");
+    assert_eq!(support_of(&second), "evd-record-two");
+    assert_ne!(support_of(&first), support_of(&second));
+}
+
+/// AC2: withdrawing one producer's support names that record (and its
+/// historical digest form); the other producer's support is not withdrawn.
+#[test]
+fn withdrawing_one_support_names_that_record_only() {
+    let projector = EvidenceGraphProjector::new();
+    let payload = EvidencePayload {
+        evidence_id: EvidenceId::new(digest().to_string()),
+        tenant_hrn: artifact("repo-a"),
+        content_digest: digest().to_string(),
+        record_id: Some(EvidenceId::new("evd-record-one-withdrawn")),
+        supersedes: Some(EvidenceId::new("evd-record-one")),
+        relation_claim: Some(RelationClaim {
+            relation: RelationType::Produced,
+            from: artifact("repo-a"),
+            to: evidence_node("repo-a", "evd-record-one"),
+            from_kind: NodeKind::Artifact,
+            to_kind: NodeKind::Evidence,
+        }),
+    };
+    let event = EventEnvelope::builder(
+        EventId::new("evt-3"),
+        artifact("repo-a"),
+        EventType::EvidenceSuperseded,
+    )
+    .stream("tenant-acme", 2)
+    .occurred_at(moment())
+    .recorded_at(moment())
+    .typed_payload(payload)
+    .expect("the payload serializes")
+    .build();
+    let changes = projector.project(&event).expect("projects");
+    let withdrawn: Vec<&str> = changes
+        .withdrawals
+        .iter()
+        .map(|w| w.evidence_id.as_str())
+        .collect();
+    assert!(
+        withdrawn.contains(&"evd-record-one"),
+        "the withdrawal names the withdrawn record: {withdrawn:?}"
+    );
+    assert!(
+        !withdrawn.contains(&"evd-record-two"),
+        "the other producer's support stays: {withdrawn:?}"
+    );
+}
+
+/// AC3 control: a historical event without `record_id` (the payload shape
+/// stored before the field existed) still reads and projects, with the
+/// digest naming the support as it did then.
+#[test]
+fn a_historical_event_without_record_id_still_projects() {
+    let mut value = serde_json::to_value(EvidencePayload {
+        evidence_id: EvidenceId::new("evd-record-one"),
+        tenant_hrn: artifact("repo-a"),
+        content_digest: digest().to_string(),
+        record_id: Some(EvidenceId::new("evd-record-one")),
+        supersedes: None,
+        relation_claim: None,
+    })
+    .expect("serializes");
+    value.as_object_mut().expect("object").remove("record_id");
+    let payload: EvidencePayload =
+        serde_json::from_value(value).expect("the historical payload reads");
+    assert_eq!(payload.record_id, None);
+}

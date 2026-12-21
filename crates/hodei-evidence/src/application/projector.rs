@@ -79,14 +79,18 @@ impl GraphProjector for EvidenceGraphProjector {
             else {
                 return Ok(changes);
             };
-            return Ok(changes.with_withdrawal(GraphRelationWithdrawal::new(
-                claim.relation,
-                claim.from,
-                claim.to,
-                payload.tenant_hrn.clone(),
-                superseded_support(&superseded),
-                event.occurred_at(),
-            )));
+            let mut changes = changes;
+            for support in withdrawal_supports(&superseded) {
+                changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
+                    claim.relation.clone(),
+                    claim.from.clone(),
+                    claim.to.clone(),
+                    payload.tenant_hrn.clone(),
+                    support,
+                    event.occurred_at(),
+                ));
+            }
+            return Ok(changes);
         }
 
         if !matches!(event.event_type(), EventType::EvidenceAccepted) {
@@ -100,9 +104,16 @@ impl GraphProjector for EvidenceGraphProjector {
             return Ok(changes);
         };
 
+        // The support a relation carries is the concrete evidence
+        // record when the event names one, and the content digest for
+        // historical events that carry none. The digest alone cannot
+        // tell two producers, or two repositories, apart: the same
+        // bytes are the same object, not the same evidence.
+        let support = support_of(&payload);
+
         // The piece of evidence itself is a node.
         changes = changes.with_node(GraphNode::new(
-            evidence_hrn(&payload.tenant_hrn, &payload.evidence_id),
+            evidence_hrn(&payload.tenant_hrn, &support),
             payload.tenant_hrn.clone(),
             crate::domain::graph::NodeKind::Evidence,
             event.occurred_at(),
@@ -131,7 +142,7 @@ impl GraphProjector for EvidenceGraphProjector {
                 claim.from.clone(),
                 claim.to.clone(),
                 payload.tenant_hrn.clone(),
-                payload.evidence_id.clone(),
+                support.clone(),
                 event.occurred_at(),
             ));
 
@@ -141,33 +152,51 @@ impl GraphProjector for EvidenceGraphProjector {
         // the relation the new support claims and the evidence it replaces;
         // nothing that other evidence holds up is touched.
         if let Some(previous) = payload.supersedes.clone() {
-            changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
-                claim.relation.clone(),
-                claim.from.clone(),
-                claim.to.clone(),
-                payload.tenant_hrn.clone(),
-                superseded_support(&previous),
-                event.occurred_at(),
-            ));
+            for withdrawn in withdrawal_supports(&previous) {
+                changes = changes.with_withdrawal(GraphRelationWithdrawal::new(
+                    claim.relation.clone(),
+                    claim.from.clone(),
+                    claim.to.clone(),
+                    payload.tenant_hrn.clone(),
+                    withdrawn,
+                    event.occurred_at(),
+                ));
+            }
         }
 
         Ok(changes)
     }
 }
 
-/// The support a revision withdraws, named the way the acceptance named it.
+/// The support an acceptance records: the identity of the concrete
+/// evidence record when the event names one, and the content digest --
+/// the identity of the object -- for historical events stored before
+/// the payload carried `record_id`.
+fn support_of(payload: &EvidencePayload) -> EvidenceId {
+    payload
+        .record_id
+        .clone()
+        .unwrap_or_else(|| payload.evidence_id.clone())
+}
+
+/// The supports a revision withdraws for the evidence it replaces.
 ///
-/// The acceptance names the support of a relation with the content digest of
-/// the evidence that said it, and it names the evidence a revision replaces
-/// with the derived identity of the previous record -- whose last segment IS
-/// that digest. The digest form is the one that matches a recorded support,
-/// and it is used only when it parses as one; any other name is withdrawn
-/// under its own name, and nothing is invented.
-fn superseded_support(supersedes: &EvidenceId) -> EvidenceId {
-    match supersedes.as_str().rsplit_once('-') {
-        Some((_, suffix)) if is_sha256_digest(suffix) => EvidenceId::new(suffix),
-        _ => supersedes.clone(),
+/// The replaced record is named by its derived identity, whose last
+/// segment is its content digest. Acceptances recorded the support
+/// under that identity, and historical acceptances recorded it under
+/// the digest alone, so the withdrawal names both forms when they
+/// differ. Deleting a support that is not there is a no-op at the
+/// store, which keeps a replay idempotent and leaves every other
+/// support -- another producer's, another repository's -- untouched.
+fn withdrawal_supports(supersedes: &EvidenceId) -> Vec<EvidenceId> {
+    let mut supports = vec![supersedes.clone()];
+    if let Some((_, suffix)) = supersedes.as_str().rsplit_once('-')
+        && is_sha256_digest(suffix)
+        && suffix != supersedes.as_str()
+    {
+        supports.push(EvidenceId::new(suffix));
     }
+    supports
 }
 
 /// Whether the text is the way a sha256 content digest is written.

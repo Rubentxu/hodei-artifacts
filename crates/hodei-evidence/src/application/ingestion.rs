@@ -127,7 +127,12 @@ impl EvidenceIngestion {
 
         // 6. The external identity of the producer says whether this is the
         //    first delivery of this thing, a repetition of it, or a new
-        //    revision of it.
+        //    revision of it. But an external identity is only unique inside
+        //    the claim it names: the same producer, external identity and
+        //    bytes spoken about another subject (another repository, say)
+        //    are another evidence, never a repetition or a revision of the
+        //    first one. Only a previous record over the same tenant and the
+        //    same subjects carries the delivery forward.
         let previous = match envelope.source.external_id.as_deref() {
             Some(external_id) => self
                 .evidence_store
@@ -136,6 +141,10 @@ impl EvidenceIngestion {
                 .map_err(|error| IngestionError::Store(error.to_string()))?,
             None => None,
         };
+        let previous = previous.filter(|previous| {
+            previous.tenant_hrn() == &envelope.tenant_hrn
+                && previous.subject_refs() == envelope.subject_refs.as_slice()
+        });
 
         // The same bytes only reuse a compatible reading. The immutable record
         // identity cannot represent a different normalizer major version.
@@ -159,8 +168,15 @@ impl EvidenceIngestion {
             // none and the confirmation does not compare supersedes;
             // records accepted by this order always have their event
             // before the record exists.
-            self.append_event(&envelope, &key, EventType::EvidenceAccepted, None, false)
-                .await?;
+            self.append_event(
+                &envelope,
+                &key,
+                EventType::EvidenceAccepted,
+                None,
+                false,
+                Some(previous.id()),
+            )
+            .await?;
 
             return Ok(IngestionOutcome::AlreadyAccepted {
                 evidence_id: previous.id().clone(),
@@ -229,6 +245,7 @@ impl EvidenceIngestion {
                 EventType::EvidenceAccepted,
                 supersedes.clone(),
                 true,
+                None,
             )
             .await?;
 
@@ -293,6 +310,7 @@ impl EvidenceIngestion {
             EventType::EvidenceSuperseded,
             Some(supersedes_record_id.clone()),
             true,
+            None,
         )
         .await
     }
@@ -378,7 +396,14 @@ impl EvidenceIngestion {
             envelope.normalization.major_version(),
         );
         let event_id = self
-            .append_event(envelope, &key, EventType::EvidenceRejected, None, true)
+            .append_event(
+                envelope,
+                &key,
+                EventType::EvidenceRejected,
+                None,
+                true,
+                None,
+            )
             .await?;
         tracing::info!(
             producer = %envelope.producer.id,
@@ -416,15 +441,21 @@ impl EvidenceIngestion {
         event_type: EventType,
         supersedes: Option<EvidenceId>,
         supersedes_known: bool,
+        known_record_id: Option<&EvidenceId>,
     ) -> Result<EventId, IngestionError> {
         let stream = stream_of(&envelope.tenant_hrn);
         // The record this event is about, for the types that accept or
         // supersede one: the projection holds the event until that
-        // record exists. A rejection records no record.
+        // record exists. A rejection records no record. Healing a
+        // pre-existing record names the record that is already there --
+        // its identity may predate the current derivation -- so the
+        // event reconciles with the one its first delivery recorded.
         let record_id = match event_type {
-            EventType::EvidenceAccepted | EventType::EvidenceSuperseded => {
-                Some(EvidenceId::new(evidence_identity(envelope)))
-            }
+            EventType::EvidenceAccepted | EventType::EvidenceSuperseded => Some(
+                known_record_id
+                    .cloned()
+                    .unwrap_or_else(|| EvidenceId::new(evidence_identity(envelope))),
+            ),
             _ => None,
         };
         let intended = EvidencePayload {
@@ -737,9 +768,31 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
 /// names the evidence node with, so an admission that knows the
 /// envelope it is about to deliver also knows the node its accredited
 /// relation will end at.
+///
+/// Three identities stay apart here. The **object** is the content
+/// digest, the last segment: two repositories can hold the same bytes.
+/// The **evidence** is this derivation: the scope (tenant), the subject
+/// it speaks about, the kind, the producer, the producer's external
+/// identity and the object. The same bytes from the same producer under
+/// the same external identity spoken about another subject are another
+/// evidence, because the subject is part of what makes it different.
+/// Repeating the same delivery derives the same identity, so the
+/// repetition stays idempotent.
 pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
+    let subjects = if envelope.subject_refs.is_empty() {
+        "none".to_string()
+    } else {
+        envelope
+            .subject_refs
+            .iter()
+            .map(|subject| subject.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     format!(
-        "evd-{}-{}-{}-{}",
+        "evd-{}-{}-{}-{}-{}-{}",
+        envelope.tenant_hrn,
+        subjects,
         envelope.evidence_type,
         envelope.producer.id,
         envelope.source.external_id.as_deref().unwrap_or("none"),
@@ -752,8 +805,9 @@ pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
 /// The identity of the record is **derived**, so that the same evidence
 /// accepted twice has the same identity and the acceptance is idempotent
 /// without a table of lookups. And it is derived from everything that makes
-/// two pieces of evidence different pieces of evidence: the kind, the
-/// producer, the external identity the producer gave it, and the content.
+/// two pieces of evidence different pieces of evidence: the scope, the
+/// subject it speaks about, the kind, the producer, the external identity
+/// the producer gave it, and the content.
 ///
 /// The content alone is not enough. The same bytes said by two producers are
 /// two claims, and the same bytes under two kinds are two claims: the
