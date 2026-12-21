@@ -228,6 +228,16 @@ pub struct EvidencePayload {
     pub tenant_hrn: Hrn,
     /// The digest of its content.
     pub content_digest: String,
+    /// The identity of the evidence record this event accepts or
+    /// supersedes, when the appending knew it.
+    ///
+    /// The projection consults the record by this identity before it
+    /// applies the event: an acceptance whose record has not landed
+    /// yet is held at the checkpoint instead of projected. Events
+    /// stored before this field existed read `None` and are checked
+    /// through the relation claim when one is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<EvidenceId>,
     /// The evidence that this one supersedes, when it supersedes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<EvidenceId>,

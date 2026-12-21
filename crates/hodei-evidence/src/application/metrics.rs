@@ -161,7 +161,7 @@ impl<L: EventLedger> EventLedger for MeteredLedger<L> {
         stream_id: &str,
         key: &IdempotencyKey,
         event_type: &EventType,
-    ) -> Result<Option<EventId>, LedgerError> {
+    ) -> Result<Option<EventEnvelope>, LedgerError> {
         self.inner
             .find_by_idempotency_key(stream_id, key, event_type)
             .await

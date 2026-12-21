@@ -261,10 +261,14 @@ pub trait EventLedger: Send + Sync {
     /// retried after an interruption -- including one whose response was
     /// lost after the write -- finds the event it already wrote, at
     /// whatever position the stream has reached since, instead of
-    /// appending a second copy. Absence is `Ok(None)`: the caller may
-    /// append. An unavailable store is an error, never an absence: a
-    /// caller that cannot tell whether the event is there must not
-    /// write blindly nor report success.
+    /// appending a second copy. The recorded event itself is returned,
+    /// not just its identity: the key does not carry the payload, so
+    /// the caller verifies that the event it is about to take as this
+    /// delivery's confirmation actually says what this delivery meant
+    /// to record. Absence is `Ok(None)`: the caller may append. An
+    /// unavailable store is an error, never an absence: a caller that
+    /// cannot tell whether the event is there must not write blindly
+    /// nor report success.
     ///
     /// The default implementation scans the stream by pages, which
     /// keeps every adapter correct without new obligations; an adapter
@@ -274,13 +278,13 @@ pub trait EventLedger: Send + Sync {
         stream_id: &str,
         key: &IdempotencyKey,
         event_type: &EventType,
-    ) -> Result<Option<EventId>, LedgerError> {
+    ) -> Result<Option<EventEnvelope>, LedgerError> {
         let mut cursor = LedgerCursor::start_of(stream_id);
         loop {
             let page = self.read(cursor.clone(), FIND_SCAN_PAGE).await?;
             for event in &page.events {
                 if event.event_type() == event_type && event.idempotency_key() == Some(key) {
-                    return Ok(Some(event.id().clone()));
+                    return Ok(Some(event.clone()));
                 }
             }
             match page.next_cursor {
