@@ -920,6 +920,50 @@ async fn legacy_event_of_the_same_claim_still_confirms_on_retry() {
     assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
 }
 
+/// HSP-598 (1) control: the same claim whose first delivery was
+/// interrupted before its record landed still confirms its legacy
+/// event on retry -- the recomputed legacy identity proves the claim
+/// and no second acceptance is appended.
+#[tokio::test]
+async fn legacy_event_of_the_same_claim_without_record_confirms_on_retry() {
+    let fixture = Fixture::new();
+    let tenant = account_tenant();
+    seed_legacy_acceptance(
+        &fixture,
+        &tenant,
+        &claim_subject("repo-a"),
+        EvidenceType::BuildMetadata,
+        false,
+    )
+    .await;
+
+    let request = fixture.request_claim(
+        &tenant,
+        &claim_subject("repo-a"),
+        "immutable-run",
+        BYTES,
+        EvidenceType::BuildMetadata,
+        None,
+        None,
+        None,
+    );
+    let outcome = fixture
+        .service
+        .ingest(request)
+        .await
+        .expect("the retry reconciles");
+    let IngestionOutcome::Accepted { event_id, .. } = &outcome else {
+        panic!("the record lands under the current identity, got {outcome:?}");
+    };
+    assert_eq!(
+        event_id.as_str(),
+        "evt-legacy-foreign",
+        "the delivery's own legacy event confirms: {event_id}"
+    );
+    assert_eq!(fixture.ledger.0.lock().unwrap().len(), 1);
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+}
+
 /// HSP-598 (2): the schema and the start of validity the envelope
 /// declares are the record's, not dropped on the way in.
 #[tokio::test]

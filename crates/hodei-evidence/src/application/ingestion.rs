@@ -729,10 +729,11 @@ impl EvidenceIngestion {
     ///
     /// Residual: a foreign event whose record never landed and whose
     /// identity derivation cannot encode what differs -- the
-    /// kind-only derivation cannot separate two subjects, and no
-    /// derivation here names the producer kind -- still confirms.
-    /// Landing the record (the normal completion of its delivery)
-    /// closes that corner through the resolution above.
+    /// kind-only derivation cannot separate two subjects, no
+    /// derivation here names the producer kind, and none names schema,
+    /// verification or validity -- still confirms. Landing the record
+    /// (the normal completion of its delivery) closes that corner
+    /// through the resolution above.
     async fn is_legacy_claim_of_this_delivery(
         &self,
         stored: &EventEnvelope,
@@ -966,7 +967,9 @@ fn enc_optional(out: &mut String, value: Option<&str>) {
 /// name new records; but recomputing them still separates deliveries
 /// whose claims differ in what the derivation encodes. The earliest
 /// derivation named only the digest: it cannot prove any claim and
-/// does not confirm here.
+/// does not confirm here. The current derivation also matches: the
+/// identity changed before the key did, so an event of that window
+/// already names the current identity under the legacy key.
 fn legacy_identity_matches(envelope: &IngestionEnvelope, recorded: &EvidenceId) -> bool {
     let external = envelope.source.external_id.as_deref().unwrap_or("none");
     let kind_only = format!(
@@ -992,7 +995,9 @@ fn legacy_identity_matches(envelope: &IngestionEnvelope, recorded: &EvidenceId) 
         external,
         envelope.content_digest
     );
-    recorded.as_str() == kind_only || recorded.as_str() == with_subjects
+    recorded.as_str() == kind_only
+        || recorded.as_str() == with_subjects
+        || recorded.as_str() == evidence_identity(envelope).as_str()
 }
 
 /// The identity of a piece of evidence, derived from what makes it
