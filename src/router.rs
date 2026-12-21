@@ -123,7 +123,7 @@ pub fn build_router(mut app_state: AppState, config: &AppConfig) -> Router {
     // The browser login surface (HSP-570): present only when the
     // deployment declared `security.authentication` and bootstrap wired
     // it; otherwise the paths are simply not mounted (404).
-    let login = app_state.login_routes.clone().unwrap_or_default();
+    let login = browser_login_routes(app_state.clone());
 
     let mut router = Router::new()
         // Health check endpoints
@@ -253,6 +253,17 @@ fn with_http_layers(router: Router, config: &AppConfig) -> Router {
             Duration::from_secs(config.server.request_timeout_secs),
         ))
         .layer(cors_layer(config))
+}
+
+/// The browser login surface mount (HSP-570): the router the
+/// composition root wired into `app_state.login_routes` — the
+/// `oidc_login_router_with_sessions` router of the `hodei-authn`
+/// crate, handed over as an opaque router — or an empty router when
+/// the deployment declared no `security.authentication`. The route
+/// catalog extractor pins this mount by name and declares the
+/// crate's four routes unannounced with their written justification.
+fn browser_login_routes(app_state: AppState) -> Router {
+    app_state.login_routes.clone().unwrap_or_default()
 }
 
 fn documentation_routes() -> Router {
