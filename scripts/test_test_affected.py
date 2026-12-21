@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -473,6 +474,94 @@ class ResourceIsolationTests(unittest.TestCase):
         check = validate.index("check-pipeline-suites")
         self.assertLess(check, validate.index("cargo clippy"))
         self.assertLess(check, validate.index("cargo test --no-run --workspace"))
+
+    def test_commented_out_target_line_does_not_count_as_assigned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pipeline.kts").write_text(
+                'stage("fast (unit and contract)") {\n'
+                '    sh("cargo test --test present_target")\n'
+                '    // "--test commented_target",\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            suites = planner.parse_pipeline_suites(str(root))
+            self.assertEqual(suites.get("fast (unit and contract)"), ["present_target"])
+            problems = planner.pipeline_suite_inventory_problems(
+                suites, {"present_target", "commented_target"}
+            )
+            self.assertEqual(problems["missing"], ["commented_target"])
+
+    def test_selective_plan_aborts_when_pipeline_omits_a_workspace_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pipeline.kts").write_text(
+                'stage("fast (unit and contract)") {\n'
+                '    sh("cargo test --test kernel_contract --test policy_contract '
+                '--test ci_suites --test test_affected_selection")\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with mock.patch.object(planner, "load_metadata", return_value=_fake_metadata(root)):
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        planner.build_plan(_make_args(root), ["crates/kernel/src/lib.rs"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("hsp189_dgraph_graph_it", stderr.getvalue())
+
+    def test_workspace_test_target_name_collision_is_a_loud_failure(self):
+        metadata = {
+            "packages": [
+                {
+                    "name": "one",
+                    "targets": [
+                        {"name": "shared_target", "kind": ["test"], "src_path": "one/tests/shared_target.rs"}
+                    ],
+                },
+                {
+                    "name": "two",
+                    "targets": [
+                        {"name": "shared_target", "kind": ["test"], "src_path": "two/tests/shared_target.rs"}
+                    ],
+                },
+            ]
+        }
+        with self.assertRaises(planner.DuplicateTestTargetNamesError) as raised:
+            planner.workspace_test_targets(metadata)
+        self.assertEqual(raised.exception.names, ["shared_target"])
+        with self.assertRaises(ValueError):
+            planner.workspace_test_targets({"packages": []})
+
+    def test_check_command_fails_on_collided_inventory(self):
+        metadata = {
+            "packages": [
+                {
+                    "name": "one",
+                    "targets": [
+                        {"name": "shared_target", "kind": ["test"], "src_path": "one/tests/shared_target.rs"}
+                    ],
+                },
+                {
+                    "name": "two",
+                    "targets": [
+                        {"name": "shared_target", "kind": ["test"], "src_path": "two/tests/shared_target.rs"}
+                    ],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pipeline.kts").write_text(
+                'stage("fast (unit and contract)") { sh("cargo test --test shared_target") }\n',
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with mock.patch.object(planner, "load_metadata", return_value=metadata):
+                with contextlib.redirect_stderr(stderr):
+                    code = planner.cmd_check_pipeline_suites(argparse.Namespace(root=str(root)))
+            self.assertEqual(code, 1)
+            self.assertIn("shared_target", stderr.getvalue())
 
 
 def _make_executor_repo(

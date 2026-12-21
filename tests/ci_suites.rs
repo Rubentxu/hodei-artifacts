@@ -237,8 +237,12 @@ fn suites_in_pipeline() -> BTreeMap<String, Vec<String>> {
 /// character that cannot be part of one, so the comma or the quote that
 /// closes it in the source do not travel with it.
 fn collect_targets(body: &str) -> Vec<String> {
+    // A commented-out line assigns nothing: without stripping the comments
+    // first, a target removed from the lists but left in a comment would
+    // still count as belonging to the suite.
+    let body = without_comments(body);
     let mut targets = Vec::new();
-    let mut rest = body;
+    let mut rest = body.as_str();
     while let Some(position) = rest.find("--test ") {
         rest = &rest[position + "--test ".len()..];
         let target: String = rest
@@ -329,6 +333,14 @@ fn describe(disposition: &Disposition) -> String {
         Disposition::Run(stage) => format!("the stage `{stage}`"),
         Disposition::OutOfScope(_) => "out of the pipeline".to_string(),
     }
+}
+
+#[test]
+fn a_commented_out_target_line_does_not_assign_the_target() {
+    // A commented-out line names a target that no suite runs: counting it
+    // would let a target deleted from the lists pass as assigned.
+    let body = "\"--test present_target\",\n// \"--test commented_target\",\n";
+    assert_eq!(collect_targets(body), vec!["present_target".to_string()]);
 }
 
 #[test]
