@@ -144,15 +144,13 @@ pub struct KnowledgeEdge {
     pub from: String,
     /// The node the relation ends at.
     pub to: String,
-    /// The evidence that supports the relation: the identity a
-    /// citation resolves to. The guarantee is exact: the citation
-    /// resolves to a REAL record of the same subject holding the
-    /// same content the support names, as the query answers NOW.
-    /// It does not promise more: when several records hold the same
-    /// content, the answer does not distinguish which delivery
-    /// asserted the edge, and a later admission of the same content
-    /// can name another record — an answer continued across pages
-    /// refuses to mix the two worlds and asks to be read again.
+    /// The evidence that supports the relation. A support recorded
+    /// under a record identity travels as that identity and resolves
+    /// to that record. A historical support recorded under the content
+    /// digest travels as the digest: it resolves only when exactly one
+    /// record of the subject holds that content, and stays
+    /// indeterminate -- unattributed, accredited by no record -- when
+    /// several do. The authenticity dimension and its coverage say so.
     pub evidence_id: String,
     /// When the relation was observed.
     pub observed_at: DateTime<Utc>,
@@ -491,12 +489,21 @@ pub struct SupportReads {
     /// The identities that could not be read at all: the store did
     /// not answer for them.
     pub unread: Vec<String>,
+    /// The identities the edges name that several records hold: a
+    /// historical citation naming only the content digest, when more
+    /// than one record of the subject holds that digest. It was read,
+    /// but it cannot be attributed to any one record -- and never to
+    /// the most recent one by default.
+    pub indeterminate: Vec<String>,
 }
 
 impl SupportReads {
     /// Whether the reads could not answer for anything.
     pub fn all_unread(&self) -> bool {
-        self.records.is_empty() && self.absent.is_empty() && !self.unread.is_empty()
+        self.records.is_empty()
+            && self.absent.is_empty()
+            && self.indeterminate.is_empty()
+            && !self.unread.is_empty()
     }
 }
 
@@ -563,6 +570,10 @@ pub fn knowledge_report(
             .iter()
             .any(|(identity, _)| identity == &edge.evidence_id);
         let absent_for_edge = supports.absent.iter().any(|identity| identity == &edge.evidence_id);
+        let indeterminate_for_edge = supports
+            .indeterminate
+            .iter()
+            .any(|identity| identity == &edge.evidence_id);
         let unread_for_edge = supports.unread.iter().any(|identity| identity == &edge.evidence_id);
         if unread_for_edge {
             unread_edges += 1;
@@ -571,17 +582,31 @@ pub fn knowledge_report(
                 .records
                 .iter()
                 .any(|(identity, record)| identity == &edge.evidence_id && support_verdict(record));
-            if absent_for_edge || !read_for_edge || !holds {
+            if absent_for_edge || indeterminate_for_edge || !read_for_edge || !holds {
                 unaccredited += 1;
             } else {
                 accredited += 1;
             }
         }
     }
+    let mut authenticity_missing: Vec<String> = Vec::new();
+    if !supports.unread.is_empty() {
+        authenticity_missing.push(format!(
+            "{} support(s) could not be read",
+            supports.unread.len()
+        ));
+    }
+    if !supports.indeterminate.is_empty() {
+        authenticity_missing.push(format!(
+            "{} support(s) name content held by several records and stay indeterminate: \
+             no record is credited with them",
+            supports.indeterminate.len()
+        ));
+    }
     let authenticity = AuthenticityDimension {
         state: if supports.all_unread() {
             DimensionState::Unknown
-        } else if !supports.unread.is_empty() {
+        } else if !supports.unread.is_empty() || !supports.indeterminate.is_empty() {
             DimensionState::Partial
         } else {
             DimensionState::Measured
@@ -599,14 +624,11 @@ pub fn knowledge_report(
         })],
         coverage: if supports.all_unread() {
             KnowledgeCoverage::Unmeasured
-        } else if supports.unread.is_empty() {
+        } else if authenticity_missing.is_empty() {
             KnowledgeCoverage::Complete
         } else {
             KnowledgeCoverage::Partial {
-                missing: vec![format!(
-                    "{} support(s) could not be read",
-                    supports.unread.len()
-                )],
+                missing: authenticity_missing,
             }
         },
     };
@@ -1165,6 +1187,50 @@ mod tests {
         let (back_fingerprint, back_last) = decode_cursor(&text).expect("the cursor decodes");
         assert_eq!(back_fingerprint, fingerprint);
         assert_eq!(back_last, last);
+    }
+
+    /// A historical citation naming only a digest that several records
+    /// hold stays indeterminate: no record is credited with the edge,
+    /// the edge counts unaccredited, and the coverage declares it.
+    #[test]
+    fn an_indeterminate_citation_credits_no_record() {
+        let edges = vec![edge(
+            RelationType::DescribedBy,
+            "a",
+            "b",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )];
+        let mut supports = SupportReads::default();
+        supports.indeterminate.push(edges[0].evidence_id.clone());
+        // Both candidate records verified -- deliberately NOT read as
+        // supports: crediting either would attribute the citation to
+        // a record it does not name.
+        let _candidates = [
+            support_record("evd-newer", true),
+            support_record("evd-older", true),
+        ];
+        let report = knowledge_report(
+            None,
+            1,
+            1,
+            true,
+            false,
+            false,
+            &edges,
+            &supports,
+            ReadSet::empty(),
+            now(),
+        );
+        assert_eq!(report.authenticity.accredited_edges, 0);
+        assert_eq!(report.authenticity.unaccredited_edges, 1);
+        assert_eq!(report.authenticity.state, DimensionState::Partial);
+        let KnowledgeCoverage::Partial { missing } = &report.authenticity.coverage else {
+            panic!("indeterminate supports declare partial coverage");
+        };
+        assert!(
+            missing.iter().any(|text| text.contains("indeterminate")),
+            "{missing:?}"
+        );
     }
 
     /// Every returned edge passed its own authorization; the held

@@ -437,9 +437,19 @@ pub(crate) async fn evidence_view(
     }
 
     // The accredited relations: the edges of the projected graph that
-    // name this record as their support.
+    // name this record as their support. A historical support names
+    // only the content digest: it accredits this record only when it
+    // is the sole holder of that digest over the subject of the
+    // relation, never every record that shares the bytes. The count
+    // is per subject -- another subject may hold the same bytes under
+    // more records -- and a subject that cannot be read answers exact
+    // identity only, so its digest-named relations stay unattributed.
     let mut relations = Vec::new();
     for subject in record.subject_refs() {
+        let digest_holders = match stores.evidence.evidence_of_subject(account, subject).await {
+            Ok(holders) => digest_holders_of(&holders, &record.content().digest),
+            Err(_) => 0,
+        };
         let from = stores
             .graph
             .relations_from(record.tenant_hrn(), subject)
@@ -450,13 +460,9 @@ pub(crate) async fn evidence_view(
             .relations_to(record.tenant_hrn(), subject)
             .await
             .map_err(|_| KnowledgeApiError::Unavailable)?;
-        // The graph names the support of a relation under the content
-        // digest of the evidence that said it; the record answers to
-        // both names, its identity and its digest.
-        let digest_name = record.content().digest.to_string();
         for relation in from.into_iter().chain(to) {
-            let named = relation.evidence_id.as_str() == evidence_id
-                || relation.evidence_id.as_str() == digest_name;
+            let named =
+                support_names_record(relation.evidence_id.as_str(), &record, digest_holders);
             let edge = KnowledgeEdge::of(&relation);
             if named
                 && !relations
@@ -633,6 +639,58 @@ pub async fn knowledge_query(
     Ok(Json(response))
 }
 
+/// How a support a relation names resolves against the records of
+/// its subject.
+enum SupportResolution<'a> {
+    /// The one record the citation resolves to.
+    Record(&'a EvidenceRecord),
+    /// A historical citation naming only the content digest, held by
+    /// several records: read, but attributable to none of them.
+    Indeterminate,
+    /// No record of the subject holds what the citation names.
+    Absent,
+}
+
+/// Resolves the support a relation names: exactly, by record identity,
+/// when the support names one; by content digest only when a single
+/// record holds that content -- the historical shape, unambiguous
+/// while one record held it. Several holders make the citation
+/// indeterminate; the most recent is never chosen by default.
+fn resolve_support<'a>(
+    named: &str,
+    by_identity: &'a std::collections::BTreeMap<String, EvidenceRecord>,
+    by_digest: &'a std::collections::BTreeMap<String, Vec<EvidenceRecord>>,
+) -> SupportResolution<'a> {
+    if let Some(record) = by_identity.get(named) {
+        return SupportResolution::Record(record);
+    }
+    match by_digest.get(named).map(Vec::as_slice) {
+        Some([record]) => SupportResolution::Record(record),
+        Some([_, ..]) => SupportResolution::Indeterminate,
+        _ => SupportResolution::Absent,
+    }
+}
+
+/// How many of `records` hold `digest`: the holder count a digest
+/// citation over one subject is weighed against. It is per subject --
+/// the records of another subject holding the same bytes say nothing
+/// about this subject's citation.
+fn digest_holders_of(records: &[EvidenceRecord], digest: &ContentDigest) -> usize {
+    records
+        .iter()
+        .filter(|held| held.content().digest == *digest)
+        .count()
+}
+
+/// Whether a support recorded on a relation names `record`: by its
+/// identity, always; by its content digest only when it is the only
+/// record holding that digest, so a historical digest citation is not
+/// credited to every record that shares the bytes.
+fn support_names_record(support: &str, record: &EvidenceRecord, digest_holders: usize) -> bool {
+    support == record.id().as_str()
+        || (digest_holders == 1 && support == record.content().digest.to_string())
+}
+
 /// The bounded query, over the stores, after the gates.
 pub(crate) async fn run_query(
     stores: &KnowledgeStores,
@@ -731,38 +789,32 @@ pub(crate) async fn run_query(
     }
 
     // The evidence of the subject, read once: it is the map that
-    // resolves the support a relation names — the graph keeps the
-    // support under the content digest of the evidence that said it —
-    // to the record the citation resolves to. A support that no
-    // record of the subject holds stays the claim it is: the edge
-    // still travels, and the authenticity dimension says so.
-    let mut by_digest: std::collections::BTreeMap<String, EvidenceRecord> =
+    // resolves the support a relation names to the record the citation
+    // resolves to. A support recorded under a record identity resolves
+    // to that record. A historical support recorded under the content
+    // digest resolves only when exactly one record holds that digest;
+    // when several do, the citation stays indeterminate and no record
+    // is credited with it -- never the most recent one by default. A
+    // support no record holds stays the claim it is: the edge still
+    // travels, and the authenticity dimension says so.
+    let mut by_digest: std::collections::BTreeMap<String, Vec<EvidenceRecord>> =
         std::collections::BTreeMap::new();
     let mut by_identity: std::collections::BTreeMap<String, EvidenceRecord> =
         std::collections::BTreeMap::new();
-    let subject_evidence_readable = match stores
-        .evidence
-        .evidence_of_subject(account, &subject)
-        .await
-    {
-        Ok(records) => {
-            for record in records {
-                by_digest
-                    .entry(record.content().digest.to_string())
-                    .and_modify(|held| {
-                        if (record.recorded_at(), record.id().as_str())
-                            > (held.recorded_at(), held.id().as_str())
-                        {
-                            *held = record.clone();
-                        }
-                    })
-                    .or_insert(record.clone());
-                by_identity.insert(record.id().to_string(), record);
+    let subject_evidence_readable =
+        match stores.evidence.evidence_of_subject(account, &subject).await {
+            Ok(records) => {
+                for record in records {
+                    by_digest
+                        .entry(record.content().digest.to_string())
+                        .or_default()
+                        .push(record.clone());
+                    by_identity.insert(record.id().to_string(), record);
+                }
+                true
             }
-            true
-        }
-        Err(_) => false,
-    };
+            Err(_) => false,
+        };
 
     // The supports of the admitted edges, resolved through the map,
     // under the wall-clock budget. What the budget leaves behind is
@@ -779,17 +831,17 @@ pub(crate) async fn run_query(
             edges.push(edge);
             continue;
         }
-        let resolution = by_identity
-            .get(&edge.evidence_id)
-            .or_else(|| by_digest.get(&edge.evidence_id));
-        match resolution {
-            Some(record) => {
+        match resolve_support(&edge.evidence_id, &by_identity, &by_digest) {
+            SupportResolution::Record(record) => {
                 supports
                     .records
                     .push((record.id().to_string(), record.clone()));
                 edge.evidence_id = record.id().to_string();
             }
-            None => supports.absent.push(edge.evidence_id.clone()),
+            SupportResolution::Indeterminate => {
+                supports.indeterminate.push(edge.evidence_id.clone())
+            }
+            SupportResolution::Absent => supports.absent.push(edge.evidence_id.clone()),
         }
         edges.push(edge);
     }
@@ -1044,9 +1096,13 @@ pub(crate) async fn run_admission(
         evidence_type: request.evidence_type.clone(),
         schema_uri: None,
         schema_version: None,
+        // The external identity names the repository too: the same
+        // path and bytes in another repository are another subject,
+        // and a new attestation must not be answered as the repetition
+        // of the one the other repository already holds.
         source: SourceRef::by_external_id(format!(
-            "{account}/{}/{digest}/{}",
-            request.path, request.evidence_type
+            "{account}/{}/{}/{digest}/{}",
+            origin.repo_key, request.path, request.evidence_type
         )),
         content_digest: digest.clone(),
         observed_at: chrono::Utc::now(),
@@ -1088,10 +1144,11 @@ pub(crate) async fn run_admission(
     let ledger = DgraphEventLedger::open(stores.client.clone(), account)
         .await
         .map_err(|_| KnowledgeApiError::Unavailable)?;
+    let ledger_port: Arc<dyn hodei_evidence::ports::EventLedger> = Arc::new(ledger);
     let ingestion = EvidenceIngestion::new(
         Arc::new(BlobContent::new(stores.blob.clone())),
         stores.evidence.clone(),
-        Arc::new(ledger),
+        ledger_port.clone(),
         authenticator.clone(),
     );
     envelope.signature = authenticator
@@ -1109,11 +1166,11 @@ pub(crate) async fn run_admission(
         })?;
     use hodei_evidence::IngestionOutcome;
     let (result, evidence_id) = match outcome {
-        IngestionOutcome::Accepted { evidence_id, .. } => ("created", evidence_id.to_string()),
+        IngestionOutcome::Accepted { evidence_id, .. } => ("created", evidence_id.clone()),
         IngestionOutcome::AlreadyAccepted { evidence_id } => {
-            ("already_accepted", evidence_id.to_string())
+            ("already_accepted", evidence_id.clone())
         }
-        IngestionOutcome::Revised { evidence_id, .. } => ("created", evidence_id.to_string()),
+        IngestionOutcome::Revised { evidence_id, .. } => ("created", evidence_id.clone()),
         IngestionOutcome::Rejected { .. } => {
             audit_admission(
                 state,
@@ -1127,17 +1184,84 @@ pub(crate) async fn run_admission(
         }
     };
     audit_admission(state, context, &action, &subject.to_string(), AuditResult::Allowed, correlation);
-    Ok(AdmissionResponse {
+    // The answer is built from the confirmed record, never from the
+    // incoming payload or the profile grant: a repetition answers with
+    // what was persisted the first time, verification included. A
+    // record that cannot be read back is not an admission to report.
+    let record = stores
+        .evidence
+        .get(&evidence_id)
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?
+        .ok_or(KnowledgeApiError::Unavailable)?;
+    // The accredited relation is read from the confirmed acceptance
+    // event -- the claim that was persisted with this delivery -- not
+    // from the profile's current grant, which may have moved since.
+    // An acceptance whose event cannot be read back is not reported.
+    let accredited_relation =
+        persisted_accredited_relation(&ledger_port, account, &envelope).await?;
+    Ok(admission_response(result, &record, accredited_relation))
+}
+
+/// The accredited relation the confirmed acceptance event persisted
+/// for this delivery, when it persisted one.
+///
+/// The envelope is the one this admission delivered (its signature is
+/// the only difference the ingest copy carries), so its stable key
+/// finds the acceptance event the ledger confirmed. A profile that
+/// grants no relation persists no claim, and the answer carries none.
+async fn persisted_accredited_relation(
+    ledger: &Arc<dyn hodei_evidence::ports::EventLedger>,
+    account: &str,
+    envelope: &IngestionEnvelope,
+) -> Result<Option<String>, KnowledgeApiError> {
+    use hodei_evidence::domain::event::{EventType, EvidencePayload};
+    use hodei_evidence::domain::idempotency::IdempotencyKey;
+    use hodei_evidence::ports::EventLedger as _;
+    let key = IdempotencyKey::derive_claim(envelope);
+    let stream = format!("tenant-{account}");
+    let stored = ledger
+        .find_by_idempotency_key(&stream, &key, &EventType::EvidenceAccepted)
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?
+        .ok_or(KnowledgeApiError::Unavailable)?;
+    let payload: EvidencePayload = stored
+        .payload_as()
+        .map_err(|_| KnowledgeApiError::Unavailable)?;
+    Ok(accredited_relation_of(&payload))
+}
+
+/// The accredited relation a persisted acceptance payload carries.
+fn accredited_relation_of(
+    payload: &hodei_evidence::domain::event::EvidencePayload,
+) -> Option<String> {
+    payload
+        .relation_claim
+        .as_ref()
+        .map(|claim| claim.relation.as_str().to_string())
+}
+
+/// The answer of an admission, from the confirmed record: its subject,
+/// its digest and its persisted verification. The accredited relation
+/// is the one the confirmed acceptance event persisted, which the
+/// caller reads from the ledger and passes in.
+fn admission_response(
+    result: &'static str,
+    record: &EvidenceRecord,
+    accredited_relation: Option<String>,
+) -> AdmissionResponse {
+    AdmissionResponse {
         result,
-        evidence_id,
-        subject: subject.to_string(),
-        digest: digest.to_string(),
-        verification: allowance.verification.clone(),
-        accredited_relation: allowance
-            .accredited_relation
-            .as_ref()
-            .map(|relation| relation.as_str().to_string()),
-    })
+        evidence_id: record.id().to_string(),
+        subject: record
+            .subject_refs()
+            .first()
+            .unwrap_or_else(|| record.tenant_hrn())
+            .to_string(),
+        digest: record.content().digest.to_string(),
+        verification: record.verification().clone(),
+        accredited_relation,
+    }
 }
 
 /// The content store of an admission, over the store of the
@@ -1366,6 +1490,158 @@ fn audit_admission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(id: &str, content: &str) -> EvidenceRecord {
+        let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")
+            .expect("an hrn");
+        EvidenceRecord::builder(EvidenceId::new(id.to_string()), tenant.clone())
+            .subjects(vec![tenant])
+            .producer(Producer::new("admission", "principal-1"))
+            .evidence_type(EvidenceType::Sbom)
+            .content(hodei_evidence::domain::content::ContentRef::by_digest(
+                ContentDigest::sha256(content.to_string()),
+            ))
+            .verification(EvidenceVerification::unverified())
+            .build()
+    }
+
+    /// A support recorded under a record identity resolves to that
+    /// record, however many records share its content digest.
+    #[test]
+    fn a_record_identity_support_resolves_to_its_record() {
+        let first = record("evd-first", "aa");
+        let second = record("evd-second", "aa");
+        let by_identity = std::collections::BTreeMap::from([
+            (first.id().to_string(), first.clone()),
+            (second.id().to_string(), second.clone()),
+        ]);
+        let by_digest = std::collections::BTreeMap::from([(
+            first.content().digest.to_string(),
+            vec![first.clone(), second],
+        )]);
+        match resolve_support("evd-second", &by_identity, &by_digest) {
+            SupportResolution::Record(found) => assert_eq!(found.id().as_str(), "evd-second"),
+            _ => panic!("a record identity resolves exactly"),
+        }
+    }
+
+    /// A historical digest citation held by several records stays
+    /// indeterminate; held by one, it resolves to that one.
+    #[test]
+    fn a_digest_citation_is_indeterminate_when_several_records_hold_it() {
+        let first = record("evd-first", "aa");
+        let second = record("evd-second", "aa");
+        let digest = first.content().digest.to_string();
+        let by_identity = std::collections::BTreeMap::new();
+        let several = std::collections::BTreeMap::from([(
+            digest.clone(),
+            vec![first.clone(), second.clone()],
+        )]);
+        assert!(matches!(
+            resolve_support(&digest, &by_identity, &several),
+            SupportResolution::Indeterminate
+        ));
+        let one = std::collections::BTreeMap::from([(digest.clone(), vec![first.clone()])]);
+        match resolve_support(&digest, &by_identity, &one) {
+            SupportResolution::Record(found) => assert_eq!(found.id().as_str(), "evd-first"),
+            _ => panic!("a sole holder resolves the historical citation"),
+        }
+        assert!(matches!(
+            resolve_support("sha256:absent", &by_identity, &one),
+            SupportResolution::Absent
+        ));
+    }
+
+    /// C: holder counts are per subject. The same record's digest is
+    /// sole-held over one subject and shared over another; each
+    /// subject's relations are weighed against its own count.
+    #[test]
+    fn digest_holders_are_counted_per_subject() {
+        let held = record("evd-held", "aa");
+        let other = record("evd-other", "aa");
+        let digest = held.content().digest.clone();
+        let over_a = vec![held.clone()];
+        let over_b = vec![held.clone(), other.clone()];
+        assert_eq!(digest_holders_of(&over_a, &digest), 1);
+        assert_eq!(digest_holders_of(&over_b, &digest), 2);
+        let support = digest.to_string();
+        assert!(support_names_record(
+            &support,
+            &held,
+            digest_holders_of(&over_a, &digest)
+        ));
+        assert!(!support_names_record(
+            &support,
+            &held,
+            digest_holders_of(&over_b, &digest)
+        ));
+        assert!(support_names_record(
+            "evd-held",
+            &held,
+            digest_holders_of(&over_b, &digest)
+        ));
+    }
+
+    /// D: the accredited relation read off a persisted acceptance
+    /// payload is the claim it recorded, or none when it recorded
+    /// none -- never a grant looked up elsewhere.
+    #[test]
+    fn the_accredited_relation_comes_from_the_persisted_claim() {
+        use hodei_evidence::domain::event::EvidencePayload;
+        use hodei_evidence::domain::graph::{NodeKind, RelationClaim, RelationType};
+        let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")
+            .expect("an hrn");
+        let with_claim = EvidencePayload {
+            evidence_id: EvidenceId::new("evd-1"),
+            tenant_hrn: tenant.clone(),
+            subjects: vec![tenant.clone()],
+            content_digest: "sha256:aa".into(),
+            record_id: None,
+            supersedes: None,
+            relation_claim: Some(RelationClaim {
+                relation: RelationType::DescribedBy,
+                from: tenant.clone(),
+                to: tenant.clone(),
+                from_kind: NodeKind::Artifact,
+                to_kind: NodeKind::Evidence,
+            }),
+        };
+        assert_eq!(
+            accredited_relation_of(&with_claim).as_deref(),
+            Some("described_by")
+        );
+        let without_claim = EvidencePayload {
+            relation_claim: None,
+            ..with_claim
+        };
+        assert_eq!(accredited_relation_of(&without_claim), None);
+    }
+
+    /// The detail accredits a digest-named relation only to the sole
+    /// holder of the digest.
+    #[test]
+    fn a_digest_support_names_only_the_sole_holder() {
+        let held = record("evd-held", "aa");
+        let digest = held.content().digest.to_string();
+        assert!(support_names_record("evd-held", &held, 2));
+        assert!(support_names_record(&digest, &held, 1));
+        assert!(!support_names_record(&digest, &held, 2));
+        assert!(!support_names_record("evd-other", &held, 1));
+    }
+
+    /// The admission answer carries what the confirmed record holds --
+    /// subject, digest and persisted verification -- nothing taken
+    /// from the incoming payload or the profile grant.
+    #[test]
+    fn the_admission_answer_comes_from_the_confirmed_record() {
+        let held = record("evd-held", "aa");
+        let response = admission_response("already_accepted", &held, Some("described_by".into()));
+        assert_eq!(response.evidence_id, "evd-held");
+        assert_eq!(response.subject, held.tenant_hrn().to_string());
+        assert_eq!(response.digest, held.content().digest.to_string());
+        assert_eq!(response.verification, held.verification().clone());
+        assert_eq!(response.result, "already_accepted");
+    }
 
     /// A continuation that is not a cursor of this contract is a bad
     /// request, and a cursor of a moved result is a conflict: the two

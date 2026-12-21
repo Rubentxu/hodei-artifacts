@@ -110,12 +110,7 @@ impl EvidenceIngestion {
 
         // 4. The key of the delivery: the producer, the external identity,
         //    the content and the reading of the content.
-        let key = IdempotencyKey::derive(
-            &envelope.producer,
-            &envelope.source,
-            &envelope.content_digest,
-            envelope.normalization.major_version(),
-        );
+        let key = IdempotencyKey::derive_claim(&envelope);
 
         // 5. The content is preserved before the record exists: a claim
         //    without the bytes it claims cannot be checked later.
@@ -127,8 +122,23 @@ impl EvidenceIngestion {
 
         // 6. The external identity of the producer says whether this is the
         //    first delivery of this thing, a repetition of it, or a new
-        //    revision of it.
-        let previous = match envelope.source.external_id.as_deref() {
+        //    revision of it. But an external identity is only unique inside
+        //    the claim it names: the same producer, external identity and
+        //    bytes spoken about another subject (another repository, say)
+        //    are another evidence, never a repetition or a revision of the
+        //    first one. Only a previous record over the same claim -- tenant,
+        //    subjects, kind, verification, schema and validity -- carries
+        //    the delivery forward.
+        //
+        // The external index names one record: the latest put under that
+        // identity. When another subject's delivery took it (A-B-A), the
+        // candidate this delivery needs is elsewhere: first by the derived
+        // record identity (a repetition finds its own record, whatever a
+        // different observed_at says), then by scanning this delivery's
+        // subjects for the latest record this producer filed under the
+        // same external identity and claim (a revision supersedes it).
+        let intended = record_from(&envelope);
+        let by_external = match envelope.source.external_id.as_deref() {
             Some(external_id) => self
                 .evidence_store
                 .find_by_external_id(&envelope.producer, external_id)
@@ -136,6 +146,24 @@ impl EvidenceIngestion {
                 .map_err(|error| IngestionError::Store(error.to_string()))?,
             None => None,
         };
+        let external_discarded = by_external.is_some()
+            && !by_external
+                .as_ref()
+                .is_some_and(|p| same_claim(p, &intended));
+        let mut previous = by_external.filter(|previous| same_claim(previous, &intended));
+        if previous.is_none()
+            && let Some(existing) = self
+                .evidence_store
+                .get(intended.id())
+                .await
+                .map_err(|error| IngestionError::Store(error.to_string()))?
+            && same_claim(&existing, &intended)
+        {
+            previous = Some(existing);
+        }
+        if previous.is_none() && external_discarded {
+            previous = self.revision_candidate(&envelope, &intended).await?;
+        }
 
         // The same bytes only reuse a compatible reading. The immutable record
         // identity cannot represent a different normalizer major version.
@@ -159,8 +187,15 @@ impl EvidenceIngestion {
             // none and the confirmation does not compare supersedes;
             // records accepted by this order always have their event
             // before the record exists.
-            self.append_event(&envelope, &key, EventType::EvidenceAccepted, None, false)
-                .await?;
+            self.append_event(
+                &envelope,
+                &key,
+                EventType::EvidenceAccepted,
+                None,
+                false,
+                Some(previous.id()),
+            )
+            .await?;
 
             return Ok(IngestionOutcome::AlreadyAccepted {
                 evidence_id: previous.id().clone(),
@@ -229,6 +264,7 @@ impl EvidenceIngestion {
                 EventType::EvidenceAccepted,
                 supersedes.clone(),
                 true,
+                None,
             )
             .await?;
 
@@ -253,6 +289,49 @@ impl EvidenceIngestion {
                 event_id,
             },
         })
+    }
+
+    /// The latest record this producer filed under the same external
+    /// identity and the same claim, over this delivery's subjects.
+    ///
+    /// The external index names only the latest put, so after another
+    /// subject's delivery took it, this subject's own previous record
+    /// is found by scanning its subjects -- the store already answers
+    /// per subject and account. The latest by recording moment (then
+    /// identity, for determinism) is the one a revision supersedes.
+    async fn revision_candidate(
+        &self,
+        envelope: &IngestionEnvelope,
+        intended: &EvidenceRecord,
+    ) -> Result<Option<EvidenceRecord>, IngestionError> {
+        let Some(external_id) = envelope.source.external_id.as_deref() else {
+            return Ok(None);
+        };
+        let mut subjects: Vec<&kernel::Hrn> = envelope.subject_refs.iter().collect();
+        if subjects.is_empty() {
+            subjects.push(&envelope.tenant_hrn);
+        }
+        let mut candidates: std::collections::BTreeMap<String, EvidenceRecord> =
+            std::collections::BTreeMap::new();
+        for subject in subjects {
+            let records = self
+                .evidence_store
+                .evidence_of_subject(envelope.tenant_hrn.account_id(), subject)
+                .await
+                .map_err(|error| IngestionError::Store(error.to_string()))?;
+            for record in records {
+                if record.producer() == &envelope.producer
+                    && record.source().external_id.as_deref() == Some(external_id)
+                    && same_claim(&record, intended)
+                {
+                    candidates.insert(record.id().to_string(), record);
+                }
+            }
+        }
+        Ok(candidates.into_values().max_by(|left, right| {
+            (left.recorded_at(), left.id().as_str())
+                .cmp(&(right.recorded_at(), right.id().as_str()))
+        }))
     }
 
     /// Withdraws the graph support of an accepted evidence record.
@@ -281,18 +360,14 @@ impl EvidenceIngestion {
         envelope: &IngestionEnvelope,
         supersedes_record_id: &EvidenceId,
     ) -> Result<EventId, IngestionError> {
-        let key = IdempotencyKey::derive(
-            &envelope.producer,
-            &envelope.source,
-            &envelope.content_digest,
-            envelope.normalization.major_version(),
-        );
+        let key = IdempotencyKey::derive_claim(envelope);
         self.append_event(
             envelope,
             &key,
             EventType::EvidenceSuperseded,
             Some(supersedes_record_id.clone()),
             true,
+            None,
         )
         .await
     }
@@ -371,14 +446,16 @@ impl EvidenceIngestion {
         envelope: &IngestionEnvelope,
         reason: RejectionReason,
     ) -> Result<IngestionOutcome, IngestionError> {
-        let key = IdempotencyKey::derive(
-            &envelope.producer,
-            &envelope.source,
-            &envelope.content_digest,
-            envelope.normalization.major_version(),
-        );
+        let key = IdempotencyKey::derive_claim(envelope);
         let event_id = self
-            .append_event(envelope, &key, EventType::EvidenceRejected, None, true)
+            .append_event(
+                envelope,
+                &key,
+                EventType::EvidenceRejected,
+                None,
+                true,
+                None,
+            )
             .await?;
         tracing::info!(
             producer = %envelope.producer.id,
@@ -416,20 +493,27 @@ impl EvidenceIngestion {
         event_type: EventType,
         supersedes: Option<EvidenceId>,
         supersedes_known: bool,
+        known_record_id: Option<&EvidenceId>,
     ) -> Result<EventId, IngestionError> {
         let stream = stream_of(&envelope.tenant_hrn);
         // The record this event is about, for the types that accept or
         // supersede one: the projection holds the event until that
-        // record exists. A rejection records no record.
+        // record exists. A rejection records no record. Healing a
+        // pre-existing record names the record that is already there --
+        // its identity may predate the current derivation -- so the
+        // event reconciles with the one its first delivery recorded.
         let record_id = match event_type {
-            EventType::EvidenceAccepted | EventType::EvidenceSuperseded => {
-                Some(EvidenceId::new(evidence_identity(envelope)))
-            }
+            EventType::EvidenceAccepted | EventType::EvidenceSuperseded => Some(
+                known_record_id
+                    .cloned()
+                    .unwrap_or_else(|| EvidenceId::new(evidence_identity(envelope))),
+            ),
             _ => None,
         };
         let intended = EvidencePayload {
             evidence_id: EvidenceId::new(envelope.content_digest.to_string()),
             tenant_hrn: envelope.tenant_hrn.clone(),
+            subjects: envelope.subject_refs.clone(),
             content_digest: envelope.content_digest.to_string(),
             record_id,
             supersedes,
@@ -574,7 +658,38 @@ impl EvidenceIngestion {
                 Self::verify_recorded(&stored, event_type, envelope, intended, supersedes_known)
                     .map(Some)
             }
-            Ok(None) => Ok(None),
+            Ok(None) => {
+                // An event recorded before the claim fields existed
+                // carries a legacy key. Probe it so a retry straddling
+                // the change confirms that event instead of appending
+                // a second acceptance for the same delivery; the
+                // recorded payload is still verified field by field.
+                let legacy = IdempotencyKey::derive(
+                    &envelope.producer,
+                    &envelope.source,
+                    &envelope.content_digest,
+                    envelope.normalization.major_version(),
+                );
+                if &legacy == key {
+                    return Ok(None);
+                }
+                match self
+                    .ledger
+                    .find_by_idempotency_key(stream, &legacy, event_type)
+                    .await
+                {
+                    Ok(Some(stored)) => Self::verify_recorded(
+                        &stored,
+                        event_type,
+                        envelope,
+                        intended,
+                        supersedes_known,
+                    )
+                    .map(Some),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(Self::unconfirmed(stream, error)),
+                }
+            }
             Err(error) => Err(Self::unconfirmed(stream, error)),
         }
     }
@@ -616,6 +731,12 @@ impl EvidenceIngestion {
                 "the event recorded for this delivery has a payload of an unexpected shape".into(),
             )
         })?;
+        // Subjects are compared when the recorded event carries them;
+        // events stored before the field existed read empty and do
+        // not fail a delivery whose other fields all verify.
+        if !payload.subjects.is_empty() && payload.subjects != intended.subjects {
+            return Err(differs("subjects"));
+        }
         if payload.evidence_id != intended.evidence_id {
             return Err(differs("evidence identity"));
         }
@@ -630,6 +751,13 @@ impl EvidenceIngestion {
         }
         if let (Some(recorded), Some(wanted)) = (&payload.record_id, &intended.record_id)
             && recorded != wanted
+            // One direction only: the recorded event was written under a
+            // legacy identity derivation and this delivery derives the
+            // current one -- a retry straddling the derivation change,
+            // with every other field already verified identical above.
+            // The reverse, or two current identities that differ, is a
+            // foreign event behind this key.
+            && !(is_current_identity(wanted) && !is_current_identity(recorded))
         {
             return Err(differs("record identity"));
         }
@@ -730,6 +858,45 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
     Ok(())
 }
 
+/// The prefix of the current evidence identity derivation.
+///
+/// Identities derived before this prefix existed concatenated free-text
+/// fields with `-` separators, so two different tuples could derive the
+/// same identity by shifting a boundary. The current derivation
+/// length-prefixes every field. The prefix keeps the eras apart: a
+/// recorded support, a withdrawal or a reconciled event can tell which
+/// derivation named a record from the identity alone.
+pub const CURRENT_IDENTITY_PREFIX: &str = "evd2-";
+
+/// Whether an evidence identity was derived by the current encoding.
+pub fn is_current_identity(identity: &EvidenceId) -> bool {
+    identity.as_str().starts_with(CURRENT_IDENTITY_PREFIX)
+}
+
+/// Writes one field as `<byte-length>-<bytes>`.
+///
+/// A reader parses the length, then takes exactly that many bytes: no
+/// value can forge a boundary inside another field, whatever it
+/// contains -- hyphens, separators, text that looks like a length.
+fn enc_field(out: &mut String, value: &str) {
+    out.push_str(&value.len().to_string());
+    out.push('-');
+    out.push_str(value);
+}
+
+/// Writes an optional field with a tag a reader cannot confuse: `n`
+/// for absent, `s` followed by the length-prefixed value for present.
+/// Absent is not any present value, including the empty string.
+fn enc_optional(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            out.push('s');
+            enc_field(out, value);
+        }
+        None => out.push('n'),
+    }
+}
+
 /// The identity of a piece of evidence, derived from what makes it
 /// different from another one.
 ///
@@ -737,14 +904,58 @@ fn validate_envelope(envelope: &IngestionEnvelope) -> Result<(), RejectionReason
 /// names the evidence node with, so an admission that knows the
 /// envelope it is about to deliver also knows the node its accredited
 /// relation will end at.
+///
+/// Three identities stay apart here. The **object** is the content
+/// digest, the last field: two repositories can hold the same bytes.
+/// The **evidence** is this derivation: the scope (tenant), the subject
+/// list it speaks about, the kind, the producer (kind and id), the
+/// producer's external identity and the object. The same bytes from the
+/// same producer under the same external identity spoken about another
+/// subject are another evidence, because the subject is part of what
+/// makes it different. Repeating the same delivery derives the same
+/// identity, so the repetition stays idempotent.
+///
+/// Every field is length-prefixed, so the tuple cannot be
+/// repartitioned: `("p1-x", "e")` and `("p1", "x-e")` derive different
+/// identities, and an absent external identity derives a different one
+/// from every present value. The digest stays the last field so the
+/// reconstructions that read it back from an evidence node -- the
+/// record a claim names, the digest a legacy withdrawal withdraws --
+/// keep their `-sha256-<hex>` tail.
 pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
-    format!(
-        "evd-{}-{}-{}-{}",
-        envelope.evidence_type,
-        envelope.producer.id,
-        envelope.source.external_id.as_deref().unwrap_or("none"),
-        envelope.content_digest
-    )
+    let mut identity = String::from(CURRENT_IDENTITY_PREFIX);
+    enc_field(&mut identity, &envelope.tenant_hrn.to_string());
+    enc_field(&mut identity, &envelope.subject_refs.len().to_string());
+    for subject in &envelope.subject_refs {
+        enc_field(&mut identity, &subject.to_string());
+    }
+    enc_field(&mut identity, &envelope.evidence_type.to_string());
+    enc_field(&mut identity, &envelope.producer.kind);
+    enc_field(&mut identity, &envelope.producer.id);
+    enc_optional(&mut identity, envelope.source.external_id.as_deref());
+    enc_field(&mut identity, &envelope.content_digest.to_string());
+    identity
+}
+
+/// Whether two records carry the same claim: the same scope, subjects,
+/// kind, verification, schema and validity.
+///
+/// This is the comparison reuse and revision stand on. Moments are not
+/// part of a claim -- `observed_at` and `recorded_at` say when a
+/// delivery happened, not what it claims -- and neither is the
+/// normalization reading beyond its major version, which the shortcut
+/// checks separately. A delivery whose claim differs in any of these
+/// is a new delivery, never a repetition of the stored record.
+fn same_claim(record: &EvidenceRecord, intended: &EvidenceRecord) -> bool {
+    record.tenant_hrn() == intended.tenant_hrn()
+        && record.subject_refs() == intended.subject_refs()
+        && record.evidence_type() == intended.evidence_type()
+        && record.producer() == intended.producer()
+        && record.verification() == intended.verification()
+        && record.schema_uri() == intended.schema_uri()
+        && record.schema_version() == intended.schema_version()
+        && record.valid_from() == intended.valid_from()
+        && record.valid_to() == intended.valid_to()
 }
 
 /// The record of the evidence of an envelope.
@@ -752,8 +963,9 @@ pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
 /// The identity of the record is **derived**, so that the same evidence
 /// accepted twice has the same identity and the acceptance is idempotent
 /// without a table of lookups. And it is derived from everything that makes
-/// two pieces of evidence different pieces of evidence: the kind, the
-/// producer, the external identity the producer gave it, and the content.
+/// two pieces of evidence different pieces of evidence: the scope, the
+/// subject it speaks about, the kind, the producer, the external identity
+/// the producer gave it, and the content.
 ///
 /// The content alone is not enough. The same bytes said by two producers are
 /// two claims, and the same bytes under two kinds are two claims: the

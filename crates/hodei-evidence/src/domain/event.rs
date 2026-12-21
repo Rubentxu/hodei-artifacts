@@ -222,10 +222,27 @@ impl EventType {
 /// identifiers and references, never content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidencePayload {
-    /// The evidence the event is about.
+    /// The object the event is about: the content digest of the evidence.
+    ///
+    /// This field predates `record_id` and carries the digest, the
+    /// identity of the object, so events stored before the record
+    /// identity travelled in the payload keep reading. The identity of
+    /// the concrete evidence record is `record_id`; a relation's support
+    /// names the record when the event carries one and falls back to
+    /// this digest for historical events.
     pub evidence_id: EvidenceId,
     /// The account it belongs to.
     pub tenant_hrn: Hrn,
+    /// The subjects the evidence speaks about, as the delivery named
+    /// them.
+    ///
+    /// Events stored before this field existed read as empty, and a
+    /// reconciliation does not compare subjects against an event that
+    /// does not carry them. When the recorded event does carry them,
+    /// they must match the delivery exactly: an event recorded for
+    /// another subject is not this delivery, even under a shared key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<Hrn>,
     /// The digest of its content.
     pub content_digest: String,
     /// The identity of the evidence record this event accepts or

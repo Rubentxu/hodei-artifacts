@@ -49,6 +49,7 @@ fn accepted_event() -> EventEnvelope {
         to_kind: NodeKind::Artifact,
     };
     let payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("evd-1"),
         tenant_hrn: account(),
         content_digest: "sha256:aa".to_string(),
@@ -173,6 +174,7 @@ fn superseded_event() -> EventEnvelope {
         to_kind: NodeKind::Artifact,
     };
     let payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("evd-2"),
         tenant_hrn: account(),
         content_digest: "sha256:bb".to_string(),
@@ -238,6 +240,7 @@ fn p6_a_superseded_event_without_a_claim_projects_nothing() {
 
     // Without a claim: it is not known which support is withdrawn.
     let no_claim = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("evd-2"),
         tenant_hrn: account(),
         content_digest: "sha256:bb".to_string(),
@@ -261,6 +264,7 @@ fn p6_a_superseded_event_without_a_claim_projects_nothing() {
 
     // Without supersedes: there is no previous support to withdraw.
     let no_supersedes = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("evd-2"),
         tenant_hrn: account(),
         content_digest: "sha256:bb".to_string(),
@@ -326,6 +330,7 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
                     supersedes: Option<EvidenceId>|
      -> EventEnvelope {
         let payload = EvidencePayload {
+            subjects: vec![],
             evidence_id: EvidenceId::new(support),
             tenant_hrn: account(),
             content_digest: support.to_string(),
@@ -364,6 +369,9 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
         ))
         .expect("the withdrawal projects");
     assert_eq!(second.relations.len(), 1, "the withdrawal carries the old claim");
+    // Exactly one support is withdrawn: the digest under which the
+    // historical acceptance recorded it. The legacy identity ends in
+    // that digest.
     assert_eq!(second.withdrawals.len(), 1);
     assert_eq!(
         second.withdrawals[0].evidence_id,
@@ -373,11 +381,12 @@ fn p7_the_two_step_withdrawal_leaves_the_relation_without_support() {
 
     // Step 2: the superseded event withdraws the withdrawal's support.
     let superseded_payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(&withdrawn_digest),
         tenant_hrn: account(),
         content_digest: withdrawn_digest.clone(),
         record_id: None,
-        supersedes: Some(withdrawn_record),
+        supersedes: Some(withdrawn_record.clone()),
         relation_claim: Some(claim.clone()),
     };
     let third_event = EventEnvelope::builder(
@@ -436,6 +445,7 @@ fn revision_event() -> EventEnvelope {
         to_kind: NodeKind::Artifact,
     };
     let payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(
             "sha256:beeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ),
@@ -528,6 +538,7 @@ fn p7_a_revision_leaves_every_other_support_where_it_was() {
     .occurred_at(moment())
     .recorded_at(moment())
     .typed_payload(EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("sha256:aa"),
         tenant_hrn: account(),
         content_digest: "sha256:aa".to_string(),
@@ -582,6 +593,7 @@ fn p7_a_superseded_identity_without_a_digest_is_withdrawn_verbatim() {
     .occurred_at(moment())
     .recorded_at(moment())
     .typed_payload(EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("sha256:cc"),
         tenant_hrn: account(),
         content_digest: "sha256:cc".to_string(),

@@ -5952,7 +5952,7 @@
         "description": "One accredited edge of the answer, with the support the answer read\nfor it.",
         "properties": {
           "evidence_id": {
-            "description": "The evidence that supports the relation: the identity a\ncitation resolves to. The guarantee is exact: the citation\nresolves to a REAL record of the same subject holding the\nsame content the support names, as the query answers NOW.\nIt does not promise more: when several records hold the same\ncontent, the answer does not distinguish which delivery\nasserted the edge, and a later admission of the same content\ncan name another record — an answer continued across pages\nrefuses to mix the two worlds and asks to be read again.",
+            "description": "The evidence that supports the relation. A support recorded\nunder a record identity travels as that identity and resolves\nto that record. A historical support recorded under the content\ndigest travels as the digest: it resolves only when exactly one\nrecord of the subject holds that content, and stays\nindeterminate -- unattributed, accredited by no record -- when\nseveral do. The authenticity dimension and its coverage say so.",
             "type": "string"
           },
           "from": {

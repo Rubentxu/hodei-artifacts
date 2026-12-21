@@ -24,27 +24,66 @@
 
 use crate::domain::content::ContentDigest;
 use crate::domain::evidence::{Producer, SourceRef};
+use crate::domain::ingestion::IngestionEnvelope;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// The key of a delivery.
 ///
 /// The key is **structured**, not a string that has to be taken apart later:
-/// the four facts it is made of are fields, so comparing two keys is a
+/// the facts it is made of are fields, so comparing two keys is a
 /// comparison of facts and not of a text format that could be parsed wrong.
+///
+/// Two deliveries are the same delivery only when they carry the same
+/// claim: producer, external identity, content, reading major version,
+/// tenant, subjects and kind. A delivery that differs in any of them is
+/// another delivery and derives another key, so it can never be
+/// reconciled into the first one's event. Keys recorded before the
+/// claim fields existed carry them empty (`#[serde(default)]`) and are
+/// still found by the legacy derivation below.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IdempotencyKey {
     producer_id: String,
     external_id: String,
     content_digest: ContentDigest,
     normalizer_major: String,
+    #[serde(default)]
+    tenant_hrn: String,
+    #[serde(default)]
+    subjects: Vec<String>,
+    #[serde(default)]
+    evidence_type: String,
 }
 
 impl IdempotencyKey {
-    /// Derives the key of a delivery.
+    /// Derives the key of a delivery from its claim.
     ///
-    /// The producer, the external identifier of the evidence, the digest of
-    /// the content and the major version of the normalizer.
+    /// The producer, the external identifier, the digest, the normalizer
+    /// major, the tenant, the subjects and the kind: everything that
+    /// makes this delivery this delivery and no other.
+    pub fn derive_claim(envelope: &IngestionEnvelope) -> Self {
+        Self {
+            producer_id: envelope.producer.id.clone(),
+            external_id: envelope.source.external_id.clone().unwrap_or_default(),
+            content_digest: envelope.content_digest.clone(),
+            normalizer_major: envelope.normalization.major_version().to_string(),
+            tenant_hrn: envelope.tenant_hrn.to_string(),
+            subjects: envelope
+                .subject_refs
+                .iter()
+                .map(|subject| subject.to_string())
+                .collect(),
+            evidence_type: envelope.evidence_type.to_string(),
+        }
+    }
+
+    /// Derives the legacy key of a delivery: producer, external
+    /// identifier, digest and normalizer major, with no claim fields.
+    ///
+    /// Events recorded before the claim fields existed carry such keys.
+    /// Reconciliation probes this derivation when the claim key finds
+    /// nothing, so a retry straddling the change still confirms the
+    /// event its first delivery recorded.
     pub fn derive(
         producer: &Producer,
         source: &SourceRef,
@@ -56,6 +95,9 @@ impl IdempotencyKey {
             external_id: source.external_id.clone().unwrap_or_default(),
             content_digest: content_digest.clone(),
             normalizer_major: normalizer_major.to_string(),
+            tenant_hrn: String::new(),
+            subjects: Vec::new(),
+            evidence_type: String::new(),
         }
     }
 
