@@ -235,6 +235,7 @@ async fn mount() -> Option<Vertical> {
             hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new(),
         ),
         projection_frontier,
+        presence: Arc::new(hodei_artifacts_api::deployment_collector::DeploymentPresence::new()),
     });
     let app = build_router(state.with_knowledge(knowledge), &config);
     Some(Vertical {

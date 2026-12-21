@@ -225,6 +225,7 @@ async fn mount() -> Option<SimulationWorld> {
             hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new(),
         ),
         projection_frontier: frontier.clone(),
+        presence: Arc::new(hodei_artifacts_api::deployment_collector::DeploymentPresence::new()),
     });
     let state = state
         .with_knowledge(knowledge)

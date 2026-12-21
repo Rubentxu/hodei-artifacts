@@ -325,6 +325,7 @@ async fn mount() -> Option<Mount> {
                 hodei_artifacts_api::evidence_dgraph::ProjectionStreams::new(),
             ),
             projection_frontier: projection_frontier.clone(),
+            presence: Arc::new(hodei_artifacts_api::deployment_collector::DeploymentPresence::new()),
         })
     };
     let scope = DeploymentInventoryScope {

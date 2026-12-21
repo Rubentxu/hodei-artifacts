@@ -304,6 +304,12 @@ pub async fn wire_graph_evidence_reader(
         consumer = EVIDENCE_PROJECTOR_CONSUMER,
         "the evidence projector is running with the graph profile"
     );
+    // The renewable deployment presence (HSP-590): one registry the
+    // collector heartbeats into and both durable views read — the
+    // runtime-observations API and the graph freshness — so a
+    // stable deployment stays valid past its first TTL and every
+    // view expires at the same instant when confirmations stop.
+    let deployment_presence = Arc::new(crate::deployment_collector::DeploymentPresence::new());
     let knowledge = Arc::new(crate::handlers::knowledge::KnowledgeStores {
         evidence: store.clone(),
         graph: Arc::new(DgraphGraphStore::new(graph.client.clone())),
@@ -313,6 +319,7 @@ pub async fn wire_graph_evidence_reader(
         deployment_inventory,
         projection_streams,
         projection_frontier: frontier,
+        presence: deployment_presence.clone(),
     });
     if deployments.enabled {
         // A collector that cannot resolve how it authenticates stops
@@ -332,10 +339,11 @@ pub async fn wire_graph_evidence_reader(
             deployments.region.clone(),
             std::time::Duration::from_secs(deployments.ttl_secs),
         ));
-        let collector = crate::deployment_collector::DeploymentCollector::new(
+        let collector = crate::deployment_collector::DeploymentCollector::with_presence(
             kube_client,
             ingestor,
             deployments,
+            deployment_presence.clone(),
         );
         crate::deployment_collector::spawn_deployment_collector(
             collector,

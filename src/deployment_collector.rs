@@ -34,12 +34,46 @@
 //! is not withdrawn by the restarted collector; it expires instead,
 //! and says so.
 //!
+//! # Renewable presence, immutable fact (HSP-590)
+//!
+//! The admitted observation is the immutable fact: it fixes what was
+//! first seen, and unchanged polls never churn it with a new content
+//! evidence. Whether the deployment is *still* confirmed present is
+//! a separate, renewable datum ([`DeploymentPresence`]): the
+//! collector keeps it current with a bounded heartbeat stored
+//! before the current validity runs out — when the next scheduled
+//! poll would land at or after expiry — and never on a failed or
+//! absent poll. Both durable views extend the fact by the presence
+//! (the runtime-observations API the observation, the graph
+//! freshness the record) and judge expiry with the one shared rule
+//! (`hodei_evidence::application::knowledge::validity_expired`), so a
+//! stable deployment stays valid past its first TTL and, when
+//! confirmations stop, both views expire at the same instant.
+//! Presence is process-local, shared in-process with the readers:
+//! a restart loses the overlay and both views fall back to the
+//! admitted fact's expiry until the restarted collector re-confirms
+//! on its next poll — the same declared limitation as the tracked
+//! state above. Re-confirming on the *existing* admitted record
+//! after a restart would need a lookup of that record by claim
+//! (a new sink/search port): deliberately not done (HSP-590
+//! amendment), so the first poll after a restart re-admits instead.
+//!
+//! # Writes per period, worst case (HSP-590)
+//!
+//! Nominal (TTL 300 s, poll 60 s): one content admission for the
+//! first observation and at most one heartbeat per validity
+//! window. Outside that configuration the bounds are: at most one
+//! heartbeat per tracked deployment per poll (a missing presence
+//! re-heartbeats against the fact's expiry), and content
+//! re-admissions only when the material fingerprint changes or on
+//! the first poll after a restart — never for timestamps alone.
+//!
 //! Admission is fail-closed through the producer profile: without an
 //! allowance for `DeploymentObservation` under the collector
 //! principal, nothing is admitted and nothing is withdrawn.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -48,13 +82,14 @@ use chrono::{DateTime, Utc};
 use hodei_evidence::application::admission_profile::{
     AdmissionAllowance, AdmissionProfileRegistry, ProfileDecision,
 };
+use hodei_evidence::application::knowledge::validity_expired;
 use hodei_evidence::domain::standards::deployment_observation::{
     DEPLOYMENT_OBSERVATION_SCHEMA, DEPLOYMENT_OBSERVATION_SCHEMA_VERSION, DeploymentObservation,
     DeploymentObservationError, DeploymentObservationState, DeploymentOwner,
     digest_from_image_id, provenance_for,
 };
 use hodei_evidence::{
-    ContentDigest, EvidenceIngestion, EvidenceType, EvidenceVerification,
+    ContentDigest, EvidenceIngestion, EvidenceRecord, EvidenceType, EvidenceVerification,
     IngestionEnvelope, IngestionOutcome, IngestionRequest, NodeKind, Normalization, Producer,
     RelationClaim, RelationType, SourceRef,
 };
@@ -1035,6 +1070,199 @@ struct TrackedDeployment {
     observation: DeploymentObservation,
     evidence_id: String,
     fingerprint: MaterialFingerprint,
+    /// The admitted fact's own expiry, frozen at admission. The
+    /// tracked observation's expiry rolls forward in memory on
+    /// every unchanged poll, so it cannot anchor the heartbeat
+    /// calculation when the stored presence is missing (HSP-590):
+    /// the fact's expiry — the last real confirmation — does.
+    fact_expires_at: DateTime<Utc>,
+}
+
+/// One renewable presence confirmation: the deployment carrying
+/// this external identity was confirmed still running at
+/// `confirmed_at`, and that confirmation is asserted until
+/// `expires_at`. It is presence only — it accredits no digest and
+/// carries no observation content of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceRecord {
+    /// The admitted evidence the confirmation renews.
+    pub evidence_id: String,
+    /// The observation's external identity it renews.
+    pub external_id: String,
+    /// When the collector last confirmed the deployment.
+    pub confirmed_at: DateTime<Utc>,
+    /// When this confirmation stops being asserted.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The renewable presence of the admitted deployments (HSP-590):
+/// the heartbeat store the collector writes and both durable views
+/// read, shared in-process between them.
+///
+/// The admitted observation stays the immutable fact (what was
+/// first seen, with which digest); presence separately says when it
+/// was last confirmed and until when that confirmation is asserted.
+/// Presence is keyed by the **admitted record's identity**
+/// (`evidence_id`): two records that share an external identity —
+/// two revisions, two tenants' claims over the same deployment —
+/// keep independent presences, and clearing one claim's presence
+/// never expires the other's. A heartbeat only ever moves a
+/// confirmation forward: an older confirmation never overwrites a
+/// newer one, and for the same record `expires_at` never decreases,
+/// not even when a later confirmation carries an earlier expiry
+/// (equal or non-monotonic clocks). A withdrawal clears its own
+/// record's presence, so presence can extend a fact but never
+/// resurrect a withdrawn or superseded claim.
+#[derive(Debug, Default)]
+pub struct DeploymentPresence {
+    by_evidence: StdMutex<BTreeMap<String, PresenceRecord>>,
+}
+
+impl DeploymentPresence {
+    /// An empty presence registry: every view falls back to the
+    /// admitted fact's own validity.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stores one confirmation for one admitted record, unless an
+    /// older one is already kept for it: presence moves forward
+    /// only, and for the same record `expires_at` is the maximum
+    /// ever stored — a confirmation at the same instant, or a
+    /// non-monotonic clock, can never move the expiry backwards.
+    pub fn heartbeat(
+        &self,
+        evidence_id: &str,
+        external_id: &str,
+        confirmed_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) {
+        let mut by_evidence = self
+            .by_evidence
+            .lock()
+            .expect("the presence lock is not poisoned");
+        match by_evidence.get(evidence_id) {
+            Some(existing) if existing.confirmed_at > confirmed_at => {}
+            Some(existing) => {
+                let kept = PresenceRecord {
+                    evidence_id: evidence_id.to_string(),
+                    external_id: external_id.to_string(),
+                    confirmed_at,
+                    expires_at: existing.expires_at.max(expires_at),
+                };
+                by_evidence.insert(evidence_id.to_string(), kept);
+            }
+            None => {
+                by_evidence.insert(
+                    evidence_id.to_string(),
+                    PresenceRecord {
+                        evidence_id: evidence_id.to_string(),
+                        external_id: external_id.to_string(),
+                        confirmed_at,
+                        expires_at,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Drops the presence of one admitted record: a withdrawn
+    /// deployment is not quietly resurrected by a stale
+    /// confirmation, and no other record's presence is touched —
+    /// not even another record carrying the same external identity.
+    pub fn clear(&self, evidence_id: &str) {
+        let mut by_evidence = self
+            .by_evidence
+            .lock()
+            .expect("the presence lock is not poisoned");
+        by_evidence.remove(evidence_id);
+    }
+
+    /// The kept confirmation of one admitted record, when any was
+    /// stored for it.
+    pub fn presence_of(&self, evidence_id: &str) -> Option<PresenceRecord> {
+        self.by_evidence
+            .lock()
+            .expect("the presence lock is not poisoned")
+            .get(evidence_id)
+            .cloned()
+    }
+
+    /// The observation as the presence presents it: the immutable
+    /// fact, with its last confirmation and expiry extended to the
+    /// presence kept **for the record that admitted it**
+    /// (`evidence_id`). Without that record's own presence — or
+    /// when the kept presence speaks of another claim — the fact is
+    /// returned unchanged; another record's presence, even under
+    /// the same external identity, never extends it.
+    pub fn extend_observation(
+        &self,
+        observation: &DeploymentObservation,
+        evidence_id: &str,
+    ) -> DeploymentObservation {
+        let Some(presence) = self.presence_of(evidence_id) else {
+            return observation.clone();
+        };
+        if presence.external_id != observation.source_external_id() {
+            return observation.clone();
+        }
+        let mut extended = observation.clone();
+        if presence.confirmed_at > extended.last_seen_at {
+            extended.last_seen_at = presence.confirmed_at;
+        }
+        if presence.expires_at > extended.expires_at {
+            extended.expires_at = presence.expires_at;
+        }
+        extended
+    }
+
+    /// The record as the presence presents it, for the graph view:
+    /// a copy whose validity and observation instant are extended
+    /// to the kept presence, or the record itself unchanged when no
+    /// presence extends it. The admitted record is immutable and is
+    /// never modified: this copies, so the store keeps the fact
+    /// exactly as admitted. A record without a validity is never
+    /// bounded by presence.
+    pub fn extend_record(&self, record: &EvidenceRecord) -> EvidenceRecord {
+        let Some(presence) = self.presence_of(record.id().as_str()) else {
+            return record.clone();
+        };
+        if let Some(external_id) = record.source().external_id.as_deref()
+            && presence.external_id != external_id
+        {
+            return record.clone();
+        }
+        let Some(valid_until) = record.valid_to() else {
+            return record.clone();
+        };
+        if presence.expires_at <= valid_until && presence.confirmed_at <= record.observed_at() {
+            return record.clone();
+        }
+        let mut builder = EvidenceRecord::builder(record.id().clone(), record.tenant_hrn().clone())
+            .subjects(record.subject_refs().to_vec())
+            .evidence_type(record.evidence_type().clone())
+            .producer(record.producer().clone())
+            .source(record.source().clone())
+            .content(record.content().clone())
+            .observed_at(record.observed_at().max(presence.confirmed_at))
+            .verification(record.verification().clone())
+            .normalization(record.normalization().clone())
+            .recorded_at(record.recorded_at())
+            .valid_to(valid_until.max(presence.expires_at));
+        if let Some(valid_from) = record.valid_from() {
+            builder = builder.valid_from(valid_from);
+        }
+        if let (Some(uri), Some(version)) = (record.schema_uri(), record.schema_version()) {
+            builder = builder.schema(uri, version);
+        }
+        if let Some(scope) = record.inventory_scope() {
+            builder = builder.inventory_scope(scope.clone());
+        }
+        if let Some(correlation_id) = record.correlation_id() {
+            builder = builder.correlation_id(correlation_id);
+        }
+        builder.build()
+    }
 }
 
 /// What one poll cycle did, in the open.
@@ -1048,6 +1276,11 @@ pub struct PollReport {
     pub admitted: usize,
     /// Observations skipped: materially unchanged since tracked.
     pub unchanged: usize,
+    /// Presence heartbeats stored this cycle (HSP-590): bounded
+    /// renewals of an unchanged deployment's confirmation — at
+    /// most one per validity window in the nominal configuration,
+    /// and never more than one per tracked deployment per poll.
+    pub heartbeats: usize,
     /// Claims withdrawn (absence or digest change).
     pub withdrawn: usize,
 }
@@ -1061,19 +1294,44 @@ pub struct DeploymentCollector {
     cluster: String,
     namespaces: Vec<String>,
     ttl: Duration,
+    poll_interval: Duration,
+    presence: Arc<DeploymentPresence>,
     memory: Mutex<BTreeMap<DeploymentKey, TrackedDeployment>>,
 }
 
 impl DeploymentCollector {
     /// A collector over a Kubernetes client and a sink, scoped to
-    /// the cluster and namespace allowlist of the configuration.
+    /// the cluster and namespace allowlist of the configuration,
+    /// keeping its presence (HSP-590) in a registry of its own.
+    /// Production wiring shares one registry with the readers via
+    /// [`Self::with_presence`].
     pub fn new(client: KubeClient, sink: Arc<dyn DeploymentSink>, config: &DeploymentsConfig) -> Self {
+        Self::with_presence(
+            client,
+            sink,
+            config,
+            Arc::new(DeploymentPresence::new()),
+        )
+    }
+
+    /// A collector whose presence heartbeats go to `presence`, the
+    /// same registry the runtime-observations API and the graph
+    /// freshness view read, so every view extends the admitted fact
+    /// by the same confirmation.
+    pub fn with_presence(
+        client: KubeClient,
+        sink: Arc<dyn DeploymentSink>,
+        config: &DeploymentsConfig,
+        presence: Arc<DeploymentPresence>,
+    ) -> Self {
         Self {
             client,
             sink,
             cluster: config.cluster_id.clone(),
             namespaces: config.namespaces.clone(),
             ttl: Duration::from_secs(config.ttl_secs),
+            poll_interval: Duration::from_secs(config.poll_interval_secs),
+            presence,
             memory: Mutex::new(BTreeMap::new()),
         }
     }
@@ -1089,6 +1347,7 @@ impl DeploymentCollector {
                     report.namespaces_ok += 1;
                     report.admitted += outcome.admitted;
                     report.unchanged += outcome.unchanged;
+                    report.heartbeats += outcome.heartbeats;
                     report.withdrawn += outcome.withdrawn;
                 }
                 Err(error) => {
@@ -1152,6 +1411,35 @@ impl DeploymentCollector {
                 if same_digest
                     && previous.fingerprint == MaterialFingerprint::of(&observation)
                 {
+                    // Bounded heartbeat (HSP-590): the admitted fact
+                    // is conserved — no new content evidence for an
+                    // unchanged deployment — but its renewable
+                    // presence is stored before the current validity
+                    // runs out: when the next scheduled poll would
+                    // land at or after the expiry of the last stored
+                    // confirmation, by the shared rule. The tracked
+                    // observation's own expiry rolls forward every
+                    // poll in memory, so it cannot judge this: the
+                    // stored presence (seeded by the admission) is
+                    // the confirmation both views present. At most
+                    // one heartbeat per validity window, never one
+                    // per poll, and only on a complete successful
+                    // listing like this one.
+                    // When the stored presence is missing (lost
+                    // while this memory survives), the anchor is
+                    // the admitted fact's own expiry — never the
+                    // tracked observation's, which rolls forward on
+                    // every poll and would never come due.
+                    let confirmed_expires = self
+                        .presence
+                        .presence_of(&previous.evidence_id)
+                        .map(|kept| kept.expires_at)
+                        .unwrap_or(previous.fact_expires_at);
+                    let renew_before = confirmed_expires
+                        - chrono::Duration::from_std(self.poll_interval).unwrap_or_default();
+                    let heartbeat_due = validity_expired(renew_before, now);
+                    let renewed_expires = now
+                        + chrono::Duration::from_std(self.ttl).unwrap_or_default();
                     if let Some(tracked) = memory.get_mut(&key) {
                         debug!(
                             evidence_id = %tracked.evidence_id,
@@ -1160,8 +1448,16 @@ impl DeploymentCollector {
                             "the tracked deployment is unchanged; only its freshness moved"
                         );
                         tracked.observation.last_seen_at = now;
-                        tracked.observation.expires_at =
-                            now + chrono::Duration::from_std(self.ttl).unwrap_or_default();
+                        tracked.observation.expires_at = renewed_expires;
+                    }
+                    if heartbeat_due {
+                        self.presence.heartbeat(
+                            &previous.evidence_id,
+                            &previous.observation.source_external_id(),
+                            now,
+                            renewed_expires,
+                        );
+                        outcome.heartbeats += 1;
                     }
                     outcome.unchanged += 1;
                     continue;
@@ -1173,17 +1469,28 @@ impl DeploymentCollector {
                 };
                 if !same_digest {
                     // The digest changed: withdraw the old claim
-                    // before admitting the new one.
+                    // before admitting the new one, and drop its
+                    // presence so no stale confirmation outlives it.
                     self.sink.withdraw(&previous.observation).await?;
+                    self.presence.clear(&previous.evidence_id);
                     memory.remove(&key);
                     outcome.withdrawn += 1;
                 }
             }
             let evidence_id = self.sink.admit(&observation).await?;
+            // The admission itself is the first confirmation of the
+            // new fact's presence; both views extend the fact by it.
+            self.presence.heartbeat(
+                &evidence_id,
+                &observation.source_external_id(),
+                now,
+                observation.expires_at,
+            );
             memory.insert(
                 key,
                 TrackedDeployment {
                     fingerprint: MaterialFingerprint::of(&observation),
+                    fact_expires_at: observation.expires_at,
                     observation,
                     evidence_id,
                 },
@@ -1200,6 +1507,7 @@ impl DeploymentCollector {
         for key in stale {
             let previous = memory.remove(&key).expect("a key just listed");
             self.sink.withdraw(&previous.observation).await?;
+            self.presence.clear(&previous.evidence_id);
             outcome.withdrawn += 1;
         }
         Ok(outcome)
@@ -1223,6 +1531,7 @@ pub fn spawn_deployment_collector(collector: DeploymentCollector, poll_interval:
                 info!(
                     admitted = report.admitted,
                     unchanged = report.unchanged,
+                    heartbeats = report.heartbeats,
                     withdrawn = report.withdrawn,
                     "the deployment collector updated the inventory"
                 );
@@ -1545,6 +1854,20 @@ mod tests {
         DeploymentCollector::new(client, sink, &test_config())
     }
 
+    fn collector_with_presence(
+        stub: &StubServer,
+        sink: Arc<FakeSink>,
+        presence: Arc<DeploymentPresence>,
+    ) -> DeploymentCollector {
+        let client = KubeClient::new(KubeConnection {
+            server: stub.base.clone(),
+            token: "test-token".to_string(),
+            ca_pem: None,
+        })
+        .expect("the stub client builds");
+        DeploymentCollector::with_presence(client, sink, &test_config(), presence)
+    }
+
     fn happy_routes() -> Vec<(String, u16, String)> {
         vec![
             (
@@ -1601,6 +1924,334 @@ mod tests {
             sink.withdrawn.lock().await[0].name, "web",
             "the withdrawn claim is the one that was admitted"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stable_deployment_stays_valid_at_360_with_one_bounded_heartbeat() {
+        // AC1 + AC3 (HSP-590): virtual clock, TTL 300s, polls every
+        // 60s over the same deployment. On the base revision this
+        // failed with the single admitted fact expiring at t=300
+        // while the deployment stayed observed: unchanged polls
+        // renewed only the collector's memory. Now the first
+        // observation is conserved as the fact and one bounded
+        // presence heartbeat (stored at t=240, one poll before
+        // expiry) keeps both views valid at t=360 — with no new
+        // content evidence per pulse (7 polls, 1 admission, 1
+        // heartbeat).
+        let stub = StubServer::start(happy_routes()).await;
+        let sink = Arc::new(FakeSink::default());
+        let presence = Arc::new(DeploymentPresence::new());
+        let collector = collector_with_presence(&stub, sink.clone(), presence.clone());
+
+        let mut admitted = 0;
+        let mut heartbeats = 0;
+        for secs in [0, 60, 120, 180, 240, 300, 360] {
+            let report = collector.poll_once(moment(secs)).await;
+            admitted += report.admitted;
+            heartbeats += report.heartbeats;
+        }
+        assert_eq!(admitted, 1, "writes measured: one content admission");
+        assert_eq!(heartbeats, 1, "writes measured: one bounded heartbeat");
+        assert_eq!(sink.admitted.lock().await.len(), 1);
+        assert_eq!(sink.withdrawn.lock().await.len(), 0);
+
+        let fact = sink.admitted.lock().await[0].clone();
+        assert_eq!(fact.first_seen_at, moment(0), "the first observation is conserved");
+        assert_eq!(fact.expires_at, moment(300), "the admitted fact is immutable");
+        let kept = presence
+            .presence_of("evd-fake-1")
+            .expect("the heartbeat was stored");
+        assert_eq!(kept.confirmed_at, moment(240));
+        assert_eq!(kept.expires_at, moment(540));
+
+        let view = presence.extend_observation(&fact, "evd-fake-1");
+        assert_eq!(view.first_seen_at, moment(0));
+        assert_eq!(view.last_seen_at, moment(240));
+        assert_eq!(view.expires_at, moment(540));
+        assert!(
+            !validity_expired(view.expires_at, moment(360)),
+            "still valid at t=360 under the shared rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_polls_never_heartbeat_so_both_views_expire_at_last_heartbeat() {
+        // AC2 failure (HSP-590): once polls fail, no heartbeat is
+        // stored, presence keeps the last confirmation, and both
+        // views (extended observation and extended record valid_to)
+        // expire at that same instant under the shared rule.
+        let stub = StubServer::start(happy_routes()).await;
+        let sink = Arc::new(FakeSink::default());
+        let presence = Arc::new(DeploymentPresence::new());
+        let collector = collector_with_presence(&stub, sink.clone(), presence.clone());
+        for secs in [0, 60, 120, 180, 240] {
+            collector.poll_once(moment(secs)).await;
+        }
+
+        stub.set("/pods", 500, "{}".to_string()).await;
+        for secs in [300, 360, 420, 480] {
+            let report = collector.poll_once(moment(secs)).await;
+            assert_eq!(report.namespaces_failed, 1);
+            assert_eq!(report.heartbeats, 0, "a failed poll confirms nothing");
+            assert_eq!(report.admitted, 0);
+            assert_eq!(report.withdrawn, 0);
+        }
+
+        let fact = sink.admitted.lock().await[0].clone();
+        let kept = presence
+            .presence_of("evd-fake-1")
+            .expect("the last successful heartbeat is kept");
+        assert_eq!(kept.confirmed_at, moment(240), "no confirmation after the failure");
+        let view = presence.extend_observation(&fact, "evd-fake-1");
+        assert_eq!(view.expires_at, moment(540));
+        assert!(!validity_expired(view.expires_at, moment(539)));
+        assert!(
+            validity_expired(view.expires_at, moment(540)),
+            "observation view expired at the presence instant"
+        );
+    }
+
+    #[tokio::test]
+    async fn absence_withdraws_and_clears_presence() {
+        // AC2 absence (HSP-590): a complete listing without the
+        // deployment withdraws the claim and clears its presence,
+        // so no stale confirmation keeps it visible.
+        let stub = StubServer::start(happy_routes()).await;
+        let sink = Arc::new(FakeSink::default());
+        let presence = Arc::new(DeploymentPresence::new());
+        let collector = collector_with_presence(&stub, sink.clone(), presence.clone());
+        collector.poll_once(moment(0)).await;
+        collector.poll_once(moment(60)).await;
+        let fact = sink.admitted.lock().await[0].clone();
+        assert!(presence.presence_of("evd-fake-1").is_some());
+
+        stub.set("/deployments", 200, list_body(vec![], None)).await;
+        let report = collector.poll_once(moment(120)).await;
+        assert_eq!(report.withdrawn, 1);
+        assert!(
+            presence.presence_of("evd-fake-1").is_none(),
+            "the withdrawn claim keeps no presence"
+        );
+        let view = presence.extend_observation(&fact, "evd-fake-1");
+        assert_eq!(view, fact, "without presence the view is the fact itself");
+        assert!(validity_expired(view.expires_at, moment(360)));
+    }
+
+    #[tokio::test]
+    async fn a_restart_without_confirmations_falls_back_to_the_fact_expiry_in_both_views() {
+        // AC2 restart (HSP-590): presence is process-local. A
+        // restarted collector (fresh registry) that confirms
+        // nothing leaves both views on the admitted fact's expiry
+        // — the same instant in the observation and the record —
+        // until its next poll re-confirms presence.
+        let stub = StubServer::start(happy_routes()).await;
+        let sink = Arc::new(FakeSink::default());
+        let presence_before = Arc::new(DeploymentPresence::new());
+        let collector_before =
+            collector_with_presence(&stub, sink.clone(), presence_before.clone());
+        for secs in [0, 60, 120, 180, 240] {
+            collector_before.poll_once(moment(secs)).await;
+        }
+        let fact = sink.admitted.lock().await[0].clone();
+        assert_eq!(
+            presence_before
+                .presence_of("evd-fake-1")
+                .expect("heartbeat before the restart")
+                .expires_at,
+            moment(540)
+        );
+
+        // The restart: a fresh registry, as a new process would have.
+        let presence_after = Arc::new(DeploymentPresence::new());
+        assert!(presence_after.presence_of("evd-fake-1").is_none());
+        let view = presence_after.extend_observation(&fact, "evd-fake-1");
+        assert_eq!(view.expires_at, moment(300));
+        assert!(!validity_expired(view.expires_at, moment(299)));
+        assert!(
+            validity_expired(view.expires_at, moment(300)),
+            "both views fall back to the fact expiry instant"
+        );
+
+        // The restarted collector re-confirms on its next poll: a
+        // new admission (the pre-existing restart behaviour) stores
+        // fresh presence grounded in the re-observation.
+        let collector_after =
+            collector_with_presence(&stub, sink.clone(), presence_after.clone());
+        let report = collector_after.poll_once(moment(360)).await;
+        assert_eq!(report.admitted, 1);
+        assert_eq!(
+            presence_after
+                .presence_of("evd-fake-2")
+                .expect("presence re-established after the restart")
+                .expires_at,
+            moment(660)
+        );
+    }
+
+    #[test]
+    fn presence_extends_a_record_copy_without_touching_the_admitted_record() {
+        // The graph-side extension (HSP-590): the record the
+        // freshness dimension judges is a copy extended by
+        // presence; the admitted record itself never moves.
+        use hodei_evidence::domain::content::ContentRef;
+        use hodei_evidence::domain::evidence::{EvidenceVerification, Producer, SourceRef};
+        let presence = DeploymentPresence::new();
+        presence.heartbeat("evd-1", "ext-1", moment(240), moment(540));
+        // An older confirmation never overwrites a newer one.
+        presence.heartbeat("evd-1", "ext-1", moment(180), moment(480));
+        assert_eq!(
+            presence.presence_of("evd-1").expect("kept").expires_at,
+            moment(540)
+        );
+
+        let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")
+            .expect("a tenant hrn");
+        let record = EvidenceRecord::builder(EvidenceId::new("evd-1".to_string()), tenant)
+            .producer(Producer::new("connector", "k8s-deployment-collector"))
+            .source(SourceRef::by_external_id("ext-1"))
+            .content(ContentRef::by_digest(hodei_evidence::ContentDigest::of_bytes(
+                b"fact bytes",
+            )))
+            .observed_at(moment(0))
+            .valid_to(moment(300))
+            .verification(EvidenceVerification::unverified())
+            .build();
+
+        let extended = presence.extend_record(&record);
+        assert_eq!(record.valid_to(), Some(moment(300)), "the admitted record is immutable");
+        assert_eq!(extended.valid_to(), Some(moment(540)));
+        assert_eq!(extended.observed_at(), moment(240));
+        assert_eq!(extended.id(), record.id());
+        assert_eq!(extended.content(), record.content());
+        assert!(
+            !validity_expired(extended.valid_to().expect("extended"), moment(360)),
+            "graph view still valid at t=360, like the API view"
+        );
+        assert!(validity_expired(
+            extended.valid_to().expect("extended"),
+            moment(540)
+        ));
+    }
+
+    #[test]
+    fn two_records_sharing_an_external_id_keep_independent_presence() {
+        // Amendment A (HSP-590): presence is keyed by the admitted
+        // record's identity. Two records under one external identity
+        // (two revisions, two tenants over one deployment) extend
+        // only from their own confirmation, and clearing one never
+        // expires the other.
+        use hodei_evidence::domain::content::ContentRef;
+        use hodei_evidence::domain::evidence::{EvidenceVerification, Producer, SourceRef};
+        let presence = DeploymentPresence::new();
+        presence.heartbeat("evd-1", "ext-shared", moment(240), moment(540));
+        presence.heartbeat("evd-2", "ext-shared", moment(60), moment(360));
+
+        let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")
+            .expect("a tenant hrn");
+        let record_of = |id: &str| {
+            EvidenceRecord::builder(EvidenceId::new(id.to_string()), tenant.clone())
+                .producer(Producer::new("connector", "k8s-deployment-collector"))
+                .source(SourceRef::by_external_id("ext-shared"))
+                .content(ContentRef::by_digest(hodei_evidence::ContentDigest::of_bytes(
+                    b"fact bytes",
+                )))
+                .observed_at(moment(0))
+                .valid_to(moment(300))
+                .verification(EvidenceVerification::unverified())
+                .build()
+        };
+
+        assert_eq!(
+            presence.extend_record(&record_of("evd-1")).valid_to(),
+            Some(moment(540)),
+            "evd-1 extends from its own heartbeat"
+        );
+        assert_eq!(
+            presence.extend_record(&record_of("evd-2")).valid_to(),
+            Some(moment(360)),
+            "evd-2 extends from its own, not from evd-1's"
+        );
+
+        presence.clear("evd-1");
+        assert!(presence.presence_of("evd-1").is_none());
+        let kept = presence
+            .presence_of("evd-2")
+            .expect("clearing evd-1 must not expire evd-2's presence");
+        assert_eq!(kept.confirmed_at, moment(60));
+        assert_eq!(kept.expires_at, moment(360));
+        assert_eq!(
+            presence.extend_record(&record_of("evd-1")).valid_to(),
+            Some(moment(300)),
+            "the cleared record falls back to its own fact validity"
+        );
+        assert_eq!(
+            presence.extend_record(&record_of("evd-2")).valid_to(),
+            Some(moment(360)),
+            "the surviving record is still extended by its presence"
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_never_moves_the_expiry_backwards_for_the_same_record() {
+        // Amendment B (HSP-590): with an equal confirmation instant
+        // the stored expiry is the maximum ever seen for the
+        // record, and a newer confirmation carrying an earlier
+        // expiry (non-monotonic clock) cannot shrink it either —
+        // while an older confirmation is ignored entirely.
+        let presence = DeploymentPresence::new();
+        presence.heartbeat("evd-1", "ext-1", moment(240), moment(540));
+        presence.heartbeat("evd-1", "ext-1", moment(240), moment(480));
+        let kept = presence.presence_of("evd-1").expect("kept");
+        assert_eq!(kept.confirmed_at, moment(240));
+        assert_eq!(kept.expires_at, moment(540), "equal instant: expiry never regresses");
+
+        presence.heartbeat("evd-1", "ext-1", moment(300), moment(500));
+        let kept = presence.presence_of("evd-1").expect("kept");
+        assert_eq!(kept.confirmed_at, moment(300));
+        assert_eq!(kept.expires_at, moment(540), "newer confirmation, earlier expiry: max wins");
+
+        presence.heartbeat("evd-1", "ext-1", moment(200), moment(900));
+        let kept = presence.presence_of("evd-1").expect("kept");
+        assert_eq!(kept.confirmed_at, moment(300), "an older confirmation is ignored");
+        assert_eq!(kept.expires_at, moment(540));
+    }
+
+    #[tokio::test]
+    async fn lost_presence_with_live_memory_reheartbeats_against_the_fact_expiry() {
+        // Amendment C (HSP-590): the collector memory survives but
+        // the stored presence is gone. The heartbeat calculation
+        // anchors on the admitted fact's expiry (300), not on the
+        // tracked observation's rolling in-memory expiry — which
+        // the unchanged polls keep pushing forward and against
+        // which no heartbeat would ever come due. The next
+        // successful poll at the fact's due point (t=240, one poll
+        // before the fact expires) heartbeats again and extends
+        // the views well past the fact's expiry.
+        let stub = StubServer::start(happy_routes()).await;
+        let sink = Arc::new(FakeSink::default());
+        let presence = Arc::new(DeploymentPresence::new());
+        let collector = collector_with_presence(&stub, sink.clone(), presence.clone());
+        for secs in [0, 60, 120, 180] {
+            let report = collector.poll_once(moment(secs)).await;
+            assert_eq!(report.heartbeats, 0, "no heartbeat due yet at t={secs}");
+        }
+        assert!(presence.presence_of("evd-fake-1").is_some());
+
+        presence.clear("evd-fake-1");
+        assert!(presence.presence_of("evd-fake-1").is_none());
+
+        let report = collector.poll_once(moment(240)).await;
+        assert_eq!(report.unchanged, 1);
+        assert_eq!(
+            report.heartbeats, 1,
+            "presence re-stored against the fact's expiry, before it runs out"
+        );
+        assert_eq!(sink.admitted.lock().await.len(), 1, "no new content evidence");
+        let fact = sink.admitted.lock().await[0].clone();
+        assert_eq!(fact.expires_at, moment(300), "the admitted fact is untouched");
+        let view = presence.extend_observation(&fact, "evd-fake-1");
+        assert_eq!(view.expires_at, moment(540));
+        assert!(!validity_expired(view.expires_at, moment(360)));
     }
 
     #[tokio::test]

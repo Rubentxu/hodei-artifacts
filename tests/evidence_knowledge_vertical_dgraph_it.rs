@@ -302,6 +302,7 @@ async fn mount_on(
         deployment_inventory: None,
         projection_streams,
         projection_frontier,
+        presence: Arc::new(hodei_artifacts_api::deployment_collector::DeploymentPresence::new()),
     });
     let app = build_router(state.with_knowledge(knowledge), &config);
     Vertical {
