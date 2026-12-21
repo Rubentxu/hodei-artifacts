@@ -23,8 +23,8 @@
 //! harness fails instead of skipping); serialize with `--test-threads=1`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::{
@@ -34,7 +34,7 @@ use axum::{
 };
 use base64::Engine as _;
 use cedar_policy::Entities;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
 use hodei_artifacts_api::freeze::FreezeManifest;
 use hodei_artifacts_api::gc::GcService;
@@ -46,10 +46,11 @@ use hodei_authz::{
     PrincipalId,
 };
 use hodei_catalog::{
-    AllowAllAuthorizer, CatalogReader, CatalogWriter, ContentLedger, DigestScope, RepositoryConfig,
-    RepositoryDescriptor, RepositoryFormat, RepositoryMode, TrustGrant, TrustLedger,
-    repository_hrn,
+    AllowAllAuthorizer, CatalogError, CatalogReader, CatalogWriter, ContentLedger, DigestScope,
+    RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode, TrustGrant,
+    TrustLedger, repository_hrn,
 };
+use hodei_catalog::trust::GrantFence;
 use hodei_catalog_storage::DgraphCatalogStore;
 use hodei_evidence::ContentDigest;
 use hodei_graph_client::{GraphClient, GraphClientConfig, Tenant};
@@ -162,10 +163,215 @@ struct Vertical {
     trust: Arc<DgraphTrustStore>,
     /// While set, the content store the router sees fails every `exists`.
     broken: Arc<AtomicBool>,
+    /// Counters of the trust-ledger and blob reads the router makes, so a
+    /// comparison can be measured by the calls it actually spends.
+    counts: Arc<DiffCounters>,
     #[allow(dead_code)]
     graph_tenant: graph_profile::GraphTenant,
     #[allow(dead_code)]
     tmp: TempDir,
+}
+
+/// What one comparison spent reading: calls to each trust read, how many
+/// grant rows the full-history read returned, how many digests the bounded
+/// read was asked for, and the `exists` calls with their peak concurrency.
+#[derive(Default)]
+struct DiffCounters {
+    grants_of_calls: AtomicUsize,
+    grants_rows: AtomicUsize,
+    active_digests_calls: AtomicUsize,
+    active_digests_asked: AtomicUsize,
+    active_grant_calls: AtomicUsize,
+    exists_calls: AtomicUsize,
+    exists_inflight: AtomicUsize,
+    exists_max: AtomicUsize,
+    /// Artificial `exists` latency in milliseconds (0 = none), so the
+    /// concurrency of the probe is observable.
+    exists_delay_ms: AtomicU64,
+    /// While set, every trust read fails, as a ledger that goes away would.
+    trust_broken: AtomicBool,
+}
+
+impl DiffCounters {
+    fn reset(&self) {
+        for counter in [
+            &self.grants_of_calls,
+            &self.grants_rows,
+            &self.active_digests_calls,
+            &self.active_digests_asked,
+            &self.active_grant_calls,
+            &self.exists_calls,
+            &self.exists_inflight,
+            &self.exists_max,
+        ] {
+            counter.store(0, Ordering::SeqCst);
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        format!(
+            "grants_of={} grants_rows={} active_digests_calls={} \
+             active_digests_asked={} active_grant={} exists={} exists_max_inflight={}",
+            self.grants_of_calls.load(Ordering::SeqCst),
+            self.grants_rows.load(Ordering::SeqCst),
+            self.active_digests_calls.load(Ordering::SeqCst),
+            self.active_digests_asked.load(Ordering::SeqCst),
+            self.active_grant_calls.load(Ordering::SeqCst),
+            self.exists_calls.load(Ordering::SeqCst),
+            self.exists_max.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// The trust ledger of the router: the real Dgraph ledger, counting every
+/// read and able to fail on demand.
+struct CountingTrust {
+    inner: Arc<DgraphTrustStore>,
+    counts: Arc<DiffCounters>,
+}
+
+#[async_trait]
+impl TrustLedger for CountingTrust {
+    async fn grant_fence(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+    ) -> Result<GrantFence, CatalogError> {
+        self.inner.grant_fence(account, repository, digest).await
+    }
+
+    async fn invalidate_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.inner
+            .invalidate_snapshot(account, repository, digest, cause, at)
+            .await
+    }
+
+    async fn publish_snapshot(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        cause: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.inner
+            .publish_snapshot(account, repository, digest, cause, at)
+            .await
+    }
+
+    async fn grant_fenced(
+        &self,
+        grants: &[TrustGrant],
+        fence: &GrantFence,
+    ) -> Result<(), CatalogError> {
+        self.inner.grant_fenced(grants, fence).await
+    }
+
+    async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+        self.inner.grant(grants).await
+    }
+
+    async fn revoke_decision(
+        &self,
+        account: &str,
+        repository: &str,
+        decision_id: &str,
+        actor: &str,
+        reason: &str,
+        at: DateTime<Utc>,
+    ) -> Result<u64, CatalogError> {
+        self.inner
+            .revoke_decision(account, repository, decision_id, actor, reason, at)
+            .await
+    }
+
+    async fn revoke_decision_for_account(
+        &self,
+        account: &str,
+        decision_id: &str,
+        actor: &str,
+        reason: &str,
+        at: DateTime<Utc>,
+    ) -> Result<u64, CatalogError> {
+        self.inner
+            .revoke_decision_for_account(account, decision_id, actor, reason, at)
+            .await
+    }
+
+    async fn revoke_digest(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        actor: &str,
+        reason: &str,
+        at: DateTime<Utc>,
+    ) -> Result<u64, CatalogError> {
+        self.inner
+            .revoke_digest(account, repository, digest, actor, reason, at)
+            .await
+    }
+
+    async fn active_grant(
+        &self,
+        account: &str,
+        repository: &str,
+        digest: &ContentDigest,
+        at: DateTime<Utc>,
+    ) -> Result<Option<TrustGrant>, CatalogError> {
+        self.counts.active_grant_calls.fetch_add(1, Ordering::SeqCst);
+        if self.counts.trust_broken.load(Ordering::SeqCst) {
+            return Err(CatalogError::unavailable("the ledger went away"));
+        }
+        self.inner.active_grant(account, repository, digest, at).await
+    }
+
+    async fn grants_of(
+        &self,
+        account: &str,
+        repository: &str,
+    ) -> Result<Vec<TrustGrant>, CatalogError> {
+        self.counts.grants_of_calls.fetch_add(1, Ordering::SeqCst);
+        if self.counts.trust_broken.load(Ordering::SeqCst) {
+            return Err(CatalogError::unavailable("the ledger went away"));
+        }
+        let grants = self.inner.grants_of(account, repository).await?;
+        self.counts
+            .grants_rows
+            .fetch_add(grants.len(), Ordering::SeqCst);
+        Ok(grants)
+    }
+
+    async fn active_digests(
+        &self,
+        account: &str,
+        repository: &str,
+        digests: &[ContentDigest],
+        at: DateTime<Utc>,
+    ) -> Result<Vec<ContentDigest>, CatalogError> {
+        self.counts.active_digests_calls.fetch_add(1, Ordering::SeqCst);
+        self.counts
+            .active_digests_asked
+            .fetch_add(digests.len(), Ordering::SeqCst);
+        if self.counts.trust_broken.load(Ordering::SeqCst) {
+            return Err(CatalogError::unavailable("the ledger went away"));
+        }
+        self.inner
+            .active_digests(account, repository, digests, at)
+            .await
+    }
+
+    async fn revocation_watermark(&self) -> Result<Option<u64>, CatalogError> {
+        self.inner.revocation_watermark().await
+    }
 }
 
 /// The content store of the router: the real file CAS, except that `exists` can
@@ -173,6 +379,7 @@ struct Vertical {
 struct FlakyStore {
     inner: Arc<FileBlobStore>,
     broken: Arc<AtomicBool>,
+    counts: Arc<DiffCounters>,
 }
 
 #[async_trait]
@@ -184,10 +391,22 @@ impl BlobStore for FlakyStore {
         self.inner.get(digest).await
     }
     async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
-        if self.broken.load(Ordering::SeqCst) {
-            return Err(BlobError::Unavailable("the store went away".to_string()));
+        self.counts.exists_calls.fetch_add(1, Ordering::SeqCst);
+        let inflight = self.counts.exists_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.counts
+            .exists_max
+            .fetch_max(inflight, Ordering::SeqCst);
+        let delay = self.counts.exists_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        self.inner.exists(digest).await
+        let outcome = if self.broken.load(Ordering::SeqCst) {
+            Err(BlobError::Unavailable("the store went away".to_string()))
+        } else {
+            self.inner.exists(digest).await
+        };
+        self.counts.exists_inflight.fetch_sub(1, Ordering::SeqCst);
+        outcome
     }
     async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
         self.inner.begin().await
@@ -263,16 +482,21 @@ async fn mount(account: &str, other: &str) -> Option<Vertical> {
     let writer: Arc<dyn CatalogWriter> = store.clone();
     let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
     let broken = Arc::new(AtomicBool::new(false));
+    let counts = Arc::new(DiffCounters::default());
     let flaky: Arc<dyn BlobStore> = Arc::new(FlakyStore {
         inner: cas.clone(),
         broken: broken.clone(),
+        counts: counts.clone(),
     });
     // The collector talks to the real CAS; only the router's reads can fail.
     let real: Arc<dyn BlobStore> = cas.clone();
     let ledger: Arc<dyn ContentLedger> = store.clone();
     // Zero grace: what no pin protects is reclaimable at once.
     let gc = Arc::new(GcService::new(ledger, real, Duration::ZERO).expect("the GC service"));
-    let ledger: Arc<dyn TrustLedger> = trust.clone();
+    let ledger: Arc<dyn TrustLedger> = Arc::new(CountingTrust {
+        inner: trust.clone(),
+        counts: counts.clone(),
+    });
     let state = state
         .with_catalog(reader, writer)
         .with_content_store(flaky)
@@ -287,6 +511,7 @@ async fn mount(account: &str, other: &str) -> Option<Vertical> {
         gc,
         trust,
         broken,
+        counts,
         graph_tenant,
         tmp,
     })
@@ -849,4 +1074,204 @@ async fn present_permission_is_reported_apart_from_the_historical_identity() {
         "{body}"
     );
     assert_eq!(body["digests"][key(b"bravo")]["availability"], "present");
+}
+
+/// The p95 of a set of measured durations.
+fn p95(mut durations: Vec<Duration>) -> Duration {
+    durations.sort();
+    let index = (durations.len() * 95).div_ceil(100).max(1) - 1;
+    durations[index.min(durations.len() - 1)]
+}
+
+/// HSP-594: a comparison asks only for the digests its page cites. An empty
+/// page touches neither the blobs nor the trust history; with one change and
+/// with 200 the work depends on the unique digests of the page, consulted in
+/// one bounded trust read and probed with a declared concurrency bound. A
+/// failing trust ledger is still a 503, never a partial answer.
+#[tokio::test]
+async fn the_comparison_asks_only_for_the_digests_of_the_page() {
+    let account = unique_account();
+    let Some(v) = mount(&account, "zz").await else {
+        return;
+    };
+    seed(
+        &v,
+        &account,
+        "gated",
+        RepositoryFormat::Raw,
+        json!({"trust": {"serve": "trusted"}}),
+    )
+    .await;
+    let alice = format!("alice@{account}");
+    let grant = |bytes: &[u8], decision: &str| TrustGrant {
+        account: account.clone(),
+        repository: "gated".to_string(),
+        digest: digest_of(bytes),
+        decision_id: decision.to_string(),
+        actor: "alice".to_string(),
+        granted_at: Utc::now(),
+        revoked_at: None,
+        revoked_by: None,
+        revoke_reason: None,
+        subject: Some("hrn:hodei:artifacts:eu:acme:Artifact/x".to_string()),
+        policy_version: Some("1".to_string()),
+        capsule_hash: Some("sha256:cap".to_string()),
+        risk_version: Some(1),
+        valid_until: Some(Utc::now() + chrono::Duration::hours(1)),
+    };
+    upload(&v, "gated", &alice, "anchor.txt", b"anchor").await;
+    v.trust.grant(&[grant(b"anchor", "d-anchor")]).await.unwrap();
+    let first = make_freeze(&v, &alice, "gated").await;
+    let again = make_freeze(&v, &alice, "gated").await;
+
+    // An empty page consults neither the blobs nor the trust history, and
+    // its p95 is the cost of resolving the page alone.
+    v.counts.reset();
+    let mut durations = Vec::new();
+    for _ in 0..15 {
+        let started = Instant::now();
+        let (status, body) = diff(&v, &alice, &first, &again).await;
+        durations.push(started.elapsed());
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total_changes"], 0, "{body}");
+    }
+    eprintln!(
+        "HSP594 empty-page: {} p95_ms={}",
+        v.counts.snapshot(),
+        p95(durations).as_millis()
+    );
+    assert_eq!(v.counts.exists_calls.load(Ordering::SeqCst), 0, "no blob probe");
+    assert_eq!(
+        v.counts.grants_of_calls.load(Ordering::SeqCst),
+        0,
+        "no full-history read"
+    );
+    assert_eq!(
+        v.counts.active_digests_calls.load(Ordering::SeqCst),
+        0,
+        "no trust read at all"
+    );
+    assert_eq!(v.counts.active_grant_calls.load(Ordering::SeqCst), 0);
+
+    // One change: one unique digest, one bounded trust read of one digest.
+    upload(&v, "gated", &alice, "one.txt", b"one-content").await;
+    v.trust.grant(&[grant(b"one-content", "d-one")]).await.unwrap();
+    let second = make_freeze(&v, &alice, "gated").await;
+    v.counts.reset();
+    let started = Instant::now();
+    let (status, body) = diff(&v, &alice, &first, &second).await;
+    let one_ms = started.elapsed().as_millis();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_changes"], 1, "{body}");
+    eprintln!(
+        "HSP594 one-change: {} elapsed_ms={one_ms}",
+        v.counts.snapshot()
+    );
+    assert_eq!(v.counts.exists_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(v.counts.grants_of_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(v.counts.active_digests_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(v.counts.active_digests_asked.load(Ordering::SeqCst), 1);
+
+    // A trust ledger that fails is a 503 with no partial answer, and the
+    // same request healthy is the control.
+    v.counts.trust_broken.store(true, Ordering::SeqCst);
+    let (status, body) = diff(&v, &alice, &first, &second).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.get("changes").is_none() && body.get("digests").is_none(),
+        "no partial answer: {body}"
+    );
+    v.counts.trust_broken.store(false, Ordering::SeqCst);
+    assert_eq!(diff(&v, &alice, &first, &second).await.0, StatusCode::OK);
+
+    // 200 changes over a single unique digest: the probe and the trust read
+    // are paid once, not 200 times.
+    for n in 0..200 {
+        upload(
+            &v,
+            "gated",
+            &alice,
+            &format!("same-{n:03}.txt"),
+            b"same-bytes",
+        )
+        .await;
+    }
+    v.trust.grant(&[grant(b"same-bytes", "d-same")]).await.unwrap();
+    let third = make_freeze(&v, &alice, "gated").await;
+    v.counts.reset();
+    let (status, body) = diff(&v, &alice, &second, &third).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_changes"], 200, "{body}");
+    assert_eq!(body["digests"].as_object().unwrap().len(), 1, "{body}");
+    eprintln!(
+        "HSP594 200-changes-1-digest: {}",
+        v.counts.snapshot()
+    );
+    assert_eq!(v.counts.exists_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(v.counts.grants_of_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(v.counts.active_digests_asked.load(Ordering::SeqCst), 1);
+
+    // 200 unique digests, each probe artificially slow: the probes run
+    // concurrently, never above the declared bound, and the p95 stays well
+    // below what a sequential probe would spend (200 x the delay).
+    for n in 0..200 {
+        upload(
+            &v,
+            "gated",
+            &alice,
+            &format!("distinct-{n:03}.txt"),
+            format!("distinct-{n}").as_bytes(),
+        )
+        .await;
+    }
+    let distinct_grants: Vec<TrustGrant> = (0..200)
+        .map(|n| grant(format!("distinct-{n}").as_bytes(), &format!("d-distinct-{n}")))
+        .collect();
+    v.trust.grant(&distinct_grants).await.unwrap();
+    let fourth = make_freeze(&v, &alice, "gated").await;
+    v.counts.exists_delay_ms.store(15, Ordering::SeqCst);
+    v.counts.reset();
+    let mut durations = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        let (status, body) = diff(&v, &alice, &third, &fourth).await;
+        durations.push(started.elapsed());
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total_changes"], 200, "{body}");
+    }
+    let bound = hodei_artifacts_api::handlers::time_machine::MAX_CONCURRENT_EXISTS;
+    let peak = v.counts.exists_max.load(Ordering::SeqCst);
+    let p95_ms = p95(durations).as_millis();
+    eprintln!(
+        "HSP594 200-unique-digests: {} bound={bound} p95_ms={p95_ms}",
+        v.counts.snapshot()
+    );
+    assert_eq!(
+        v.counts.exists_calls.load(Ordering::SeqCst),
+        5 * 200,
+        "one probe per unique digest per comparison"
+    );
+    assert_eq!(v.counts.active_digests_asked.load(Ordering::SeqCst), 5 * 200);
+    assert_eq!(v.counts.grants_of_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        peak >= 2 && peak <= bound,
+        "probes overlapped but never above the declared bound {bound}: peak {peak}"
+    );
+    assert!(
+        p95_ms < 200 * 15,
+        "p95 {p95_ms}ms must beat the sequential floor of {}ms",
+        200 * 15
+    );
+    v.counts.exists_delay_ms.store(0, Ordering::SeqCst);
+
+    // Release the pins: the ledger is shared by every run against one
+    // Dgraph and the collector reads it whole.
+    for id in [&first, &again, &second, &third, &fourth] {
+        v.gc.release_holds_with_prefix(
+            &hodei_artifacts_api::freeze::hold_prefix(id),
+            &hodei_artifacts_api::freeze::manifest_hold_id(id),
+        )
+        .await
+        .expect("the pins are released");
+    }
 }

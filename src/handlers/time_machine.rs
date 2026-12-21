@@ -10,7 +10,10 @@
 //! - both freezes must belong to the caller's account (a freeze of another
 //!   account is a 404, indistinguishable from absence);
 //! - the answer is bounded: at most [`MAX_CHANGES`] differences are listed
-//!   (totals stay exact) and only their digests are probed in the store;
+//!   (totals stay exact) and only their digests are probed in the store and
+//!   asked of the trust ledger, so an empty page touches neither and the
+//!   cost of a page depends on its unique digests, not on the repository's
+//!   accumulated history;
 //! - any failure to establish the facts (store, trust ledger) is a 503, never a
 //!   partial answer that reads as "nothing changed" or "the bytes exist".
 //!
@@ -28,6 +31,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use hodei_evidence::ContentDigest;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +41,12 @@ use crate::handlers::correlation_id;
 use crate::handlers::freezes::{FreezeErrorBody, FreezeFailure, audit, gate, load, registered, the_origin};
 use crate::resolution::{ResolutionError, the_content_store, the_context};
 use crate::time_machine::{Availability, Change, explain};
+
+/// At most this many `exists` probes of one comparison are in flight at
+/// once. Declared here so the bound is observable and tunable in one place:
+/// the page can cite at most `2 * MAX_CHANGES` digests, and the probe is
+/// paid per unique digest, never per change and never unbounded.
+pub const MAX_CONCURRENT_EXISTS: usize = 8;
 
 /// The query of `GET /api/v1/freezes/diff`.
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -216,35 +226,63 @@ async fn facts(
     origin: &hodei_catalog::RepositoryDescriptor,
 ) -> Result<(crate::time_machine::Diff, BTreeMap<String, DigestState>), FreezeFailure> {
     let diff = explain(from, to);
-    let cited: BTreeSet<&str> = diff
+    // The page is resolved first, exactly as before (order, bound and
+    // totals are `explain`'s). Everything below is paid only for the
+    // unique digests the page cites: an empty page consults neither the
+    // trust ledger nor the content store.
+    let cited: BTreeSet<String> = diff
         .changes
         .iter()
         .flat_map(|change| [change.from.as_ref(), change.to.as_ref()])
         .flatten()
-        .map(|entry| entry.digest.as_str())
+        .map(|entry| entry.digest.clone())
         .collect();
-    let granted = crate::trust::servable(state, &from.account, origin)
-        .await
-        .map_err(crate::resolution::the_admission_error)?;
-    let store = the_content_store(state)?;
-    let mut digests = BTreeMap::new();
-    for digest in cited {
+    if cited.is_empty() {
+        return Ok((diff, BTreeMap::new()));
+    }
+    let mut asked: Vec<ContentDigest> = Vec::with_capacity(cited.len());
+    for digest in &cited {
         let hex = digest
             .strip_prefix("sha256:")
             .ok_or(ResolutionError::Internal)?;
-        let present = store
-            .exists(&ContentDigest::sha256(hex))
-            .await
-            .map_err(|_| ResolutionError::Unavailable)?;
+        asked.push(ContentDigest::sha256(hex));
+    }
+    // One bounded trust read over the digests of the page, with the same
+    // semantics and error treatment as the full-history read it replaces:
+    // a ledger that fails or is absent stops the whole answer.
+    let granted = crate::trust::servable_of(state, &from.account, origin, &asked)
+        .await
+        .map_err(crate::resolution::the_admission_error)?;
+    let store = the_content_store(state)?;
+    // One probe per unique digest, at most MAX_CONCURRENT_EXISTS of them
+    // in flight. A probe that fails stops the whole answer, as before:
+    // no partial map is ever returned.
+    let mut futures = Vec::with_capacity(asked.len());
+    for (digest, label) in asked.iter().zip(cited.iter()) {
+        let store = store.clone();
+        let digest = digest.clone();
+        let label = label.clone();
+        futures.push(async move { (label, store.exists(&digest).await) });
+    }
+    let mut probes = futures_util::stream::iter(futures).buffer_unordered(MAX_CONCURRENT_EXISTS);
+    let mut present: BTreeMap<String, bool> = BTreeMap::new();
+    while let Some((label, outcome)) = probes.next().await {
+        present.insert(
+            label.clone(),
+            outcome.map_err(|_| ResolutionError::Unavailable)?,
+        );
+    }
+    let mut digests = BTreeMap::new();
+    for (digest, label) in asked.iter().zip(cited.iter()) {
         digests.insert(
-            digest.to_string(),
+            (*label).clone(),
             DigestState {
-                availability: if present {
+                availability: if present[label.as_str()] {
                     Availability::Present
                 } else {
                     Availability::Gone
                 },
-                admitted_now: granted.as_ref().map(|set| set.contains(hex)),
+                admitted_now: granted.as_ref().map(|set| set.contains(&digest.value)),
             },
         );
     }
