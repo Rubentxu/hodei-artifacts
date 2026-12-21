@@ -436,7 +436,11 @@ impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for Stu
 }
 
 /// The joint budget of the laboratory: a pool that fits the traffic, a
-/// spool ceiling the tests pick, zero wait (fail closed at once).
+/// spool ceiling the tests pick, zero wait (fail closed at once). The
+/// pool must admit the spool route's transport lease
+/// (`READ_CHUNK_CEILING_BYTES`, 8 MiB): a smaller pool refuses every
+/// large verified read with `BufferExceeds` before a byte is asked
+/// for, which is why the large cases pass 16 MiB here (HSP-595).
 fn the_budget(max_spool_bytes: usize, pool: usize) -> UploadBudget {
     UploadBudget::the_joint_budget(
         UploadBudgetLimits {
@@ -614,7 +618,7 @@ async fn the_body(response: axum::http::Response<Body>) -> Vec<u8> {
 #[tokio::test]
 async fn a_whole_get_does_not_ask_the_source_for_the_whole_content_in_one_piece() {
     let content = the_large_content();
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, &content).await;
 
     let response = lab.send(lab.a_member_get(PATH, None)).await;
@@ -639,7 +643,7 @@ async fn a_whole_get_does_not_ask_the_source_for_the_whole_content_in_one_piece(
 #[tokio::test]
 async fn a_large_range_does_not_allocate_the_requested_interval_in_one_piece() {
     let content = the_large_content();
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, &content).await;
 
     let response = lab.send(lab.a_member_get(PATH, Some("bytes=0-"))).await;
@@ -665,7 +669,7 @@ async fn a_large_range_does_not_allocate_the_requested_interval_in_one_piece() {
 /// Content-Range and its exact bytes, whatever the serving path is.
 #[tokio::test]
 async fn a_window_range_answers_206_with_its_content_range_and_exact_bytes() {
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, SMALL_CONTENT).await;
 
     let response = lab.send(lab.a_member_get(PATH, Some("bytes=8-15"))).await;
@@ -699,7 +703,7 @@ async fn a_window_range_answers_206_with_its_content_range_and_exact_bytes() {
 /// how much the content has, and no content is read.
 #[tokio::test]
 async fn an_unsatisfiable_range_answers_416_without_reading_the_content() {
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, SMALL_CONTENT).await;
     lab.store.largest_ask.store(0, Ordering::SeqCst);
 
@@ -725,7 +729,7 @@ async fn an_unsatisfiable_range_answers_416_without_reading_the_content() {
 /// If-Match that is not met, and the 200 of one that is.
 #[tokio::test]
 async fn the_conditions_of_a_read_keep_the_etag_the_304_and_the_412() {
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, SMALL_CONTENT).await;
     let digest = hodei_evidence::ContentDigest::of_bytes(SMALL_CONTENT);
     let etag = format!("\"{digest}\"");
@@ -775,7 +779,7 @@ async fn the_conditions_of_a_read_keep_the_etag_the_304_and_the_412() {
 /// nothing.
 #[tokio::test]
 async fn a_head_declares_the_length_of_the_get_it_mirrors_and_reads_nothing() {
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, &the_large_content()).await;
     lab.store.largest_ask.store(0, Ordering::SeqCst);
 
@@ -816,7 +820,7 @@ async fn a_head_declares_the_length_of_the_get_it_mirrors_and_reads_nothing() {
 /// bytes, with its provenance headers, through the same transfer.
 #[tokio::test]
 async fn a_range_of_the_group_serves_the_member_bytes_with_its_provenance() {
-    let lab = Laboratory::new(8 * 1024 * 1024, 4 * 1024 * 1024).await;
+    let lab = Laboratory::new(8 * 1024 * 1024, 16 * 1024 * 1024).await;
     lab.publish(PATH, SMALL_CONTENT).await;
 
     let response = lab.send(lab.a_get(GROUP, PATH, Some("bytes=4-11"))).await;
@@ -853,8 +857,10 @@ async fn a_range_of_the_group_serves_the_member_bytes_with_its_provenance() {
 #[tokio::test]
 async fn a_cancelled_body_keeps_the_lease_until_the_last_frame_owner_is_dropped() {
     let content = the_large_content();
-    // The ceiling fits one large read, so another is refused while the lease lives.
-    let lab = Laboratory::new(3 * 1024 * 1024, 4 * 1024 * 1024).await;
+    // The pool fits exactly one transport lease (`READ_CHUNK_CEILING_BYTES`):
+    // the retained frame's own buffer lease leaves the next verification's
+    // transport short until the last owner of the frame is dropped.
+    let lab = Laboratory::new(8 * 1024 * 1024, 8 * 1024 * 1024).await;
     lab.publish(PATH, &content).await;
 
     let response = lab.send(lab.a_member_get(PATH, None)).await;
