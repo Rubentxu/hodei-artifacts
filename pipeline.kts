@@ -212,6 +212,19 @@ pipeline {
         } else {
             stage("validate (format, lint and build)") {
                 timestamps {
+                    // El inventario de suites va primero: deriva los targets
+                    // de prueba del workspace (metadatos de Cargo) y exige
+                    // que cada uno lo nombre exactamente una fase. Un target
+                    // omitido, duplicado o inexistente falla aqui, antes de
+                    // clippy y antes de compilar las pruebas; la guarda Rust
+                    // de las suites queda como contraste en la fase rapida.
+                    sh(
+                        measureCmd(
+                            "validate:suite-inventory",
+                            "setup",
+                            "python3 scripts/test-affected.py check-pipeline-suites --root .",
+                        )
+                    )
                     // Separate setup (fmt) and compile/build phases once for the workspace:
                     // compiling all workspace test binaries here with --no-run avoids
                     // repeated cargo graph/linking work across downstream test stages.
@@ -532,6 +545,21 @@ pipeline {
                                     // found unregistered.
                                     "--test hsp469_coverage",
                                     "--test ingestion_contract",
+                                    // Login, sesion, administracion IAM, PassRole y
+                                    // provision de roles, y el contrato de entrega
+                                    // de auditoria. Todos corren en proceso: los
+                                    // de HTTP usan un IdP fixture y dobles en memoria
+                                    // sobre loopback efimero, y el de auditoria es
+                                    // memoria pura contra el receptor simulado. Sin
+                                    // Dgraph, sin Podman y sin puertos compartidos,
+                                    // igual que el exchange de publishers y el
+                                    // bearer de HSP-578 que ya corren aqui.
+                                    "--test hsp570_oidc_login_it",
+                                    "--test hsp571_session_it",
+                                    "--test hsp572_iam_admin_it",
+                                    "--test hsp574_passrole",
+                                    "--test audit_delivery_contract",
+                                    "--test hsp579_role_provisioning_it",
                                 ).joinToString(" "),
                             )
                         )

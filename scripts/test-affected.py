@@ -314,6 +314,38 @@ def is_non_executable_doc(path):
     return normalized.endswith(".md")
 
 
+def _without_line_comments(text):
+    """El texto sin comentarios de linea, respetando los literales.
+
+    Una linea comentada del pipeline no asigna ningun target: contarla
+    dejaria pasar como asignado un target que solo existe en un comentario.
+    El `//` dentro de un literal (`"https://..."`) no abre comentario.
+    """
+    kept = []
+    for line in text.splitlines():
+        end = len(line)
+        in_string = False
+        escaped = False
+        index = 0
+        while index < len(line):
+            character = line[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+            elif character == '"':
+                in_string = True
+            elif character == "/" and line[index + 1 : index + 2] == "/":
+                end = index
+                break
+            index += 1
+        kept.append(line[:end])
+    return "\n".join(kept)
+
+
 def parse_pipeline_suites(root):
     """Parse stage -> test target list from pipeline.kts when present."""
     pipeline_path = os.path.join(root, "pipeline.kts")
@@ -321,7 +353,7 @@ def parse_pipeline_suites(root):
         return {}
     try:
         with open(pipeline_path, encoding="utf-8") as handle:
-            text = handle.read()
+            text = _without_line_comments(handle.read())
     except OSError:
         return {}
 
@@ -367,6 +399,134 @@ def parse_pipeline_suites(root):
             suites[stage_name] = targets
         cursor = idx + 1
     return suites
+
+
+def workspace_test_targets(metadata):
+    """Los nombres de los targets `test` de todos los miembros del workspace.
+
+    Se derivan de los metadatos de Cargo (`load_metadata`), no de una lista
+    escrita a mano: un target nuevo entra en el inventario el momento en
+    que nace, y si ninguna fase lo nombra el chequeo de inventario lo
+    declara omitido antes de compilar nada.
+    """
+    owners = {}
+    for package in metadata.get("packages", []):
+        for target in package.get("targets", []):
+            if "test" in target.get("kind", []):
+                owners.setdefault(target["name"], set()).add(package.get("name", "?"))
+    collided = sorted(name for name, packages in owners.items() if len(packages) > 1)
+    if collided:
+        # Dos paquetes con el mismo nombre de target: una sola mencion en
+        # el pipeline "satisfaria" a ambos en silencio. Es un fallo
+        # ruidoso, no un inventario mas corto.
+        raise DuplicateTestTargetNamesError(collided)
+    if not owners:
+        raise ValueError(
+            "el workspace no define ningun target test: sin inventario no "
+            "hay nada que contrastar y el chequeo no puede pasar"
+        )
+    return set(owners)
+
+
+class DuplicateTestTargetNamesError(ValueError):
+    """Nombres de target test definidos por mas de un paquete del workspace."""
+
+    def __init__(self, names):
+        self.names = sorted(names)
+        super().__init__(
+            "nombres de target test definidos por mas de un paquete: "
+            + ", ".join(self.names)
+        )
+
+
+def _check_pipeline_suite_inventory(metadata, suites):
+    """Abortar si el pipeline no nombra cada target test exactamente una vez.
+
+    Es el mismo contraste que el paso `validate:suite-inventory` del modo
+    full, aplicado al inicio de la planificacion (selectiva incluida):
+    sin este corte el flujo selectivo compilaba y pasaba gates con un
+    reparto incompleto. Falla con el detalle por clase antes de que exista
+    plan, gate o lane alguno.
+    """
+    try:
+        inventory = workspace_test_targets(metadata)
+    except ValueError as error:
+        fail(
+            "el inventario de targets del workspace no es usable: "
+            f"{error}; la planificacion se aborta antes de compilar"
+        )
+    problems = pipeline_suite_inventory_problems(suites, inventory)
+    if any(problems.values()):
+        detail = "; ".join(
+            f"{kind}: {','.join(problems[kind])}"
+            for kind in ("missing", "duplicated", "nonexistent")
+            if problems[kind]
+        )
+        fail(
+            "pipeline.kts no nombra cada target test del workspace exactamente "
+            f"una vez ({detail}); la planificacion se aborta antes de compilar"
+        )
+
+
+def pipeline_suite_inventory_problems(suites, inventory):
+    """Contraste entre las fases del pipeline y el inventario del workspace.
+
+    Devuelve tres listas ordenadas: `missing` (targets del workspace que
+    ninguna fase nombra: dejarian de ejecutarse en silencio), `duplicated`
+    (targets nombrados mas de una vez entre todas las fases) y
+    `nonexistent` (targets que una fase nombra y no existen en el
+    workspace). Vacio en las tres: cada target aparece exactamente una vez.
+    """
+    counts = {}
+    for targets in suites.values():
+        for name in targets:
+            counts[name] = counts.get(name, 0) + 1
+    inventory = set(inventory)
+    return {
+        "missing": sorted(inventory - counts.keys()),
+        "duplicated": sorted(name for name, count in counts.items() if count > 1),
+        "nonexistent": sorted(counts.keys() - inventory),
+    }
+
+
+def cmd_check_pipeline_suites(args):
+    """Comprobar que cada target test del workspace tiene exactamente una fase.
+
+    Es el paso `validate:suite-inventory` del pipeline: corre antes de
+    clippy y de compilar las pruebas, y deriva el inventario de los
+    metadatos del workspace. Sale 1 si hay omitidos, duplicados o
+    inexistentes; los metadatos ilegibles son el fallo cerrado de
+    `load_metadata` (exit 2), nunca un pase.
+    """
+    root = os.path.abspath(args.root)
+    suites = parse_pipeline_suites(root)
+    try:
+        inventory = workspace_test_targets(load_metadata(root))
+    except DuplicateTestTargetNamesError as error:
+        print(f"FAIL\tcollided\t{','.join(error.names)}", file=sys.stderr)
+        print(
+            "dos paquetes definen el mismo target test: una sola mencion en "
+            "el pipeline no puede acreditar a ambos (check-pipeline-suites)",
+            file=sys.stderr,
+        )
+        return 1
+    except ValueError as error:
+        print(f"FAIL\tinventory\t{error}", file=sys.stderr)
+        return 1
+    problems = pipeline_suite_inventory_problems(suites, inventory)
+    if any(problems.values()):
+        for kind in ("missing", "duplicated", "nonexistent"):
+            if problems[kind]:
+                print(f"FAIL\t{kind}\t{','.join(problems[kind])}", file=sys.stderr)
+        print(
+            "pipeline.kts debe nombrar cada target test del workspace "
+            "exactamente una vez (check-pipeline-suites)",
+            file=sys.stderr,
+        )
+        return 1
+    named = sum(len(targets) for targets in suites.values())
+    print(f"OK\tpipeline-suites\t{named} targets exactamente una vez cada uno")
+    return 0
 
 
 def classify_suite_resources(suite_name):
@@ -1702,6 +1862,14 @@ def build_plan(args, files):
     for suite_name, targets in pipeline_suites.items():
         for target_name in targets:
             target_to_suite[target_name] = suite_name
+
+    # El inventario se contrasta al planificar, no al ejecutar: un reparto
+    # incompleto aborta el plan (selectivo incluido) antes de compilar ni
+    # de crear gate o lane alguno. Sin pipeline.kts no hay asignacion que
+    # contrastar (repos fixture: la clasificacion cae a la heuristica por
+    # target, como hasta ahora).
+    if os.path.isfile(os.path.join(root, "pipeline.kts")):
+        _check_pipeline_suite_inventory(metadata, pipeline_suites)
 
     # Root package composes the service and loads configuration / OpenAPI.
     root_package = None
@@ -3906,6 +4074,13 @@ def main():
     recover.add_argument("--writers-ceased", action="store_true",
                          help="operator attests ALL writers ceased; a missing PID is NOT evidence")
     recover.set_defaults(handler=cmd_receipts_v4_recover)
+
+    check_pipeline_suites = subparsers.add_parser(
+        "check-pipeline-suites",
+        help="verifica que cada target test del workspace aparece exactamente una vez en pipeline.kts",
+    )
+    check_pipeline_suites.add_argument("--root", required=True)
+    check_pipeline_suites.set_defaults(handler=cmd_check_pipeline_suites)
 
     check_omissions = subparsers.add_parser(
         "check-omissions",
