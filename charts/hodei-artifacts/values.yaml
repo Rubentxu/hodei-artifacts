@@ -390,15 +390,17 @@ security:
   # keySource and rotation together, or the render fails; the binary
   # repeats the same validation at startup, fetches and verifies
   # discovery (a mismatch fails the boot with its exact cause), and
-  # mounts GET /auth/login and GET /auth/callback. It never falls back
-  # to bearer-only auth under a declared login provider. The login
-  # transaction store is process-local/in-memory: serve this
-  # deployment from a single replica (a callback landing on another
-  # replica finds no transaction and fails closed). IAM still has no
-  # (issuer, subject) link authority, so every callback currently
-  # fails closed as unlinked; no link is invented, least of all by
-  # email. No session is issued after the callback yet (HSP-571): the
-  # browser is redirected to '/'. Key sources are distinct by
+  # mounts GET /auth/login, GET /auth/callback, GET /me and
+  # POST /auth/logout. It never falls back to bearer-only auth under a
+  # declared login provider. Who resolves an IdP subject to a local
+  # identity, and how the first administrator is created, is declared
+  # by security.iamAdmin below: with it enabled, the in-process IAM
+  # authority resolves every (issuer, subject) link and re-validates
+  # it on each session request; without it, there is no link
+  # authority and every callback fails closed as unlinked (a
+  # diagnostic-only declaration, annotated as such in the render).
+  # No link is invented, least of all by email. Key sources are
+  # distinct by
   # construction:
   # remote-jwks (jwksUrl; rotation=reload by JWKS cache refresh),
   # local-jwks-file (jwksPath; rotation=restart), hs256 (signingSecret
@@ -428,6 +430,36 @@ security:
     signingSecret:
       existingSecret: ""
       key: oidc-hs256-secret
+  # IAM administration and the first administrator (the link authority
+  # behind browser login): when enabled, the in-process IAM authority
+  # holds identities, (issuer, subject) links, groups and memberships,
+  # resolves every login and re-validates the link on each session
+  # request, and the audited one-shot bootstrap below creates the
+  # first administrator (group iam-admins) from configuration at every
+  # boot — never from an endpoint. The trio is all-or-none and is
+  # required with enabled; enabled also requires the complete
+  # production-auth bundle above (the Iam actions are checked against
+  # its schema at startup). None of these values is a secret: subject
+  # is the local HRN, issuer the IdP issuer, externalSubject the
+  # administrator's subject at that issuer.
+  #
+  # Local-state profile: the IAM store, the login transactions and
+  # the sessions are process-local/in-memory. A restart loses every
+  # session and every link/membership beyond the bootstrap
+  # administrator, who is re-created from this declaration at boot;
+  # other identities must be re-linked after a restart, and an old
+  # session cookie then finds nothing (401 on /me) until the user
+  # logs in again. While this profile is declared together with
+  # oidc login, the render refuses autoscaling, replicaCount above
+  # 1 and an overlapping RollingUpdate: serve it from exactly one
+  # replica with deployment.strategy=Recreate. Without this profile
+  # (iamAdmin disabled) the scaling declarations above are unchanged.
+  iamAdmin:
+    enabled: false
+    bootstrapAdmin:
+      subject: ""
+      issuer: ""
+      externalSubject: ""
 
 # Signing keys of the Terraform mirror archive URLs. The secrets live in an
 # existing Secret (never inline): each entry names the key id and the key of the

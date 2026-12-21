@@ -22,7 +22,11 @@
 //!   instant and the session survives it;
 //! - profile separation on the production router: the session
 //!   cookie does not authenticate the bearer API surface, and a
-//!   bearer does not authenticate `/me`.
+//!   bearer does not authenticate `/me`;
+//! - the interactive local profile over the real IAM authority
+//!   (`iam_admin` + bootstrap administrator): login/`/me`/logout,
+//!   suspension withdrawal, and restart loss (sessions and
+//!   non-bootstrap links gone; bootstrap re-created).
 //!
 //! The fixture resolver stands in for the IAM link authority that
 //! does not exist yet (see `crate::login::NoLinkTableResolver`);
@@ -1074,6 +1078,369 @@ async fn full_router_keeps_web_cookie_and_api_bearer_profiles_separate() {
     );
 
     // And the bearer alone never opens the web profile.
+    let (status, _) = get_me(&client, &app_addr, None, Some("house-token")).await;
+    assert_eq!(status, 401, "house bearer must not open /me");
+}
+
+// ---------------------------------------------------------------------
+// Interactive local profile over the real IAM authority: the same
+// wiring bootstrap composes when iam_admin is enabled (in-memory IAM
+// store + audited bootstrap administrator + the service link
+// resolver behind login/session re-validation). The fixture
+// resolver above only proved the session mechanics; here the link
+// authority is the production one, so login, /me, logout,
+// withdrawal, restart loss and the cookie/API profile separation
+// are proven against the authority the published Helm profile
+// declares. A restart is a fresh service + fresh session store over
+// the same IdP: sessions and non-bootstrap links are gone, the
+// bootstrap administrator is re-created from configuration.
+// ---------------------------------------------------------------------
+
+const IAM_POLICIES: &str = r#"
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"CreateIdentity", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"LinkIdentity", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"SuspendIdentity", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"ReinstateIdentity", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"CreateGroup", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"ManageMembership", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"AssignPolicy", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"UnassignPolicy", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"QueryAudit", resource);
+"#;
+
+fn iam_service(issuer: &str) -> Arc<hodei_artifacts_api::iam_admin::IamAdminService> {
+    use hodei_artifacts_api::authorization::SharedAuthorizer;
+    use hodei_artifacts_api::iam_admin::IamAdminService;
+    use hodei_authz::cedar::CedarAuthorizer;
+    use hodei_authz::hrn_mapper::HrnCedarMapper;
+
+    let cedar = Arc::new(
+        CedarAuthorizer::from_policies_unchecked(
+            IAM_POLICIES,
+            cedar_policy::Entities::empty(),
+            Arc::new(HrnCedarMapper),
+        )
+        .unwrap(),
+    );
+    let gate =
+        hodei_artifacts_api::iam_admin::authorization_port(Arc::new(SharedAuthorizer::new(cedar)));
+    let service = Arc::new(IamAdminService::with_in_memory_store(gate));
+    service
+        .bootstrap_admin(
+            AccountId::new("acme").unwrap(),
+            PrincipalId::new("hrn:hodei:iam::acme:User/root").unwrap(),
+            issuer,
+            PrincipalId::new("sub-root").unwrap(),
+            GroupId::new("iam-admins").unwrap(),
+        )
+        .expect("bootstrap administrator from configuration");
+    service
+}
+
+struct IamTokenAuthenticator {
+    service: Arc<hodei_artifacts_api::iam_admin::IamAdminService>,
+    issuer: String,
+}
+
+#[async_trait]
+impl hodei_authz::PrincipalAuthenticator for IamTokenAuthenticator {
+    async fn authenticate(
+        &self,
+        credentials: &hodei_authz::Credentials,
+    ) -> Result<hodei_authz::PrincipalClaims, hodei_authz::AuthenticationError> {
+        use hodei_authz::{
+            AuthenticationError, Credentials, ExternalIdentity, PrincipalClaims, PrincipalId,
+        };
+        let Credentials::Bearer(token) = credentials else {
+            return Err(AuthenticationError::MissingCredentials);
+        };
+        let external =
+            ExternalIdentity::new(&self.issuer, PrincipalId::new(token.as_str()).unwrap())
+                .map_err(|_| AuthenticationError::InvalidCredentials)?;
+        let linked = self
+            .service
+            .resolve_external(&external)
+            .ok_or(AuthenticationError::InvalidCredentials)?;
+        Ok(PrincipalClaims::new(linked.subject, linked.account)
+            .with_groups(linked.groups)
+            .with_attributes(linked.attributes)
+            .with_external_identity(external))
+    }
+}
+
+async fn iam_context_for(
+    service: Arc<hodei_artifacts_api::iam_admin::IamAdminService>,
+    issuer: &str,
+    short: &str,
+) -> hodei_authz::VerifiedContext {
+    let authenticator = IamTokenAuthenticator {
+        service,
+        issuer: issuer.to_string(),
+    };
+    hodei_authz::VerifiedContext::from_principal(
+        hodei_authz::verify_principal(
+            &authenticator,
+            &hodei_authz::Credentials::bearer(format!("sub-{short}")),
+        )
+        .await
+        .expect("linked identity must authenticate"),
+    )
+}
+
+/// Serve one "process": fresh login wiring (fresh transaction and
+/// session stores) over the given IAM authority, on a fresh port.
+async fn serve_iam_login(
+    idp_base: &str,
+    service: &Arc<hodei_artifacts_api::iam_admin::IamAdminService>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = format!("http://{}", listener.local_addr().unwrap());
+    let redirect_uri = format!("{app_addr}/auth/callback");
+    let policy = SessionPolicy::default();
+    let resolver: Arc<dyn hodei_authn::IdentityLinkResolver> = Arc::new(service.link_resolver());
+    let wiring = wire_oidc_login_with_sessions(
+        &security_for(idp_base, redirect_uri),
+        resolver,
+        Arc::new(CaptureSink),
+        policy,
+        Arc::new(InMemorySessionStore::new(Arc::new(SystemClock), policy)),
+    )
+    .await
+    .expect("iam login wiring");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, wiring.router).await;
+    });
+    app_addr
+}
+
+fn as_idp_user(idp: &FixtureIdp, sub: &str, email: &str) {
+    idp.state.lock().unwrap().current_user = Some(FixtureUser {
+        sub: sub.to_string(),
+        email: email.to_string(),
+    });
+}
+
+/// Drive login -> authorize -> callback and return the callback
+/// status (used where the callback itself must fail closed).
+async fn callback_status(app_addr: &str, idp_base: &str) -> u16 {
+    let client = no_redirect_client();
+    let first = client
+        .get(format!("{app_addr}/auth/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status().as_u16(), 303, "login must redirect");
+    let authorize_url = first
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .expect("authorize Location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(authorize_url.starts_with(&format!("{idp_base}/authorize")));
+    let response = client.get(&authorize_url).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 302, "IdP must redirect back");
+    let callback_url = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .expect("callback Location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    client
+        .get(&callback_url)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn iam_authority_login_me_logout_withdrawal_and_restart_loss() {
+    use hodei_artifacts_api::iam_admin::{IdempotencyKey, IdentityStatus};
+
+    let idp = spawn_fixture_idp().await;
+    let client = no_redirect_client();
+
+    // Process 1: real IAM authority + bootstrap administrator, and a
+    // second identity (bob) linked and grouped by the administrator.
+    let service1 = iam_service(&idp.base);
+    let root = iam_context_for(service1.clone(), &idp.base, "root").await;
+    let key = |value: &str| IdempotencyKey::new(value).unwrap();
+    service1
+        .create_identity(
+            &root,
+            key("bob-create"),
+            service1.current_revision(),
+            PrincipalId::new("hrn:hodei:iam::acme:User/bob").unwrap(),
+            IdentityStatus::Invited,
+            Default::default(),
+        )
+        .await
+        .expect("invite bob");
+    service1
+        .create_group(
+            &root,
+            key("users-create"),
+            service1.current_revision(),
+            GroupId::new("acme-users").unwrap(),
+        )
+        .await
+        .expect("create acme-users");
+    service1
+        .link_identity(
+            &root,
+            key("bob-link"),
+            service1.current_revision(),
+            &idp.base,
+            PrincipalId::new("sub-bob").unwrap(),
+            PrincipalId::new("hrn:hodei:iam::acme:User/bob").unwrap(),
+        )
+        .await
+        .expect("link bob");
+    service1
+        .add_membership(
+            &root,
+            key("bob-add"),
+            service1.current_revision(),
+            GroupId::new("acme-users").unwrap(),
+            PrincipalId::new("hrn:hodei:iam::acme:User/bob").unwrap(),
+        )
+        .await
+        .expect("group bob");
+    let app1 = serve_iam_login(&idp.base, &service1).await;
+
+    // Bootstrap administrator: login -> /me -> logout -> replay dead.
+    as_idp_user(&idp, "sub-root", "root@acme.test");
+    let cookies = login_cookies(&app1, &idp.base).await;
+    let cookie = cookie_header(&cookies);
+    let (status, me) = get_me(&client, &app1, Some(&cookie), None).await;
+    assert_eq!(status, 200, "bootstrap /me: {me}");
+    assert_eq!(me["subject"], "hrn:hodei:iam::acme:User/root");
+    assert_eq!(me["account"], "acme");
+    assert_eq!(me["external_subject"], "sub-root");
+    assert!(
+        me["groups"].to_string().contains("iam-admins"),
+        "bootstrap administrator carries the iam-admins group: {me}"
+    );
+    let csrf = pair_value(&cookies, "hodei_csrf").to_string();
+    let (status, body, _) =
+        post_logout(&client, &app1, "/auth/logout", Some(&cookie), Some(&csrf)).await;
+    assert_eq!(status, 200, "bootstrap logout: {body}");
+    let (status, _) = get_me(&client, &app1, Some(&cookie), None).await;
+    assert_eq!(status, 401, "replayed cookie after logout");
+
+    // Linked identity (bob): login -> /me, then withdrawal (suspension
+    // by the administrator) invalidates the session on the next request.
+    as_idp_user(&idp, "sub-bob", "bob@acme.test");
+    let cookies = login_cookies(&app1, &idp.base).await;
+    let bob_cookie = cookie_header(&cookies);
+    let (status, me) = get_me(&client, &app1, Some(&bob_cookie), None).await;
+    assert_eq!(status, 200, "bob /me: {me}");
+    assert_eq!(me["subject"], "hrn:hodei:iam::acme:User/bob");
+    assert!(me["groups"].to_string().contains("acme-users"), "{me}");
+    service1
+        .suspend_identity(
+            &root,
+            key("bob-suspend"),
+            service1.current_revision(),
+            PrincipalId::new("hrn:hodei:iam::acme:User/bob").unwrap(),
+        )
+        .await
+        .expect("suspend bob");
+    let (status, _) = get_me(&client, &app1, Some(&bob_cookie), None).await;
+    assert_eq!(status, 401, "suspension withdraws the session at once");
+
+    // Restart: a fresh process (fresh IAM service + fresh session
+    // store) over the same IdP. What is lost, exactly: every session
+    // (the old cookie finds nothing), every link/membership beyond
+    // the bootstrap administrator (bob's callback fails closed), and
+    // every login transaction. What survives is only the declared
+    // bootstrap administrator, re-created from configuration.
+    let service2 = iam_service(&idp.base);
+    let app2 = serve_iam_login(&idp.base, &service2).await;
+    let (status, _) = get_me(&client, &app2, Some(&bob_cookie), None).await;
+    assert_eq!(status, 401, "pre-restart session cookie finds no session");
+    as_idp_user(&idp, "sub-bob", "bob@acme.test");
+    assert_eq!(
+        callback_status(&app2, &idp.base).await,
+        401,
+        "pre-restart (non-bootstrap) link is gone: callback fails closed"
+    );
+    as_idp_user(&idp, "sub-root", "root@acme.test");
+    let cookies = login_cookies(&app2, &idp.base).await;
+    let cookie = cookie_header(&cookies);
+    let (status, me) = get_me(&client, &app2, Some(&cookie), None).await;
+    assert_eq!(
+        status, 200,
+        "bootstrap administrator re-created at boot: {me}"
+    );
+    assert_eq!(me["subject"], "hrn:hodei:iam::acme:User/root");
+}
+
+#[tokio::test]
+async fn iam_authority_cookie_still_does_not_open_the_api_profile() {
+    use hodei_artifacts_api::composition_root::CompositionRoot;
+
+    let idp = spawn_fixture_idp().await;
+    let service = iam_service(&idp.base);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = format!("http://{}", listener.local_addr().unwrap());
+    let redirect_uri = format!("{app_addr}/auth/callback");
+    let policy = SessionPolicy::default();
+    let resolver: Arc<dyn hodei_authn::IdentityLinkResolver> = Arc::new(service.link_resolver());
+    let wiring = wire_oidc_login_with_sessions(
+        &security_for(&idp.base, redirect_uri),
+        resolver,
+        Arc::new(CaptureSink),
+        policy,
+        Arc::new(InMemorySessionStore::new(Arc::new(SystemClock), policy)),
+    )
+    .await
+    .expect("session wiring");
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state =
+        hodei_artifacts_api::app_state::AppState::from_composition_root("test".to_string(), root)
+            .with_authenticator(Arc::new(HouseAuthenticator))
+            .with_login_routes(wiring.router)
+            .with_login_sessions(wiring.sessions.clone());
+    let mut config = hodei_artifacts_api::AppConfig::default();
+    config.security.admin_api_enabled = true;
+    let app = hodei_artifacts_api::router::build_router(state, &config);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = no_redirect_client();
+    as_idp_user(&idp, "sub-root", "root@acme.test");
+    let cookies = login_cookies(&app_addr, &idp.base).await;
+    let cookie = cookie_header(&cookies);
+    let (status, me) = get_me(&client, &app_addr, Some(&cookie), None).await;
+    assert_eq!(status, 200, "session /me on the full router: {me}");
+    let capabilities_cookie_only = client
+        .get(format!("{app_addr}/api/v1/capabilities"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        capabilities_cookie_only.status().as_u16(),
+        401,
+        "session cookie alone must not open the bearer API profile"
+    );
+    let capabilities_bearer = client
+        .get(format!("{app_addr}/api/v1/capabilities"))
+        .bearer_auth("house-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        capabilities_bearer.status().as_u16(),
+        200,
+        "house bearer passes the API profile gate"
+    );
     let (status, _) = get_me(&client, &app_addr, None, Some("house-token")).await;
     assert_eq!(status, 401, "house bearer must not open /me");
 }
