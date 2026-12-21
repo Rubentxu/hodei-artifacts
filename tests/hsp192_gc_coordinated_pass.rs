@@ -439,6 +439,21 @@ impl ContentLedger for MockLedger {
     }
     async fn place_hold(&self, hold: &ContentHold) -> Result<(), CatalogError> {
         let mut inner = self.inner.lock().unwrap();
+        // A dead intent (its run already closed) is resolved first, so
+        // it cannot block a later retention forever.
+        if let hodei_catalog::HoldScope::Digest { digest } = &hold.scope {
+            let dead = inner.tombstones.iter().any(|trace| {
+                &trace.digest == digest
+                    && trace.state == DeletionState::Intended
+                    && inner
+                        .runs
+                        .iter()
+                        .any(|run| run.id == trace.run_id && run.state == RunState::Swept)
+            });
+            if dead {
+                inner.tombstones.retain(|trace| &trace.digest != digest);
+            }
+        }
         // The shared durable condition: a retention by digest does not
         // land over a recorded withdrawal intent for the same digest.
         if let hodei_catalog::HoldScope::Digest { digest } = &hold.scope
@@ -1503,4 +1518,112 @@ async fn a_hold_and_a_withdrawal_intent_never_both_land() {
             .iter()
             .all(|hold| hold.id != "hold-late")
     );
+}
+
+/// A `NotApplied` cut leaves an intended trace of a run that then
+/// closes. That dead intent must not block a later retention (a
+/// freeze) forever: placing the retention resolves it explicitly.
+#[tokio::test]
+async fn a_closed_runs_dead_intent_does_not_block_a_later_retention() {
+    let w = world(StoreMode::Conditional);
+    let orphan = w.store.put(b"old-bytes").await.expect("put");
+    let store = Arc::clone(&w.store);
+    let digest = orphan.clone();
+    w.ledger.on_record_intention(move || {
+        store.republish(&digest, b"new-bytes-rewritten");
+    });
+
+    let report = pass(&w, "worker-a").run().await.expect("pass");
+    assert_eq!(
+        report.actions.get(&orphan.to_string()),
+        Some(&PassAction::NotApplied),
+        "{report:?}"
+    );
+    assert!(matches!(
+        w.ledger.tombstone(&orphan).map(|t| t.state),
+        Some(DeletionState::Intended)
+    ));
+
+    // The run is closed (swept): the retention lands and the dead
+    // trace is resolved, never a silent eternal refusal.
+    w.ledger
+        .place_hold(&digest_hold("hold-after-notapplied", &orphan, None))
+        .await
+        .expect("the retention lands over the resolved dead intent");
+    assert!(
+        w.ledger.tombstone(&orphan).is_none(),
+        "the dead intent was resolved, not left intended"
+    );
+    assert!(
+        w.ledger
+            .holds()
+            .await
+            .expect("holds")
+            .iter()
+            .any(|hold| hold.id == "hold-after-notapplied")
+    );
+}
+
+/// A live manifest published after the mark that names the orphan
+/// protects it at sweep time, even though the child has no catalog
+/// row of its own: the exact-digest guard cannot see the edge, the
+/// fresh manifest walk can.
+#[tokio::test]
+async fn a_manifest_published_after_the_mark_protects_its_child_at_resume() {
+    let w = world(StoreMode::Conditional);
+    let child = w.store.put(b"manifest-child").await.expect("put child");
+
+    let lease1 = w
+        .ledger
+        .claim_gc_pass(SCOPE, "worker-a", Duration::from_secs(30), Utc::now())
+        .await
+        .expect("claim 1");
+    let run = GcRun {
+        id: "gc-edge-race".to_string(),
+        state: RunState::Marked,
+        grace_secs: GRACE.as_secs(),
+        actor: "worker-a".to_string(),
+        candidates: vec![RunCandidate {
+            digest: child.clone(),
+            length: 14,
+        }],
+        marked_at: Utc::now(),
+        deleted: 0,
+        bytes_freed: 0,
+        swept_at: None,
+        scope: Some(SCOPE.to_string()),
+        generation: Some(1),
+    };
+    w.ledger
+        .mark_run_fenced(SCOPE, &lease1, &run, std::slice::from_ref(&child))
+        .await
+        .expect("durable mark");
+    w.ledger.force_expire();
+
+    // While the mark is paused, a manifest naming the child is
+    // published: the child gains no row of its own, only the edge.
+    let manifest_bytes = format!(r#"{{"layers":[{{"digest":"sha256:{}"}}]}}"#, child.value);
+    let manifest = w
+        .store
+        .put(manifest_bytes.as_bytes())
+        .await
+        .expect("put manifest");
+    w.ledger.inner.lock().unwrap().roots.push(ContentRoot {
+        kind: RootKind::Asset,
+        account: "acme".to_string(),
+        repository: "repo".to_string(),
+        subject: format!("manifests/{}", manifest.value),
+        digest: manifest,
+    });
+
+    let report = pass(&w, "worker-b").run().await.expect("resume pass");
+    assert!(report.resumed, "{report:?}");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_eq!(
+        report.actions.get(&child.to_string()),
+        Some(&PassAction::Republished),
+        "{report:?}"
+    );
+    assert!(w.store.has_key(&child), "the named child survives");
+    assert!(w.ledger.tombstone(&child).is_none());
 }

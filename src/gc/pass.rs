@@ -19,10 +19,14 @@
 //!    against the real state: if a publisher named the blob, it is
 //!    discarded and its intent is not confirmed. A retention by digest
 //!    placed after the mark is revalidated the same way — the probe
-//!    counts it like a catalog row — and discarded as `Held`. After
-//!    the effect, the verdict comes from re-reading the store
-//!    (confirmation only post-applied), and an orphaned intent from a
-//!    cut is reconciled by re-reading: attempted + blob gone =
+//!    counts it like a catalog row — and discarded as `Held`. A live
+//!    manifest published after the mark that names the blob is
+//!    revalidated too: the manifest edges are read fresh at sweep
+//!    time, because the guard's exact-digest families cannot see a
+//!    child that only a manifest names. After the effect, the verdict
+//!    comes from re-reading the store (confirmation only
+//!    post-applied), and an orphaned intent from a cut is
+//!    reconciled by re-reading: attempted + blob gone =
 //!    confirmed.
 //! 4. **The object store decides how it is removed (AC2).** With conditional
 //!    delete, the deletion is conditioned on the marked version:
@@ -359,6 +363,51 @@ impl CoordinatedPass {
         Ok((plan, pages))
     }
 
+    /// The digests that live manifests name right now, read fresh
+    /// (the same manifest-edge walk the census does, over the current
+    /// roots). A manifest that cannot be read aborts the sweep
+    /// (`Unknown`, nothing deleted): half-seen edges would leave
+    /// unprotected what the unread manifest names. A manifest that
+    /// does not parse as a manifest contributes no edges, exactly as
+    /// in the census.
+    async fn live_manifest_children(&self) -> Result<HashSet<ContentDigest>, GcError> {
+        let store = Arc::clone(self.service.store());
+        let (roots, _) = if self.config.all_accounts {
+            self.service.platform_roots(self.config.page_limit).await?
+        } else {
+            super::service::scope_roots(self.ledger(), &self.config.scope, self.config.page_limit)
+                .await?
+        };
+        let mut named: HashSet<ContentDigest> = HashSet::new();
+        let mut seen: HashSet<ContentDigest> = HashSet::new();
+        for root in &roots {
+            if root.kind != hodei_catalog::RootKind::Asset
+                || root.subject.strip_prefix("manifests/") != Some(root.digest.value.as_str())
+            {
+                continue;
+            }
+            if !seen.insert(root.digest.clone()) {
+                continue;
+            }
+            let bytes = match store
+                .get_with(&root.digest, hodei_hub::ReadPolicy::Verify)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Err(GcError::Unknown(format!(
+                        "the manifest {} could not be read: {error:?}",
+                        root.digest
+                    )));
+                }
+            };
+            if let Ok(children) = plan::manifest_edges(&bytes) {
+                named.extend(children);
+            }
+        }
+        Ok(named)
+    }
+
     /// A full pass: claim -> durable mark -> revalidation ->
     /// destination according to the store's mode -> fenced close.
     ///
@@ -463,6 +512,14 @@ impl CoordinatedPass {
             })
             .collect();
 
+        // The children that live manifests name, read fresh at sweep
+        // time. The census protected them at mark time; a manifest
+        // published while the mark was paused (or a resumed mark whose
+        // census is long gone) must protect them here too, because no
+        // per-digest guard query can see an edge that exists only
+        // inside a manifest's bytes.
+        let manifest_named = self.live_manifest_children().await?;
+
         for candidate in &run.candidates {
             // The lease is renewed on every candidate: a worker whose
             // claim passed to another generation stops sweeping instantly.
@@ -531,6 +588,11 @@ impl CoordinatedPass {
             if active_holds.contains(&candidate.digest) {
                 held += 1;
                 actions.insert(key, PassAction::Held);
+                continue;
+            }
+            if manifest_named.contains(&candidate.digest) {
+                republished += 1;
+                actions.insert(key, PassAction::Republished);
                 continue;
             }
             let live = self

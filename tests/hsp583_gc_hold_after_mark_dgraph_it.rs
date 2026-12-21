@@ -24,13 +24,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use hodei_artifacts_api::gc::{CoordinatedPass, GcService, PassAction, PassConfig};
 use hodei_catalog::{
-    AllowAllAuthorizer, CatalogError, ContentHold, ContentLedger, DeletionState, GcDeletion, GcRun,
-    HoldScope, RunCandidate, RunState,
+    AllowAllAuthorizer, CatalogError, CatalogWriter, ContentHold, ContentLedger, DeletionState,
+    DigestScope, GcDeletion, GcRun, HoldScope, PackageCoordinates, Publication, RepositoryConfig,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode, RunCandidate, RunState, repository_hrn,
 };
 use hodei_catalog_storage::DgraphCatalogStore;
 use hodei_evidence::ContentDigest;
 use hodei_graph_client::{GraphClient, GraphClientConfig};
 use hodei_hub::blob::{BlobStore, FileBlobStore};
+
+#[path = "support/graph_profile.rs"]
+mod graph_profile;
 
 fn uat_root() -> std::path::PathBuf {
     let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -494,4 +498,325 @@ async fn a_hold_and_a_withdrawal_intent_never_both_land_on_the_real_ledger() {
             "round {round}: exactly one side wins (hold={hold_present}, trace={trace_present})"
         );
     }
+}
+
+/// A retry of the SAME losing operation, after the condition changed,
+/// must land instead of replaying the marker of the skipped attempt:
+/// the winner's condition (active retention / recorded intent) is
+/// released or confirmed, and the same intent / same retention is
+/// driven again over the same digest.
+#[tokio::test]
+async fn a_retry_after_the_condition_changes_lands_instead_of_replaying() {
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let store = open_store(client).await;
+    let scope = account("retry");
+    let lease = ledger(&store)
+        .claim_gc_pass(&scope, "worker-a", Duration::from_secs(300), Utc::now())
+        .await
+        .expect("claim");
+
+    // Intent first loses to an active retention; after the release the
+    // SAME intent lands.
+    let contested = ContentDigest::of_bytes(format!("retry-intent-{}", nonce()).as_bytes());
+    let hold_id = format!("hold-retry-{}", &nonce()[8..]);
+    ledger(&store)
+        .place_hold(&digest_hold(&hold_id, &contested, None))
+        .await
+        .expect("hold lands first");
+    let intent = an_intent(&contested, &scope, "gc-retry");
+    let refused = ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &intent)
+        .await;
+    assert!(refused.is_err(), "the intent loses while held: {refused:?}");
+    assert!(
+        ledger(&store)
+            .release_hold(&hold_id)
+            .await
+            .expect("release")
+    );
+    ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &intent)
+        .await
+        .expect("the same intent lands on retry after the release");
+    assert!(matches!(
+        ledger(&store)
+            .deletion_of(&contested)
+            .await
+            .expect("read")
+            .map(|t| t.state),
+        Some(DeletionState::Intended)
+    ));
+
+    // Retention first loses to the recorded intent; after the intent
+    // is confirmed, the SAME retention lands.
+    let late_id = format!("hold-retry-late-{}", &nonce()[8..]);
+    let placed = ledger(&store)
+        .place_hold(&digest_hold(&late_id, &contested, None))
+        .await;
+    assert!(
+        matches!(placed, Err(CatalogError::PreconditionFailed { .. })),
+        "the retention loses while intended: {placed:?}"
+    );
+    let mut confirmed = intent.clone();
+    confirmed.state = DeletionState::Confirmed;
+    ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &confirmed)
+        .await
+        .expect("the intent confirms");
+    ledger(&store)
+        .place_hold(&digest_hold(&late_id, &contested, None))
+        .await
+        .expect("the same retention lands on retry after confirmation");
+    assert!(
+        ledger(&store)
+            .holds()
+            .await
+            .expect("holds")
+            .iter()
+            .any(|seen| seen.id == late_id)
+    );
+}
+
+/// An intent whose run has closed is dead: a later retention resolves
+/// it explicitly instead of being refused forever.
+#[tokio::test]
+async fn a_closed_runs_intent_does_not_block_a_later_retention() {
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let store = open_store(client).await;
+    let scope = account("dead");
+    let lease = ledger(&store)
+        .claim_gc_pass(&scope, "worker-a", Duration::from_secs(300), Utc::now())
+        .await
+        .expect("claim");
+    let digest = ContentDigest::of_bytes(format!("dead-intent-{}", nonce()).as_bytes());
+    let run_id = format!("gc-dead-{}", &nonce()[8..]);
+    ledger(&store)
+        .mark_run_fenced(
+            &scope,
+            &lease,
+            &a_run(
+                &scope,
+                &run_id,
+                lease.generation,
+                vec![RunCandidate {
+                    digest: digest.clone(),
+                    length: 12,
+                }],
+            ),
+            std::slice::from_ref(&digest),
+        )
+        .await
+        .expect("mark lands");
+    ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &an_intent(&digest, &scope, &run_id))
+        .await
+        .expect("intent lands");
+    // The run closes without confirming (the NotApplied shape).
+    ledger(&store)
+        .complete_scoped_run(&scope, &lease, &run_id, 0, 0, 0, Utc::now())
+        .await
+        .expect("the run closes");
+
+    let hold = digest_hold(&format!("hold-dead-{}", &nonce()[8..]), &digest, None);
+    ledger(&store)
+        .place_hold(&hold)
+        .await
+        .expect("the retention lands over the resolved dead intent");
+    assert!(
+        ledger(&store)
+            .deletion_of(&digest)
+            .await
+            .expect("read")
+            .is_none(),
+        "the dead intent was discarded, not left intended"
+    );
+}
+
+/// Extending a retention's expiry over a recorded intent is refused
+/// explicitly and leaves the old expiry in force — never a silent
+/// `Ok` with the previous expiry.
+#[tokio::test]
+async fn extending_the_expiry_over_an_intent_fails_explicitly() {
+    let Some(client) = fresh_client().await else {
+        return;
+    };
+    let store = open_store(client).await;
+    let scope = account("extend");
+    let lease = ledger(&store)
+        .claim_gc_pass(&scope, "worker-a", Duration::from_secs(300), Utc::now())
+        .await
+        .expect("claim");
+    let digest = ContentDigest::of_bytes(format!("extend-{}", nonce()).as_bytes());
+    let hold_id = format!("hold-extend-{}", &nonce()[8..]);
+    let stale_expiry = Utc::now() - Duration::from_secs(3600);
+    ledger(&store)
+        .place_hold(&digest_hold(&hold_id, &digest, Some(stale_expiry)))
+        .await
+        .expect("the already-expired retention lands");
+    ledger(&store)
+        .record_deletion_fenced(&scope, &lease, &an_intent(&digest, &scope, "gc-extend"))
+        .await
+        .expect("the intent lands over the expired retention");
+
+    let extended = digest_hold(
+        &hold_id,
+        &digest,
+        Some(Utc::now() + Duration::from_secs(3600)),
+    );
+    let placed = ledger(&store).place_hold(&extended).await;
+    assert!(
+        matches!(placed, Err(CatalogError::PreconditionFailed { .. })),
+        "the extension over an intent is refused: {placed:?}"
+    );
+    let seen = ledger(&store)
+        .hold(&hold_id)
+        .await
+        .expect("read")
+        .expect("the retention is still there");
+    assert_eq!(
+        seen.expires_at.map(|at| at.timestamp_millis()),
+        Some(stale_expiry.timestamp_millis()),
+        "the old expiry is still in force"
+    );
+}
+
+/// A manifest published while the mark is paused, naming a child that
+/// has no catalog row of its own, protects the child at resume: the
+/// sweep re-reads the live manifest edges before touching a byte.
+#[tokio::test]
+async fn a_manifest_published_after_the_mark_protects_its_child_on_the_real_store() {
+    if config_from_env().is_none() {
+        assert!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
+            "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set"
+        );
+        eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+        return;
+    }
+    // Own ACL namespace: this test publishes a manifest asset, and a
+    // platform-wide census in the shared namespace would try to read
+    // its bytes from another suite's CAS. Isolation by tenant, as the
+    // newer suites do; the two replicas are two connections to it.
+    let work = graph_profile::Workdir::new();
+    let store_a = Arc::new(work.tenant().catalog_store().await);
+    let store_b = Arc::new(work.tenant().catalog_store().await);
+    let scope = account("edge");
+
+    let cas_root = work.path().join("cas");
+    std::fs::create_dir_all(&cas_root).expect("the CAS directory");
+    let content = Arc::new(FileBlobStore::new(&cas_root).expect("the file CAS"));
+    let child_bytes = format!("edge-child-{}", nonce());
+    let child = content
+        .put(child_bytes.as_bytes())
+        .await
+        .expect("the child blob");
+
+    // Replica A marks the orphan child and its lease dies.
+    let lease_a = ledger(&store_a)
+        .claim_gc_pass(&scope, "worker-a", Duration::from_secs(2), Utc::now())
+        .await
+        .expect("claim A");
+    let run_id = format!("gc-edge-{}", &nonce()[8..]);
+    ledger(&store_a)
+        .mark_run_fenced(
+            &scope,
+            &lease_a,
+            &a_run(
+                &scope,
+                &run_id,
+                lease_a.generation,
+                vec![RunCandidate {
+                    digest: child.clone(),
+                    length: child_bytes.len() as u64,
+                }],
+            ),
+            std::slice::from_ref(&child),
+        )
+        .await
+        .expect("the durable mark lands");
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    // Replica B publishes a manifest naming the child. The child gains
+    // no asset row of its own — only the manifest edge.
+    store_b
+        .create_repository(
+            &scope,
+            RepositoryDescriptor {
+                hrn: repository_hrn("hodei", "artifacts", "eu", &scope, "raw"),
+                account: scope.clone(),
+                repo_key: "raw".to_string(),
+                format: RepositoryFormat::Raw,
+                mode: RepositoryMode::Hosted,
+                config: RepositoryConfig::new(DigestScope::Global),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .expect("the repository");
+    let manifest_bytes =
+        format!(r#"{{"layers":[{{"digest":"sha256:{}"}}]}}"#, child.value).into_bytes();
+    let manifest_digest = content
+        .put(&manifest_bytes)
+        .await
+        .expect("the manifest blob");
+    store_b
+        .publish(
+            &scope,
+            Publication {
+                repository: "raw".to_string(),
+                asset_path: format!("manifests/{}", manifest_digest.value),
+                coordinates: PackageCoordinates {
+                    package_name: format!("manifests/{}", manifest_digest.value),
+                    package_version: manifest_digest.value.clone(),
+                },
+                digest: manifest_digest,
+                size_bytes: manifest_bytes.len() as u64,
+                tags: Vec::new(),
+                actor: format!("hrn:hodei:iam:{scope}:User/alice"),
+                correlation_id: format!("corr-hsp583-edge-{scope}"),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the manifest publication");
+
+    // Replica B resumes the paused mark.
+    let service = Arc::new(
+        GcService::new(
+            ledger(&store_b),
+            Arc::clone(&content) as Arc<dyn BlobStore>,
+            Duration::ZERO,
+        )
+        .expect("the file store reclaims"),
+    );
+    let pass = CoordinatedPass::new(
+        service,
+        PassConfig::new(scope.clone(), "worker-b", Duration::from_secs(30)),
+    );
+    let report = pass.run().await.expect("the resume pass");
+    assert!(report.resumed, "{report:?}");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_eq!(
+        report.actions.get(&child.to_string()),
+        Some(&PassAction::Republished),
+        "{report:?}"
+    );
+    assert!(
+        content.exists(&child).await.expect("exists"),
+        "the manifest-named child survives the resume"
+    );
+    assert!(
+        ledger(&store_b)
+            .deletion_of(&child)
+            .await
+            .expect("read")
+            .is_none()
+    );
 }

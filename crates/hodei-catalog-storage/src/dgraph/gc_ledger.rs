@@ -241,10 +241,17 @@ fn gc_digest_guard_scope(digest: &ContentDigest) -> Result<GuardScope, CatalogEr
     )
 }
 
-/// The deterministic operation id of a deletion trace write: the same
-/// fact said twice (a retry after a lost answer) carries the same id,
-/// so the guarded executor replays it instead of applying it twice.
-fn intent_operation_id(deletion: &GcDeletion) -> OperationId {
+/// The operation id of a deletion trace write. The hash names the
+/// fact; the per-attempt discriminator is load-bearing: when the
+/// guard conjunct skips the effect blocks (a retention in force, a
+/// live reference), the guarded executor still commits the operation
+/// marker and the guard advance. With a purely deterministic id, a
+/// legitimate retry after the condition changes would REPLAY that
+/// marker and never re-apply the effect — the intent would be refused
+/// forever and the resumed run would loop. Each call is therefore a
+/// new operation; re-applying the same trace is harmless because the
+/// write itself is a keyed upsert whose post-commit verdict decides.
+fn intent_operation_id(deletion: &GcDeletion, attempt: &str) -> OperationId {
     let mut hasher = Sha256::new();
     hasher.update(b"gc-deletion");
     for part in [
@@ -255,6 +262,7 @@ fn intent_operation_id(deletion: &GcDeletion) -> OperationId {
         &deletion.length.to_string(),
         deletion.marker.as_deref().unwrap_or(""),
         &deletion.actor,
+        attempt,
     ] {
         hasher.update([0]);
         hasher.update(part.as_bytes());
@@ -263,10 +271,11 @@ fn intent_operation_id(deletion: &GcDeletion) -> OperationId {
         .expect("a sha256 hex is a valid operation id")
 }
 
-/// The deterministic operation id of a retention placement: replacing
-/// a retention under the same id with different content is a NEW
-/// operation; repeating the same placement replays.
-fn hold_operation_id(hold: &ContentHold) -> OperationId {
+/// The operation id of a retention placement, with the same
+/// per-attempt discriminator as `intent_operation_id`: a placement
+/// skipped by the guard (a recorded withdrawal intent) must be
+/// retryable once that intent resolves, not replayed forever.
+fn hold_operation_id(hold: &ContentHold, attempt: &str) -> OperationId {
     let mut hasher = Sha256::new();
     hasher.update(b"gc-hold");
     let scope_text = match &hold.scope {
@@ -283,6 +292,7 @@ fn hold_operation_id(hold: &ContentHold) -> OperationId {
         hold.reason.clone(),
         hold.actor.clone(),
         hold.expires_at.map(stamp).unwrap_or_default(),
+        attempt.to_owned(),
     ] {
         hasher.update([0]);
         hasher.update(part.as_bytes());
@@ -1022,7 +1032,7 @@ impl DgraphCatalogStore {
         // against the winner's row — its blocks below then stay empty
         // and the post-commit verdict refuses the trace.
         let guard = gc_digest_guard_scope(&deletion.digest)?;
-        let operation = intent_operation_id(deletion);
+        let operation = intent_operation_id(deletion, &self.identity.new_id());
         let mut query_lines = vec![
             format!(
                 "gl as var(func: eq(hodei.gc.lease.key, {})) \
@@ -1481,6 +1491,50 @@ impl DgraphCatalogStore {
             }
         }
         Ok(total)
+    }
+
+    /// Resolves a dead withdrawal intent for this digest, if one is
+    /// recorded. An intent whose run is already closed (`Swept`) will
+    /// never be confirmed or resumed by anyone — a `NotApplied` cut
+    /// leaves exactly that behind — so it must not block a later
+    /// retention forever: the trace is discarded here, explicitly, and
+    /// the retention proceeds against no intent. An intent of a run
+    /// still `Marked` (resumable) is left untouched and the caller's
+    /// guard refuses the retention; a trace whose run cannot be read
+    /// is also left untouched (unknown provenance blocks, never
+    /// silently clears). A `Confirmed` trace is history, not a block,
+    /// and stays.
+    pub async fn resolve_dead_intent_here(
+        &self,
+        digest: &ContentDigest,
+    ) -> Result<(), CatalogError> {
+        let Some(trace) = self.deletion_of_here(digest).await? else {
+            return Ok(());
+        };
+        if trace.state != DeletionState::Intended {
+            return Ok(());
+        }
+        let Some(run) = self.the_run_row(&trace.run_id).await? else {
+            return Ok(());
+        };
+        if run.state != RunState::Swept {
+            return Ok(());
+        }
+        let tkey = format!("tomb|{}", digest_key(digest));
+        let transaction = GraphUpsertTransaction {
+            query: format!(
+                "{{ td as var(func: eq(hodei.gc.tombstone.key, {})) }}",
+                dql_string(&tkey),
+            ),
+            blocks: vec![GraphMutationBlock {
+                cond: Some("eq(len(td), 1)".to_owned()),
+                set_nquads: String::new(),
+                delete_nquads: "uid(td) * * .\n".to_owned(),
+            }],
+            commit_now: true,
+        };
+        self.client.upsert(transaction).await.map_err(graph_error)?;
+        Ok(())
     }
 
     /// The `(account, repository)` pairs whose data-plane rows name this
@@ -1996,6 +2050,11 @@ impl ContentLedger for DgraphCatalogStore {
         };
         match &intent_key {
             Some(tkey) => {
+                // A dead intent (its run already closed) is resolved
+                // first, so it cannot block this retention forever.
+                if let HoldScope::Digest { digest } = &hold.scope {
+                    self.resolve_dead_intent_here(digest).await?;
+                }
                 // Guarded by the digest's common scope, the same node
                 // the deletion trace advances: a concurrent intent and
                 // this retention cannot both commit — the server aborts
@@ -2007,7 +2066,7 @@ impl ContentLedger for DgraphCatalogStore {
                     _ => unreachable!("the intent key exists only for digest holds"),
                 };
                 let guard = gc_digest_guard_scope(digest)?;
-                let operation = hold_operation_id(hold);
+                let operation = hold_operation_id(hold, &self.identity.new_id());
                 let effect = GuardedEffect {
                     query_lines: vec![
                         format!(
@@ -2071,17 +2130,20 @@ impl ContentLedger for DgraphCatalogStore {
         }
         if intent_key.is_some() {
             // Post-commit verdict: the retention must be readable back
-            // as placed. Absent (or replaced under the same id by a
-            // writer that won the race), the guard refused it. The
-            // stamps are not compared: they round-trip truncated to
-            // milliseconds, so they can differ from the placed value
-            // without anything having been refused.
+            // as placed — scope AND expiry included: an extension of
+            // the expiry refused by the guard would otherwise read
+            // back as a success with the old expiry still in force.
+            // The instants are compared at millisecond precision, the
+            // precision they round-trip at, so a landed write is not
+            // refused over sub-millisecond truncation.
             let back = self.hold(&hold.id).await?;
             let landed = back.as_ref().is_some_and(|seen| {
                 seen.id == hold.id
                     && seen.scope == hold.scope
                     && seen.reason == hold.reason
                     && seen.actor == hold.actor
+                    && seen.expires_at.map(|at| at.timestamp_millis())
+                        == hold.expires_at.map(|at| at.timestamp_millis())
             });
             if !landed {
                 return Err(CatalogError::precondition_failed(
