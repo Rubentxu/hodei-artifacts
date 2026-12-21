@@ -220,6 +220,40 @@ impl Fixture {
         external_id: &str,
         content: &[u8],
     ) -> IngestionRequest {
+        self.request_typed(
+            repository,
+            external_id,
+            content,
+            EvidenceType::BuildMetadata,
+        )
+    }
+
+    /// A delivery whose subject does not embed the content digest:
+    /// revisions change the bytes, not the subject.
+    fn request_stable(
+        &self,
+        repository: &str,
+        external_id: &str,
+        content: &[u8],
+    ) -> IngestionRequest {
+        let mut request = self.request_with(repository, external_id, content);
+        let subject = Hrn::from_string(&format!(
+            "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{repository}/subject-1"
+        ))
+        .unwrap();
+        request.envelope.tenant_hrn = subject.clone();
+        request.envelope.subject_refs = vec![subject];
+        request.envelope.signature = self.auth.sign(&request.envelope).unwrap();
+        request
+    }
+
+    fn request_typed(
+        &self,
+        repository: &str,
+        external_id: &str,
+        content: &[u8],
+        evidence_type: EvidenceType,
+    ) -> IngestionRequest {
         let content_digest = ContentDigest::of_bytes(content);
         let subject = Hrn::from_string(&format!(
             "hrn:hodei:artifacts:eu-west-1:acme:Artifact/{repository}/{}-{}",
@@ -230,7 +264,7 @@ impl Fixture {
             producer: Producer::new("connector", "contract-producer"),
             tenant_hrn: subject.clone(),
             subject_refs: vec![subject],
-            evidence_type: EvidenceType::BuildMetadata,
+            evidence_type,
             schema_uri: None,
             schema_version: None,
             source: SourceRef::by_external_id(external_id.to_string()),
@@ -330,27 +364,27 @@ async fn a_cross_subject_delivery_never_revises_the_other_subject() {
     assert_ne!(first_id, second.evidence_id().expect("accepted").clone());
 }
 
-/// The adversarial case: the same external identity and the same bytes
-/// spoken about another subject collide on the delivery key. The
-/// ingestion refuses honestly instead of attributing the attestation
-/// to the wrong subject, and no record is created for it.
+/// The same external identity and the same bytes spoken about another
+/// subject are another delivery: the claim key carries the subject, so
+/// it lands as its own record about its own subject instead of being
+/// reconciled into the first subject's event.
 #[tokio::test]
-async fn the_same_external_identity_and_bytes_for_another_subject_is_refused() {
+async fn the_same_external_identity_and_bytes_for_another_subject_is_a_new_record() {
     let fixture = Fixture::new();
-    fixture
+    let first = fixture
         .service
         .ingest(fixture.request_with("repo-a", "immutable-run", BYTES))
         .await
         .unwrap();
-    let result = fixture
+    let first_id = first.evidence_id().expect("accepted").clone();
+    let second = fixture
         .service
         .ingest(fixture.request_with("repo-b", "immutable-run", BYTES))
-        .await;
-    assert!(
-        result.is_err(),
-        "the colliding delivery must be refused, not misattributed: {result:?}"
-    );
-    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+        .await
+        .expect("the other subject's delivery lands on its own");
+    assert!(matches!(second, IngestionOutcome::Accepted { .. }));
+    assert_ne!(first_id, second.evidence_id().expect("accepted").clone());
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 2);
 }
 
 /// A delivery whose acceptance event was recorded under the legacy
@@ -387,6 +421,7 @@ async fn a_retry_straddling_the_identity_change_reconciles_with_its_legacy_event
     .producer(envelope.producer.clone())
     .idempotency_key(key)
     .typed_payload(EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(envelope.content_digest.to_string()),
         tenant_hrn: envelope.tenant_hrn.clone(),
         content_digest: envelope.content_digest.to_string(),
@@ -413,4 +448,135 @@ async fn a_retry_straddling_the_identity_change_reconciles_with_its_legacy_event
         "the record lands under the current identity: {accepted_id}"
     );
     assert_eq!(fixture.evidence.0.lock().unwrap().len(), 1);
+}
+
+/// A: the same producer, external identity and bytes under a different
+/// evidence type are a new delivery, not a repetition: reuse requires
+/// the whole claim (type included) to match the intended record.
+#[tokio::test]
+async fn a_different_evidence_type_is_a_new_record_not_a_reuse() {
+    let fixture = Fixture::new();
+    let first = fixture
+        .service
+        .ingest(fixture.request_typed(
+            "repo-a",
+            "immutable-run",
+            BYTES,
+            EvidenceType::BuildMetadata,
+        ))
+        .await
+        .unwrap();
+    let first_id = first.evidence_id().expect("accepted").clone();
+
+    let second = fixture
+        .service
+        .ingest(fixture.request_typed("repo-a", "immutable-run", BYTES, EvidenceType::Sbom))
+        .await
+        .unwrap();
+    assert!(
+        matches!(second, IngestionOutcome::Accepted { .. }),
+        "a different type is a new acceptance, got {second:?}"
+    );
+    assert_ne!(first_id, second.evidence_id().expect("accepted").clone());
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 2);
+}
+
+/// B: A-B-A interleaving over stable subjects. After B (same external
+/// identity, another subject) took the external index, retrying A
+/// finds its record by derived identity and reuses it -- no false
+/// conflict from a new observed_at -- and a later revision of A still
+/// supersedes A's record, found by scanning A's subject.
+#[tokio::test]
+async fn interleaved_subjects_still_reuse_and_revise_their_own_records() {
+    let fixture = Fixture::new();
+    let first = fixture
+        .service
+        .ingest(fixture.request_stable("repo-a", "immutable-run", BYTES))
+        .await
+        .unwrap();
+    let id_a = first.evidence_id().expect("accepted").clone();
+
+    fixture
+        .service
+        .ingest(fixture.request_stable("repo-b", "immutable-run", b"other bytes"))
+        .await
+        .unwrap();
+
+    // Retry of A with a later observed_at: same delivery identity.
+    let mut retry = fixture.request_stable("repo-a", "immutable-run", BYTES);
+    retry.envelope.observed_at = chrono::DateTime::from_timestamp(1_700_003_600, 0).unwrap();
+    retry.envelope.signature = fixture.auth.sign(&retry.envelope).unwrap();
+    assert_eq!(
+        fixture.service.ingest(retry).await.unwrap(),
+        IngestionOutcome::AlreadyAccepted {
+            evidence_id: id_a.clone()
+        }
+    );
+
+    // A later revision of A supersedes A's own record.
+    let revision = fixture
+        .service
+        .ingest(fixture.request_stable("repo-a", "immutable-run", b"revised bytes"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            revision,
+            IngestionOutcome::Revised { ref supersedes, .. } if *supersedes == id_a
+        ),
+        "the revision of A supersedes A's record, got {revision:?}"
+    );
+}
+
+/// E: a recorded event carrying different subjects is not this
+/// delivery, even under the same stable key and tenant.
+#[tokio::test]
+async fn a_recorded_event_for_other_subjects_does_not_confirm_this_delivery() {
+    let fixture = Fixture::new();
+    let request = fixture.request("repo-a");
+    let envelope = &request.envelope;
+    let key = IdempotencyKey::derive(
+        &envelope.producer,
+        &envelope.source,
+        &envelope.content_digest,
+        envelope.normalization.major_version(),
+    );
+    let other_subject = Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:eu-west-1:acme:Artifact/repo-b/{}-{}",
+        envelope.content_digest.algorithm, envelope.content_digest.value
+    ))
+    .unwrap();
+    let event = EventEnvelope::builder(
+        EventId::new("evt-other-subjects"),
+        envelope.tenant_hrn.clone(),
+        EventType::EvidenceAccepted,
+    )
+    .stream("tenant-acme", 0)
+    .occurred_at(envelope.observed_at)
+    .recorded_at(envelope.observed_at)
+    .producer(envelope.producer.clone())
+    .idempotency_key(key)
+    .typed_payload(EvidencePayload {
+        subjects: vec![other_subject],
+        evidence_id: EvidenceId::new(envelope.content_digest.to_string()),
+        tenant_hrn: envelope.tenant_hrn.clone(),
+        content_digest: envelope.content_digest.to_string(),
+        record_id: Some(EvidenceId::new("evd2-recorded-elsewhere")),
+        supersedes: None,
+        relation_claim: None,
+    })
+    .expect("the payload serializes")
+    .build();
+    fixture
+        .ledger
+        .append(ExpectedVersion::Absent, event)
+        .await
+        .expect("the seeded event lands");
+
+    let result = fixture.service.ingest(request).await;
+    assert!(
+        matches!(&result, Err(hodei_evidence::IngestionError::Contract(message)) if message.contains("subjects")),
+        "a different recorded subject set must refuse confirmation, got {result:?}"
+    );
+    assert_eq!(fixture.evidence.0.lock().unwrap().len(), 0);
 }

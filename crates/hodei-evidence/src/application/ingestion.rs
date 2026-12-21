@@ -110,12 +110,7 @@ impl EvidenceIngestion {
 
         // 4. The key of the delivery: the producer, the external identity,
         //    the content and the reading of the content.
-        let key = IdempotencyKey::derive(
-            &envelope.producer,
-            &envelope.source,
-            &envelope.content_digest,
-            envelope.normalization.major_version(),
-        );
+        let key = IdempotencyKey::derive_claim(&envelope);
 
         // 5. The content is preserved before the record exists: a claim
         //    without the bytes it claims cannot be checked later.
@@ -131,9 +126,19 @@ impl EvidenceIngestion {
         //    the claim it names: the same producer, external identity and
         //    bytes spoken about another subject (another repository, say)
         //    are another evidence, never a repetition or a revision of the
-        //    first one. Only a previous record over the same tenant and the
-        //    same subjects carries the delivery forward.
-        let previous = match envelope.source.external_id.as_deref() {
+        //    first one. Only a previous record over the same claim -- tenant,
+        //    subjects, kind, verification, schema and validity -- carries
+        //    the delivery forward.
+        //
+        // The external index names one record: the latest put under that
+        // identity. When another subject's delivery took it (A-B-A), the
+        // candidate this delivery needs is elsewhere: first by the derived
+        // record identity (a repetition finds its own record, whatever a
+        // different observed_at says), then by scanning this delivery's
+        // subjects for the latest record this producer filed under the
+        // same external identity and claim (a revision supersedes it).
+        let intended = record_from(&envelope);
+        let by_external = match envelope.source.external_id.as_deref() {
             Some(external_id) => self
                 .evidence_store
                 .find_by_external_id(&envelope.producer, external_id)
@@ -141,10 +146,24 @@ impl EvidenceIngestion {
                 .map_err(|error| IngestionError::Store(error.to_string()))?,
             None => None,
         };
-        let previous = previous.filter(|previous| {
-            previous.tenant_hrn() == &envelope.tenant_hrn
-                && previous.subject_refs() == envelope.subject_refs.as_slice()
-        });
+        let external_discarded = by_external.is_some()
+            && !by_external
+                .as_ref()
+                .is_some_and(|p| same_claim(p, &intended));
+        let mut previous = by_external.filter(|previous| same_claim(previous, &intended));
+        if previous.is_none()
+            && let Some(existing) = self
+                .evidence_store
+                .get(intended.id())
+                .await
+                .map_err(|error| IngestionError::Store(error.to_string()))?
+            && same_claim(&existing, &intended)
+        {
+            previous = Some(existing);
+        }
+        if previous.is_none() && external_discarded {
+            previous = self.revision_candidate(&envelope, &intended).await?;
+        }
 
         // The same bytes only reuse a compatible reading. The immutable record
         // identity cannot represent a different normalizer major version.
@@ -272,6 +291,49 @@ impl EvidenceIngestion {
         })
     }
 
+    /// The latest record this producer filed under the same external
+    /// identity and the same claim, over this delivery's subjects.
+    ///
+    /// The external index names only the latest put, so after another
+    /// subject's delivery took it, this subject's own previous record
+    /// is found by scanning its subjects -- the store already answers
+    /// per subject and account. The latest by recording moment (then
+    /// identity, for determinism) is the one a revision supersedes.
+    async fn revision_candidate(
+        &self,
+        envelope: &IngestionEnvelope,
+        intended: &EvidenceRecord,
+    ) -> Result<Option<EvidenceRecord>, IngestionError> {
+        let Some(external_id) = envelope.source.external_id.as_deref() else {
+            return Ok(None);
+        };
+        let mut subjects: Vec<&kernel::Hrn> = envelope.subject_refs.iter().collect();
+        if subjects.is_empty() {
+            subjects.push(&envelope.tenant_hrn);
+        }
+        let mut candidates: std::collections::BTreeMap<String, EvidenceRecord> =
+            std::collections::BTreeMap::new();
+        for subject in subjects {
+            let records = self
+                .evidence_store
+                .evidence_of_subject(envelope.tenant_hrn.account_id(), subject)
+                .await
+                .map_err(|error| IngestionError::Store(error.to_string()))?;
+            for record in records {
+                if record.producer() == &envelope.producer
+                    && record.source().external_id.as_deref() == Some(external_id)
+                    && same_claim(&record, intended)
+                {
+                    candidates.insert(record.id().to_string(), record);
+                }
+            }
+        }
+        Ok(candidates.into_values().max_by(|left, right| {
+            (left.recorded_at(), left.id().as_str())
+                .cmp(&(right.recorded_at(), right.id().as_str()))
+        }))
+    }
+
     /// Withdraws the graph support of an accepted evidence record.
     ///
     /// Appends an `EvidenceSuperseded` event naming the relation claim
@@ -298,12 +360,7 @@ impl EvidenceIngestion {
         envelope: &IngestionEnvelope,
         supersedes_record_id: &EvidenceId,
     ) -> Result<EventId, IngestionError> {
-        let key = IdempotencyKey::derive(
-            &envelope.producer,
-            &envelope.source,
-            &envelope.content_digest,
-            envelope.normalization.major_version(),
-        );
+        let key = IdempotencyKey::derive_claim(envelope);
         self.append_event(
             envelope,
             &key,
@@ -389,12 +446,7 @@ impl EvidenceIngestion {
         envelope: &IngestionEnvelope,
         reason: RejectionReason,
     ) -> Result<IngestionOutcome, IngestionError> {
-        let key = IdempotencyKey::derive(
-            &envelope.producer,
-            &envelope.source,
-            &envelope.content_digest,
-            envelope.normalization.major_version(),
-        );
+        let key = IdempotencyKey::derive_claim(envelope);
         let event_id = self
             .append_event(
                 envelope,
@@ -461,6 +513,7 @@ impl EvidenceIngestion {
         let intended = EvidencePayload {
             evidence_id: EvidenceId::new(envelope.content_digest.to_string()),
             tenant_hrn: envelope.tenant_hrn.clone(),
+            subjects: envelope.subject_refs.clone(),
             content_digest: envelope.content_digest.to_string(),
             record_id,
             supersedes,
@@ -605,7 +658,38 @@ impl EvidenceIngestion {
                 Self::verify_recorded(&stored, event_type, envelope, intended, supersedes_known)
                     .map(Some)
             }
-            Ok(None) => Ok(None),
+            Ok(None) => {
+                // An event recorded before the claim fields existed
+                // carries a legacy key. Probe it so a retry straddling
+                // the change confirms that event instead of appending
+                // a second acceptance for the same delivery; the
+                // recorded payload is still verified field by field.
+                let legacy = IdempotencyKey::derive(
+                    &envelope.producer,
+                    &envelope.source,
+                    &envelope.content_digest,
+                    envelope.normalization.major_version(),
+                );
+                if &legacy == key {
+                    return Ok(None);
+                }
+                match self
+                    .ledger
+                    .find_by_idempotency_key(stream, &legacy, event_type)
+                    .await
+                {
+                    Ok(Some(stored)) => Self::verify_recorded(
+                        &stored,
+                        event_type,
+                        envelope,
+                        intended,
+                        supersedes_known,
+                    )
+                    .map(Some),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(Self::unconfirmed(stream, error)),
+                }
+            }
             Err(error) => Err(Self::unconfirmed(stream, error)),
         }
     }
@@ -647,6 +731,12 @@ impl EvidenceIngestion {
                 "the event recorded for this delivery has a payload of an unexpected shape".into(),
             )
         })?;
+        // Subjects are compared when the recorded event carries them;
+        // events stored before the field existed read empty and do
+        // not fail a delivery whose other fields all verify.
+        if !payload.subjects.is_empty() && payload.subjects != intended.subjects {
+            return Err(differs("subjects"));
+        }
         if payload.evidence_id != intended.evidence_id {
             return Err(differs("evidence identity"));
         }
@@ -845,6 +935,27 @@ pub fn evidence_identity(envelope: &IngestionEnvelope) -> String {
     enc_optional(&mut identity, envelope.source.external_id.as_deref());
     enc_field(&mut identity, &envelope.content_digest.to_string());
     identity
+}
+
+/// Whether two records carry the same claim: the same scope, subjects,
+/// kind, verification, schema and validity.
+///
+/// This is the comparison reuse and revision stand on. Moments are not
+/// part of a claim -- `observed_at` and `recorded_at` say when a
+/// delivery happened, not what it claims -- and neither is the
+/// normalization reading beyond its major version, which the shortcut
+/// checks separately. A delivery whose claim differs in any of these
+/// is a new delivery, never a repetition of the stored record.
+fn same_claim(record: &EvidenceRecord, intended: &EvidenceRecord) -> bool {
+    record.tenant_hrn() == intended.tenant_hrn()
+        && record.subject_refs() == intended.subject_refs()
+        && record.evidence_type() == intended.evidence_type()
+        && record.producer() == intended.producer()
+        && record.verification() == intended.verification()
+        && record.schema_uri() == intended.schema_uri()
+        && record.schema_version() == intended.schema_version()
+        && record.valid_from() == intended.valid_from()
+        && record.valid_to() == intended.valid_to()
 }
 
 /// The record of the evidence of an envelope.

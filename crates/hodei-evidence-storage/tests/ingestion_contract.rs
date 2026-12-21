@@ -1312,6 +1312,7 @@ async fn a_foreign_event_with_the_same_id_is_not_taken_as_good() {
     .producer(Producer::new("connector", "contract-producer"))
     .idempotency_key(key)
     .typed_payload(hodei_evidence::EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(digest.to_string()),
         tenant_hrn: subject_hrn(),
         content_digest: digest.to_string(),
@@ -1500,6 +1501,7 @@ async fn seed_accepted(
     .recorded_at(moment)
     .producer(Producer::new("connector", "contract-producer"))
     .typed_payload(hodei_evidence::EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(digest.to_string()),
         tenant_hrn: subject_hrn(),
         content_digest: digest.to_string(),

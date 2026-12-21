@@ -302,12 +302,7 @@ impl Rig {
     }
 
     fn key_of(&self, request: &IngestionRequest) -> IdempotencyKey {
-        IdempotencyKey::derive(
-            &request.envelope.producer,
-            &request.envelope.source,
-            &request.envelope.content_digest,
-            request.envelope.normalization.major_version(),
-        )
+        IdempotencyKey::derive_claim(&request.envelope)
     }
 }
 
@@ -552,6 +547,7 @@ async fn a_key_beyond_the_first_page_is_found_without_duplicate() {
         .recorded_at(chrono::Utc::now())
         .producer(Producer::new("connector", "pipelinek"))
         .typed_payload(hodei_evidence::EvidencePayload {
+            subjects: vec![],
             evidence_id: EvidenceId::new(digest.clone()),
             tenant_hrn: rig.subject.clone(),
             content_digest: digest,

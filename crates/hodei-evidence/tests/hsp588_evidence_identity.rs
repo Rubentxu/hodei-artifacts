@@ -122,6 +122,7 @@ fn evidence_node(repository: &str, record_id: &str) -> Hrn {
 /// concrete record (the evidence).
 fn accepted_event(id: &str, repository: &str, record_id: &str) -> EventEnvelope {
     let payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(digest().to_string()),
         tenant_hrn: artifact(repository),
         content_digest: digest().to_string(),
@@ -173,6 +174,7 @@ fn two_producers_on_the_same_bytes_keep_two_supports() {
 fn withdrawing_one_support_names_that_record_only() {
     let projector = EvidenceGraphProjector::new();
     let payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(digest().to_string()),
         tenant_hrn: artifact("repo-a"),
         content_digest: digest().to_string(),
@@ -216,6 +218,7 @@ fn withdrawing_one_support_names_that_record_only() {
 #[test]
 fn a_historical_event_without_record_id_still_projects() {
     let mut value = serde_json::to_value(EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("evd-record-one"),
         tenant_hrn: artifact("repo-a"),
         content_digest: digest().to_string(),
@@ -301,6 +304,7 @@ fn withdrawing_a_legacy_support_names_its_digest_only() {
     let projector = EvidenceGraphProjector::new();
     let legacy = format!("evd-sbom-p1-ext-{}", digest());
     let payload = EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new(digest().to_string()),
         tenant_hrn: artifact("repo-a"),
         content_digest: digest().to_string(),
@@ -351,5 +355,27 @@ fn the_same_tuple_derives_the_same_identity() {
     assert_ne!(
         evidence_identity(&envelope_in("repo-a")),
         evidence_identity(&doubled)
+    );
+}
+
+/// F: the evidence node name must not collapse identities that differ
+/// only where the HRN flattening replaces ':' with '-'.
+#[test]
+fn evidence_nodes_do_not_collide_across_a_flattened_colon() {
+    let tenant = artifact("repo-a");
+    let colon =
+        hodei_evidence::application::projector::evidence_hrn(&tenant, &EvidenceId::new("evd2-a:b"));
+    let hyphen =
+        hodei_evidence::application::projector::evidence_hrn(&tenant, &EvidenceId::new("evd2-a-b"));
+    assert_ne!(
+        colon.to_string(),
+        hyphen.to_string(),
+        "identities differing only by ':' vs '-' must name different nodes"
+    );
+    assert_eq!(
+        colon.to_string(),
+        hodei_evidence::application::projector::evidence_hrn(&tenant, &EvidenceId::new("evd2-a:b"))
+            .to_string(),
+        "the same identity names the same node"
     );
 }

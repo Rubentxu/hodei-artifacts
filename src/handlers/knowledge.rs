@@ -439,21 +439,17 @@ pub(crate) async fn evidence_view(
     // The accredited relations: the edges of the projected graph that
     // name this record as their support. A historical support names
     // only the content digest: it accredits this record only when it
-    // is the sole holder of that digest over the subject, never every
-    // record that shares the bytes. A subject that cannot be read
-    // answers exact identity only.
-    let mut digest_holders = 0usize;
-    for subject in record.subject_refs() {
-        if let Ok(holders) = stores.evidence.evidence_of_subject(account, subject).await {
-            digest_holders = holders
-                .iter()
-                .filter(|held| held.content().digest == record.content().digest)
-                .count();
-            break;
-        }
-    }
+    // is the sole holder of that digest over the subject of the
+    // relation, never every record that shares the bytes. The count
+    // is per subject -- another subject may hold the same bytes under
+    // more records -- and a subject that cannot be read answers exact
+    // identity only, so its digest-named relations stay unattributed.
     let mut relations = Vec::new();
     for subject in record.subject_refs() {
+        let digest_holders = match stores.evidence.evidence_of_subject(account, subject).await {
+            Ok(holders) => digest_holders_of(&holders, &record.content().digest),
+            Err(_) => 0,
+        };
         let from = stores
             .graph
             .relations_from(record.tenant_hrn(), subject)
@@ -673,6 +669,17 @@ fn resolve_support<'a>(
         Some([_, ..]) => SupportResolution::Indeterminate,
         _ => SupportResolution::Absent,
     }
+}
+
+/// How many of `records` hold `digest`: the holder count a digest
+/// citation over one subject is weighed against. It is per subject --
+/// the records of another subject holding the same bytes say nothing
+/// about this subject's citation.
+fn digest_holders_of(records: &[EvidenceRecord], digest: &ContentDigest) -> usize {
+    records
+        .iter()
+        .filter(|held| held.content().digest == *digest)
+        .count()
 }
 
 /// Whether a support recorded on a relation names `record`: by its
@@ -1137,10 +1144,11 @@ pub(crate) async fn run_admission(
     let ledger = DgraphEventLedger::open(stores.client.clone(), account)
         .await
         .map_err(|_| KnowledgeApiError::Unavailable)?;
+    let ledger_port: Arc<dyn hodei_evidence::ports::EventLedger> = Arc::new(ledger);
     let ingestion = EvidenceIngestion::new(
         Arc::new(BlobContent::new(stores.blob.clone())),
         stores.evidence.clone(),
-        Arc::new(ledger),
+        ledger_port.clone(),
         authenticator.clone(),
     );
     envelope.signature = authenticator
@@ -1186,19 +1194,57 @@ pub(crate) async fn run_admission(
         .await
         .map_err(|_| KnowledgeApiError::Unavailable)?
         .ok_or(KnowledgeApiError::Unavailable)?;
-    Ok(admission_response(
-        result,
-        &record,
-        allowance
-            .accredited_relation
-            .as_ref()
-            .map(|relation| relation.as_str().to_string()),
-    ))
+    // The accredited relation is read from the confirmed acceptance
+    // event -- the claim that was persisted with this delivery -- not
+    // from the profile's current grant, which may have moved since.
+    // An acceptance whose event cannot be read back is not reported.
+    let accredited_relation =
+        persisted_accredited_relation(&ledger_port, account, &envelope).await?;
+    Ok(admission_response(result, &record, accredited_relation))
+}
+
+/// The accredited relation the confirmed acceptance event persisted
+/// for this delivery, when it persisted one.
+///
+/// The envelope is the one this admission delivered (its signature is
+/// the only difference the ingest copy carries), so its stable key
+/// finds the acceptance event the ledger confirmed. A profile that
+/// grants no relation persists no claim, and the answer carries none.
+async fn persisted_accredited_relation(
+    ledger: &Arc<dyn hodei_evidence::ports::EventLedger>,
+    account: &str,
+    envelope: &IngestionEnvelope,
+) -> Result<Option<String>, KnowledgeApiError> {
+    use hodei_evidence::domain::event::{EventType, EvidencePayload};
+    use hodei_evidence::domain::idempotency::IdempotencyKey;
+    use hodei_evidence::ports::EventLedger as _;
+    let key = IdempotencyKey::derive_claim(envelope);
+    let stream = format!("tenant-{account}");
+    let stored = ledger
+        .find_by_idempotency_key(&stream, &key, &EventType::EvidenceAccepted)
+        .await
+        .map_err(|_| KnowledgeApiError::Unavailable)?
+        .ok_or(KnowledgeApiError::Unavailable)?;
+    let payload: EvidencePayload = stored
+        .payload_as()
+        .map_err(|_| KnowledgeApiError::Unavailable)?;
+    Ok(accredited_relation_of(&payload))
+}
+
+/// The accredited relation a persisted acceptance payload carries.
+fn accredited_relation_of(
+    payload: &hodei_evidence::domain::event::EvidencePayload,
+) -> Option<String> {
+    payload
+        .relation_claim
+        .as_ref()
+        .map(|claim| claim.relation.as_str().to_string())
 }
 
 /// The answer of an admission, from the confirmed record: its subject,
 /// its digest and its persisted verification. The accredited relation
-/// is the profile's grant, which the record does not carry.
+/// is the one the confirmed acceptance event persisted, which the
+/// caller reads from the ledger and passes in.
 fn admission_response(
     result: &'static str,
     record: &EvidenceRecord,
@@ -1504,6 +1550,71 @@ mod tests {
             resolve_support("sha256:absent", &by_identity, &one),
             SupportResolution::Absent
         ));
+    }
+
+    /// C: holder counts are per subject. The same record's digest is
+    /// sole-held over one subject and shared over another; each
+    /// subject's relations are weighed against its own count.
+    #[test]
+    fn digest_holders_are_counted_per_subject() {
+        let held = record("evd-held", "aa");
+        let other = record("evd-other", "aa");
+        let digest = held.content().digest.clone();
+        let over_a = vec![held.clone()];
+        let over_b = vec![held.clone(), other.clone()];
+        assert_eq!(digest_holders_of(&over_a, &digest), 1);
+        assert_eq!(digest_holders_of(&over_b, &digest), 2);
+        let support = digest.to_string();
+        assert!(support_names_record(
+            &support,
+            &held,
+            digest_holders_of(&over_a, &digest)
+        ));
+        assert!(!support_names_record(
+            &support,
+            &held,
+            digest_holders_of(&over_b, &digest)
+        ));
+        assert!(support_names_record(
+            "evd-held",
+            &held,
+            digest_holders_of(&over_b, &digest)
+        ));
+    }
+
+    /// D: the accredited relation read off a persisted acceptance
+    /// payload is the claim it recorded, or none when it recorded
+    /// none -- never a grant looked up elsewhere.
+    #[test]
+    fn the_accredited_relation_comes_from_the_persisted_claim() {
+        use hodei_evidence::domain::event::EvidencePayload;
+        use hodei_evidence::domain::graph::{NodeKind, RelationClaim, RelationType};
+        let tenant = Hrn::from_string("hrn:hodei:artifacts:eu:acme:artifact/repo/sha256-abc")
+            .expect("an hrn");
+        let with_claim = EvidencePayload {
+            evidence_id: EvidenceId::new("evd-1"),
+            tenant_hrn: tenant.clone(),
+            subjects: vec![tenant.clone()],
+            content_digest: "sha256:aa".into(),
+            record_id: None,
+            supersedes: None,
+            relation_claim: Some(RelationClaim {
+                relation: RelationType::DescribedBy,
+                from: tenant.clone(),
+                to: tenant.clone(),
+                from_kind: NodeKind::Artifact,
+                to_kind: NodeKind::Evidence,
+            }),
+        };
+        assert_eq!(
+            accredited_relation_of(&with_claim).as_deref(),
+            Some("described_by")
+        );
+        let without_claim = EvidencePayload {
+            relation_claim: None,
+            ..with_claim
+        };
+        assert_eq!(accredited_relation_of(&without_claim), None);
     }
 
     /// The detail accredits a digest-named relation only to the sole

@@ -157,6 +157,7 @@ fn c6_a_reader_knows_which_versions_it_can_read() {
 #[test]
 fn the_event_carries_the_history_and_its_payload() {
     let payload = hodei_evidence::EvidencePayload {
+        subjects: vec![],
         evidence_id: EvidenceId::new("evd-1"),
         tenant_hrn: account(),
         content_digest: digest("a").to_string(),

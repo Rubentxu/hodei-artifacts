@@ -26,17 +26,23 @@ use crate::ports::graph::GraphProjector;
 /// The evidence lives in the account of the tenant that produced it, with
 /// its own kind of resource, so that a node of the graph is named the same
 /// way wherever it appears.
+///
+/// The node is named by the SHA-256 of the complete identity, not by
+/// the identity flattened into the HRN: flattening `:` to `-` would
+/// name the same node for two identities that differ only there. The
+/// hash is one-way on purpose -- the node is an anchor in the graph,
+/// and the identity itself travels in the record, in the event payload
+/// and in the relation support that names it.
 pub fn evidence_hrn(tenant: &kernel::Hrn, id: &crate::domain::evidence::EvidenceId) -> kernel::Hrn {
-    // The identity of an evidence carries the algorithm of its digest, and
-    // an identity does not hold a colon.
-    let safe = id.as_str().replace(':', "-");
+    use sha2::Digest;
+    let hashed = format!("{:x}", sha2::Sha256::digest(id.as_str().as_bytes()));
     kernel::Hrn::from_string(&format!(
         "hrn:{}:{}:{}:{}:Evidence/{}",
         tenant.partition(),
         tenant.service(),
         tenant.region(),
         tenant.account_id(),
-        safe
+        hashed
     ))
     .expect("the identity of an evidence is a valid HRN")
 }

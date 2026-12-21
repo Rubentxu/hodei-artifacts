@@ -171,7 +171,7 @@ async fn record_missing(
 /// Anything else names no record this way.
 fn record_id_of_claim(claim: &RelationClaim) -> Option<EvidenceId> {
     let text = claim.to.to_string();
-    let resource = text.splitn(2, ":Evidence/").nth(1)?;
+    let resource = text.split_once(":Evidence/")?.1;
     let tail = "-sha256-";
     let hex_start = resource.len().checked_sub(tail.len() + 64)?;
     let (prefix, tail_and_hex) = resource.split_at(hex_start);
@@ -421,19 +421,40 @@ mod tests {
         }
     }
 
-    /// The claim reconstruction reads the record back from the evidence
-    /// node even when the identity itself carries `/` separators, in
-    /// either derivation era: the digest tail is anchored at the end.
+    /// A claim as historical events recorded it: the evidence node
+    /// named by the identity with its colons flattened.
+    fn legacy_claim_to(identity: &str) -> RelationClaim {
+        let tenant = kernel::Hrn::from_string("hrn:hodei:artifacts:eu:acme:Artifact/repo-a/x")
+            .expect("an hrn");
+        let flattened = identity.replace(':', "-");
+        let to =
+            kernel::Hrn::from_string(&format!("hrn:hodei:artifacts:eu:acme:Evidence/{flattened}"))
+                .expect("a legacy evidence hrn");
+        RelationClaim {
+            relation: RelationType::Produced,
+            from: tenant,
+            to,
+            from_kind: NodeKind::Artifact,
+            to_kind: NodeKind::Evidence,
+        }
+    }
+
+    /// The claim reconstruction reads the record back from a legacy
+    /// evidence node even when the identity itself carries `/`
+    /// separators: the digest tail is anchored at the end. Current
+    /// nodes are named by hash of the identity and name no record
+    /// this way -- their events carry `record_id` in the payload.
     #[test]
-    fn a_claim_names_its_record_back_through_the_evidence_node() {
+    fn a_legacy_claim_names_its_record_back_through_the_evidence_node() {
         let hex = "a".repeat(64);
         for identity in [
             format!("evd2-71-x/y/z-sbom71-sha256:{hex}"),
             format!("evd-sbom-p1-acme/path/file.bin-sha256:{hex}"),
         ] {
             let recovered =
-                record_id_of_claim(&claim_to(&identity)).expect("the claim names a record");
+                record_id_of_claim(&legacy_claim_to(&identity)).expect("the claim names a record");
             assert_eq!(recovered.as_str(), identity);
+            assert!(record_id_of_claim(&claim_to(&identity)).is_none());
         }
     }
 

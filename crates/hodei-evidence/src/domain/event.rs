@@ -233,6 +233,16 @@ pub struct EvidencePayload {
     pub evidence_id: EvidenceId,
     /// The account it belongs to.
     pub tenant_hrn: Hrn,
+    /// The subjects the evidence speaks about, as the delivery named
+    /// them.
+    ///
+    /// Events stored before this field existed read as empty, and a
+    /// reconciliation does not compare subjects against an event that
+    /// does not carry them. When the recorded event does carry them,
+    /// they must match the delivery exactly: an event recorded for
+    /// another subject is not this delivery, even under a shared key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<Hrn>,
     /// The digest of its content.
     pub content_digest: String,
     /// The identity of the evidence record this event accepts or
