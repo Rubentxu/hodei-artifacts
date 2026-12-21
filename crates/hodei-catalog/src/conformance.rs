@@ -229,6 +229,23 @@ impl ConformanceCell {
         }
         stems
     }
+
+    /// How many of the cell's cases drive a native client of its format,
+    /// counted per case with [`ConformanceCase::is_native_for`].
+    ///
+    /// The count is per case and never per cell: a mixed cell (native and
+    /// protocol cases together) counts its native cases here and its
+    /// protocol cases in [`ConformanceCell::protocol_case_count`], so an
+    /// accreditation of one native case never inflates the other cases
+    /// the cell declares (HSP-593).
+    pub fn native_case_count(&self) -> usize {
+        self.native_client_cases().count()
+    }
+
+    /// How many of the cell's cases exercise only the wire.
+    pub fn protocol_case_count(&self) -> usize {
+        self.cases.len() - self.native_case_count()
+    }
 }
 
 /// The suites that verify a served cell (protocol and native client suites).
@@ -267,7 +284,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
             &["hsp110_maven_remote_e2e", "hsp110_maven_cli"]
         }
         (RepositoryFormat::Npm, RepositoryMode::Hosted) => &["hsp111_npm_e2e", "hsp111_npm_cli"],
-        (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_e2e"],
+        (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_e2e", "hsp111_npm_cli"],
         (RepositoryFormat::Npm, RepositoryMode::Group) => &["hsp111_npm_cli", "hsp111_npm_e2e"],
         (RepositoryFormat::PyPi, RepositoryMode::Hosted) => &["hsp112_pypi_e2e", "hsp112_pypi_cli"],
         (RepositoryFormat::PyPi, RepositoryMode::Proxy) => &["hsp112_pypi_e2e"],
@@ -287,7 +304,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::NuGet, RepositoryMode::Proxy) => &["hsp120_nuget_e2e"],
         (RepositoryFormat::NuGet, RepositoryMode::Group) => &["hsp231_nuget_group"],
         (RepositoryFormat::Go, RepositoryMode::Hosted) => &["hsp121_go_e2e", "hsp121_go_client"],
-        (RepositoryFormat::Go, RepositoryMode::Proxy) => &["hsp121_go_e2e"],
+        (RepositoryFormat::Go, RepositoryMode::Proxy) => &["hsp121_go_e2e", "hsp121_go_client"],
         (RepositoryFormat::Go, RepositoryMode::Group) => &["hsp232_go_group"],
         (RepositoryFormat::Apt, RepositoryMode::Hosted) => &[
             "hsp122_apt_e2e",
@@ -489,14 +506,26 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "npm",
             modality: "hosted",
         }],
-        // The npm CLI cases resolve through the group, never against a
-        // proxy repository directly: the proxy cell is protocol-only.
-        (Npm, Proxy) => &[ConformanceCase {
-            suite: "hsp111_npm_e2e",
-            case: "proxies_and_groups_do_not_accept_publications",
-            client: "http",
-            modality: "proxy",
-        }],
+        // HSP-593 AC2: the direct proxy is accredited with the real
+        // `npm` too (HSP-361) — the case installs a scoped package
+        // exclusively through the direct proxy, with the upstream
+        // blocked on the second install. It existed in the suite
+        // undeclared; the group cases beside it never accredited this
+        // cell, and still do not: modality binds per case.
+        (Npm, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp111_npm_cli",
+                case: "npm_installs_through_direct_proxy_and_its_cache_serves_when_upstream_is_blocked",
+                client: "npm",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp111_npm_e2e",
+                case: "proxies_and_groups_do_not_accept_publications",
+                client: "http",
+                modality: "proxy",
+            },
+        ],
         (Npm, Group) => &[ConformanceCase {
             suite: "hsp111_npm_cli",
             case: "npm_installs_through_a_group_and_again_offline_from_the_cache",
@@ -509,12 +538,26 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "pip",
             modality: "hosted",
         }],
-        (PyPi, Proxy) => &[ConformanceCase {
-            suite: "hsp112_pypi_e2e",
-            case: "a_proxy_serves_the_index_of_its_upstream_without_its_html",
-            client: "http",
-            modality: "proxy",
-        }],
+        // HSP-593 AC2: the direct proxy is accredited with the real
+        // `pip` too — the case downloads a wheel through the proxy's
+        // Simple API with an isolated client cache and serves again
+        // from the proxy's cache with the upstream gone. It existed in
+        // the suite undeclared; the cell stayed protocol-only while the
+        // proof was already on disk.
+        (PyPi, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp112_pypi_e2e",
+                case: "pip_downloads_a_wheel_through_the_proxy_and_its_cache_serves_when_the_upstream_dies",
+                client: "pip",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp112_pypi_e2e",
+                case: "a_proxy_serves_the_index_of_its_upstream_without_its_html",
+                client: "http",
+                modality: "proxy",
+            },
+        ],
         (PyPi, Group) => &[ConformanceCase {
             suite: "hsp226_pypi_registry_real",
             case: "ac1_pip_download_resolves_the_pinned_version_through_the_group",
@@ -545,12 +588,24 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "dotnet",
             modality: "hosted",
         }],
-        (NuGet, Proxy) => &[ConformanceCase {
-            suite: "hsp120_nuget_e2e",
-            case: "the_proxy_caches_the_package_and_survives_without_network",
-            client: "http",
-            modality: "proxy",
-        }],
+        // HSP-593 AC2: the direct proxy is accredited with the real
+        // `dotnet` too — the case restores through the proxy as the
+        // only source and a second client is served from its cache. It
+        // existed in the suite undeclared.
+        (NuGet, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp120_nuget_e2e",
+                case: "the_real_dotnet_client_restores_through_the_proxy_and_the_cache_serves_the_second_client",
+                client: "dotnet",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp120_nuget_e2e",
+                case: "the_proxy_caches_the_package_and_survives_without_network",
+                client: "http",
+                modality: "proxy",
+            },
+        ],
         (NuGet, Group) => &[ConformanceCase {
             suite: "hsp231_nuget_group",
             case: "dotnet_restore_resolves_hosted_and_nuget_org_via_group_with_identical_hashes",
@@ -563,12 +618,24 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "go",
             modality: "hosted",
         }],
-        (Go, Proxy) => &[ConformanceCase {
-            suite: "hsp121_go_e2e",
-            case: "the_proxy_caches_the_module_and_survives_without_network",
-            client: "http",
-            modality: "proxy",
-        }],
+        // HSP-593 AC2: the direct proxy is accredited with the real
+        // `go` too — the case downloads through the proxy and again
+        // from its cache without upstream. It existed in the client
+        // suite, which the proxy cell did not declare.
+        (Go, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp121_go_client",
+                case: "the_real_go_client_downloads_through_the_proxy_and_again_from_its_cache_without_upstream",
+                client: "go",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp121_go_e2e",
+                case: "the_proxy_caches_the_module_and_survives_without_network",
+                client: "http",
+                modality: "proxy",
+            },
+        ],
         (Go, Group) => &[ConformanceCase {
             suite: "hsp232_go_group",
             case: "the_group_of_go_assembles_the_versions_and_resolves_them_from_one_member",
@@ -592,32 +659,65 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
         // The composed apt cells are verified against a real graph on the
         // wire: the proxy precedence with plain HTTP reads, and the group
         // snapshot coherence with the real gpgv verifying the served
-        // signatures. No real `apt-get` runs against a proxy or a group
-        // yet, so neither cell claims a native client.
-        (Apt, Proxy) => &[ConformanceCase {
-            suite: "hsp195_apt_dgraph_it",
-            case: "hsp295_dgraph_apt_proxy_precedes_hosted_with_persisted_provenance",
-            client: "http",
-            modality: "proxy",
-        }],
-        (Apt, Group) => &[ConformanceCase {
-            suite: "hsp195_apt_dgraph_it",
-            case: "hsp295_dgraph_apt_group_snapshot_stays_coherent_during_publication",
-            client: "gpgv",
-            modality: "group",
-        }],
+        // signatures. HSP-593 AC2: both cells are accredited with the
+        // real `apt-get` too — the direct-proxy case installs through
+        // the proxy and again offline from its cache, and the group
+        // case installs hosted and proxy packages through the group
+        // under the Hodei signature. Both existed in the suite
+        // undeclared; the gpgv and HTTP cases stay as protocol cases
+        // beside them, counted per case, never as native ones.
+        (Apt, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp195_apt_dgraph_it",
+                case: "the_real_apt_client_installs_via_direct_proxy_and_offline_cache",
+                client: "apt",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp195_apt_dgraph_it",
+                case: "hsp295_dgraph_apt_proxy_precedes_hosted_with_persisted_provenance",
+                client: "http",
+                modality: "proxy",
+            },
+        ],
+        (Apt, Group) => &[
+            ConformanceCase {
+                suite: "hsp195_apt_dgraph_it",
+                case: "the_real_apt_client_installs_via_apt_group_with_hodei_signature",
+                client: "apt",
+                modality: "group",
+            },
+            ConformanceCase {
+                suite: "hsp195_apt_dgraph_it",
+                case: "hsp295_dgraph_apt_group_snapshot_stays_coherent_during_publication",
+                client: "gpgv",
+                modality: "group",
+            },
+        ],
         (Rpm, Hosted) => &[ConformanceCase {
             suite: "hsp122_yum_client",
             case: "the_real_dnf_client_installs_and_verifies_the_signed_metadata",
             client: "dnf",
             modality: "hosted",
         }],
-        (Rpm, Proxy) => &[ConformanceCase {
-            suite: "hsp235_rpm_proxy",
-            case: "the_second_download_and_offline_use_the_committed_snapshot",
-            client: "http",
-            modality: "proxy",
-        }],
+        // HSP-593 AC2: the direct proxy is accredited with the real
+        // `dnf` too — the case installs a real package through the
+        // direct proxy and again offline from the committed snapshot.
+        // It existed in the suite undeclared.
+        (Rpm, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp235_rpm_proxy",
+                case: "a_real_dnf_client_installs_through_the_direct_proxy_and_again_offline",
+                client: "dnf",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp235_rpm_proxy",
+                case: "the_second_download_and_offline_use_the_committed_snapshot",
+                client: "http",
+                modality: "proxy",
+            },
+        ],
         (Rpm, Group) => &[ConformanceCase {
             suite: "hsp236_rpm_group",
             case: "ac1_real_dnf_installs_hosted_and_proxy_packages_through_group_with_hodei_signature",
@@ -1001,21 +1101,22 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
              group (hsp110_maven_cli), and no standalone mvn-against-proxy case is declared yet"
         }
         (RepositoryFormat::Npm, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp111_npm_e2e); the real npm resolves through the group \
-             (hsp111_npm_cli, hsp225_npm_registry_real), and no standalone npm-against-proxy \
-             case is declared yet"
+            "the real npm installs through the direct proxy and again from its cache with              the upstream blocked (hsp111_npm_cli, HSP-361); the protocol publications case              stays declared beside it, counted per case, and the group cases never accredit              this cell (HSP-593)"
         }
         (RepositoryFormat::PyPi, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp112_pypi_e2e); standalone pip proxy accreditation is not \
-             declared yet (group pip download is accredited in hsp226_pypi_registry_real)"
+            "the real pip downloads a wheel through the direct proxy and again from its cache \
+             with the upstream gone (hsp112_pypi_e2e); the protocol index case stays declared \
+             beside it, counted per case (HSP-593)"
         }
         (RepositoryFormat::NuGet, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp120_nuget_e2e); standalone dotnet proxy accreditation is \
-             not declared yet (group dotnet restore is accredited in hsp231_nuget_group)"
+            "the real dotnet restores through the direct proxy as the only source and a second \
+             client is served from its cache (hsp120_nuget_e2e); the protocol cache case stays \
+             declared beside it, counted per case (HSP-593)"
         }
         (RepositoryFormat::Go, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp121_go_e2e); standalone go proxy accreditation is not \
-             declared yet (hsp121_go_client tests hosted only)"
+            "the real go client downloads through the direct proxy and again from its cache \
+             without upstream (hsp121_go_client); the protocol cache case stays declared \
+             beside it, counted per case (HSP-593)"
         }
         (RepositoryFormat::Go, RepositoryMode::Group) => {
             "a go group resolves a version from a single member: its .info, .mod and .zip never come from two members, so the go.sum of the client describes one version"
@@ -1037,8 +1138,9 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         // client's, exercised in hsp235_rpm_proxy, and the server's only part
         // is serving the bytes faithfully so the client's check is meaningful.
         (RepositoryFormat::Rpm, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp235_rpm_proxy); standalone dnf proxy accreditation is not \
-             declared yet (group dnf install is accredited in hsp236_rpm_group). Guarantees, \
+            "the real dnf installs a package through the direct proxy and again offline from \
+             the committed snapshot (hsp235_rpm_proxy); the protocol snapshot case stays \
+             declared beside it, counted per case (HSP-593). Guarantees, \
              named apart: the repomd signature is verified by the real dnf5 client \
              (repo_gpgcheck=1) against the upstream key the proxy serves; the package checksum \
              is verified by the proxy against the committed primary (tampered content fails \
@@ -1061,14 +1163,14 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
              the fixture runs gpgcheck=0"
         }
         (RepositoryFormat::Apt, RepositoryMode::Proxy) => {
-            "protocol-verified only over a real graph (hsp195_apt_dgraph_it); the real apt-get \
-             runs against hosted repositories, and no standalone apt-get-against-proxy case is \
-             declared yet"
+            "the real apt-get installs through the direct proxy and again offline from its \
+             cache (hsp195_apt_dgraph_it); the protocol precedence case over a real graph stays \
+             declared beside it, counted per case (HSP-593)"
         }
         (RepositoryFormat::Apt, RepositoryMode::Group) => {
-            "protocol-verified only over a real graph: the group snapshot is verified with the \
-             real gpgv (hsp195_apt_dgraph_it), and no standalone apt-get-against-group case is \
-             declared yet"
+            "the real apt-get installs hosted and proxy packages through the group under the \
+             Hodei signature (hsp195_apt_dgraph_it); the group snapshot coherence case stays \
+             declared beside it as protocol evidence (real gpgv), counted per case (HSP-593)"
         }
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             "private module registry (terraform-module-registry), not a provider origin registry"
@@ -1188,6 +1290,79 @@ pub fn matrix() -> Vec<ConformanceCell> {
                 .map(move |mode| cell(*format, *mode))
         })
         .collect()
+}
+
+/// How many declared cases a matrix holds, split per case between the
+/// ones that drive a native client and the ones that only exercise the
+/// wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaseCounts {
+    /// Every declared case, native and protocol together.
+    pub total: usize,
+    /// Cases driving a real native client of their cell's format.
+    pub native: usize,
+    /// Cases exercising only the wire.
+    pub protocol: usize,
+}
+
+/// What can fail when a matrix is counted per case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountFailure {
+    /// The same concrete case is declared more than once: one case, one
+    /// cell. Counting it twice would inflate the totals the count exists
+    /// to keep honest, so the count refuses instead (HSP-593).
+    DuplicatedCase {
+        /// The reference declared more than once.
+        reference: String,
+    },
+}
+
+impl std::fmt::Display for CountFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CountFailure::DuplicatedCase { reference } => write!(
+                f,
+                "the case `{reference}` is declared more than once: one case, one cell, and a duplicated case is never counted twice"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CountFailure {}
+
+/// Count the declared cases of `cells`, per case, by the native-client
+/// predicate the registry already uses ([`ConformanceCase::is_native_for`]).
+///
+/// A cell's accreditation status is a cell-level fact ("at least one
+/// native case"): counting whole cells as native inflates the native
+/// total whenever a cell mixes native and protocol cases. This count
+/// never does that: each case is classified on its own client's merits,
+/// and a case declared twice is an explicit error
+/// ([`CountFailure::DuplicatedCase`]), never a double count — the same
+/// rule [`audit`] enforces as [`AuditFailure::CaseReused`], at counting
+/// time (HSP-593).
+pub fn count_cases(cells: &[ConformanceCell]) -> Result<CaseCounts, CountFailure> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut counts = CaseCounts {
+        total: 0,
+        native: 0,
+        protocol: 0,
+    };
+    for cell in cells {
+        for case in cell.cases {
+            let reference = case.reference();
+            if !seen.insert(reference.clone()) {
+                return Err(CountFailure::DuplicatedCase { reference });
+            }
+            counts.total += 1;
+            if case.is_native_for(cell.format) {
+                counts.native += 1;
+            } else {
+                counts.protocol += 1;
+            }
+        }
+    }
+    Ok(counts)
 }
 
 /// The modality pairs this release serves, derived from the registry.
@@ -2846,13 +3021,18 @@ mod tests {
     /// native-client evidence or with an HTTP-only suite must fail.
     #[test]
     fn protocol_only_modality_cannot_claim_native_client_accreditation() {
-        let rpm_proxy = cell(RepositoryFormat::Rpm, RepositoryMode::Proxy);
-        assert_eq!(rpm_proxy.status, Accreditation::ProtocolOnly);
-        assert!(rpm_proxy.native_client_cases().next().is_none());
+        // HSP-593 AC2 reconciled PyPI, NuGet, Go, RPM and APT proxy (and
+        // APT group) with the native cases that already existed on
+        // disk, so they are no longer the protocol-only example. The
+        // maven proxy still is: the real `mvn` resolves through the
+        // group, and no standalone mvn-against-proxy case exists.
+        let maven_proxy = cell(RepositoryFormat::Maven2, RepositoryMode::Proxy);
+        assert_eq!(maven_proxy.status, Accreditation::ProtocolOnly);
+        assert!(maven_proxy.native_client_cases().next().is_none());
 
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
-            if cell.format == RepositoryFormat::Rpm && cell.mode == RepositoryMode::Proxy {
+            if cell.format == RepositoryFormat::Maven2 && cell.mode == RepositoryMode::Proxy {
                 cell.status = Accreditation::NativeClient;
             }
         }
@@ -2861,7 +3041,7 @@ mod tests {
         assert_eq!(
             failure,
             AuditFailure::NativeClientWithoutClientEvidence {
-                format: "rpm",
+                format: "maven2",
                 mode: "proxy",
             }
         );
@@ -2872,7 +3052,7 @@ mod tests {
         // client suite behind it.
         let fraudulent = ConformanceCell {
             status: Accreditation::NativeClient,
-            ..rpm_proxy
+            ..maven_proxy
         };
         let failure = audit(&[fraudulent], RepositoryFormat::declared(), &served_pairs());
         assert!(
@@ -3592,5 +3772,118 @@ mod tests {
             RepositoryFormat::Npm,
             "/cargo/cargo-proxy/reg"
         ));
+    }
+
+    /// HSP-593 AC1: on the current collection the per-case count
+    /// distinguishes the native cases from the protocol ones. At the
+    /// intake of HSP-593 the collection held 77 cases — 49 native and
+    /// 28 protocol by `is_native_for`; AC2 then declared seven native
+    /// cases that already existed on disk (PyPI, NuGet, Go, RPM and
+    /// npm against their direct proxies, and APT against proxy and
+    /// group), so the pinned totals move to 84 = 56 + 28 and the
+    /// protocol side
+    /// does not move at all: no protocol case was relabeled native.
+    #[test]
+    fn the_count_distinguishes_native_and_protocol_cases_on_the_current_collection() {
+        let counts = count_cases(&matrix()).expect("the registry counts without duplicates");
+        assert_eq!(
+            counts,
+            CaseCounts {
+                total: 84,
+                native: 56,
+                protocol: 28,
+            },
+            "49 native + 28 protocol at intake, plus the seven AC2 native cases reconciled \
+             in HSP-593; a total that shrinks or relabels is a gutted evidence table"
+        );
+        assert_eq!(counts.native + counts.protocol, counts.total);
+    }
+
+    /// HSP-593 AC1: a mixed cell counts each case by its own client.
+    /// One native case accredits the cell's status; it does not turn
+    /// the protocol cases declared beside it into native ones.
+    #[test]
+    fn a_mixed_cell_counts_each_case_by_its_own_client() {
+        static CASES: &[ConformanceCase] = &[
+            ConformanceCase {
+                suite: "hsp119_cargo_cli",
+                case: "cargo_publishes_adds_and_builds_against_the_registry",
+                client: "cargo",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "hsp119_cargo_e2e",
+                case: "a_crate_is_published_and_served_with_its_index",
+                client: "http",
+                modality: "hosted",
+            },
+        ];
+        let mixed = ConformanceCell {
+            format: RepositoryFormat::Cargo,
+            mode: RepositoryMode::Hosted,
+            dialect: "",
+            declarable: true,
+            served: true,
+            status: Accreditation::NativeClient,
+            evidence: &["hsp119_cargo_cli", "hsp119_cargo_e2e"],
+            cases: CASES,
+            refusal_evidence: &[],
+            note: "",
+        };
+        assert_eq!(mixed.native_case_count(), 1);
+        assert_eq!(mixed.protocol_case_count(), 1);
+        assert_eq!(
+            count_cases(&[mixed]).expect("one native, one protocol"),
+            CaseCounts {
+                total: 2,
+                native: 1,
+                protocol: 1,
+            }
+        );
+        // And the galaxy group cell the registry really declares is
+        // mixed in the same way: two ansible cases, eight wire cases.
+        let galaxy_group = cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
+        assert_eq!(galaxy_group.native_case_count(), 2);
+        assert_eq!(galaxy_group.protocol_case_count(), 8);
+    }
+
+    /// HSP-593 AC1: a duplicated case is an explicit error at counting
+    /// time, never a double count — the counting-time twin of the
+    /// audit's `CaseReused` rule.
+    #[test]
+    fn a_duplicated_case_is_an_explicit_error_never_a_double_count() {
+        static CASES: &[ConformanceCase] = &[
+            ConformanceCase {
+                suite: "hsp119_cargo_cli",
+                case: "cargo_publishes_adds_and_builds_against_the_registry",
+                client: "cargo",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "hsp119_cargo_cli",
+                case: "cargo_publishes_adds_and_builds_against_the_registry",
+                client: "http",
+                modality: "hosted",
+            },
+        ];
+        let duplicated = ConformanceCell {
+            format: RepositoryFormat::Cargo,
+            mode: RepositoryMode::Hosted,
+            dialect: "",
+            declarable: true,
+            served: true,
+            status: Accreditation::NativeClient,
+            evidence: &["hsp119_cargo_cli"],
+            cases: CASES,
+            refusal_evidence: &[],
+            note: "",
+        };
+        assert_eq!(
+            count_cases(&[duplicated]),
+            Err(CountFailure::DuplicatedCase {
+                reference: "hsp119_cargo_cli::cargo_publishes_adds_and_builds_against_the_registry"
+                    .to_string(),
+            })
+        );
     }
 }

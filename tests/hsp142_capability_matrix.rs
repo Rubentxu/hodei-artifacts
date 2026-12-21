@@ -62,9 +62,10 @@ use hodei_authz::{
     PrincipalId,
 };
 use hodei_catalog::conformance::{
-    Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell, Outcome,
-    PROFILE_VERSION, Verification, accredits, audit, envelope_mismatch, parse_observation_report,
-    refuses, served_pairs, verify_case, verify_cell, verify_observation,
+    Accreditation, AuditFailure, CaseCounts, CaseObservation, ConformanceCase, ConformanceCell,
+    CountFailure, Outcome, PROFILE_VERSION, Verification, accredits, audit, count_cases,
+    envelope_mismatch, parse_observation_report, refuses, route_prefix_of, served_pairs,
+    verify_case, verify_cell, verify_observation,
 };
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 use serde_json::{Value, json};
@@ -295,12 +296,49 @@ fn the_report_path() -> PathBuf {
         .join("hsp142-capability-matrix.md")
 }
 
+/// The path of the declared-cases manifest of the selection.
+///
+/// The OCI packager attributes every receipt it merges against this
+/// manifest — the same registry, rendered once by the test that holds
+/// it against the disk — instead of trusting whatever suite and case
+/// names a receipt claims (HSP-593 AC3). A tree whose selection never
+/// ran carries no manifest, and the packager then attributes nothing:
+/// absence is not verification there either.
+fn the_declared_cases_path() -> PathBuf {
+    the_report_path().with_file_name("hsp142-declared-cases.json")
+}
+
+/// The declared-cases manifest: one entry per declared case, with the
+/// format and modality that own it, whether it drives a native client,
+/// and the route prefix its receipts must live under.
+fn the_declared_cases(cells: &[ConformanceCell]) -> String {
+    let entries: Vec<Value> = cells
+        .iter()
+        .flat_map(|cell| {
+            cell.cases.iter().map(move |case| {
+                json!({
+                    "suite": case.suite,
+                    "case": case.case,
+                    "client": case.client,
+                    "modality": case.modality,
+                    "format": cell.format.as_str(),
+                    "native": case.is_native_for(cell.format),
+                    "route_prefix": route_prefix_of(cell.format),
+                })
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&Value::Array(entries)).expect("the manifest serializes")
+}
+
 /// The report of the selection, in the language of the product.
 fn the_report(cells: &[ConformanceCell], commit: &str) -> String {
     let mut report = String::new();
     report.push_str("# Matriz de capacidades ejecutable — informe de selección\n\n");
+    let counts = count_cases(cells).expect("the report counts without a duplicated case");
     report.push_str(&format!(
-        "- Perfil del registro: `{PROFILE_VERSION}`\n- Commit del producto que ejecutó la selección: `{commit}`\n\n"
+        "- Perfil del registro: `{PROFILE_VERSION}`\n- Commit del producto que ejecutó la selección: `{commit}`\n- Casos declarados por caso: {} totales, {} nativos, {} de protocolo (el conteo es por caso, nunca por celda: una celda mixta no infla el total nativo)\n\n",
+        counts.total, counts.native, counts.protocol
     ));
     report.push_str(
         "**Lo que este informe certifica y lo que no.** Certifica que la \
@@ -495,23 +533,89 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
         );
     }
 
-    // Protocol-only cells must never be offered as native-client accredited.
-    for (format, mode) in [
-        (RepositoryFormat::PyPi, RepositoryMode::Proxy),
-        (RepositoryFormat::NuGet, RepositoryMode::Proxy),
-        (RepositoryFormat::Go, RepositoryMode::Proxy),
-        (RepositoryFormat::Rpm, RepositoryMode::Proxy),
+    // HSP-593 AC2: PyPI, NuGet, Go, RPM and npm against their direct
+    // proxies —and APT against proxy and group— are accredited with
+    // the real native client by cases that already existed in their
+    // suites and that `verify_case` holds against the disk in the
+    // selection test below. Each cell is mixed: the native case
+    // accredits the cell, and the protocol case declared beside it
+    // stays protocol, counted per case and never relabeled.
+    for (format, mode, suite) in [
+        (
+            RepositoryFormat::PyPi,
+            RepositoryMode::Proxy,
+            "hsp112_pypi_e2e",
+        ),
+        (
+            RepositoryFormat::NuGet,
+            RepositoryMode::Proxy,
+            "hsp120_nuget_e2e",
+        ),
+        (
+            RepositoryFormat::Go,
+            RepositoryMode::Proxy,
+            "hsp121_go_client",
+        ),
+        (
+            RepositoryFormat::Rpm,
+            RepositoryMode::Proxy,
+            "hsp235_rpm_proxy",
+        ),
+        (
+            RepositoryFormat::Apt,
+            RepositoryMode::Proxy,
+            "hsp195_apt_dgraph_it",
+        ),
+        (
+            RepositoryFormat::Apt,
+            RepositoryMode::Group,
+            "hsp195_apt_dgraph_it",
+        ),
+        (
+            RepositoryFormat::Npm,
+            RepositoryMode::Proxy,
+            "hsp111_npm_cli",
+        ),
     ] {
         let cell = hodei_catalog::conformance_cell(format, mode);
         assert_eq!(
             cell.status,
-            Accreditation::ProtocolOnly,
-            "{}/{} must stay protocol_only until accredited with a standalone native client",
+            Accreditation::NativeClient,
+            "{}/{} is accredited with its standalone native client (HSP-593 AC2)",
             format.as_str(),
             mode.as_str()
         );
-        assert!(!cell.status.is_native_client_accredited());
+        assert!(cell.status.is_native_client_accredited());
+        assert!(
+            cell.native_client_evidence().contains(&suite),
+            "{}/{} is proven by the native suite `{suite}`",
+            format.as_str(),
+            mode.as_str()
+        );
+        assert_eq!(
+            cell.native_case_count(),
+            1,
+            "{}/{} declares exactly one native case beside its protocol case",
+            format.as_str(),
+            mode.as_str()
+        );
+        assert_eq!(cell.protocol_case_count(), 1);
     }
+
+    // Maven Proxy was reconciled in the same pass and stays
+    // protocol-only: the real `mvn` resolves through the group, and
+    // no standalone mvn-against-proxy case exists on disk, so a group
+    // receipt must never accredit the proxy cell. Protocol-only cells
+    // must never be offered as native-client accredited.
+    let maven_proxy =
+        hodei_catalog::conformance_cell(RepositoryFormat::Maven2, RepositoryMode::Proxy);
+    assert_eq!(
+        maven_proxy.status,
+        Accreditation::ProtocolOnly,
+        "maven2/proxy must stay protocol_only until a standalone mvn-against-proxy case exists"
+    );
+    assert!(!maven_proxy.status.is_native_client_accredited());
+    assert_eq!(maven_proxy.native_case_count(), 0);
 
     // A deployment that says nothing about execution carries no
     // verification block at all: absence is not verification, and silence
@@ -702,7 +806,11 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
                     case.reference(),
                     mismatch.detail
                 ));
-            } else if cell.status == Accreditation::NativeClient {
+            } else if case.is_native_for(cell.format) {
+                // Per case, never per cell (HSP-593): a native-client
+                // cell that also declares protocol cases counts only
+                // its native ones here. Counting the whole cell
+                // inflated the native total from 49 to 69 at intake.
                 verified_cases += 1;
             }
         }
@@ -721,6 +829,26 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
         verified_cases >= 30,
         "the profile holds {verified_cases} native client cases; the matrix that was \
          accredited held more, and a case table that shrinks is a case table that was gutted"
+    );
+    // HSP-593 AC1: the count that distinguishes the collection is per
+    // case. At intake it held 49 native and 28 protocol cases; AC2
+    // declared seven more native cases that already existed on disk,
+    // so the pinned detail is 56 native and 28 protocol — and every
+    // native case declared is one this loop verified against its
+    // suite on disk, neither more nor fewer.
+    let counts = count_cases(&matrix).expect("the registry counts without a duplicated case");
+    assert_eq!(
+        counts,
+        CaseCounts {
+            total: 84,
+            native: 56,
+            protocol: 28,
+        },
+        "the collection distinguishes its native cases from its protocol cases per case"
+    );
+    assert_eq!(
+        verified_cases, counts.native,
+        "the native cases verified on disk are exactly the native cases declared"
     );
 
     let nuget_group =
@@ -818,6 +946,90 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
     let path = the_report_path();
     fs::create_dir_all(path.parent().expect("the report has a directory")).expect("the directory");
     fs::write(&path, report).expect("the report is written");
+    // The machine-readable twin of the same declaration: the OCI
+    // packager attributes receipts against it (HSP-593 AC3).
+    let declared_path = the_declared_cases_path();
+    fs::write(&declared_path, the_declared_cases(&matrix))
+        .expect("the declared-cases manifest is written");
+}
+
+/// HSP-593 AC1: a duplicated case is detected —by the audit and by
+/// the per-case count— and never counted twice, and a mixed cell
+/// counts each of its cases by its own client.
+#[test]
+fn a_duplicated_case_is_detected_and_a_mixed_cell_counts_per_case() {
+    fn leaked(mut cases: Vec<ConformanceCase>) -> &'static [ConformanceCase] {
+        cases.shrink_to_fit();
+        Box::leak(cases.into_boxed_slice())
+    }
+
+    // A mixed cell built from the real galaxy group cell: its first
+    // three cases are two ansible cases and one wire case, and the
+    // count says exactly that — the cell's NativeClient status does
+    // not relabel the wire case.
+    let galaxy_group =
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
+    let mut mixed = galaxy_group;
+    mixed.cases = leaked(galaxy_group.cases[..3].to_vec());
+    assert_eq!(
+        count_cases(&[mixed]).expect("two native, one protocol"),
+        CaseCounts {
+            total: 3,
+            native: 2,
+            protocol: 1,
+        },
+        "the mixed cell counts per case, never per cell"
+    );
+
+    // The same case declared twice inside one cell: the audit refuses
+    // it as reused and the count refuses it as duplicated. Neither
+    // path counts it twice.
+    let mut doctored = hodei_catalog::conformance_matrix();
+    for cell in doctored.iter_mut() {
+        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Hosted {
+            let duplicate = cell.cases[0];
+            let mut cases = cell.cases.to_vec();
+            cases.push(duplicate);
+            cell.cases = leaked(cases);
+        }
+    }
+    let failure = audit(&doctored, RepositoryFormat::declared(), &served_pairs())
+        .expect_err("the same case declared twice in one cell is a fraud");
+    assert!(
+        matches!(failure, AuditFailure::CaseReused { .. }),
+        "the audit names the reuse: {failure}"
+    );
+    assert_eq!(
+        count_cases(&doctored),
+        Err(CountFailure::DuplicatedCase {
+            reference: "hsp119_cargo_cli::cargo_publishes_adds_and_builds_against_the_registry"
+                .to_string(),
+        }),
+        "the count refuses the duplicate instead of counting it twice"
+    );
+
+    // And across cells: one case, one cell, whichever modality the
+    // second declaration pretends.
+    let mut doctored = hodei_catalog::conformance_matrix();
+    let donor = doctored
+        .iter()
+        .find(|cell| cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Hosted)
+        .expect("the cargo hosted cell")
+        .cases[0];
+    for cell in doctored.iter_mut() {
+        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Proxy {
+            let mut cases = cell.cases.to_vec();
+            cases.push(donor);
+            cell.cases = leaked(cases);
+        }
+    }
+    assert!(
+        matches!(
+            count_cases(&doctored),
+            Err(CountFailure::DuplicatedCase { .. })
+        ),
+        "a case reused across cells is detected at counting time too"
+    );
 }
 
 /// A fraudulent declaration fails the client, and the client is told
@@ -929,11 +1141,17 @@ fn a_fraudulent_declaration_fails_the_client() {
     verify_case(&npm_hosted, case, &content)
         .expect("npm hosted is accredited by a real case with a real client");
 
-    // Promoting a protocol-only cell to `NativeClient` must fail against
-    // the real file on disk: the rpm proxy case drives no native client
-    // process, so its body cannot carry a native accreditation.
+    // Promoting a protocol case to a native client must fail against
+    // the real file on disk: the rpm proxy cell declares a real dnf
+    // case since HSP-593 (AC2), but its protocol case beside it drives
+    // no native client process, so that body cannot carry a native
+    // accreditation however the declaration is relabeled.
     let rpm_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Rpm, RepositoryMode::Proxy);
-    let case = rpm_proxy.cases.first().expect("rpm proxy declares a case");
+    let case = rpm_proxy
+        .cases
+        .iter()
+        .find(|case| !case.is_native_for(rpm_proxy.format))
+        .expect("rpm proxy still declares its protocol case");
     let path = targets
         .get(case.suite)
         .unwrap_or_else(|| panic!("the suite {} exists in this workspace", case.suite));
